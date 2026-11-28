@@ -346,6 +346,58 @@ def test_alias_filtering_and_session_history_relean() -> None:
     assert isinstance(mm_req.parts[0], UserPromptPart) and isinstance(mm_req.parts[0].content, list)
     assert mm_req.parts[0].content[0] == "[用户发言]\n看图" and isinstance(mm_req.parts[0].content[1], ImageUrl)
 
+    # prefix_probe：仅剥除末尾当轮系统提醒判 user_lean；改动 ToolReturnPart 或内联图仍判 tool_return
+    from gsuid_core.ai_core.prefix_probe import (
+        PrefixSnapshot,
+        history_payloads,
+        hash_history_messages,
+        classify_prefix_break_with_pos,
+    )
+
+    tr_with_nudge = ModelRequest(
+        parts=[
+            ToolReturnPart(tool_name="read_image", content="图片已呈现", tool_call_id="c_img"),
+            UserPromptPart(content=[ImageUrl(url="https://x.invalid/b.png")]),
+            UserPromptPart(content="（系统：本轮已有工具返回，请直接回答。）"),
+        ]
+    )
+    tr_peeled = ModelRequest(
+        parts=[
+            ToolReturnPart(tool_name="read_image", content="图片已呈现", tool_call_id="c_img"),
+            UserPromptPart(content=[ImageUrl(url="https://x.invalid/b.png")]),
+        ]
+    )
+    tr_mutated = ModelRequest(
+        parts=[
+            ToolReturnPart(tool_name="read_image", content="已篡改回执", tool_call_id="c_img"),
+            UserPromptPart(content=[ImageUrl(url="https://x.invalid/b.png")]),
+        ]
+    )
+    snap = PrefixSnapshot(
+        history_hashes=hash_history_messages([tr_with_nudge]),
+        tools_hash="t1",
+        system_hash="s1",
+        payloads=history_payloads([tr_with_nudge]),
+    )
+    r_peel, _, _ = classify_prefix_break_with_pos(
+        snap,
+        history_hashes=hash_history_messages([tr_peeled]),
+        tools_hash="t1",
+        system_hash="s1",
+        prev_payloads=snap.payloads,
+        curr_payloads=history_payloads([tr_peeled]),
+    )
+    assert r_peel == "user_lean"
+    r_mut, _, _ = classify_prefix_break_with_pos(
+        snap,
+        history_hashes=hash_history_messages([tr_mutated]),
+        tools_hash="t1",
+        system_hash="s1",
+        prev_payloads=snap.payloads,
+        curr_payloads=history_payloads([tr_mutated]),
+    )
+    assert r_mut == "tool_return"
+
 
 def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> None:
     """线程视图：引用边、连发合并、依据透传、静默/命令遮蔽、切片折叠、隐形昵称与滞后追问。"""
@@ -882,3 +934,126 @@ def test_compact_session_history_and_anchor_recovery(monkeypatch: pytest.MonkeyP
     re_cur, re_lean = _inject_marker("新回合消息")
     assert "【角色沉浸要求】" in re_cur and "【角色沉浸要求】" in re_lean
     assert _inject_marker("再下一轮") == ("再下一轮", "再下一轮")
+
+
+def test_prompt_dedup_self_model_guard_and_proactive_slimming(monkeypatch: pytest.MonkeyPatch) -> None:
+    """分支4+5B契约：私聊跳群协议、默认底线去重、self_model写隔离与600字顶、定时状态键、Autonomy底片过滤与上限。"""
+    import gsuid_core.ai_core.self_cognition as sc_mod
+    from tests._support import make_run_ctx
+    from gsuid_core.ai_core.base_prompts import INBOX_READING_PROTOCOL, FRAMEWORK_CORE_CONSTRAINTS
+    from gsuid_core.ai_core.autonomy.models import GroupObservation, ObservationDigest
+    from gsuid_core.ai_core.autonomy.select import AUTONOMY_DIGEST_MAX_CHARS, render_digest
+    from gsuid_core.ai_core.context_assembly import build_session_system_prompt
+    from gsuid_core.ai_core.buildin_tools.self_info import update_self_note
+    from gsuid_core.ai_core.scheduled_task.executor import _SCHED_EXEC_TOOL_NAMES, scheduled_task_state_key
+
+    # 1) 私聊 system_prompt 跳过 INBOX_READING_PROTOCOL，且默认组不重复拼 FRAMEWORK_CORE_CONSTRAINTS
+    dm_ev = Event("OneBot", "900000001", "m_dm", "direct", None, "100000001", {}, 6)
+    grp_ev = Event("OneBot", "900000001", "m_grp", "group", "group_1", "100000001", {}, 6)
+
+    async def _no_stable(_ev: Event, _persona: str) -> str:
+        return ""
+
+    async def _no_grp_ctx(*, group_id: str) -> str:
+        del group_id
+        return ""
+
+    monkeypatch.setattr("gsuid_core.ai_core.context_assembly.fire_stable_context_hooks", _no_stable)
+    monkeypatch.setattr("gsuid_core.ai_core.context_assembly.build_stable_context", _no_stable)
+    monkeypatch.setattr("gsuid_core.ai_core.persona.group_context.get_group_context", _no_grp_ctx)
+    dm_prompt = asyncio.run(build_session_system_prompt(dm_ev, "早柚"))
+    grp_prompt = asyncio.run(build_session_system_prompt(grp_ev, "早柚"))
+    assert INBOX_READING_PROTOCOL not in dm_prompt and INBOX_READING_PROTOCOL in grp_prompt
+    assert FRAMEWORK_CORE_CONSTRAINTS not in dm_prompt and "隐私边界" in dm_prompt and "[CQ:at]" in dm_prompt
+
+    # 自定义 system_constraints 时，默认 framework_core 仍必须完整附带
+    monkeypatch.setattr(
+        "gsuid_core.ai_core.prompt_group.store.effective_text",
+        lambda _p, key: "自定义极简约束" if key == "system_constraints" else FRAMEWORK_CORE_CONSTRAINTS,
+    )
+    custom_prompt = asyncio.run(build_session_system_prompt(dm_ev, "早柚"))
+    assert FRAMEWORK_CORE_CONSTRAINTS in custom_prompt
+    monkeypatch.undo()
+    monkeypatch.setattr("gsuid_core.ai_core.context_assembly.fire_stable_context_hooks", _no_stable)
+    monkeypatch.setattr("gsuid_core.ai_core.context_assembly.build_stable_context", _no_stable)
+    monkeypatch.setattr("gsuid_core.ai_core.persona.group_context.get_group_context", _no_grp_ctx)
+
+    # 2) update_self_note 拒绝定时任务与自主行动写入；build_self_cognition_context 去重并硬顶 ≤600 字
+    for bad_creator in ("ScheduledTask_Exec", "Autonomy"):
+        bad_ctx = make_run_ctx(ev=grp_ev, create_by=bad_creator)
+        deny_msg = asyncio.run(update_self_note(bad_ctx, "后台任务日志", "commitment"))
+        assert "禁止写入" in deny_msg
+
+    async def _bloated_model(_bot: str, _persona: str) -> dict[str, list[str]]:
+        return {
+            "commitments": [f"定时巡检基线记录第{i}次 " + ("细节" * 40) for i in range(8)],
+            "preferences_learned": [],
+            "recurring_topics": ["测试话题"],
+            "self_notes": [f"复盘记录第{i}条 " + ("内容" * 40) for i in range(8)],
+        }
+
+    async def _short_onto(_bot: str, _persona: str) -> str:
+        return "- 本体说明"
+
+    monkeypatch.setattr(sc_mod, "get_self_model", _bloated_model)
+    monkeypatch.setattr(sc_mod, "ensure_self_ontology", _short_onto)
+    sc_txt = asyncio.run(sc_mod.build_self_cognition_context("b1", "测试人格", include_relationship=False))
+    assert len(sc_txt) <= 600 and "本体说明" in sc_txt
+    from gsuid_core.ai_core.relationship import RelationshipView
+    from gsuid_core.ai_core.relationship.zones import Zone
+
+    long_rel = RelationshipView(
+        score=50,
+        zone=Zone.FAMILIAR,
+        is_master=False,
+        line="关系描述" * 200,
+    )
+    sc_long_rel = asyncio.run(sc_mod.build_self_cognition_context("b1", "测试人格", rel=long_rel))
+    assert len(sc_long_rel) <= 600
+
+    # 3) 定时任务固定状态键与装配隔离（保留显式专用核，不混入 Chat 社交核）
+    from gsuid_core.ai_core.gs_agent import create_agent
+    from gsuid_core.ai_core.agent_run.tools import tools_by_names, _build_core_tools_for
+
+    assert scheduled_task_state_key("task_abc") == "sched:task_abc"
+    sched_tools = tools_by_names(_SCHED_EXEC_TOOL_NAMES, [])
+    sched_host = create_agent(create_by="ScheduledTask_Exec", is_subagent=True, dynamic_tools=True)
+    built_tools, built_names = asyncio.run(_build_core_tools_for(sched_host, sched_tools))
+    assert built_tools and "web_fetch_tool" in built_names and "state_set" in built_names
+    assert "record_meme" not in built_names and "read_life_journal" not in built_names
+
+    # 4) Autonomy 底片过滤广播/纯图行并遵守 2800 字硬顶
+    digest = ObservationDigest(
+        persona_name="测试人格",
+        bot_id="b1",
+        bot_self_id="900000001",
+        ws_bot_id="ws1",
+        mood_score=0.5,
+        care_targets=[],
+        group_digests=[
+            GroupObservation(
+                group_id="group_1",
+                summary="群摘要" * 120,
+                recent_lines=[
+                    "【7x24快讯】某条很长的自动播报消息" * 5,
+                    "[图片 img_00000001]",
+                    *[f"测试用户A: 正常群聊消息 {i} " + ("内容" * 30) for i in range(10)],
+                ],
+                last_human_ts=1_760_000_000.0,
+                bot_id="b1",
+                bot_self_id="900000001",
+                ws_bot_id="ws1",
+                session_key="group:group_1",
+                last_assistant_ts=0.0,
+            )
+        ],
+        recently_used_tools=["web_search_tool"],
+        in_flight_tasks=[],
+        recent_proactive_records=[],
+        self_journal_summary="手账内容" * 300,
+        capability_roster=["research_agent: 调研助手"],
+    )
+    rendered_digest = render_digest(digest, now=1_760_000_120.0)
+    assert "7x24快讯" not in rendered_digest and "[图片 img_00000001]" not in rendered_digest
+    assert "在线插件：" not in rendered_digest
+    assert len(rendered_digest) <= AUTONOMY_DIGEST_MAX_CHARS

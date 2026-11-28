@@ -45,6 +45,14 @@ _TS_MAX = 4_102_444_800.0
 
 _TRIVIA_FACT_RE = re.compile(r"(提及|提到|询问|聊到|讨论|说起|谈到)")
 _IDENTITY_FACT_KEYWORDS = ("本人是", "就是", "叫做", "别名")
+_TEMPLATE_DATE_RE = re.compile(r"\d{4}[-年/]\d{1,2}[-月/]\d{1,2}日?|\d{1,2}月\d{1,2}日")
+_TEMPLATE_TIME_RE = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")
+_TEMPLATE_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+_TEMPLATE_PUNCT_RE = re.compile(r"[\s，,。\.！!？\?：:；;、（）()\[\]【】「」『』\"'`~·—\-_]+")
+_TEMPLATE_JACCARD_THRESHOLD = 0.65
+_DIALOGUE_EP_CAP = 520
+_DIALOGUE_FALLBACK_LINES = 4
+_DIALOGUE_FALLBACK_CHARS = 320
 
 _SENSITIVE_FACT_RE = re.compile(
     r"催婚|相亲|离婚|分手|出轨|怀孕|堕胎|"
@@ -105,6 +113,11 @@ def _sensitive_fact_hit(fact: str, extra_terms: Sequence[str] = ()) -> bool:
     return any(w in fact or w in normalized for w in extra_terms)
 
 
+def fact_dedup_sig(fact: str) -> str:
+    """规范化事实前 24 字指纹，供长期记忆块与人物锚点块共用去重。"""
+    return fact.strip().lower().replace(" ", "")[:24]
+
+
 def _fact_mentions_speaker(edge: Edge, speaker_ids: set[str] | set[object]) -> bool:
     blob = f"{edge['source_name'] or ''}|{edge['fact'] or ''}"
     for sid in speaker_ids:
@@ -135,14 +148,142 @@ def _ts_to_dt(ts: float | int | None) -> datetime | None:
 
 
 def _edge_date_prefix(e: Edge) -> str:
+    """仅保留与主日期不同的补充日期标签，避免同一天输出两个 [YYYY-MM-DD]。"""
     said = _ts_to_dt(e["valid_at_ts"] if "valid_at_ts" in e else None)
     if said is None:
         return ""
-    stamp = f"[{said.strftime('%Y-%m-%d')}] "
+    said_str = said.strftime("%Y-%m-%d")
+    stamp = coalesce_ts(e)
+    stamp_str = datetime.fromtimestamp(stamp).strftime("%Y-%m-%d") if 0 < stamp <= _TS_MAX else ""
+    parts: list[str] = []
+    if said_str and said_str != stamp_str:
+        parts.append(f"[{said_str}] ")
     ev = event_at_from_text(e["fact"] or "", said)
     if ev.date() != said.date():
-        stamp += f"[发生 {ev.strftime('%Y-%m-%d')}] "
-    return stamp
+        ev_str = ev.strftime("%Y-%m-%d")
+        if ev_str != stamp_str:
+            parts.append(f"[发生 {ev_str}] ")
+    return "".join(parts)
+
+
+def _template_bigrams(text: str) -> frozenset[str]:
+    """把日期与数字归一化为占位符后提取 2-gram，用于无业务词依赖的同模板刷屏折叠。"""
+    norm = _TEMPLATE_DATE_RE.sub("<D>", text.casefold())
+    norm = _TEMPLATE_TIME_RE.sub("<T>", norm)
+    norm = _TEMPLATE_NUM_RE.sub("<N>", norm)
+    norm = _TEMPLATE_PUNCT_RE.sub("", norm)
+    if len(norm) < 6:
+        return frozenset()
+    return frozenset(norm[i : i + 2] for i in range(len(norm) - 1))
+
+
+def _template_jaccard(a: frozenset[str], b: frozenset[str]) -> float:
+    if not a or not b:
+        return 0.0
+    union = len(a | b)
+    return (len(a & b) / union) if union else 0.0
+
+
+def _extract_fact_anchors(pairs: Sequence[tuple[Edge, str]]) -> frozenset[str]:
+    """从本轮入围核心事实抽取三级锚点词（完整实体名 + 去实体名后的显著词），防人名被拆成噪点二元组。"""
+    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens
+
+    anchors: set[str] = set()
+    for edge, fact in pairs:
+        body = fact
+        for field_name in ("source_name", "target_name"):
+            if field_name in edge:
+                raw_name = str(edge[field_name] or "").strip()
+                if len(raw_name) >= 2 and raw_name not in _EPISODE_STOP_WORDS:
+                    anchors.add(raw_name.casefold())
+                    body = body.replace(raw_name, " ")
+        for tok in query_tokens(body):
+            low = tok.casefold()
+            if len(low) >= 2 and low not in _EPISODE_STOP_WORDS:
+                anchors.add(low)
+            if len(anchors) >= 32:
+                return frozenset(anchors)
+    return frozenset(anchors)
+
+
+def _join_lines_budget(lines: Sequence[str], max_chars: int) -> str:
+    taken = _take_lines(list(lines), max_chars, sep_len=1)
+    if taken and len(taken[0]) > max_chars:
+        return taken[0][: max(1, max_chars - 1)] + "…"
+    return "\n".join(taken)
+
+
+def _excerpt_dialogue_window(
+    raw: str,
+    *,
+    query: str,
+    speaker_anchors: frozenset[str],
+    fact_anchors: frozenset[str],
+    max_chars: int = _DIALOGUE_EP_CAP,
+    radius: int = 2,
+    fallback_tail_lines: int = _DIALOGUE_FALLBACK_LINES,
+    fallback_max_chars: int = _DIALOGUE_FALLBACK_CHARS,
+) -> str:
+    """多行群聊片段的三级锚点行窗口裁剪；无命中回退末尾最新若干行。"""
+    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens
+
+    lines = [ln.rstrip() for ln in raw.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return raw[:max_chars]
+
+    q_anchors = [tok.casefold() for tok in query_tokens(query) if len(tok) >= 2 and tok not in _EPISODE_STOP_WORDS]
+    sp_anchors = [s.casefold() for s in speaker_anchors if len(s) >= 2]
+    f_anchors = [f for f in fact_anchors if len(f) >= 2]
+
+    scored: list[tuple[float, int]] = []
+    for idx, ln in enumerate(lines):
+        low = ln.casefold()
+        score = 0.0
+        q_hits = sum(1 for tok in q_anchors if tok in low)
+        if q_hits:
+            score += min(q_hits, 3) * 3.0
+        if any(sp in low for sp in sp_anchors):
+            score += 2.0
+        f_score = sum(2.0 if len(tok) >= 4 else 1.0 for tok in f_anchors if tok in low)
+        if f_score > 0.0:
+            score += min(f_score, 8.0)
+        if score > 0.0:
+            scored.append((score, idx))
+
+    if not scored:
+        tail = lines[-fallback_tail_lines:]
+        omitted = len(lines) > len(tail)
+        budget = min(max_chars, fallback_max_chars)
+        body = _join_lines_budget(tail, max(40, budget - (2 if omitted else 0)))
+        return f"…\n{body}" if omitted and body else body
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    chosen_centers: list[int] = []
+    for _, idx in scored:
+        if all(abs(idx - c) > radius * 2 for c in chosen_centers):
+            chosen_centers.append(idx)
+            if len(chosen_centers) >= 2:
+                break
+
+    intervals: list[tuple[int, int]] = []
+    for center in sorted(chosen_centers):
+        lo = max(0, center - radius)
+        hi = min(len(lines) - 1, center + radius)
+        if intervals and lo <= intervals[-1][1] + 1:
+            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], hi))
+        else:
+            intervals.append((lo, hi))
+
+    out_lines: list[str] = []
+    if intervals[0][0] > 0:
+        out_lines.append("…")
+    for pos, (lo, hi) in enumerate(intervals):
+        if pos > 0:
+            out_lines.append("…")
+        out_lines.extend(lines[lo : hi + 1])
+    if intervals[-1][1] < len(lines) - 1:
+        out_lines.append("…")
+    return _join_lines_budget(out_lines, max_chars)
 
 
 def _complete_fact_subject(fact: str, source_name: str) -> str:
@@ -172,14 +313,15 @@ def _edge_stamp(edge: Edge) -> str:
     return f" · {datetime.fromtimestamp(stamp).strftime('%Y-%m-%d')}"
 
 
-def _take_lines(items: list[str], budget: int) -> list[str]:
+def _take_lines(items: list[str], budget: int, *, sep_len: int = 0) -> list[str]:
     out: list[str] = []
     used = 0
     for line in items:
-        if used + len(line) > budget and out:
+        add = len(line) + (sep_len if out else 0)
+        if used + add > budget and out:
             break
         out.append(line)
-        used += len(line)
+        used += add
     return out
 
 
@@ -375,10 +517,13 @@ class MemoryContext:
         priority_speakers: Optional[set[str] | set[object]],
         current_speaker_ids: Optional[set[str] | set[object]],
         query: str,
-    ) -> str | None:
+        *,
+        exclude_edge_ids: frozenset[str] = frozenset(),
+        exclude_fact_sigs: frozenset[str] = frozenset(),
+    ) -> tuple[str | None, frozenset[str]]:
         if not self.edges:
-            return None
-        fact_budget = int(max_chars * (0.15 if intent == "timeline_order" else 0.55))
+            return None, frozenset()
+        fact_budget = int(max_chars * (0.15 if intent == "timeline_order" else 0.45))
         edges = list(self.edges[: memory_config.search_edge_count])
 
         def _edge_rank(e: Edge) -> tuple[int, int, float, float]:
@@ -394,7 +539,15 @@ class MemoryContext:
         else:
             edges.sort(key=_edge_rank)
 
+        from gsuid_core.ai_core.memory.retrieval.lexical_query import looks_like_sum_query, looks_like_count_query
+
         keep_versions = intent == "version_diff"
+        allow_template_fold = not (
+            keep_versions
+            or intent == "timeline_order"
+            or looks_like_count_query(query)
+            or looks_like_sum_query(query, memory_intent=intent)
+        )
         now_ts = time.time()
         extra_sensitive = _get_sensitive_extra_terms()
 
@@ -417,6 +570,7 @@ class MemoryContext:
         eligible: list[tuple[Edge, str]] = []
         eligible_by_id: dict[str, tuple[Edge, str]] = {}
         seen_facts: set[str] = set()
+        kept_templates: dict[str, list[tuple[int, frozenset[str], float]]] = {}
 
         for e in edges:
             eid = e["id"]
@@ -427,6 +581,8 @@ class MemoryContext:
             if invalid_at and invalid_at < now_ts and not keep_versions:
                 continue
             is_conflict_member = bool(eid and eid in contradicted_ids) or state == "contradicted"
+            if not is_conflict_member and eid and eid in exclude_edge_ids:
+                continue
             if e["weight"] < memory_config.min_edge_weight and not is_conflict_member:
                 continue
             fact = _complete_fact_subject(e["fact"], e["source_name"])
@@ -459,9 +615,37 @@ class MemoryContext:
                 current_speaker_ids and _fact_mentions_speaker(e, current_speaker_ids)
             ):
                 continue
-            sig = fact.strip().lower().replace(" ", "")[:24]
-            if sig in seen_facts and not is_conflict_member:
+            sig = fact_dedup_sig(fact)
+            if not is_conflict_member and (sig in seen_facts or sig in exclude_fact_sigs):
                 continue
+            if not is_conflict_member and allow_template_fold:
+                bg = _template_bigrams(fact)
+                ts_cur = coalesce_ts(e)
+                spk_key = (
+                    str(
+                        (e["source_entity_id"] if "source_entity_id" in e and e["source_entity_id"] else "")
+                        or (e["source_name"] if "source_name" in e and e["source_name"] else "")
+                    )
+                    .strip()
+                    .casefold()
+                )
+                bucket = kept_templates.setdefault(spk_key, [])
+                dup_slot = -1
+                if bg:
+                    for slot_i, (elig_idx, prev_bg, prev_ts) in enumerate(bucket):
+                        if _template_jaccard(bg, prev_bg) >= _TEMPLATE_JACCARD_THRESHOLD:
+                            dup_slot = slot_i
+                            if ts_cur > prev_ts:
+                                eligible[elig_idx] = (e, fact)
+                                bucket[slot_i] = (elig_idx, bg, ts_cur)
+                                seen_facts.add(sig)
+                                if eid:
+                                    eligible_by_id[eid] = (e, fact)
+                            break
+                if dup_slot >= 0:
+                    continue
+                if bg:
+                    bucket.append((len(eligible), bg, ts_cur))
             seen_facts.add(sig)
             eligible.append((e, fact))
             if eid:
@@ -518,7 +702,9 @@ class MemoryContext:
 
         taken = _take_lines(fact_lines, fact_budget)
         if not taken:
-            return None
+            return None, frozenset()
+        emitted_pairs = ordered_pairs[: len(taken)]
+        fact_anchors = _extract_fact_anchors(emitted_pairs)
         header = "【核心事实 - 与当前问题相关】"
         if intent == "timeline_order":
             header += MEMORY_TIMELINE_ORDER_NOTE
@@ -528,7 +714,7 @@ class MemoryContext:
             header += MEMORY_STAGING_NOTE
         if has_self_edge:
             header += MEMORY_SPEAKER_ISOLATION_NOTE
-        return header + "\n" + "\n".join(taken)
+        return header + "\n" + "\n".join(taken), fact_anchors
 
     def _format_episode_lines(
         self,
@@ -539,6 +725,8 @@ class MemoryContext:
         doc_cap: int,
         query: str,
         intent: str,
+        speaker_anchors: frozenset[str] = frozenset(),
+        fact_anchors: frozenset[str] = frozenset(),
     ) -> list[str]:
         from gsuid_core.ai_core.register import service_changed_at
         from gsuid_core.ai_core.memory.retrieval.lexical_cover import is_ingested_document_episode
@@ -576,16 +764,24 @@ class MemoryContext:
                 undated.append(f"{grp_prefix}{prefix}{raw[:doc_cap]}")
                 continue
             if is_fact_sheet(ep):
-                shown = raw[:4800]
+                shown = raw[:doc_cap]
             elif _assistant_turn(raw) and len(raw) > ep_cap:
                 from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import (
                     excerpt_keep_numbers,
                     excerpt_around_ordinal,
                 )
 
-                shown = excerpt_around_ordinal(raw, query, max(ep_cap, 900))
+                shown = excerpt_around_ordinal(raw, query, ep_cap)
                 if not shown:
                     shown = excerpt_keep_numbers(raw, ep_cap)
+            elif "\n" in raw and len(raw) > ep_cap:
+                shown = _excerpt_dialogue_window(
+                    raw,
+                    query=query,
+                    speaker_anchors=speaker_anchors,
+                    fact_anchors=fact_anchors,
+                    max_chars=ep_cap,
+                )
             if intent == "broad_summary" and _assistant_turn(raw):
                 from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import excerpt_around_tokens
 
@@ -648,6 +844,8 @@ class MemoryContext:
         intent: str,
         query: str,
         now: datetime | None,
+        speaker_anchors: frozenset[str] = frozenset(),
+        fact_anchors: frozenset[str] = frozenset(),
     ) -> tuple[str | None, str | None, str | None]:
         """返回 (顺序骨架块, 值演进块, 主对话片段块) 三个可选片段。"""
         from gsuid_core.ai_core.memory.retrieval.event_time import query_only_item_cap
@@ -676,12 +874,12 @@ class MemoryContext:
         self_budget = 0 if (cross_session or not old_self) else min(int(max_chars * 0.10), max(0, ep_budget // 5))
         recent_budget = 0 if (cross_session or not recent_self) else min(int(ep_budget * 0.25), 400)
         other_budget = max(0, ep_budget - self_budget - recent_budget)
-        ep_cap = 480 if (self.temporal_mode or intent == "timeline_order") else 1000
+        ep_cap = min(max_chars, 480 if (self.temporal_mode or intent == "timeline_order") else _DIALOGUE_EP_CAP)
         parallel_q = wants_parallel_document_coverage(query, memory_intent=intent) or self.covered
         doc_cap = (
             max_chars
-            if parallel_q
-            else (12000 if looks_like_set_query(query, memory_intent=intent) else max(ep_cap, 2400))
+            if (parallel_q or looks_like_set_query(query, memory_intent=intent))
+            else min(max_chars, max(ep_cap, 1200))
         )
 
         if self.temporal_mode and self.time_range is not None:
@@ -695,7 +893,7 @@ class MemoryContext:
             other_eps = [e for e in other_eps if _in_win(e)] + [e for e in other_eps if not _in_win(e)]
 
         if intent in ("timeline_order", "broad_summary"):
-            ep_cap = 480 if not self.covered else max(ep_cap, 4800)
+            ep_cap = min(max_chars, 480 if not self.covered else max(ep_cap, 1200))
         haystack = list(other_eps)
 
         if self.covered:
@@ -772,7 +970,14 @@ class MemoryContext:
 
         def _fmt(eps: list[Episode], *, self_mark: bool) -> list[str]:
             return self._format_episode_lines(
-                eps, self_mark=self_mark, ep_cap=ep_cap, doc_cap=doc_cap, query=query, intent=intent
+                eps,
+                self_mark=self_mark,
+                ep_cap=ep_cap,
+                doc_cap=doc_cap,
+                query=query,
+                intent=intent,
+                speaker_anchors=speaker_anchors,
+                fact_anchors=fact_anchors,
             )
 
         if intent in ("timeline_order", "broad_summary"):
@@ -841,6 +1046,8 @@ class MemoryContext:
         wrap_recall: bool = True,
         now: datetime | None = None,
         memory_intent: str | None = None,
+        exclude_edge_ids: frozenset[str] = frozenset(),
+        exclude_fact_sigs: frozenset[str] = frozenset(),
     ) -> str:
         intent = memory_intent or self.memory_intent
         parts: list[str] = []
@@ -868,7 +1075,15 @@ class MemoryContext:
 
         pref_block = self._render_preferences_block(max_chars)
 
-        edge_block = self._render_edges_block(max_chars, intent, priority_speakers, current_speaker_ids, query)
+        edge_block, fact_anchors = self._render_edges_block(
+            max_chars,
+            intent,
+            priority_speakers,
+            current_speaker_ids,
+            query,
+            exclude_edge_ids=exclude_edge_ids,
+            exclude_fact_sigs=exclude_fact_sigs,
+        )
         if edge_block is not None:
             parts.append(_speech(edge_block))
 
@@ -893,12 +1108,21 @@ class MemoryContext:
             used = sum(len(p) for p in parts) + 2 * len(parts) + pref_used + _UNTRUSTED_WRAP_OVERHEAD
             ep_budget = max_chars - used
             if ep_budget > 120:
+                sp_anchors_set: set[str] = set()
+                for group_sp in (priority_speakers, current_speaker_ids):
+                    if group_sp:
+                        for s in group_sp:
+                            sv = str(s).strip()
+                            if sv:
+                                sp_anchors_set.add(sv)
                 skel_block, reserved_block, ep_block = self._render_episodes_section(
                     max_chars=max_chars,
                     ep_budget=ep_budget,
                     intent=intent,
                     query=query,
                     now=now,
+                    speaker_anchors=frozenset(sp_anchors_set),
+                    fact_anchors=fact_anchors,
                 )
                 if skel_block is not None:
                     parts.append(skel_block)

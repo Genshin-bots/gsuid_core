@@ -379,12 +379,12 @@ async def read_image(
     image_id: str,
     question: str | None = None,
 ) -> str | ToolReturn:
-    """查看一张图片内容（支持多模态直接呈现原图，否则转述为文字；文本类 res_ 请用 read_handle）。
+    """查看图片内容（文本 res_ 用 read_handle）。
 
     Args:
-        ctx: 工具执行上下文
-        image_id: 图片资源 ID（img_xxx / 图片类 res_xxx / 图片 URL）
-        question: 可选，想重点确认的细节或文字
+        ctx: 上下文
+        image_id: img_/图片 res_/URL
+        question: 可选关注细节
     """
     gid = str(ctx.deps.ev.group_id or "") if ctx.deps.ev is not None else ""
     raw_bytes, http_url, error = await _resolve_raw_image_bytes(image_id, group_id=gid)

@@ -604,12 +604,108 @@ def wall_clock_budget_action(
 
 _STALE_TOOL_FOLD_MARK = "…[前轮长输出已折叠"
 _STALE_IMAGE_PRUNE_MARK = "[前轮图片已省略]"
+_STALE_CHAT_IMAGE_PRUNE_MARK = "[前轮图片已省略，如需复查请调 read_image]"
 
 
 def _is_inline_image_item(item: object) -> bool:
     if isinstance(item, ImageUrl):
         return True
     return isinstance(item, BinaryContent) and str(item.media_type or "").startswith("image/")
+
+
+def _prune_inline_images_in_parts(
+    parts: Sequence[UserPromptPart],
+    *,
+    marker: str,
+) -> int:
+    pruned = 0
+    for part in parts:
+        if isinstance(part.content, str):
+            continue
+        if not any(_is_inline_image_item(item) for item in part.content):
+            continue
+        new_items: list[UserContent] = []
+        marked = False
+        for item in part.content:
+            if _is_inline_image_item(item):
+                if not marked:
+                    new_items.append(marker)
+                    marked = True
+                pruned += 1
+            else:
+                new_items.append(item)
+        part.content = new_items
+    return pruned
+
+
+def _split_history_turns(messages: Sequence[ModelMessage]) -> list[list[ModelMessage]]:
+    """按新用户轮次（不含 ToolReturnPart 的 ModelRequest）把历史切分为轮次列表。"""
+    turns: list[list[ModelMessage]] = []
+    for msg in messages:
+        starts_turn = isinstance(msg, ModelRequest) and not any(isinstance(p, ToolReturnPart) for p in msg.parts)
+        if starts_turn or not turns:
+            turns.append([msg])
+        else:
+            turns[-1].append(msg)
+    return turns
+
+
+def _is_framework_notice_turn(turn_msgs: Sequence[ModelMessage]) -> bool:
+    """后台任务完成等框架注入轮不计入人类追问轮次，避免提前剪掉用户刚发的图。"""
+    from gsuid_core.ai_core.control.lines import FRAMEWORK_NOTICE_PREFIX
+
+    if not turn_msgs or not isinstance(turn_msgs[0], ModelRequest):
+        return False
+    texts = [
+        p.content.strip()
+        for p in turn_msgs[0].parts
+        if isinstance(p, UserPromptPart) and isinstance(p.content, str) and p.content.strip()
+    ]
+    return bool(texts) and all(t.startswith(FRAMEWORK_NOTICE_PREFIX) for t in texts)
+
+
+def prune_stale_chat_images(
+    messages: Sequence[ModelMessage],
+    *,
+    keep_recent_turns: int = 1,
+    max_inline_images: int = 4,
+    immediate_prune_image_threshold: int = 4,
+) -> int:
+    """Chat 主会话视觉高水位剪枝（§1.7 显式豁免）：内联图超水位才成批剥离。
+
+    历史内联图总数未超 ``max_inline_images`` 时不改写任何历史消息，保全 KV 前缀缓存；
+    超水位（多图刷屏/多段动图）或单轮超 ``immediate_prune_image_threshold`` 时成批剥离旧轮。
+    """
+    turns = _split_history_turns(messages)
+    if not turns:
+        return 0
+    turn_imgs: list[tuple[int, list[UserPromptPart], int]] = []
+    total_images = 0
+    for idx, turn_msgs in enumerate(turns):
+        img_parts: list[UserPromptPart] = []
+        img_count = 0
+        for msg in turn_msgs:
+            if not isinstance(msg, ModelRequest):
+                continue
+            for part in msg.parts:
+                if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+                    cnt = sum(1 for item in part.content if _is_inline_image_item(item))
+                    if cnt > 0:
+                        img_parts.append(part)
+                        img_count += cnt
+        if img_parts:
+            turn_imgs.append((idx, img_parts, img_count))
+            total_images += img_count
+    if total_images <= max(0, max_inline_images):
+        return 0
+    keep_n = max(0, keep_recent_turns)
+    human_idxs = [i for i, t in enumerate(turns) if not _is_framework_notice_turn(t)]
+    protected = set(human_idxs[-keep_n:]) if keep_n > 0 else set()
+    pruned = 0
+    for idx, img_parts, img_count in turn_imgs:
+        if idx not in protected or img_count > immediate_prune_image_threshold:
+            pruned += _prune_inline_images_in_parts(img_parts, marker=_STALE_CHAT_IMAGE_PRUNE_MARK)
+    return pruned
 
 
 def prune_stale_capability_images(
@@ -619,13 +715,7 @@ def prune_stale_capability_images(
     keep_first: int = 1,
     keep_recent: int = 1,
 ) -> int:
-    """能力代理视觉长跑护栏：历史内联图按注入分组超 ``max_groups`` 组时成批剪枝。
-
-    同一 ``UserPromptPart`` 的图片属同一组（read_image 动图合帧/大图切片一次注入多张），
-    整组保留或整组剪除；保最初 ``keep_first`` 组（初始任务参考图）与最近 ``keep_recent``
-    组，中间组图片移除并在首图位置留单条省略标记。与 ``fold_stale_capability_tool_returns``
-    同采用高水位成批剪枝，避免每轮改写前缀破坏 KV 缓存。
-    """
+    """能力代理视觉长跑护栏：历史内联图按注入分组超 ``max_groups`` 组时成批剪枝。"""
     keep_first = max(0, keep_first)
     keep_recent = max(0, keep_recent)
     max_groups = max(keep_first + keep_recent, max_groups)
@@ -634,30 +724,15 @@ def prune_stale_capability_images(
         if not isinstance(msg, ModelRequest):
             continue
         for part in msg.parts:
-            if not isinstance(part, UserPromptPart) or isinstance(part.content, str):
-                continue
-            if any(_is_inline_image_item(item) for item in part.content):
-                image_parts.append(part)
+            if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+                if any(_is_inline_image_item(item) for item in part.content):
+                    image_parts.append(part)
     if len(image_parts) <= max_groups:
         return 0
     tail_parts = image_parts[-keep_recent:] if keep_recent > 0 else []
     protected_ids = {id(p) for p in image_parts[:keep_first] + tail_parts}
-    pruned = 0
-    for part in image_parts:
-        if id(part) in protected_ids or isinstance(part.content, str):
-            continue
-        new_items: list[UserContent] = []
-        marked = False
-        for item in part.content:
-            if _is_inline_image_item(item):
-                if not marked:
-                    new_items.append(_STALE_IMAGE_PRUNE_MARK)
-                    marked = True
-                pruned += 1
-            else:
-                new_items.append(item)
-        part.content = new_items
-    return pruned
+    victims = [p for p in image_parts if id(p) not in protected_ids]
+    return _prune_inline_images_in_parts(victims, marker=_STALE_IMAGE_PRUNE_MARK)
 
 
 def fold_stale_capability_tool_returns(

@@ -199,6 +199,8 @@ def is_call_tool_allowed(
         exposed_raw = deps.extra[EXPOSED_TOOLS_EXTRA_KEY] if EXPOSED_TOOLS_EXTRA_KEY in deps.extra else None
         if isinstance(exposed_raw, (list, set, frozenset, tuple)) and exposed_raw:
             allowed_sub = {x for x in exposed_raw if isinstance(x, str)} | deps.dynamic_tool_names | unlocked
+            if "load_skill" in allowed_sub:
+                allowed_sub = allowed_sub | {"list_skills", "read_skill_resource", "run_skill_script"}
             if name not in allowed_sub:
                 return False, f"⚠️ 工具 `{name}` 不在当前子代理授权工具清单内。"
     return True, ""
@@ -292,15 +294,15 @@ async def call_tool(
     at_user_id: str = "",
     act_as_user_id: str = "",
 ) -> str | bytes | ToolReturn:
-    """按工具名调用经 find_tools 发现的非核心工具（保持前缀缓存，支持多消息轮次与 @他人代查）。
+    """按名调用 find_tools 返回的非核心工具（支持合批归属与 @他人代查）。
 
     Args:
-        ctx: 工具执行上下文
-        tool_name: 目标工具的准确名称（来自 find_tools 返回名单）
-        arguments_json: 参数 JSON 对象或 JSON 对象字符串（如 {"query":"关键词"}），无参传 {}
-        source_seq: 多人合批轮必填：触发本次工具调用的消息序号（如 122），自动绑定该发言人的真实身份与权限
-        at_user_id: 可选，当发言人说「帮 @某人 / 帮某群友查面板/签到」时填入目标群友的用户ID（写入 ev.at）
-        act_as_user_id: 仅主人(pm=0)可用：对不支持 @ 代查的本人专属命令（如部分签到），以目标群友用户ID代为执行
+        ctx: 上下文
+        tool_name: 准确工具名
+        arguments_json: 参数 JSON 对象或字符串，无参传 {}
+        source_seq: 合批轮必填：触发消息序号
+        at_user_id: 代查某群友时填其用户ID
+        act_as_user_id: 仅主人：以目标用户ID代执行
     """
     from gsuid_core.ai_core.tool_risk import TOOLS_EXECUTION_GATED_KEY, high_risk_block
     from gsuid_core.ai_core.control.lines import TOOLS_EXECUTION_GATED_DENY

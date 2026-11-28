@@ -87,8 +87,8 @@ class AgentNode:
     # 注册来源插件目录名：builtin→"core"；plugin→plugins/<Name>；user/persona/mcp→""
     plugin: str = ""
     version: int = 2
-    # 是否进人格花名册文案。MCP 节点恒为 False：只走语义路由 / 直调，不占花名册名额。
-    in_roster: bool = True
+    # 是否进人格花名册文案。仅高频核心内置节点显式置 True，插件/MCP/低频节点走动态发现。
+    in_roster: bool = False
 
 
 def compose_task_prompt(node: AgentNode) -> str:

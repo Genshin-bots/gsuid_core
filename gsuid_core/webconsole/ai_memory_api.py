@@ -314,7 +314,7 @@ async def search_memory(
                 "preferences": mem_ctx.preferences,
                 "retrieval_meta": mem_ctx.retrieval_meta,
                 "prompt_text": mem_ctx.to_prompt_text(
-                    inject_memory_cap(req.query, covered=mem_ctx.covered, memory_intent=req.memory_intent),
+                    inject_memory_cap(),
                     query=req.query,
                     memory_intent=req.memory_intent,
                 ),
@@ -2152,7 +2152,6 @@ def _serialize_memory_config() -> Dict[str, Any]:
         "enable_heartbeat_memory": memory_config.enable_heartbeat_memory,
         "retrieval_top_k": memory_config.retrieval_top_k,
         "memory_inject_max_chars": memory_config.memory_inject_max_chars,
-        "memory_inject_wide_chars": memory_config.memory_inject_wide_chars,
         "session_gap_seconds": memory_config.session_gap_seconds,
         "fact_max_inject": memory_config.fact_max_inject,
         "dedup_similarity_threshold": memory_config.dedup_similarity_threshold,

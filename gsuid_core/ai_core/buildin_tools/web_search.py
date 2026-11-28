@@ -95,12 +95,12 @@ async def web_search_tool(
     query: str,
     limit: Optional[int] = None,
 ) -> str:
-    """外网搜索（天气/新闻/公告/开放问答兜底；实时结构化指标优先 find_tools 找专域工具）。
+    """外网搜索（天气/新闻/公告/开放问答；专域实时指标优先 find_tools）。
 
     Args:
-        ctx: 工具执行上下文
-        query: 带具体实体/地点的搜索词（缺说话人槽位时先 search_cognition 补齐）
-        limit: 最多返回条数，默认 10
+        ctx: 上下文
+        query: 含具体实体/地点的搜索词（缺说话人槽位先 search_cognition，勿空槽硬搜）
+        limit: 返回条数(默认10)
     """
     if limit is None:
         limit = _WEB_SEARCH_DEFAULT_LIMIT

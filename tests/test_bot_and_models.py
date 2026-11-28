@@ -450,15 +450,60 @@ def test_image_normalization_animation_and_model_adaptation() -> None:
     assert comp_apng[2].getpixel((6, 6)) == (255, 0, 0, 255)
     assert comp_apng[2].getpixel((1, 1)) == (0, 0, 255, 255)
     apng_sheets = render_animation_sheets(apng_bytes)
-    assert apng_sheets is not None and len(apng_sheets.images) == 3
+    assert apng_sheets is not None and len(apng_sheets.images) == 1
 
     gif_buf = io.BytesIO()
     gif_frames = [Image.new("RGB", (24, 24), (idx * 10, 50, 100)) for idx in range(20)]
     gif_frames[0].save(gif_buf, format="GIF", save_all=True, append_images=gif_frames[1:], duration=50)
     gif_sheets = render_animation_sheets(gif_buf.getvalue())
-    assert gif_sheets is not None and len(gif_sheets.images) == 5
+    assert gif_sheets is not None and len(gif_sheets.images) == 3
     sheet0 = Image.open(io.BytesIO(gif_sheets.images[0]))
-    assert sheet0.width == sheet0.height and sheet0.width >= 600
+    assert sheet0.width == sheet0.height and sheet0.width >= 900
+
+    long_gif_buf = io.BytesIO()
+    long_frames = [Image.new("RGB", (16, 16), (idx * 6, 40, 80)) for idx in range(40)]
+    long_frames[0].save(long_gif_buf, format="GIF", save_all=True, append_images=long_frames[1:], duration=50)
+    long_sheets = render_animation_sheets(long_gif_buf.getvalue())
+    assert long_sheets is not None and len(long_sheets.images) == 3
+
+    from pydantic_ai.messages import TextPart, BinaryContent, ModelResponse
+
+    from gsuid_core.ai_core.agent_run.support import prune_stale_chat_images
+
+    img_bin = BinaryContent(data=b"\xff\xd8\xff", media_type="image/jpeg")
+    chat_hist = [
+        ModelRequest(parts=[UserPromptPart(content=["第一轮发图", img_bin, img_bin])]),
+        ModelResponse(parts=[TextPart(content="看完了")]),
+        ModelRequest(parts=[UserPromptPart(content="[框架·任务完成] 后台汇总已完成")]),
+        ModelResponse(parts=[TextPart(content="收到")]),
+        ModelRequest(parts=[UserPromptPart(content="第二轮普通追问")]),
+        ModelResponse(parts=[TextPart(content="回答完成")]),
+    ]
+    # 低水位（累计 ≤4 张）不改写历史前缀，保持零 prefix_break
+    assert prune_stale_chat_images(chat_hist) == 0
+    # 累计超过 4 张高水位后成批剥离旧轮，同时保留最近人类轮的图（忽略尾随框架注入轮）
+    chat_hist.extend(
+        [
+            ModelRequest(parts=[UserPromptPart(content=["第三轮再发三张", img_bin, img_bin, img_bin])]),
+            ModelResponse(parts=[TextPart(content="也看完了")]),
+            ModelRequest(parts=[UserPromptPart(content="[框架·任务完成] 另一任务已完成")]),
+            ModelResponse(parts=[TextPart(content="好的")]),
+        ]
+    )
+    assert prune_stale_chat_images(chat_hist) == 2
+    first_part = chat_hist[0].parts[0]
+    assert isinstance(first_part, UserPromptPart) and isinstance(first_part.content, list)
+    assert not any(isinstance(x, BinaryContent) for x in first_part.content)
+    assert any("read_image" in x for x in first_part.content if isinstance(x, str))
+    third_part = chat_hist[6].parts[0]
+    assert isinstance(third_part, UserPromptPart) and isinstance(third_part.content, list)
+    assert sum(1 for x in third_part.content if isinstance(x, BinaryContent)) == 3
+
+    burst_hist = [
+        ModelRequest(parts=[UserPromptPart(content=["超多图一轮", img_bin, img_bin, img_bin, img_bin, img_bin])]),
+        ModelResponse(parts=[TextPart(content="已看")]),
+    ]
+    assert prune_stale_chat_images(burst_hist) == 5
 
     png_buf = io.BytesIO()
     Image.new("RGB", (8, 8), (1, 2, 3)).save(png_buf, format="PNG")

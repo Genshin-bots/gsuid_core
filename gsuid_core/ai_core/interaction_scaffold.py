@@ -593,8 +593,8 @@ MAIN_AGENT_CORE_TOOLS: tuple[str, ...] = (
     "send_message_by_ai",
     "web_search_tool",
     "read_image",
+    "load_skill",
     "schedule_task",
-    "record_meme",
     "dispute_directive",
 )
 

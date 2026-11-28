@@ -8,9 +8,8 @@ from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.ai_core.kits.base import (
-    inject_memory_cap,
+    BLOCK_CHAR_BUDGET,
     join_named_blocks,
-    count_document_sources,
 )
 from gsuid_core.ai_core.relationship import RelationshipView
 
@@ -101,21 +100,13 @@ async def build_session_system_prompt(event: Event, persona_name: str, *, clock_
         extra_stable_context=extra_stable_context or None,
         clock_date=clock_date,
     )
-    # 线程视图阅读协议是交互 Chat 会话的固定静态段（会话内不变，附末尾）。
-    from gsuid_core.ai_core.base_prompts import INBOX_READING_PROTOCOL
+    # 线程视图群聊阅读协议仅在群聊/频道会话注入；私聊无群时间线，跳过省 ~600 字。
+    if event.group_id:
+        from gsuid_core.ai_core.base_prompts import INBOX_READING_PROTOCOL
 
-    if INBOX_READING_PROTOCOL not in prompt:
-        prompt = f"{prompt}\n\n{INBOX_READING_PROTOCOL}"
+        if INBOX_READING_PROTOCOL not in prompt:
+            prompt = f"{prompt}\n\n{INBOX_READING_PROTOCOL}"
     return prompt
-
-
-def join_context_blocks(
-    blocks: Dict[str, str],
-    query: str = "",
-    memory_budget: int | None = None,
-) -> str:
-    """按 ``CONTEXT_BLOCK_ORDER`` 拼装命名块（顺序的**唯一**执行点）。"""
-    return join_named_blocks(blocks, query=query, memory_budget=memory_budget)
 
 
 def history_line_is_assistant(line: str) -> bool:
@@ -189,16 +180,7 @@ async def assemble_dynamic_context(
     )
     _apply_suffix_block_policy(ctx)
     _inject_master_title_hint(ctx)
-    text = join_context_blocks(
-        ctx.blocks,
-        query=ctx.query,
-        memory_budget=inject_memory_cap(
-            ctx.query,
-            covered=ctx.memory_covered,
-            n_doc_sources=count_document_sources(memory_text),
-            memory_intent=ctx.route_decision.memory_intent if ctx.route_decision is not None else "point_latest",
-        ),
-    )
+    text = join_named_blocks(ctx.blocks)
     return text, has_actionable
 
 
@@ -236,25 +218,31 @@ async def _populate_tail_blocks(
 
     allowed_blocks = suffix_allowed_blocks(ctx)
     if (allowed_blocks is None or "memory" in allowed_blocks) and not ctx.skip_memory:
-        from gsuid_core.ai_core.memory.config import memory_config
-        from gsuid_core.ai_core.configs.ai_config import ai_config
+        if "anchor_lore" in ctx.retrieved:
+            if ctx.retrieved["anchor_lore"]:
+                ctx.blocks["anchor_lore"] = ctx.retrieved["anchor_lore"]
+        else:
+            from gsuid_core.ai_core.memory.config import memory_config
+            from gsuid_core.ai_core.configs.ai_config import ai_config
 
-        if bool(ai_config.get_config("enable_memory").data) and memory_config.enable_retrieval:
-            from gsuid_core.ai_core.memory.retrieval.anchor_lore import build_anchor_lore_block
+            if bool(ai_config.get_config("enable_memory").data) and memory_config.enable_retrieval:
+                from gsuid_core.ai_core.memory.retrieval.anchor_lore import (
+                    extract_at_targets,
+                    build_anchor_lore_block,
+                )
 
-            at_targets: Tuple[str, ...] = ()
-            if ctx.inbound_link is not None and ctx.inbound_link.at_targets:
-                at_targets = ctx.inbound_link.at_targets
-            elif event is not None and event.at_list:
-                at_targets = tuple(str(x) for x in event.at_list if str(x).strip())
-            anchor_block = await build_anchor_lore_block(
-                user_id=user_id,
-                group_id=group_id,
-                query=query,
-                at_targets=at_targets,
-            )
-            if anchor_block:
-                ctx.blocks["anchor_lore"] = anchor_block
+                anchor_block = await build_anchor_lore_block(
+                    user_id=user_id,
+                    group_id=group_id,
+                    query=query,
+                    at_targets=extract_at_targets(
+                        ctx.inbound_link.at_targets if ctx.inbound_link is not None else None,
+                        event,
+                    ),
+                    max_chars=BLOCK_CHAR_BUDGET["anchor_lore"],
+                )
+                if anchor_block:
+                    ctx.blocks["anchor_lore"] = anchor_block
 
     persona_surfaces = collect_persona_surfaces(persona_name)
     alias_note = format_alias_bindings(strip_surfaces(query, persona_surfaces))

@@ -27,24 +27,28 @@ from .store import (
 )
 
 
-def _resolve_scope(ctx: RunContext[ToolContext], scope: Optional[str]) -> str:
-    """将 Agent 传入的 scope 解析为实际的隔离 key。
-
-    传入 "auto"、空或 None 时，根据当前会话上下文自动推断：
-    - 群聊 → "group:{group_id}"
-    - 私聊 → "user:{user_id}"
-    其它情况按 Agent 显式传入的 scope 原样使用（如 "global"、"user:123"）。
-    """
+def resolve_state_scope(
+    group_id: Optional[str],
+    user_id: Optional[str],
+    scope: Optional[str] = None,
+) -> str:
+    """将 scope 参数或会话群/用户边界解析为统一持久状态隔离键（工具与定时任务共用）。"""
     if scope and scope.strip().lower() not in ("auto", ""):
         return scope.strip()
-
-    ev = ctx.deps.ev
-    if ev is not None:
-        if ev.group_id:
-            return f"group:{ev.group_id}"
-        if ev.user_id:
-            return f"user:{ev.user_id}"
+    if group_id:
+        return f"group:{group_id}"
+    if user_id:
+        return f"user:{user_id}"
     return "global"
+
+
+def _resolve_scope(ctx: RunContext[ToolContext], scope: Optional[str]) -> str:
+    ev = ctx.deps.ev
+    return resolve_state_scope(
+        ev.group_id if ev is not None else None,
+        ev.user_id if ev is not None else None,
+        scope,
+    )
 
 
 def _parse_value(value: str) -> Any:
@@ -145,7 +149,12 @@ async def state_delete(
         return f"删除失败: {e}"
 
 
-@ai_tools(category="common", capability_domain="持久状态", code_callable=True)
+@ai_tools(
+    category="common",
+    capability_domain="持久状态",
+    covers=["列出所有状态键", "查看已保存的状态键名", "列出持久化键值", "state_list"],
+    code_callable=True,
+)
 async def state_list(
     ctx: RunContext[ToolContext],
     prefix: str = "",

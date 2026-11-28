@@ -253,6 +253,14 @@ def _starts_clean_user_turn(msg: ModelMessage) -> bool:
     return has_user and not has_tool_ret
 
 
+def _lean_compact_tail(tail: List[ModelMessage]) -> None:
+    """compact 截断点之后统一折叠旧超大回执并剥离旧内联图片，不动前缀字节。"""
+    _lean_oversized_tool_returns(tail)
+    from gsuid_core.ai_core.agent_run.support import prune_stale_chat_images
+
+    prune_stale_chat_images(tail, keep_recent_turns=1, max_inline_images=0)
+
+
 def _roll_expired_prefix(history: List[ModelMessage], max_keep: int) -> List[ModelMessage]:
     """前缀 KV 缓存已过期的阶梯滚动：仅保 SystemPromptPart，整块轮替出清陈旧首段。"""
     if len(history) <= max_keep:
@@ -281,7 +289,7 @@ def _roll_expired_prefix(history: List[ModelMessage], max_keep: int) -> List[Mod
         return history
 
     tail = list(history[chosen:])
-    _lean_oversized_tool_returns(tail)
+    _lean_compact_tail(tail)
     if sys_parts:
         if tail and isinstance(tail[0], ModelRequest):
             non_sys = [p for p in tail[0].parts if not isinstance(p, SystemPromptPart)]
@@ -335,10 +343,10 @@ def compact_session_history(
         low_target,
         prefix_ratio=prefix_ratio,
     )
-    # 仅折叠截断点之后的旧超大回执，保留 prefix_n 前缀字节完全不变以保 KV 缓存
+    # 仅折叠截断点之后的旧超大回执与旧图，保留 prefix_n 前缀字节完全不变以保 KV 缓存
     if prefix_n < len(trimmed):
         tail = trimmed[prefix_n:]
-        _lean_oversized_tool_returns(tail)
+        _lean_compact_tail(tail)
         trimmed = [*trimmed[:prefix_n], *tail]
     cleaned = _drop_orphan_tool_results(trimmed)
     return cleaned, len(cleaned) < before

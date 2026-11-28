@@ -221,14 +221,9 @@ async def read_handle(
     query: str = "",
     source_seq: int = 0,
 ) -> str:
-    """统一读句柄：to_/sa_/res_/img_/dlg_/note:/journal:/kb_plugin/kb_kbdoc 均可；支持单句柄、多句柄与关键词窗口提取。
+    """读取句柄全文（to_/sa_/res_/img_/dlg_/note:/journal:/kb_*；支持 handle_ids 批量与 query 关键词窗口）。
 
-    长文按 **字符** offset/limit 分页（见返回文首【读窗口】）。
-    支持多句柄批量读：传入 handle_ids 一次获取多个句柄内容，避免多次往返。
-    支持关键词过滤提取：传入 query 只返回包含关键词的前后上下文段落窗口。
-    ``dlg_`` 是委派句柄，返回该子任务的实时状态与产物（等价 check_delegation）。
-    ``kb_plugin`` / ``kb_kbdoc`` 是公共知识全文，无属主校验。
-    框架保底工具：折叠后的检索/产物必须用本工具取全文，禁止空口说「只有句柄」。
+    折叠产物须用本工具取全文，禁空口说只有句柄；长文按字符 offset/limit 分页；dlg_ 返子任务状态与产物。
     """
     from gsuid_core.ai_core.buildin_tools.call_tool import bind_run_context_caller
 

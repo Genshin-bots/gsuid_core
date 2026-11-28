@@ -108,6 +108,7 @@ def make_run_ctx(
     alias_callable_tools: set[str] | None = None,
     allow_user_outbound: bool = True,
     parent_session_id: str | None = None,
+    create_by: str = "",
 ) -> RunContext[ToolContext]:
     """构造离线工具调用所需的 RunContext[ToolContext]。"""
     return RunContext(
@@ -119,6 +120,7 @@ def make_run_ctx(
             alias_callable_tools=set(alias_callable_tools or ()),
             allow_user_outbound=allow_user_outbound,
             parent_session_id=parent_session_id,
+            create_by=create_by,
         ),
         model=TestModel(),
         usage=RunUsage(),

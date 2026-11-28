@@ -560,6 +560,16 @@ def test_quoted_image_attribution_and_unread_image_filtering(monkeypatch: pytest
             payload, _ = await prepare_media_payload([(2, ev_quote)], q_delta)
             assert len(payload) == 1 and payload[0] == q_delta
 
+            # 非线程视图路径（text 未内联图片ID）在 lazy_image_read=True 下仍必须补发惰性图片句柄
+            plain_payload, _ = await prepare_media_payload([(2, ev_quote)], "帮我看这张图")
+            assert len(plain_payload) == 2
+            assert isinstance(plain_payload[1], str) and ev_quote.reply_image_id_list[0] in plain_payload[1]
+            ev_own_plain = Event("OneBot", "900000001", "m_own_p", "direct", None, "100000001", {}, 6)
+            ev_own_plain.image_id_list = ["img_0000000000000001"]
+            own_payload, _ = await prepare_media_payload([(1, ev_own_plain)], "这是什么图")
+            assert len(own_payload) == 2 and isinstance(own_payload[1], str)
+            assert "img_0000000000000001" in own_payload[1] and "read_image" in own_payload[1]
+
             ev_chain, rec_chain = await _ingest(
                 "u_chain_own_img",
                 [

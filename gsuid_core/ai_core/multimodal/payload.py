@@ -204,12 +204,27 @@ async def prepare_media_payload(
             content_payload.append(f"--- {tag}合并转发 ---\n{preview}\n")
 
         media_text = ""
-        if ev.image_id_list and not lazy_image_read:
+        if ev.image_id_list or ev.reply_image_id_list:
             own_imgs = [i for i in ev.image_id_list if i not in ev.reply_image_id_list]
-            for i in own_imgs:
-                media_text += f"--- {tag}用户上传图片ID: {i} ---\n"
-            for i in ev.reply_image_id_list:
-                media_text += f"--- {tag}引用的历史图片ID: {i} ---\n"
+            if lazy_image_read:
+                # 线程视图已内联 [图片 img_…]；非线程视图路径（如直连/HTTP）补发惰性句柄
+                missing_own = [i for i in own_imgs if i not in text]
+                missing_reply = [i for i in ev.reply_image_id_list if i not in text]
+                if missing_own:
+                    media_text += f"--- {tag}用户发送了图片(未展开, 需要查看内容时调用 read_image(图片ID)) ---"
+                    for i in missing_own:
+                        media_text += f"\n图片ID: {i}"
+                    media_text += "\n"
+                if missing_reply:
+                    media_text += f"--- {tag}引用的历史图片(未展开, 需要查看内容时调用 read_image(图片ID)) ---"
+                    for i in missing_reply:
+                        media_text += f"\n图片ID: {i}"
+                    media_text += "\n"
+            else:
+                for i in own_imgs:
+                    media_text += f"--- {tag}用户上传图片ID: {i} ---\n"
+                for i in ev.reply_image_id_list:
+                    media_text += f"--- {tag}引用的历史图片ID: {i} ---\n"
 
         if ev.audio_id:
             media_text += f"--- {tag}用户上传音频ID: {ev.audio_id} ---\n"

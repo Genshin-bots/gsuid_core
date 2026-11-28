@@ -334,6 +334,32 @@ async def _compute_live_recurring_topics(scope_key: str, top_n: int = 5) -> List
     return await get_context_tags(scope_key, top_n=top_n)
 
 
+_SELF_MODEL_BLOCK_MAX_CHARS = 600
+_SELF_MODEL_ITEM_DISPLAY_MAX = 120
+_SELF_MODEL_INJECT_ITEMS_MAX = 3
+
+
+def _dedup_recent_notes(items: Sequence[str], *, limit: int = _SELF_MODEL_INJECT_ITEMS_MAX) -> list[str]:
+    """倒序选取近期非重复笔记（跳过相似刷屏条），保持旧→新顺序返回。"""
+    kept_rev: list[str] = []
+    for raw in reversed(items):
+        cleaned = " ".join((raw or "").split()).strip()
+        if not cleaned:
+            continue
+        clipped = (
+            cleaned
+            if len(cleaned) <= _SELF_MODEL_ITEM_DISPLAY_MAX
+            else (cleaned[: _SELF_MODEL_ITEM_DISPLAY_MAX - 1] + "…")
+        )
+        if _rule_subsumed(clipped, kept_rev):
+            continue
+        kept_rev.append(clipped)
+        if len(kept_rev) >= limit:
+            break
+    kept_rev.reverse()
+    return kept_rev
+
+
 async def build_self_cognition_context(
     bot_id: str,
     persona_name: str,
@@ -378,8 +404,9 @@ async def build_self_cognition_context(
         lines.append("【我是什么】")
         lines.append(ontology)
 
-    if scoped_commitments:
-        lines.append(f"我的承诺: {'；'.join(scoped_commitments[-5:])}")
+    recent_commitments = _dedup_recent_notes(scoped_commitments)
+    if recent_commitments:
+        lines.append(f"我的承诺: {'；'.join(recent_commitments)}")
     # 学到的偏好按当前说话人放在 user 尾，不进共享 system（换人会打掉前缀缓存）。
 
     # recurring_topics：优先使用群画像累计标签，缺失时回退至静态配置。
@@ -389,19 +416,21 @@ async def build_self_cognition_context(
     final_topics = [t for t in (live_topics or model["recurring_topics"][-5:]) if t not in _SCHEMA_TAGS]
     if final_topics:
         lines.append(f"反复出现的话题: {'、'.join(final_topics)}")
-    if scoped_notes:
-        lines.append(f"我最近的反思: {'；'.join(scoped_notes[-3:])}")
-
-    if include_relationship and rel is not None:
-        lines.append(rel.line)
-
-    # 不再注入"我的能力域: planning / mcp / 子任务工具…"等工程语汇——每轮复读会把
-    # 角色重塑成"工具系统"，是出戏主因。能调什么工具由 tools schema 承担，不进自述。
+    recent_notes = _dedup_recent_notes(scoped_notes)
+    if recent_notes:
+        lines.append(f"我最近的反思: {'；'.join(recent_notes)}")
 
     # 只剩标题行（无演化数据、又不含关系）时无可注入内容
-    if len(lines) <= 1:
+    if len(lines) <= 1 and not (include_relationship and rel is not None):
         return ""
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    rel_line = rel.line if (include_relationship and rel is not None) else ""
+    body_budget = _SELF_MODEL_BLOCK_MAX_CHARS - (len(rel_line) + 1 if rel_line else 0)
+    if body_budget <= 1:
+        return rel_line[:_SELF_MODEL_BLOCK_MAX_CHARS]
+    if len(body) > body_budget:
+        body = body[: body_budget - 1] + "…"
+    return f"{body}\n{rel_line}" if rel_line else body
 
 
 def note_applies_to_speaker(note: str, speaker_id: str) -> bool:

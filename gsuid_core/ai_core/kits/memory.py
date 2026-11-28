@@ -153,7 +153,13 @@ def wants_evidence_injection(ctx: AgentHookContext) -> bool:
     return ctx.intent in ("问答", "工具") or bool(decision.needs_committed_work)
 
 
-def format_retrieved_memory(ctx: AgentHookContext, mem: "MemoryContext") -> str:
+def format_retrieved_memory(
+    ctx: AgentHookContext,
+    mem: "MemoryContext",
+    *,
+    exclude_edge_ids: frozenset[str] = frozenset(),
+    exclude_fact_sigs: frozenset[str] = frozenset(),
+) -> str:
     """Chat 短闲聊目录卡；问答/长问句走统一的 ``to_prompt_text``。"""
     ctx.memory_covered = mem.covered
     q = retrieve_query_for_search(ctx.query, persona_name=ctx.persona_name or "")
@@ -162,16 +168,18 @@ def format_retrieved_memory(ctx: AgentHookContext, mem: "MemoryContext") -> str:
     from gsuid_core.ai_core.kits.base import inject_memory_cap
 
     intent = memory_intent_from_ctx(ctx)
-    cap = inject_memory_cap(q, covered=mem.covered, memory_intent=intent)
+    cap = inject_memory_cap()
     speakers = ctx.priority_speakers if ctx.priority_speakers else None
     current = {ctx.user_id} if ctx.user_id else None
     return mem.to_prompt_text(
-        max_chars=max(512, cap - 240),
+        max_chars=max(120, cap - 60),
         query=q,
         priority_speakers=speakers,
         current_speaker_ids=current,
         now=ctx.clock_at,
         memory_intent=intent,
+        exclude_edge_ids=exclude_edge_ids,
+        exclude_fact_sigs=exclude_fact_sigs,
     )
 
 
@@ -507,7 +515,29 @@ class MemoryKit(AgentKit):
             user_id=ctx.user_id,
             watermark_ts=await ensure_isolation_watermark_ts(),
         )
-        text = format_retrieved_memory(ctx, mem)
+        from gsuid_core.ai_core.kits.base import BLOCK_CHAR_BUDGET
+        from gsuid_core.ai_core.memory.retrieval.anchor_lore import (
+            extract_at_targets,
+            build_anchor_lore_result,
+        )
+
+        anchor_res = await build_anchor_lore_result(
+            user_id=ctx.user_id,
+            group_id=ctx.group_id,
+            query=search_q,
+            at_targets=extract_at_targets(
+                ctx.inbound_link.at_targets if ctx.inbound_link is not None else None,
+                ctx.ev,
+            ),
+            max_chars=BLOCK_CHAR_BUDGET["anchor_lore"],
+        )
+        ctx.stash_retrieved("anchor_lore", anchor_res.text)
+        text = format_retrieved_memory(
+            ctx,
+            mem,
+            exclude_edge_ids=anchor_res.edge_ids,
+            exclude_fact_sigs=anchor_res.fact_sigs,
+        )
         if text:
             ctx.stash_retrieved("memory", text)
             logger.debug(t("log.ai.memory_retrieved_context_characters", p0=len(text)))

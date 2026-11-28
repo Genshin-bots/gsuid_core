@@ -1,7 +1,7 @@
 """把 GIF / 动态 WebP / APNG 收成按时间排列的近似正方形九宫格/四宫格静图。
 
-输出最多 16 张。不超过 16 帧时一帧一张；17–64 帧每张 2×2 拼 4 帧；
-再多每张 3×3 拼 9 帧，超过 144 帧就等距取 144 帧。
+默认优先合帧拼图以控制视觉 Token：2–4 帧拼 1 张 2×2，5–9 帧拼 1 张 3×3，
+超过 9 帧最多输出 3 张 3×3（等距采样至多 27 帧）。
 拼图内从左到右、从上到下按时间顺序排布，避免长条图触发视觉模型切片失真。
 """
 
@@ -15,17 +15,19 @@ from PIL import Image, UnidentifiedImageError
 from PIL.GifImagePlugin import GifImageFile
 from PIL.PngImagePlugin import Blend, Disposal, PngImageFile
 
-MAX_SHEETS = 16
+MAX_SHEETS = 3
 CELL = 300
 _GAP = 4
 
 
 def sheet_plan(frame_count: int) -> tuple[int, int]:
-    """返回 (保留帧数, 每张图上的帧数)。多帧拼图优先取 4/9 近似正方形网格。"""
-    if frame_count <= MAX_SHEETS:
-        return frame_count, 1
-    if frame_count <= MAX_SHEETS * 4:
+    """返回 (保留帧数, 每张图上的帧数)。多帧动图优先合并为 2×2 / 3×3 网格，至多 MAX_SHEETS 张。"""
+    if frame_count <= 1:
+        return max(frame_count, 0), 1
+    if frame_count <= 4:
         return frame_count, 4
+    if frame_count <= 9:
+        return frame_count, 9
     return min(frame_count, MAX_SHEETS * 9), 9
 
 

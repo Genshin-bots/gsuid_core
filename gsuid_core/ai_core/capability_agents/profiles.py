@@ -791,6 +791,7 @@ def register_builtin_profiles() -> None:
             tool_packs=[TASK_BASICS_PACK],
             tool_names=[],  # 工具靠运行时 task 文本向量检索
             source="builtin",
+            in_roster=True,
         )
     )
     register_agent_node(
@@ -829,6 +830,7 @@ def register_builtin_profiles() -> None:
             ],
             boundary_override=_RENDER_BOUNDARY,
             source="builtin",
+            in_roster=True,
         )
     )
     register_agent_node(
@@ -878,6 +880,7 @@ def register_builtin_profiles() -> None:
             ],
             master_only=True,
             source="builtin",
+            in_roster=True,
         )
     )
     register_agent_node(
@@ -911,6 +914,7 @@ def register_builtin_profiles() -> None:
                 "_get_current_date",
             ],
             source="builtin",
+            in_roster=True,
         )
     )
     register_agent_node(
@@ -980,6 +984,7 @@ def register_builtin_profiles() -> None:
                 "_get_current_date",
             ],
             source="builtin",
+            in_roster=True,
         )
     )
     # 写入 plugins/ 并热加载。master_only：非主人连节点都拉不起来。

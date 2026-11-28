@@ -5,7 +5,6 @@
 各套件只填命名块，不得自己拼接顺序——否则第 12 个块会插到身份锚前面。
 """
 
-import re
 from typing import Tuple, Mapping, Callable, Optional, Awaitable, FrozenSet
 from dataclasses import dataclass
 
@@ -65,53 +64,12 @@ _KNOWN_BLOCKS: FrozenSet[str] = frozenset(CONTEXT_BLOCK_ORDER) | STABLE_BLOCK_NA
 # 口吻 / 口气 / 身份是同一组角色提示，拼在一起中间不要空行。
 _CUE_BLOCK_CLUSTER: FrozenSet[str] = frozenset({"voice_anchor", "identity"})
 
-# 记忆块里出现这么多份不同来源的入库文档，就按宽帽收，而不是默认帽。
-_MEMORY_WIDE_MIN_DOC_SOURCES = 2
-_DOC_HEAD_RE = re.compile(r"【文档】\s*([^\n]{1,120})")
 
-
-def count_document_sources(text: str) -> int:
-    """记忆块里 `【文档】<标题>` 的不同来源数。"""
-    seen: set[str] = set()
-    for m in _DOC_HEAD_RE.finditer(text):
-        seen.add(m.group(1).strip())
-    return len(seen)
-
-
-_MEMORY_CHAT_WIDE_CAP = 6000
-
-
-def inject_memory_cap(
-    query: str,
-    *,
-    covered: bool = False,
-    n_doc_sources: int = 0,
-    memory_intent: str = "point_latest",
-) -> int:
-    """记忆整块总帽的**唯一**出口：pack 与 join 都调这里，两边不会各抬一个数。"""
+def inject_memory_cap() -> int:
+    """记忆整块总帽的唯一出口：始终严格尊重 ``memory_inject_max_chars``，不做任何隐式特判。"""
     from gsuid_core.ai_core.memory.config import memory_config
-    from gsuid_core.ai_core.memory.retrieval.lexical_query import (
-        looks_like_sum_query,
-        looks_like_count_query,
-        wants_parallel_document_coverage,
-    )
 
-    default = int(memory_config.memory_inject_max_chars)
-    wide = max(default, int(memory_config.memory_inject_wide_chars))
-    if memory_config.evidence_mode:
-        return wide
-    multi_source = n_doc_sources >= _MEMORY_WIDE_MIN_DOC_SOURCES
-    if covered or multi_source or wants_parallel_document_coverage(query, memory_intent=memory_intent):
-        return wide
-    timeline = (
-        memory_intent in ("timeline_order", "version_diff", "broad_summary")
-        or looks_like_count_query(query)
-        or looks_like_sum_query(query, memory_intent=memory_intent)
-    )
-    if timeline:
-        # 常规对话宽档收口至 6k，防止普通群聊单轮塞爆 32k–48k 字符
-        return min(wide, max(default, _MEMORY_CHAT_WIDE_CAP))
-    return default
+    return max(200, int(memory_config.memory_inject_max_chars))
 
 
 def is_known_block(name: str) -> bool:
@@ -135,13 +93,11 @@ def _apply_block_budget(name: str, text: str, *, budget: int | None = None) -> s
 def join_named_blocks(
     blocks: Mapping[str, str],
     *,
-    query: str = "",
     memory_budget: int | None = None,
 ) -> str:
     """按 ``CONTEXT_BLOCK_ORDER`` 拼装；口吻/口气/身份连成一段，其余块仍 ``\\n\\n``。
 
-    记忆块的帽由调用方从 :func:`inject_memory_cap` 取（生产与评测同一条函数）；
-    不传就按问句 + 块里来源数现算一次，免得绕过预算。
+    记忆块的帽由 :func:`inject_memory_cap` 统一给出（生产与评测同一条函数）。
     """
     pieces: list[str] = []
     cues: list[str] = []
@@ -152,9 +108,7 @@ def join_named_blocks(
         if not text:
             continue
         if name == "memory":
-            cap = memory_budget
-            if cap is None:
-                cap = inject_memory_cap(query, n_doc_sources=count_document_sources(text))
+            cap = memory_budget if memory_budget is not None else inject_memory_cap()
             text = _apply_block_budget(name, text, budget=cap)
         else:
             text = _apply_block_budget(name, text)

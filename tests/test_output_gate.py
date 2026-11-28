@@ -87,6 +87,16 @@ def test_angle_bracket_guard_detection_and_sanitization() -> None:
     out = sanitize_illegal_angle_tags("困了<bubble/>别闹`<meme: 困>`")
     assert "bubble" not in out.lower() and "meme" in out.lower() and "困了" in out
 
+    # 畸形 XML 闭合式 <meme:短语</meme> / <meme:短语></meme> 归一化，孤立 </meme> 与内嵌标签照常拦截
+    from gsuid_core.ai_core.control.angle_guard import fold_protocol_tag_homoglyphs
+
+    assert fold_protocol_tag_homoglyphs("好香<meme:咖啡香</meme>") == "好香<meme:咖啡香>"
+    assert fold_protocol_tag_homoglyphs("<meme:开心></meme>") == "<meme:开心>"
+    assert not has_illegal_angle_tags("好香<meme:咖啡香</meme>")
+    assert has_illegal_angle_tags("孤立残留</meme>")
+    assert sanitize_illegal_angle_tags("孤立残留</meme>") == "孤立残留"
+    assert has_illegal_angle_tags("<meme:测试<b>标签>")
+
 
 def test_parse_reply_plan_table() -> None:
     """回复计划：无标签回落缺省、多目标合并、非法 #seq 丢弃、max_targets 截断、<SILENCE> 与引用消歧。"""

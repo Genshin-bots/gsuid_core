@@ -16,6 +16,7 @@ execute_scheduled_task 定时执行器
 - interval: 循环任务，执行后检查是否达到最大执行次数，若未达到则更新下次执行时间
 """
 
+import json
 import time
 import random
 from typing import Callable, Optional
@@ -68,8 +69,32 @@ SCHEDULED_TASK_EXECUTOR_PROMPT = (
     "1. 任务指令中的发送条件/静默条款是硬约束：条件不满足时只输出 <SILENCE>，"
     "不输出任何其他内容。\n"
     "2. 需要发送时，你的输出就是将直接发给用户的消息本体：中性、简洁、信息完整，"
-    "不扮演角色、不加语气词。"
+    "不扮演角色、不加语气词。\n"
+    "3. 循环任务跨次比对状态统一用 state_set / state_get 读写任务消息里给出的固定 state_key，"
+    "严禁猜测其他键名、翻找聊天记忆或扫描文件系统；抓取网页/RSS 原文直接调 web_fetch_tool。"
 )
+
+# 定时任务专用核心工具：直挂抓取与持久状态，剔除 Chat 社交核工具（record_meme/read_life_journal 等）。
+_SCHED_EXEC_TOOL_NAMES: tuple[str, ...] = (
+    "web_fetch_tool",
+    "web_search_tool",
+    "state_get",
+    "state_set",
+    "state_list",
+    "find_tools",
+    "call_tool",
+    "create_subagent",
+    "read_handle",
+    "search_cognition",
+    "read_image",
+    "load_skill",
+    "run_code",
+)
+
+
+def scheduled_task_state_key(task_id: str) -> str:
+    """循环定时任务的确定性状态键，避免每次无状态执行盲猜不同键名。"""
+    return f"sched:{task_id}"
 
 
 async def execute_scheduled_task(task_id: str) -> None:
@@ -182,14 +207,37 @@ async def execute_scheduled_task(task_id: str) -> None:
         # 记录触发方式为 scheduled
         statistics_manager.record_trigger(trigger_type="scheduled")
 
-        # 构建任务消息（含结构化上下文与上次执行摘要）
+        # 构建任务消息（含结构化上下文、上次有效摘要与循环任务固定持久状态）
         context_block = ""
         if task.structured_context:
             context_block += f"\n\n【结构化上下文】\n{task.structured_context}"
-        if task.last_result_summary:
-            context_block += f"\n\n【上次执行结果摘要】\n{task.last_result_summary}"
+        if task.last_result_summary and not is_silence_marker(task.last_result_summary.strip()):
+            context_block += f"\n\n【上次有效执行摘要】\n{task.last_result_summary}"
         if task.task_type == "interval":
+            from gsuid_core.ai_core.state_store import state_get_value
+            from gsuid_core.ai_core.state_store.tools import resolve_state_scope
+
             exec_no = (task.current_executions or 0) + 1
+            state_scope = resolve_state_scope(task.group_id, task.user_id)
+            state_key = scheduled_task_state_key(task.task_id)
+            prev_state = await state_get_value(state_scope, state_key)
+            if prev_state is not None:
+                raw_state_json = json.dumps(prev_state, ensure_ascii=False)
+                if len(raw_state_json) > 1500:
+                    state_preview = raw_state_json[:1500] + "\n…[状态预览已截断，写回前请先调 state_get 读取完整内容]"
+                else:
+                    state_preview = raw_state_json
+                context_block += (
+                    f"\n\n【本任务持久状态（固定键: {state_key}，scope={state_scope}）】\n"
+                    f"{state_preview}\n"
+                    f'（比对后如需更新基线，直接调用 state_set(key="{state_key}", value=...)，禁止猜其他键名）'
+                )
+            else:
+                context_block += (
+                    f"\n\n【本任务持久状态（固定键: {state_key}，scope={state_scope}）】\n"
+                    f'（尚未写入基线；如需记录本次条目供下次比对，直接调用 state_set(key="{state_key}", value=...)，'
+                    "禁止猜其他键名）"
+                )
             context_block += f"\n\n【执行信息】这是第 {exec_no} 次执行"
         task_message = (
             "【定时任务执行】请完成以下任务，直接输出结果（不要有多余的解释）："
@@ -200,12 +248,14 @@ async def execute_scheduled_task(task_id: str) -> None:
         # 见 plans/prod_session_review §4）。session_id 独立于真用户 session。
         exec_session_id = f"sched_task_{task.task_id}_{int(time.time())}"
 
+        from gsuid_core.ai_core.agent_run.tools import tools_by_names
         from gsuid_core.ai_core.prompt_group.store import render_prompt
 
         exec_prompt = join_framework_constraints(
             task.persona_name,
             render_prompt(task.persona_name, "scheduled_executor"),
         )
+        sched_tools = tools_by_names(_SCHED_EXEC_TOOL_NAMES, [])
 
         sub_agent: GsCoreAIAgent = create_agent(
             system_prompt=exec_prompt,
@@ -214,6 +264,7 @@ async def execute_scheduled_task(task_id: str) -> None:
             task_kind=TASK_SCHEDULED,
             session_id=exec_session_id,
             is_subagent=True,
+            dynamic_tools=True,
         )
         sub_agent_logger = sub_agent._session_logger
         sub_agent_log_files: list[str] = []
@@ -225,6 +276,7 @@ async def execute_scheduled_task(task_id: str) -> None:
                 user_message=task_message,
                 bot=bot_instance,
                 ev=ev,
+                tools=sched_tools if sched_tools else None,
                 return_mode="return",
                 # 定时任务亦属自主花费：超额硬拦截（决策：autonomous 硬上限），ev 已带 scope。
                 budget_gate=True,
@@ -234,8 +286,25 @@ async def execute_scheduled_task(task_id: str) -> None:
                 sub_agent_log_files.append(str(sub_agent_logger._file_path))
                 sub_agent_logger.close()
 
-        # 截取本次执行结果摘要，供下次执行参考
-        result_summary: Optional[str] = str(result)[:200] if result else None
+        # 静默结果不覆写上次有效执行摘要，避免后续轮次丢掉上次真实播报记录。
+        result_stripped = str(result).strip() if result else ""
+        is_silent_result = bool(
+            result_stripped
+            and (is_silence_marker(result_stripped) or any(m in result_stripped for m in SILENCE_MARKERS))
+        )
+        if is_silent_result:
+            prev_summary = (task.last_result_summary or "").strip()
+            result_summary: Optional[str] = (
+                prev_summary
+                if (
+                    prev_summary
+                    and not is_silence_marker(prev_summary)
+                    and not prev_summary.startswith("[上次执行失败]")
+                )
+                else None
+            )
+        else:
+            result_summary = result_stripped[:200] if result_stripped else None
 
         # 5. 根据任务类型处理
         if task.task_type == "interval":
@@ -315,11 +384,8 @@ async def execute_scheduled_task(task_id: str) -> None:
             )
 
         # 6. 推送结果给用户：由统一 emitter 完成发送、历史登记与主动会话同步。
-        result_stripped = str(result).strip() if result else ""
         # 静默闸用包含判定：弱模型常给 <SILENCE> 加附言，整串精确匹配会被穿透（评审修复 E1）
-        if result_stripped and (
-            is_silence_marker(result_stripped) or any(m in result_stripped for m in SILENCE_MARKERS)
-        ):
+        if is_silent_result:
             logger.info(t("log.scheduler.sched_task_determined_silent", task_id=task_id))
         elif result_stripped.startswith(ERROR_RESULT_PREFIX) or result_stripped == NO_RESULT_TEXT:
             # 失败结果不得原样播报（原始串含 provider body 等内部细节，评审修复 F5）

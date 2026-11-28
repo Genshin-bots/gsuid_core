@@ -195,12 +195,17 @@ def delegator_persona_name(ev: Optional[Event], explicit: str = "") -> str:
 
 
 async def task_system_prompt(node: AgentNode, ev: Optional[Event], persona_name: str = "") -> str:
-    """任务说明后面只附人格 ID。没有人格时只留任务说明。"""
-    base = compose_task_prompt(node)
+    """任务说明 + 可用技能索引 + 委派人人格 ID。"""
+    from gsuid_core.ai_core.skills import skills, format_skills_index
+
+    parts: list[str] = [compose_task_prompt(node).rstrip()]
+    skills_index = format_skills_index(skills)
+    if skills_index:
+        parts.append(skills_index)
     block = delegator_persona_ref(delegator_persona_name(ev, persona_name))
-    if not block:
-        return base
-    return f"{base.rstrip()}\n\n{block}"
+    if block:
+        parts.append(block)
+    return "\n\n".join(parts)
 
 
 async def _build_capability_session(

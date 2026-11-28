@@ -198,19 +198,17 @@ async def send_message_by_ai(
     image_id: Optional[Union[List[str], str]] = None,
     file_ids: Optional[Union[List[str], str]] = None,
 ) -> str:
-    """主动发送图文/音视频/文件消息给用户（普通纯文字直接作为回复正文输出，勿滥用本工具）。
-
-    其他工具已返回 `[图片消息]`/`[视频消息]` 时勿重复发；所有资源 ID 须来自上下文，禁臆造。
+    """发送图文/音视频/文件消息（纯文字直接回复正文，勿重复发已回执媒体，句柄禁臆造）。
 
     Args:
-        ctx: 工具执行上下文
-        text: 可选文本内容
-        image_ids: 图片资源 ID（img_/res_/URL）或列表，最多 9 张
-        video_id: 视频资源 ID
-        audio_id: 音频资源 ID（aud_）
-        user_id: 可选目标用户 ID
-        image_id: 兼容旧参，等同 image_ids
-        file_ids: 文件句柄列表（fil_/res_），最多 3 个
+        ctx: 上下文
+        text: 文本
+        image_ids: 图片句柄(img_/res_/URL)或列表(≤9)
+        video_id: 视频句柄
+        audio_id: 音频句柄(aud_)
+        user_id: 目标用户ID
+        image_id: 同 image_ids
+        file_ids: 文件句柄(fil_/res_，≤3)
     """
     tool_ctx: ToolContext = ctx.deps
     bot: Optional[Bot] = tool_ctx.bot

@@ -383,19 +383,16 @@ async def search_cognition(
     intent: Optional[str] = None,
     source_seq: int = 0,
 ) -> str:
-    """回想已有信息：长期记忆、用户偏好、知识库、历史落盘与任务产物（不查外部实时网页）。
-
-    知识库仅返目录与句柄，需结合资料作答时再用 read_handle 读全文；更多片段调 offset。
-    为当前说话人填槽时 query 写「说话人ID + 槽位词」；自然转述勿报账念原句。
+    """回想记忆、偏好、知识库与落盘产物（不查外网；知识库全文用 read_handle；填槽查「用户ID+槽位」）。
 
     Args:
-        ctx: 工具执行上下文
-        query: 查询关键词（保留原文专名/数字/原语言）
-        kinds: 可选逗号分隔类型过滤；留空=记忆+知识+落盘+笔记
-        limit: 候选池深度（上限 48）
-        offset: 翻页偏移，填上一页回执给出的值
-        intent: 可选 point_latest / version_diff / timeline_order / broad_summary
-        source_seq: 可选，多人合批轮查特定说话人个人偏好或产物时填入对应消息序号
+        ctx: 上下文
+        query: 关键词（保留专名/数字）
+        kinds: 类型过滤，留空查全部
+        limit: 候选深度(≤48)
+        offset: 翻页偏移
+        intent: point_latest/version_diff/timeline_order/broad_summary
+        source_seq: 合批轮按说话人查时填消息序号
     """
     from gsuid_core.ai_core.buildin_tools.call_tool import bind_run_context_caller
 

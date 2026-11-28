@@ -252,6 +252,14 @@ from gsuid_core.ai_core.buildin_tools.rag_search import (
 # Web 搜索工具
 from gsuid_core.ai_core.buildin_tools.web_search import web_search_tool
 
+# 中文技能读写与脚本执行工具（load_skill 进通道核，其余按需经 call_tool 调用）
+from gsuid_core.ai_core.buildin_tools.skill_tools import (
+    load_skill,
+    list_skills,
+    run_skill_script,
+    read_skill_resource,
+)
+
 # 用户头像工具 - 按用户ID取头像并注册到RM，返回图片ID
 from gsuid_core.ai_core.buildin_tools.avatar_tools import get_user_avatar
 from gsuid_core.ai_core.buildin_tools.chat_history import read_chat_history
@@ -433,7 +441,11 @@ __all__ = [
     "cancel_scheduled_task",
     "pause_scheduled_task",
     "resume_scheduled_task",
-    # 技能安装工具（限主人）
+    # 技能工具与安装工具
+    "load_skill",
+    "list_skills",
+    "read_skill_resource",
+    "run_skill_script",
     "install_skill",
     # 动态工具发现与零缓存击穿执行器
     "find_tools",

@@ -37,6 +37,8 @@ class ToolContext:
     tool_scope: Optional["ToolScope"] = None
     # 多说话人/多事件轮次映射：#seq -> 真实发言人 Event（供 call_tool 按 source_seq 精确切身份与权限）。
     events_by_seq: Dict[int, Event] = field(default_factory=dict)
+    # 发起本次运行的 Agent 角色类型（如 Chat / ScheduledTask_Exec / Autonomy）。
+    create_by: str = ""
 
 
 class KnowledgeBase(TypedDict):

@@ -1267,7 +1267,7 @@ async def inject_memory_slice(
         memory_intent=memory_intent,
         clock_at=scope.clock_at,
     )
-    cap = inject_memory_cap(query, covered=ctx.covered, memory_intent=memory_intent)
+    cap = inject_memory_cap()
     memory_text = ctx.to_prompt_text(
         max_chars=cap,
         priority_speakers=priority_speakers or None,

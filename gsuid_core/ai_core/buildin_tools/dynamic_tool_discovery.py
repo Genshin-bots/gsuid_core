@@ -408,14 +408,11 @@ async def find_tools(
     ctx: RunContext[ToolContext],
     need: str,
 ) -> str:
-    """查找非核心工具或能力代理（未调用前禁说做不到）。
-
-    返回分档名单与参数契约：对口专用工具用 call_tool(tool_name, arguments_json) 执行；
-    专用能力用 create_subagent(agent_profile=node_id)；品牌/对象不符勿强行调用。
+    """查找非核心工具或能力代理（未查前禁说做不到）。
 
     Args:
-        ctx: 工具执行上下文
-        need: 所缺能力的一句话描述、精确工具名或插件名
+        ctx: 上下文
+        need: 需求简述、工具名或插件名
     """
     try:
         from gsuid_core.ai_core.register import find_tool_base

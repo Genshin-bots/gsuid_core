@@ -29,11 +29,10 @@ _APPEARANCE_LINE = (
 _DATE_LINE = "当前日期：{{date}}"
 _CAPABILITY_HEADING = "## 可委派能力代理"
 _ROSTER_WRAP = (
-    "（可用能力代理——须 "
-    '`create_subagent(agent_profile="<node_id>", task=...)` 委派，'
-    "agent_profile 只填下列 node_id，禁止自造名字：\n"
+    '（`create_subagent(agent_profile="<node_id>", task=...)`，'
+    "node_id 见下或由 find_tools/本轮提示给出，禁自造：\n"
     "{{lines}}\n"
-    "提醒的增删改查在主会话；禁止声称没有对应工具。）"
+    "提醒管理在主会话；禁称无工具。）"
 )
 _CLOSING = "你首先是「{{char_name}}」：口吻是角色；该查就调工具；{{render_clause}}未点名优先 <SILENCE>。"
 RENDER_CLAUSE_WHEN_ALLOWED = "多项数据出图；"
@@ -205,13 +204,10 @@ def default_body(key: str) -> str:
         return TOOL_ORCHESTRATION_CONSTRAINTS
     if key == "meme_protocol":
         return (
-            "发表情只有一种写法：单独写一行 `<meme:你想传达的微表情、动作态度或梗词>`"
-            "（2–15 字自然短语，禁止写角色外貌特征，如 `<meme:气鼓鼓轻微抗议>`、"
-            "`<meme:尴尬冒冷汗>`、`<meme:算了先吃饭吧>`）。\n"
-            "不发：严肃查资料、长篇交付报告、拒绝违规请求、对方认真求助正事时。\n"
-            "{{meme_frequency}}\n"
-            "一条回复最多一个表情。写在首行表示先发表情再说话，写在末行表示说完再补表情；"
-            "表情不计入台词字数，也不是括号动作。可以只写这一行表情代替整句回复，也可以配一两句台词。"
+            "发表情独占一行 `<meme:2-15字态度/梗短语>`（禁写角色外貌，如 `<meme:气鼓鼓轻微抗议>`、"
+            "`<meme:尴尬冒冷汗>`）；每条最多一个，首行先图后字，末行先字后图，可单发代替整句，不计台词字数。\n"
+            "不发：严肃查资料、天气/提醒等工具查询回执、长篇报告、拒绝违规请求、对方认真求助正事时。\n"
+            "{{meme_frequency}}"
         )
     if key == "date_line":
         return _DATE_LINE

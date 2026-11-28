@@ -63,10 +63,6 @@ SHORT_RUN_CREATE_BY = frozenset(
 
 SHORT_RUN_MAX_ITERATIONS = 5
 
-# skills_toolset 挂载白名单：agentic + CapabilityAgent
-# （需 list_skills/run_skill_script）；名单外后台调用不挂，避免白送 token。
-_SKILLS_CREATE_BY = (*_AGENTIC_CREATE_BY, "CapabilityAgent")
-
 # 永久性 4xx 客户端错误（内容审核拦截 / 请求体过大 / 参数非法等）：重试必复现，应
 # fail-fast 不再重试。408（超时）/429（限流）虽是 4xx 但可重试，明确排除。
 _RETRYABLE_4XX = frozenset({408, 429})

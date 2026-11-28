@@ -19,13 +19,11 @@ async def read_life_journal(
     ctx: RunContext[ToolContext],
     recent_limit: int = 12,
 ) -> str:
-    """读取我当前会话可见的生活手账（自我探索、昨日回顾与今日行动流水）。
-
-    群聊仅返回个人手账与本群分片；私聊返回个人手账与跨群替当前用户办过的事。
+    """读取当前会话可见的生活手账（自我探索、昨日回顾与近期流水）。
 
     Args:
-        ctx: 工具执行上下文
-        recent_limit: 最多返回多少条近期流水，默认 12（范围 4~24）
+        ctx: 上下文
+        recent_limit: 流水条数(4~24)
     """
     from gsuid_core.pool import to_thread
     from gsuid_core.ai_core.persona.config import persona_config_manager

@@ -209,7 +209,13 @@ def _get_persona_for_event(ev: Event) -> str | None:
         return None
 
 
-@ai_tools(category="self", capability_domain="群聊黑话", code_callable=False)
+@ai_tools(
+    category="common",
+    capability_domain="群聊黑话",
+    covers=["登记新梗、记录群聊黑话、固化梗词典"],
+    aliases=["群聊黑话·记梗"],
+    code_callable=False,
+)
 async def record_meme(
     ev: Event,
     term: str,

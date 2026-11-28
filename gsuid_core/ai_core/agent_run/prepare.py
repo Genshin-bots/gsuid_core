@@ -276,6 +276,7 @@ class PreparePhase:
             blocked_tool_names=st.blocked_exclusive,
             allow_user_outbound=st.allow_outbound,
             events_by_seq=_active_turn.events_by_seq if _active_turn is not None else {},
+            create_by=self.create_by,
         )
 
     async def _run_once_prepare_user_message(self: RunOnceHost, st: RunOnceState) -> None:

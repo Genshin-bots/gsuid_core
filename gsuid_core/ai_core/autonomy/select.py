@@ -19,6 +19,22 @@ ASSISTANT_RECENT_SECONDS = 10 * 60
 GROUP_FRESH_SECONDS = 30 * 60
 CARE_CAP = 10
 GROUP_CAP = 5
+AUTONOMY_DIGEST_MAX_CHARS = 2800
+GROUP_LINE_CAP = 6
+GROUP_LINE_CHARS = 100
+_MEDIA_ONLY_RE = re.compile(r"^(?:\[(?:图片|表情|语音|视频|文件)[^\]]*\]\s*)+$")
+
+
+def is_pure_media_placeholder(text: str) -> bool:
+    """纯媒体占位行（无人类文字内容）不进自主观察群近况。"""
+    cleaned = " ".join((text or "").split()).strip()
+    return not cleaned or _MEDIA_ONLY_RE.fullmatch(cleaned) is not None
+
+
+def is_noise_group_line(text: str) -> bool:
+    """群近况统一降噪规则：排除自动播报、快讯与纯媒体占位行。"""
+    return _is_broadcast_or_other_directed(text) or is_pure_media_placeholder(text)
+
 
 _FAVOR_ROW = tuple[str, int]
 
@@ -159,7 +175,7 @@ def assemble_care_targets(
                 session_key=_session_key(group_id, uid),
                 last_human_ts=last_ts,
                 last_assistant_ts=last_ai_ts,
-                preferences=preferences.get(uid, []) if preferences is not None else [],
+                preferences=preferences[uid] if preferences is not None and uid in preferences else [],
                 allow_private_push=user_dm_allowed and not (dm_paused and uid in dm_paused),
                 private_scope_allowed=user_dm_allowed,
             )
@@ -172,59 +188,53 @@ def digest_is_empty(digest: ObservationDigest) -> bool:
 
 
 def render_digest(digest: ObservationDigest, *, now: float) -> str:
-    """只描述观察底片。不写角色口癖，也不写具体业务名词。"""
+    """只描述观察底片。工具规程已在 AUTONOMY_SYSTEM_GUIDE 中给出，此处不重复灌水。"""
     from datetime import datetime
 
     dt_str = datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M")
     lines: list[str] = [
-        f"【当前时间：{dt_str}】下面是你空闲时能看到的底片。先决定本轮动力，再调用已经挂上的工具。",
-        "文末必须单独六行，且各占一行：",
-        "DRIVE: care_user 或 group_topic 或 self_explore 或 rest",
-        "TARGET: 关心对象的用户 ID，或群 ID；休息时留空",
-        "TOPIC: 这一轮琢磨的话题，几个字；休息时留空",
-        "OUTCOME: found 或 confused 或 distracted 或 wrong_guess 或 pending（还想下一轮接着查）",
-        "FACT: 一句话，只写工具真正返回的内容",
-        "TAKE: 一句第一人称的感受或吐槽，80 字以内，按你的人格说",
-        "发消息调用 send_message_by_ai。私聊把 target_type 设为 user，target_id 用用户 ID。",
-        "回群把 target_type 设为 group，target_id 用这句前面标出的群号。要点名再传 user_id。",
-        "run_bot_command 只能传观察名单里的用户 ID。",
-        "允许但未常驻的工具可用 call_tool 调用。查网页用已挂的搜索和抓取，看图用已挂的读图。",
-        "已经带「[你]」回复过、或已在后台任务里推进的事项，不要重复查。",
-        f"当前情绪强度约 {digest.mood_score:.2f}。",
-        "想自己查什么，以你的人格自述为准。",
+        f"【当前时间：{dt_str}】当前情绪强度约 {digest.mood_score:.2f}。请按系统说明决定动力并执行。",
+        "文末必须单独六行：",
+        "DRIVE: care_user|group_topic|self_explore|rest",
+        "TARGET: 用户ID 或 群ID（休息留空）",
+        "TOPIC: 本轮话题（几个字，休息留空）",
+        "OUTCOME: found|confused|distracted|wrong_guess|pending",
+        "FACT: 一句话，只写工具真实返回",
+        "TAKE: 一句第一人称感受（≤80字）",
     ]
     if digest.in_flight_tasks:
         lines.append("正在推进的后台任务（请勿重复处理）：")
-        for task_line in digest.in_flight_tasks[:8]:
-            lines.append(f"- {task_line}")
+        for task_line in digest.in_flight_tasks[:6]:
+            lines.append(f"- {' '.join(task_line.split())[:90]}")
     if digest.recent_proactive_records:
-        lines.append("最近已主动发信记录（请勿就相同话题再次打扰或张冠李戴）：")
+        lines.append("最近已主动发信记录（请勿重复打扰）：")
         for rec in digest.recent_proactive_records[:4]:
-            lines.append(f"- {rec}")
+            lines.append(f"- {' '.join(rec.split())[:80]}")
     if digest.care_targets:
         lines.append("关心对象：")
         for target in digest.care_targets:
             zone = _zone_label(target.zone_value)
             role = "主人" if target.is_master else zone
             binds = target.bound_uids if target.bound_uids else {}
-            bind_text = "，".join(f"{name}={uid}" for name, uid in binds.items()) or "无"
+            bind_text = "，".join(f"{name}={uid}" for name, uid in list(binds.items())[:3]) or "无"
             time_hint = ""
             if target.last_human_ts > 0:
                 age = _age_label(target.last_human_ts, now)
                 time_hint = f"（最后发言在{age}）"
-            pref_text = f"，偏好画像：{'；'.join(target.preferences)}" if target.preferences else ""
+            compact_prefs = [" ".join(p.split())[:50] for p in target.preferences[:2] if p.strip()]
+            pref_text = f"，偏好：{'；'.join(compact_prefs)}" if compact_prefs else ""
             if not target.private_scope_allowed:
-                dm_note = "（私聊未开放：当前人格私聊范围未覆盖该用户）"
+                dm_note = "（私聊未开放）"
             elif not target.allow_private_push:
-                dm_note = "（私聊暂停：连续两次主动私聊未获回复）"
+                dm_note = "（私聊暂停）"
             else:
                 dm_note = ""
             desc = (
                 f"- {target.user_name}（ID {target.user_id}，{role}，好感 {target.score}，绑定 {bind_text}{pref_text}）"
             )
             lines.append(f"{desc}{time_hint}{dm_note}")
-            for text in target.recent_lines:
-                lines.append(f"  {text}")
+            for text in target.recent_lines[:4]:
+                lines.append(f"  {' '.join(text.split())[:100]}")
     else:
         lines.append("关心对象：无")
     if digest.group_digests:
@@ -233,9 +243,15 @@ def render_digest(digest: ObservationDigest, *, now: float) -> str:
             age = _age_label(group.last_human_ts, now)
             lines.append(f"- 群 {group.group_id}，最后有人说话是{age}")
             if group.summary:
-                lines.append(f"  摘要：{group.summary[:400]}")
-            for text in group.recent_lines[:10]:
-                lines.append(f"  {text}")
+                lines.append(f"  摘要：{' '.join(group.summary.split())[:200]}")
+            shown_grp = 0
+            for text in group.recent_lines:
+                if shown_grp >= GROUP_LINE_CAP:
+                    break
+                if is_noise_group_line(text):
+                    continue
+                lines.append(f"  {' '.join(text.split())[:GROUP_LINE_CHARS]}")
+                shown_grp += 1
     else:
         lines.append("群近况：无")
     if digest.active_arc is not None:
@@ -245,18 +261,34 @@ def render_digest(digest: ObservationDigest, *, now: float) -> str:
             line += "这一轮要收尾。"
         lines.append(line)
     if digest.cooled_topics:
-        lines.append("这些话题最近琢磨得太多了，这轮别再选：" + "、".join(digest.cooled_topics[:8]))
+        lines.append("这些话题最近琢磨得太多了，这轮别再选：" + "、".join(digest.cooled_topics[:6]))
     if digest.curiosity_focus == "whimsical":
         lines.append("这轮更想按兴趣随便逛逛，先看看人格自述里写过的兴趣。")
     if digest.recently_used_tools:
-        lines.append("最近用过的工具：" + "、".join(digest.recently_used_tools[:8]))
-    if digest.available_plugins_summary:
-        lines.append("在线插件：" + "、".join(digest.available_plugins_summary[:30]))
+        lines.append("最近用过的工具：" + "、".join(digest.recently_used_tools[:6]))
     if digest.self_journal_summary:
-        lines.append("你的生活手账（近期经历与今日事项）：\n" + digest.self_journal_summary)
+        journal_clipped = digest.self_journal_summary.strip()[:450]
+        lines.append("你的生活手账：\n" + journal_clipped)
     if digest.capability_roster:
-        lines.append("你可以调遣的能力代理（可用 create_subagent 委派）：" + "、".join(digest.capability_roster[:15]))
-    return "\n".join(lines)
+        lines.append("常用能力代理（其余经 find_tools）：" + "、".join(digest.capability_roster[:8]))
+
+    marker = "…[底片已按预算截断]"
+    full = "\n".join(lines)
+    if len(full) <= AUTONOMY_DIGEST_MAX_CHARS:
+        return full
+    limit = AUTONOMY_DIGEST_MAX_CHARS - len(marker) - 1
+    kept: list[str] = []
+    used = 0
+    for ln in lines:
+        add = len(ln) + (1 if kept else 0)
+        if used + add > limit:
+            if not kept:
+                kept.append(ln[: max(1, limit)])
+            break
+        kept.append(ln)
+        used += add
+    kept.append(marker)
+    return "\n".join(kept)
 
 
 def pins_from_digest(digest: ObservationDigest) -> tuple[list[DeliveryPin], list[DeliveryPin]]:

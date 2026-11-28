@@ -10,10 +10,14 @@
 from __future__ import annotations
 
 import json
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 from datetime import datetime, timezone
+from dataclasses import dataclass
 
 from sqlmodel import col, or_, desc, select
+
+if TYPE_CHECKING:
+    from gsuid_core.models import Event
 
 from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
 from gsuid_core.ai_core.control.lines import (
@@ -39,7 +43,9 @@ from gsuid_core.ai_core.memory.database.models import (
 )
 from gsuid_core.ai_core.memory.ingestion.algebra import _DANGLING_FACT_RE
 from gsuid_core.ai_core.memory.retrieval.prompt_render import (
+    fact_dedup_sig,
     _sensitive_fact_hit,
+    _complete_fact_subject,
     _get_sensitive_extra_terms,
 )
 
@@ -57,6 +63,37 @@ def _clean_fact(raw: str) -> str:
     return text[:96]
 
 
+@dataclass(frozen=True)
+class AnchorLoreResult:
+    """人物锚点直注结果：正文及已展示的边 ID / 文本指纹（供长期记忆跨块去重）。"""
+
+    text: str
+    edge_ids: frozenset[str] = frozenset()
+    fact_sigs: frozenset[str] = frozenset()
+
+
+_CardFacts = list[tuple[str, tuple[str, ...], str]]
+
+
+def extract_at_targets(
+    inbound_at_targets: Sequence[str] | None,
+    event: "Event | None",
+) -> tuple[str, ...]:
+    """统一提取本轮 @ 目标列表，供记忆预取与上下文补块共用。"""
+    if inbound_at_targets:
+        return tuple(inbound_at_targets)
+    if event is not None and event.at_list:
+        return tuple(str(x) for x in event.at_list if str(x).strip())
+    return ()
+
+
+def _fact_dedup_sigs(fact: str, source_name: str) -> tuple[str, ...]:
+    """同时生成原始事实与补全主语后的指纹，与 prompt_render 去重口径对齐。"""
+    raw_sig = fact_dedup_sig(fact)
+    full_sig = fact_dedup_sig(_complete_fact_subject(fact, source_name))
+    return (raw_sig,) if full_sig == raw_sig else (raw_sig, full_sig)
+
+
 def _format_member_card(
     entity: AIMemEntity,
     edges: Sequence[AIMemEdge],
@@ -65,12 +102,13 @@ def _format_member_card(
     is_current_speaker: bool,
     extra_sensitive: Sequence[str],
     is_private: bool = False,
-) -> str:
-    """渲染单个人物锚点卡；无有效信息返回空串。"""
+) -> tuple[str, _CardFacts]:
+    """渲染单个人物锚点卡并返回 (文本, [(edge_id, fact_sig, rendered_fact)])。"""
     aliases = entity.get_aliases()
     verified: list[str] = []
     rumors: list[str] = []
     conflicts: list[str] = []
+    card_facts: _CardFacts = []
     seen_sig: set[str] = set()
     by_id: dict[str, AIMemEdge] = {e.id: e for e in edges}
     emitted_conflict_ids: set[str] = set()
@@ -94,9 +132,11 @@ def _format_member_card(
         if edge.resolution_state == "active":
             if len(verified) < (_MAX_SPEAKER_FACTS if is_current_speaker else _MAX_MENTIONED_FACTS):
                 verified.append(rendered)
+                card_facts.append((edge.id or "", _fact_dedup_sigs(fact, entity.name), rendered))
         elif edge.resolution_state == "staging":
             if len(rumors) < _MAX_RUMORS_PER_MEMBER:
                 rumors.append(f"{MEMORY_RUMOR_UNCONFIRMED_TAG}{rendered}")
+                card_facts.append((edge.id or "", _fact_dedup_sigs(fact, entity.name), rendered))
         elif edge.resolution_state == "contradicted":
             if edge.id in emitted_conflict_ids:
                 continue
@@ -126,7 +166,7 @@ def _format_member_card(
                 break
 
     if not aliases and not verified and not rumors and not conflicts and not linked_threads:
-        return ""
+        return "", []
 
     role_tag = "当前说话人" if is_current_speaker else "本句提及群友"
     uid_part = f"UID:{uid}" if uid else ""
@@ -143,7 +183,7 @@ def _format_member_card(
         body_parts.append("；".join(conflicts))
     if linked_threads:
         body_parts.append(f"相关故事线：{'、'.join(linked_threads)}")
-    return f"{head}：{' | '.join(body_parts)}" if body_parts else head
+    return (f"{head}：{' | '.join(body_parts)}" if body_parts else head), card_facts
 
 
 async def _load_group_anchor_cards(
@@ -152,7 +192,7 @@ async def _load_group_anchor_cards(
     query: str,
     at_targets: Sequence[str],
     extra_sensitive: Sequence[str],
-) -> list[str]:
+) -> list[tuple[str, _CardFacts]]:
     has_mention_hint = bool((query or "").strip() or at_targets)
     async with async_maker() as session:
         speakers: list[AIMemEntity] = []
@@ -247,9 +287,9 @@ async def _load_group_anchor_cards(
     for row in edge_rows:
         edges_by_src.setdefault(row.source_entity_id, []).append(row)
 
-    cards: list[str] = []
+    cards: list[tuple[str, _CardFacts]] = []
     for ent, is_cur in ordered_entities:
-        card = _format_member_card(
+        card, facts = _format_member_card(
             ent,
             edges_by_src[ent.id] if ent.id in edges_by_src else (),
             threads,
@@ -258,14 +298,14 @@ async def _load_group_anchor_cards(
             is_private=False,
         )
         if card:
-            cards.append(card)
+            cards.append((card, facts))
     return cards
 
 
 async def _load_dm_anchor_cards(
     user_id: str,
     extra_sensitive: Sequence[str],
-) -> list[str]:
+) -> list[tuple[str, _CardFacts]]:
     """私聊单向只读汇聚本人画像与亲口自述，严禁泄露同群他人信息。"""
     ug_scope = make_scope_key(ScopeType.USER_GLOBAL, user_id)
 
@@ -322,7 +362,7 @@ async def _load_dm_anchor_cards(
         qdrant_id=primary.qdrant_id or primary.id,
     )
     proxy.set_aliases(merged_aliases)
-    card = _format_member_card(
+    card, facts = _format_member_card(
         proxy,
         own_edges,
         (),
@@ -330,21 +370,21 @@ async def _load_dm_anchor_cards(
         extra_sensitive=extra_sensitive,
         is_private=True,
     )
-    return [card] if card else []
+    return [(card, facts)] if card else []
 
 
-async def build_anchor_lore_block(
+async def build_anchor_lore_result(
     user_id: str,
     group_id: str | None,
     query: str,
     *,
     at_targets: Sequence[str] = (),
-    max_chars: int = 900,
-) -> str:
-    """构造 <5ms 纯 SQL 人物锚点直注块（零 LLM）；无有效档案返回空串。"""
+    max_chars: int = 420,
+) -> AnchorLoreResult:
+    """构造人物锚点直注块，并仅对预算内完整保留的事实返回去重 ID 与指纹。"""
     uid = (user_id or "").strip()
     if async_maker is None or not is_human_speaker_id(uid) or max_chars <= 0:
-        return ""
+        return AnchorLoreResult(text="")
     extra_sensitive = _get_sensitive_extra_terms()
     gid = (group_id or "").strip()
     if gid:
@@ -358,18 +398,56 @@ async def build_anchor_lore_block(
     else:
         cards = await _load_dm_anchor_cards(uid, extra_sensitive)
     if not cards:
-        return ""
+        return AnchorLoreResult(text="")
 
     out_lines: list[str] = [ANCHOR_LORE_HEADER]
     used = len(ANCHOR_LORE_HEADER)
-    for card in cards:
+    kept_ids: set[str] = set()
+    kept_sigs: set[str] = set()
+    for card, facts in cards:
         if used + len(card) + 1 > max_chars and len(out_lines) > 1:
             break
         room = max(48, max_chars - used - 1)
         clipped = card if len(card) <= room else (card[: room - 1] + "…")
         out_lines.append(clipped)
         used += len(clipped) + 1
-    return "\n".join(out_lines) if len(out_lines) > 1 else ""
+        for eid, sigs, rendered in facts:
+            if rendered in clipped:
+                if eid:
+                    kept_ids.add(eid)
+                kept_sigs.update(sigs)
+    text = "\n".join(out_lines) if len(out_lines) > 1 else ""
+    if not text:
+        return AnchorLoreResult(text="")
+    return AnchorLoreResult(
+        text=text,
+        edge_ids=frozenset(kept_ids),
+        fact_sigs=frozenset(kept_sigs),
+    )
 
 
-__all__ = ["build_anchor_lore_block"]
+async def build_anchor_lore_block(
+    user_id: str,
+    group_id: str | None,
+    query: str,
+    *,
+    at_targets: Sequence[str] = (),
+    max_chars: int = 420,
+) -> str:
+    """构造 <5ms 纯 SQL 人物锚点直注块（零 LLM）；无有效档案返回空串。"""
+    res = await build_anchor_lore_result(
+        user_id=user_id,
+        group_id=group_id,
+        query=query,
+        at_targets=at_targets,
+        max_chars=max_chars,
+    )
+    return res.text
+
+
+__all__ = [
+    "AnchorLoreResult",
+    "build_anchor_lore_block",
+    "build_anchor_lore_result",
+    "extract_at_targets",
+]

@@ -5,8 +5,8 @@
 
 > **先分清两种 "skill"**（极易混淆）：
 > - **本章说的「运行时 Skill」**：`SKILL.md` + 可选 `scripts/` + 资源文件组成的「带元数据的可执行操作」，
->   由 `pydantic_ai_skills.SkillsToolset` 加载，主人格 / 能力代理通过 `list_skills` / `load_skill` /
->   `run_skill_script` 主动发现并调用。**本章 `ai_skill` 注册的就是它。**
+>   由框架自研 `ai_core/skills/loader.py` 加载并生成紧凑中文索引，主人格 / 能力代理通过 `load_skill` /
+>   `list_skills` / `read_skill_resource` / `run_skill_script` 按需调用。**本章 `ai_skill` 注册的就是它。**
 > - **开发文档 skill**：`.agents/skills/<skill>/`（如本 `gscore-plugin-development`），是给 AI 看的开发指南，
 >   由 `rag/skills_kb.py` 索引进知识库、供 `search_skill_docs` 检索。**与 `ai_skill` 无关。**
 
@@ -15,8 +15,8 @@
 | | `@ai_tools` 工具 | AI Skill（`ai_skill`） |
 |---|---|---|
 | 形态 | Python 函数 | Markdown 文件夹（`SKILL.md` + 可选脚本/资源） |
-| 加载 | 注册到 `_TOOL_REGISTRY`，按需向量检索装配 | 由 `SkillsToolset` 发现，模型用 `list_skills` 主动发现 |
-| 调用 | 模型直接调函数 | `load_skill` 读正文 → 按指引 `run_skill_script` / `read_skill_resource` |
+| 加载 | 注册到 `_TOOL_REGISTRY`，按需向量检索装配 | 由 `ai_core/skills/loader.py` 扫描并在 system prompt 暴露紧凑中文索引 |
+| 调用 | 模型直接调函数 | `load_skill` 读正文 → 按指引 `read_skill_resource` / `run_skill_script` |
 | 适合 | 明确的原子能力（查数据、发消息） | 多步骤的领域知识 / 操作流程（含可执行脚本） |
 
 ## 21.2 目录结构约定

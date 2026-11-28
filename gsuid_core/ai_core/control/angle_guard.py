@@ -20,7 +20,7 @@ MAX_RETRIES = 3
 # 协议标签，检测前剥掉。<br> / <report> 不在此列。尖括号与冒号旁的空格也认。
 MEME_TAG_PATTERN = re.compile(
     r"`*(?:<|&lt;|&#60;|&#x3c;|＜|\\<)\s*"
-    r"meme\s*[：:]\s*([^>＞]+?)\s*"
+    r"meme\s*[：:]\s*([^<>＜＞]+?)\s*"
     r"(?:>|&gt;|&#62;|&#x3e;|＞|\\>)`*",
     re.IGNORECASE,
 )
@@ -55,10 +55,17 @@ _TAG_HOMOGLYPH_MAP = str.maketrans(
 _TAG_HEAD_HOMOGLYPH_RE = re.compile(
     r"((?:<|&lt;|&#60;|&#x3c;|＜|\\<)\s*/?\s*)([^\s<>:：/]{2,12})(?=\s*(?:[：:]|\s+#|/?>|&gt;|&#62;|＞|\\>))"
 )
+# 模型偶发把 <meme:短语> 写成 XML 闭合式（<meme:短语</meme> 或 <meme:短语></meme>）
+_MALFORMED_MEME_CLOSE_RE = re.compile(
+    r"`*(?:<|&lt;|&#60;|&#x3c;|＜|\\<)\s*meme\s*[：:]\s*([^<>＜＞]+?)\s*"
+    r"(?:>|&gt;|&#62;|&#x3e;|＞|\\>)?\s*"
+    r"(?:<|&lt;|&#60;|&#x3c;|＜|\\<)\s*/\s*meme\s*(?:>|&gt;|&#62;|&#x3e;|＞|\\>)`*",
+    re.IGNORECASE,
+)
 
 
 def fold_protocol_tag_homoglyphs(text: str) -> str:
-    """仅折叠疑似协议标签名中的同形字符，不触碰正文。"""
+    """折叠协议标签名同形字符并修复 XML 闭合式 ``<meme:短语</meme>``，不触碰正文。"""
     if not text or ("<" not in text and "＜" not in text and "&lt;" not in text and "&#" not in text):
         return text
 
@@ -68,7 +75,8 @@ def fold_protocol_tag_homoglyphs(text: str) -> str:
             return f"{m.group(1)}{folded}"
         return m.group(0)
 
-    return _TAG_HEAD_HOMOGLYPH_RE.sub(_fix_head, text)
+    out = _TAG_HEAD_HOMOGLYPH_RE.sub(_fix_head, text)
+    return _MALFORMED_MEME_CLOSE_RE.sub(lambda m: f"<meme:{m.group(1).strip()}>", out)
 
 
 # 形如标签：以字母开头的名 + 可选属性/自闭合（不含「< 数字」比较）
@@ -326,7 +334,7 @@ def has_illegal_angle_tags(text: str) -> bool:
 
 def _is_protocol_tag_raw(raw: str) -> bool:
     low = raw.lower().replace(" ", "")
-    return low.startswith(("<meme", "</meme", "<reply")) or "silence" in low
+    return low.startswith(("<meme:", "<meme：", "<reply")) or "silence" in low
 
 
 def _sanitize_region(text: str) -> str:

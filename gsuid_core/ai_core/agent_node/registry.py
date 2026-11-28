@@ -240,21 +240,71 @@ def _summarize_node_for_roster(node: AgentNode) -> str:
 
 
 _CAPABILITY_ROSTER_LINE_MAX: int = 45
+_OFF_ROSTER_SUMMARY_MAX: int = 180
+_OFF_ROSTER_LABELS_PER_GROUP: int = 3
+
+
+def is_off_roster_capability_node(node: AgentNode) -> bool:
+    """判断节点是否为未常驻花名册的可委派能力代理（排除人格投影与内部评测节点）。"""
+    return not node.in_roster and node.source != "persona" and node.node_id != "capability_evaluator"
+
+
+def _short_display_label(node: AgentNode) -> str:
+    """提取极短能力名用于 1 行插件摘要（去冗余尾缀，不写死业务词）。"""
+    label = (node.display_name or node.node_id).strip()
+    label = re.sub(r"（[^）]*）|\([^)]*\)", "", label).strip()
+    for suffix in ("能力代理", "专职代理", "代理", "助手"):
+        if len(label) > len(suffix) + 1 and label.endswith(suffix):
+            label = label[: -len(suffix)]
+            break
+    return label[:10] or node.node_id[:16]
+
+
+def _format_off_roster_summary(nodes: list[AgentNode]) -> str:
+    """把未常驻花名册的非 MCP 代理按插件聚合成 1 行紧凑目录，防模型误判无能力。"""
+    grouped: dict[str, list[str]] = {}
+    counts: dict[str, int] = {}
+    for node in nodes:
+        if not is_off_roster_capability_node(node) or node.source == "mcp":
+            continue
+        group_key = (node.plugin or "").strip()
+        if not group_key or group_key == "core":
+            group_key = "扩展"
+        counts[group_key] = (counts[group_key] if group_key in counts else 0) + 1
+        labels = grouped.setdefault(group_key, [])
+        short = _short_display_label(node)
+        if short and short not in labels and len(labels) < _OFF_ROSTER_LABELS_PER_GROUP:
+            labels.append(short)
+    if not grouped:
+        return ""
+    segments: list[str] = []
+    for key in sorted(grouped):
+        labels = grouped[key]
+        total = counts[key]
+        suffix = f"等{total}项" if total > len(labels) else ""
+        segments.append(f"{key}[{'/'.join(labels)}{suffix}]")
+    body = "、".join(segments)
+    if len(body) > _OFF_ROSTER_SUMMARY_MAX:
+        body = body[: _OFF_ROSTER_SUMMARY_MAX - 1] + "…"
+    return f"- 其他专职代理（需时先调 `find_tools` 获取 node_id）：{body}"
 
 
 def format_capability_roster(persona_name: str | None = None) -> str:
-    """可委派短花名册：每节点一行 node_id + 简短摘要。covers 不进 system。"""
-    # in_roster=False（如 MCP 节点）仍可被路由/委派，只是不写进花名册文案。
-    nodes: list[AgentNode] = [n for n in list_persona_capability_nodes(persona_name) if n.in_roster]
+    """可委派短花名册：核心节点逐行展示 + 非花名册节点 1 行插件聚合摘要。"""
+    allowed = list_persona_capability_nodes(persona_name)
+    pinned: list[AgentNode] = [n for n in allowed if n.in_roster]
     cap = _CAPABILITY_ROSTER_LINE_MAX
     lines: list[str] = []
-    for node in nodes:
+    for node in pinned:
         summary = _summarize_node_for_roster(node)
         prefix = f"- `{node.node_id}`："
         line = prefix + summary
         if cap > 0 and len(line) > cap:
             line = prefix if len(prefix) >= cap else line[: cap - 1] + "…"
         lines.append(line)
+    extra_line = _format_off_roster_summary(allowed)
+    if extra_line:
+        lines.append(extra_line)
     if not lines:
         return ""
     from gsuid_core.ai_core.prompt_group.store import render_prompt
@@ -263,19 +313,26 @@ def format_capability_roster(persona_name: str | None = None) -> str:
 
 
 def owning_nodes_of_tools(tool_names: List[str]) -> Dict[str, List[str]]:
-    """工具名 → 持有它的节点 node_id 列表（按节点 tool_names 白名单声明）。
+    """工具名 → 持有它的节点 node_id 列表（含 tool_names 与专用 tool_packs 展开）。
 
-    exclusive 剥离后 find_tools 用它回答「该去委派谁」：被剥离的工具归属哪个
-    能力节点，就提示模型 create_subagent 到哪个节点，而不是谎称"没有工具"。
+    exclusive 剥离后 find_tools 与当轮动态提示用它回答「该去委派谁」，
+    避免只查 tool_names 漏掉经能力族声明工具的插件节点。
     """
+    from .tool_packs import DYNAMIC_PACK
+
     wanted = {n for n in tool_names if n}
     owners: Dict[str, List[str]] = {}
     if not wanted:
         return owners
+    generic_packs = frozenset({DYNAMIC_PACK, TASK_BASICS_PACK, INTERNAL_DATA_PACK})
     for node in _NODES.values():
         if node.source == "persona" or node.node_id == "capability_evaluator":
             continue
-        hit = wanted.intersection(node.tool_names)
+        owned: set[str] = set(node.tool_names)
+        dedicated_packs = [p for p in node.tool_packs if p not in generic_packs]
+        if dedicated_packs:
+            owned.update(resolve_pack_tool_names(dedicated_packs))
+        hit = wanted.intersection(owned)
         for tool_name in hit:
             owners.setdefault(tool_name, []).append(node.node_id)
     return owners
@@ -323,6 +380,29 @@ def match_capability_node(hint: str) -> str:
                 best_score = score
                 best_id = node.node_id
     return best_id
+
+
+def match_off_roster_capability_nodes(hint: str, *, cap: int = 2) -> list[str]:
+    """仅在非花名册能力节点内按关键词/全名精确匹配，防常驻核心代理泛词遮蔽插件代理。"""
+    h = (hint or "").strip().lower()
+    if not h or cap <= 0:
+        return []
+    h_no_url = _URL_RE.sub(" ", h)
+    scored: list[tuple[int, int, str]] = []
+    for idx, node in enumerate(_NODES.values()):
+        if not is_off_roster_capability_node(node):
+            continue
+        dn = (node.display_name or "").strip().lower()
+        candidates = (*node.match_keywords, dn) if len(dn) >= 4 else tuple(node.match_keywords)
+        best = 0
+        for kw in candidates:
+            k = (kw or "").strip().lower()
+            if k and _keyword_hits(k, h_no_url):
+                best = max(best, len(k))
+        if best > 0:
+            scored.append((-best, idx, node.node_id))
+    scored.sort()
+    return [nid for _, _, nid in scored[:cap]]
 
 
 def resolve_node(hint: str, default: str = "") -> str:

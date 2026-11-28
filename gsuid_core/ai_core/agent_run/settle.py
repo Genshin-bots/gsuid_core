@@ -47,6 +47,7 @@ from gsuid_core.ai_core.agent_run.support import (
     record_output_block,
     turn_reply_metadata,
     collect_run_thinking,
+    prune_stale_chat_images,
     _correction_nudge_markers,
     absorb_run_image_delivered,
     usage_limit_return_payload,
@@ -477,8 +478,11 @@ async def _settle_history_and_output_gate(host: RunOnceHost, st: RunOnceState, r
     new_msgs = _dedupe_delivery_cards(new_msgs)
     new_msgs = _drop_unsent_text_from_tail(new_msgs, st.unsent_texts)
 
-    # 前缀缓存红线（§1.7）：主会话禁止事后改写已入缓存的 ToolReturnPart
+    # 前缀缓存红线（§1.7）：主会话禁止事后改写已入缓存的 ToolReturnPart；
+    # 内联视觉二进制仅在超 4 张高水位时成批剥离，低水位保持前缀零断链。
     host.history.extend(new_msgs)
+    if host.create_by in _MAIN_PERSONA_CREATE_BY:
+        prune_stale_chat_images(host.history)
     ctx_dyn = st.context
     if ctx_dyn is not None:
         host._last_run_find_tools_names = sorted(ctx_dyn.dynamic_tool_names)

@@ -580,12 +580,13 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
     chat_none_ctx = _route_ctx("闲聊", "none")
     pure_live = _route_ctx("工具", "none", live=True)
     assert mem_kit.wants_evidence_injection(chat_none_ctx) is False
-    normal_cap = inject_memory_cap("普通点查")
+    normal_cap = inject_memory_cap()
     monkeypatch.setattr(MemoryConfig, "evidence_mode", property(lambda _self: True))
     assert mem_kit.memory_intent_from_ctx(chat_none_ctx) == "point_latest"
     assert mem_kit.wants_evidence_injection(chat_none_ctx) is True
     assert mem_kit.wants_evidence_injection(pure_live) is False
-    assert inject_memory_cap("普通点查") > normal_cap
+    # 严格尊重 memory_inject_max_chars：无任何隐式宽档特判
+    assert inject_memory_cap() == normal_cap
 
     # 4) MemoryContext.to_prompt_text 点查过滤与说话人偏好 2-gram 去重
     eps = [_episode(f"e{i}", f"无关日常片段 {i}", "group:group_1", score=0.0210 - i * 0.0001) for i in range(6)]
@@ -616,6 +617,75 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
         limit=6,
     )
     assert len(dedup_prefs) == 2
+
+    # 5) 保守档精准裁剪：同模板刷屏折叠（保最新）、双日期合并、跨块去重、三级锚点行窗口与零命中尾4行回退
+    ts_old = 1_762_646_400.0  # 2025-11-09
+    ts_new = 1_764_028_800.0  # 2025-11-25
+    edge_tpl_old = _mk_edge("e_tpl_old", "group:group_1")
+    edge_tpl_old["source_name"] = "自动化助手"
+    edge_tpl_old["fact"] = "自动化助手已完成2025年11月9日的每日签到汇总，本群共1人成功、0人失败。"
+    edge_tpl_old["valid_at_ts"] = ts_old
+    edge_tpl_old["score"] = 0.85
+    edge_tpl_new = _mk_edge("e_tpl_new", "group:group_1")
+    edge_tpl_new["source_name"] = "自动化助手"
+    edge_tpl_new["fact"] = "自动化助手已完成2025年11月25日的每日签到汇总，本群共3人成功、0人失败。"
+    edge_tpl_new["valid_at_ts"] = ts_new
+    edge_tpl_new["score"] = 0.84
+    edge_other_spk = _mk_edge("e_other_spk", "group:group_1")
+    edge_other_spk["source_name"] = "测试用户B"
+    edge_other_spk["fact"] = "买了2张演唱会门票。"
+    edge_other_spk["valid_at_ts"] = ts_old
+    edge_other_spk["score"] = 0.86
+    edge_same_tpl_other = _mk_edge("e_same_tpl_other", "group:group_1")
+    edge_same_tpl_other["source_name"] = "测试用户C"
+    edge_same_tpl_other["fact"] = "买了3张演唱会门票。"
+    edge_same_tpl_other["valid_at_ts"] = ts_new
+    edge_same_tpl_other["score"] = 0.86
+    edge_anchor_dup = _mk_edge("e_anchor_dup", "group:group_1")
+    edge_anchor_dup["fact"] = "测试用户A 养了一只三花猫。"
+    edge_anchor_dup["valid_at_ts"] = ts_new
+    edge_anchor_dup["score"] = 0.90
+    edge_real = _mk_edge("e_real", "group:group_1")
+    edge_real["source_name"] = "测试用户A"
+    edge_real["fact"] = "测试用户A 正在调试 AlphaBox 设备固件。"
+    edge_real["valid_at_ts"] = ts_new
+    edge_real["score"] = 0.88
+
+    chat_lines = [f"测试用户B(100000002): 闲聊铺垫行 {idx} 随便说说日常" for idx in range(12)]
+    chat_lines[6] = "测试用户A(100000001): AlphaBox 固件昨天升级后重启变快了"
+    chat_lines.extend(f"测试用户C(100000003): 尾部收尾消息 {idx}" for idx in range(6))
+    long_ep = _episode("ep_long", "\n".join(chat_lines), "group:group_1", score=0.9)
+
+    pruned_txt = MemoryContext(
+        edges=[edge_tpl_old, edge_tpl_new, edge_other_spk, edge_same_tpl_other, edge_anchor_dup, edge_real],
+        episodes=[long_ep],
+    ).to_prompt_text(
+        2000,
+        query="那个设备怎么样了",
+        wrap_recall=False,
+        exclude_edge_ids=frozenset({"e_anchor_dup"}),
+    )
+    assert "三花猫" not in pruned_txt
+    assert "共3人成功" in pruned_txt and "共1人成功" not in pruned_txt
+    assert "测试用户B买了2张演唱会门票" in pruned_txt and "测试用户C买了3张演唱会门票" in pruned_txt
+    assert "[2025-11-25] [2025-11-25]" not in pruned_txt
+    assert "AlphaBox 固件昨天升级后重启变快了" in pruned_txt and "闲聊铺垫行 0" not in pruned_txt
+
+    # timeline_order 与计数查询不折叠同模板事件，保完整时间线与次数统计
+    tl_txt = MemoryContext(edges=[edge_tpl_old, edge_tpl_new]).to_prompt_text(
+        2000,
+        query="按时间顺序看看签到记录",
+        wrap_recall=False,
+        memory_intent="timeline_order",
+    )
+    assert "共1人成功" in tl_txt and "共3人成功" in tl_txt
+
+    fallback_txt = MemoryContext(episodes=[long_ep]).to_prompt_text(
+        2000,
+        query="看看这个",
+        wrap_recall=False,
+    )
+    assert "尾部收尾消息 5" in fallback_txt and "闲聊铺垫行 0" not in fallback_txt
 
 
 def test_ingest_window_deferral_fallback_and_freeze(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2646,10 +2716,14 @@ def test_phase3_anchor_lore_retrieval_time_ordering_and_dossier_privacy(
             assert ANCHOR_LORE_HEADER not in txt_mem_off
             monkeypatch.setattr(_ai_cfg, "get_config", _orig_get_cfg)
 
-            # 私聊直注：仅单向汇聚本人跨群事实（附 [群:gid]），严禁泄露他人
+            # 私聊直注：仅单向汇聚本人跨群事实（附 [群:gid]），严禁泄露他人；预算截断的事实不进 exclude 集
             dm_anchor = await anchor_mod.build_anchor_lore_block("100000001", None, "聊聊近况")
             assert "[群:200000001]" in dm_anchor and "[群:200000002]" in dm_anchor and "学吉他" in dm_anchor
             assert "日本旅游" not in dm_anchor and "新相机" not in dm_anchor
+            tight_anchor = await anchor_mod.build_anchor_lore_result(
+                "100000001", "200000001", "老B最近忙啥呢", max_chars=75
+            )
+            assert "日本旅游" not in tight_anchor.text and "ed_b_g1" not in tight_anchor.edge_ids
 
             # lookup_person_memory：群聊按外号查人；私聊查自己通过、查他人拒绝
             ev_grp = Event(bot_id="b1", bot_self_id="s1", user_id="100000001", group_id="200000001", user_type="group")

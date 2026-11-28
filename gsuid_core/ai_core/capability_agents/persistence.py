@@ -122,7 +122,7 @@ def _dto_to_node(dto: Dict[str, Any]) -> Optional[AgentNode]:
         master_only=bool(dto["master_only"]) if "master_only" in dto else False,
         source="user",
         plugin=str(dto["plugin"]) if "plugin" in dto and dto["plugin"] else "",
-        in_roster=bool(dto["in_roster"]) if "in_roster" in dto else True,
+        in_roster=bool(dto["in_roster"]) if "in_roster" in dto else False,
     )
 
 

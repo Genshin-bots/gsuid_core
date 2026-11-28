@@ -247,10 +247,9 @@ AI_CONFIG: Dict[str, GSC] = {
     ),
     "agent_max_history": GsIntConfig(
         "对话历史保留条数",
-        "单会话注入模型的最大历史消息条数。工具型 run 单轮产生 10+ 条消息, 过小会导致"
-        "几乎每轮触发 compact、provider 前缀缓存反复失效(方案五); 调大可记住更多上文、"
-        "减少 compact, 但更费 Token、也更易超出模型上下文",
-        50,
+        "单会话注入模型的最大历史消息条数。默认 15 兼顾上下文连续性与 Token 成本；"
+        "调大可记住更多上文，但在群聊间隔超 30 分钟缓存过期后显著拉高输入成本",
+        15,
         options=[10, 15, 20, 30, 40, 50, 80, 120],
     ),
     "suppress_intermediate_text": GsBoolConfig(
@@ -964,19 +963,13 @@ MEMORY_CONFIG: Dict[str, GSC] = {
     ),
     "memory_inject_max_chars": GsIntConfig(
         "记忆注入字符预算",
-        "单次注入对话上下文的记忆文本最大字符数, 调大可保留更多历史但更费 Token",
-        8000,
+        "单次注入对话上下文的记忆文本严格字符上限（无隐藏宽档特判），调大可保留更多历史但更费 Token",
+        2000,
         options=[800, 2000, 4000, 8000, 16000],
-    ),
-    "memory_inject_wide_chars": GsIntConfig(
-        "记忆注入宽档预算",
-        "逐份材料覆盖 / 排序摘要长时序题的记忆整块上限, 不低于上面的常规预算。GSUID_MEMORY_INJECT_WIDE_CHARS 可覆盖",
-        48000,
-        options=[16000, 28000, 48000, 64000, 96000],
     ),
     "evidence_mode": GsBoolConfig(
         "记忆证据优先模式",
-        "默认关闭。开启后非纯实时查数轮次跳过目录卡并按宽档预算直接注入记忆证据正文，"
+        "默认关闭。开启后非纯实时查数轮次跳过目录卡、在 memory_inject_max_chars 预算内直接注入记忆证据正文，"
         "路由未指定深度时按 point_latest 检索",
         False,
     ),
@@ -1007,8 +1000,8 @@ MEMORY_CONFIG: Dict[str, GSC] = {
     "fact_max_inject": GsIntConfig(
         "核心事实单次注入条数上限",
         "单次回复最多注入的核心事实条数; 与字符预算双限取严, 防止大量短句占满上下文",
-        12,
-        options=[6, 12, 20, 30],
+        8,
+        options=[6, 8, 12, 20, 30],
     ),
     "preference_max_per_context": GsIntConfig(
         "偏好单能力域保留上限",

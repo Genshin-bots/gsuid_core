@@ -12,6 +12,7 @@ from typing import Final, Literal, Sequence
 MSG_SECTION_MARK = "--- 消息 ---"
 MSG_SECTION_HEAD = MSG_SECTION_MARK + "\n"
 AT_OTHER_MARKER = "（@的是这位用户，不是你）"
+FRAMEWORK_NOTICE_PREFIX = "[框架"
 
 # 入史时用来认出闸门打回。开头必须和下面全文一致。
 ANGLE_NUDGE_MARKER = "（系统校验：发送内容含非法尖括号标签"
@@ -199,7 +200,7 @@ POST_TOOL_FAIL_CONTRACT = (
     "向用户提及失败时禁止使用开发者词汇（工具/配置/服务/接口/报错），"
     "用角色卡里的世界观转述办不了，不要示范或套用任何固定口癖。"
     "配置缺失类失败不要解释原因，只说办不了。"
-    "若本轮用网页查清了一个梗，请用 record_meme 固化。）"
+    "若本轮用网页查清了一个梗，可经 find_tools 调 record_meme 固化。）"
 )
 
 POST_TOOL_FAIL_CONTRACT_CAPABILITY = (
@@ -481,6 +482,7 @@ MEMORY_SUPERSEDED_EDGE_TAG = "[已于后续更新] "
 MEMORY_RETRACTED_EPISODE_PREFIX = "[注：此条所述后续已撤回/变更] "
 MEMORY_UPDATED_EPISODE_PREFIX = "[注：此条所述后续已更新] "
 SYSTEM_ECHO_PREFIXES: tuple[str, ...] = ("⛔", "（系统：", "（系统提示：", "（系统校验：")
+CONTROL_ENVELOPE_PREFIX: Final[str] = "<control"
 
 
 def autonomy_merge_line(fact_summary: str) -> str:
@@ -504,6 +506,16 @@ def turn_seed_hint_line(items: str, *, direct_call: bool = False) -> str:
         "\n\n（系统提示：本轮检索到可能对口、但还没挂载的工具："
         + items
         + '。要用时先调 find_tools(need="工具名") 查契约，再用 call_tool 调用；用不上就忽略，禁止对用户念工具名。）'
+    )
+
+
+def turn_capability_agent_hint_line(items: str) -> str:
+    """当轮命中的非花名册专职能力代理提示（单行，入史前按前缀剥掉）。"""
+    return (
+        "\n\n（系统提示：本轮可能相关的专职能力代理："
+        + items
+        + '。确属该领域任务时直接 create_subagent(agent_profile="<node_id>", task=...) 委派；'
+        + "不相关则忽略，禁止对用户念代理名。）"
     )
 
 

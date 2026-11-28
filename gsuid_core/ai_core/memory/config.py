@@ -109,17 +109,12 @@ class MemoryConfig:
 
     @property
     def memory_inject_max_chars(self) -> int:
-        """单次注入对话上下文的记忆文本最大字符数（Token 预算）"""
+        """单次注入对话上下文的记忆文本严格最大字符数（唯一真值源）"""
         return mrc.get_config("memory_inject_max_chars").data
 
     @property
-    def memory_inject_wide_chars(self) -> int:
-        """逐份材料覆盖 / 长时序题的记忆总帽（``inject_memory_cap`` 的宽档）。"""
-        return self._eo_int("memory_inject_wide_chars", 48000, stored=True)
-
-    @property
     def evidence_mode(self) -> bool:
-        """记忆证据优先模式：默认关闭；开启后跳过目录卡并直接按宽档注入证据正文。"""
+        """记忆证据优先模式：默认关闭；开启后跳过目录卡，在 memory_inject_max_chars 预算内直接注入证据正文。"""
         return bool(mrc.get_config("evidence_mode").data)
 
     @property

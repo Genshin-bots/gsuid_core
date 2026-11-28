@@ -109,7 +109,7 @@ async def eval_retrieve(
         bot_self_id="ai",
         include_self=True,
     )
-    cap = inject_memory_cap(req.query, covered=ctx.covered, memory_intent=ctx.memory_intent)
+    cap = inject_memory_cap()
     prompt = ctx.to_prompt_text(max_chars=cap, query=req.query, memory_intent=ctx.memory_intent)
     return EvalRetrieveOut(
         pool_ids=list(ctx.pool_ids),

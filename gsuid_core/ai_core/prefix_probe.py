@@ -20,6 +20,11 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
+from gsuid_core.ai_core.control.lines import (
+    SYSTEM_ECHO_PREFIXES,
+    CONTROL_ENVELOPE_PREFIX,
+)
+
 PrefixBreakReason = Literal[
     "none",
     "session_new",
@@ -112,6 +117,21 @@ def _looks_like_lean_vs_full(prev_payload: str, curr_payload: str) -> bool:
     )
 
 
+_EPHEMERAL_NUDGE_SEGMENTS: tuple[str, ...] = tuple(
+    f"|user:{prefix}" for prefix in (*SYSTEM_ECHO_PREFIXES, CONTROL_ENVELOPE_PREFIX)
+)
+
+
+def _only_ephemeral_nudge_peeled(prev_payload: str, curr_payload: str) -> bool:
+    """消息本体（含 ToolReturnPart/图片）字节未变，仅落盘前剥除末尾当轮系统提醒（§1.7）。"""
+    if not curr_payload or not prev_payload.startswith(curr_payload):
+        return False
+    tail = prev_payload[len(curr_payload) :]
+    if not tail or "|tool_return:" in tail or "|text:" in tail:
+        return False
+    return tail.startswith(_EPHEMERAL_NUDGE_SEGMENTS)
+
+
 def classify_prefix_break_with_pos(
     prev: Optional[PrefixSnapshot],
     *,
@@ -139,7 +159,9 @@ def classify_prefix_break_with_pos(
         chars_before = sum(len(p) for p in prev_payloads[:i])
         tokens_before = max(0, chars_before // 4)
         if i < len(prev_payloads) and i < len(curr_payloads):
-            if _looks_like_lean_vs_full(prev_payloads[i], curr_payloads[i]):
+            if _looks_like_lean_vs_full(prev_payloads[i], curr_payloads[i]) or _only_ephemeral_nudge_peeled(
+                prev_payloads[i], curr_payloads[i]
+            ):
                 return "user_lean", i, tokens_before
             if prev_payloads[i].startswith("tool_return:") or curr_payloads[i].startswith("tool_return:"):
                 return "tool_return", i, tokens_before

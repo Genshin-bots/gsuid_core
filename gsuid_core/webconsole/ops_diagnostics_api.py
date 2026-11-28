@@ -136,7 +136,7 @@ async def ops_sessions(_user: Dict = Depends(require_auth)) -> Dict[str, Any]:
         "data": {
             "count": len(items),
             "idle_threshold": registry.IDLE_THRESHOLD,
-            "max_ai_history": int(_cfg_get("agent_max_history", 50) or 50),
+            "max_ai_history": int(_cfg_get("agent_max_history", 15) or 15),
             "items": items,
             "ts": now,
         },
