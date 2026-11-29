@@ -35,7 +35,6 @@ from gsuid_core.ai_core.classifier.turn_router import (
     TurnIntent,
     MemoryIntent,
     TurnRouteDecision,
-    route_turn,
     structural_route,
 )
 
@@ -175,22 +174,25 @@ def test_turn_router_and_scaffold_kit_contract() -> None:
     assert name_start.soft_speak is True and name_start.addressing == "direct_ask"
     assert name_mid.soft_speak is False and name_mid.addressing == "to_other"
 
-    from gsuid_core.ai_core.classifier.turn_router import _parse_decision
+    from gsuid_core.ai_core.register import find_tool_base
+    from gsuid_core.ai_core.interaction_scaffold import MAIN_AGENT_CORE_TOOLS
 
-    for raw, exp_soft, exp_addr, exp_intent in [
-        ('{"a":"direct_ask","i":"qa","m":"latest","l":false,"w":false}', True, "direct_ask", "问答"),
-        ('{"a":"follow_self","i":"chat","m":"none","l":false,"w":false}', True, "follow_self", "闲聊"),
-        ('{"a":"to_other","i":"chat","m":"none","l":false,"w":false}', False, "to_other", "闲聊"),
-        ('{"a":"comment_receipt","i":"chat","m":"none","l":false,"w":false}', False, "comment_receipt", "闲聊"),
-        ('{"i":"tool","m":"none","s":true,"l":true,"w":true}', True, None, "工具"),
-    ]:
-        parsed = _parse_decision(raw)
-        assert parsed is not None
-        assert (parsed.soft_speak, parsed.addressing, parsed.intent) == (exp_soft, exp_addr, exp_intent), raw
-
-    dec = asyncio.run(route_turn("我上次说的预算是多少？"))
-    assert dec.source == "structural_fallback" and dec.soft_speak is False
-    assert (dec.intent, dec.memory_intent) == ("问答", "point_latest")
+    # 常驻核心工具收敛为 12 项（保留 run_code / read_life_journal / load_skill），dispute_directive 已下线
+    assert MAIN_AGENT_CORE_TOOLS == (
+        "find_tools",
+        "call_tool",
+        "search_cognition",
+        "read_handle",
+        "web_search_tool",
+        "read_image",
+        "send_message_by_ai",
+        "schedule_task",
+        "create_subagent",
+        "run_code",
+        "read_life_journal",
+        "load_skill",
+    )
+    assert find_tool_base("dispute_directive") is None
 
     kit = ScaffoldKit(kit_id="gscore.scaffold", slot="scaffold", display_name="交互脚手架")
     tg_group = TurnGraph(
@@ -198,25 +200,22 @@ def test_turn_router_and_scaffold_kit_contract() -> None:
     )
     idle = AgentHookContext(
         point=AgentHookPoint.COMPOSE_CONTEXT,
-        intent="闲聊",
         query="看看这个",
         turn_graph=tg_group,
         persona_name="测试人格",
-        route_decision=_route("闲聊", "none"),
     )
     asyncio.run(kit.inject_style(idle))
-    assert "chitchat_style" in idle.blocks and "transaction_priority" not in idle.blocks
+    assert "chitchat_style" not in idle.blocks and "transaction_priority" not in idle.blocks
 
-    work = AgentHookContext(
+    with_reports = AgentHookContext(
         point=AgentHookPoint.COMPOSE_CONTEXT,
-        intent="工具",
-        query="帮我查一下库存",
+        query="看看这个",
         turn_graph=tg_group,
         persona_name="测试人格",
-        route_decision=_route("工具", "none", live=True, work=True),
+        recent_report_titles=("月度汇总",),
     )
-    asyncio.run(kit.inject_style(work))
-    assert "chitchat_style" not in work.blocks and "transaction_priority" not in work.blocks
+    asyncio.run(kit.inject_style(with_reports))
+    assert "report_titles" in with_reports.blocks and "月度汇总" in with_reports.blocks["report_titles"]
 
 
 def test_turn_graph_hints_and_group_gates() -> None:
@@ -326,11 +325,10 @@ def test_group_open_gate_and_addressing() -> None:
 
 
 def test_interactive_turn_group_router_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """群聊收件箱轮认 TurnRouter(source="llm").soft_speak，structural_fallback 对 hard 保底放行。"""
-    from pydantic_ai.models.test import TestModel
-
+    """移除 TurnRouter 后的群聊入站确定性结构门 + 零工具 <SILENCE> 不落盘历史。"""
     import gsuid_core.ai_core.session_logger as slog_mod
     from gsuid_core.bot import Bot, _Bot
+    from tests._support import make_run_state
     from gsuid_core.models import Event
     from gsuid_core.ai_core.kits import occupants_of, load_enabled_kits
     from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
@@ -338,6 +336,7 @@ def test_interactive_turn_group_router_gates(tmp_path: Path, monkeypatch: pytest
     from gsuid_core.ai_core.inbox.turn import InboxTurn
     from gsuid_core.ai_core.inbox.state import WakeItem, PendingEntry
     from gsuid_core.ai_core.relationship import view_from_score
+    from gsuid_core.ai_core.agent_run.settle import _is_silent_no_tool_turn
 
     monkeypatch.setattr(slog_mod, "AI_SESSION_LOGS_PATH", tmp_path)
 
@@ -345,46 +344,35 @@ def test_interactive_turn_group_router_gates(tmp_path: Path, monkeypatch: pytest
         "OneBot", "900000001", "m_g1", "group", "group_1", "100000001", {}, 6, raw_text="测试群友甲，测试人格走了"
     )
     bot_grp = Bot(_Bot("ws_g1"), ev_grp)
-    stub_decision = [
-        TurnRouteDecision(
-            "闲聊", "none", soft_speak=False, is_live_lookup=False, needs_committed_work=False, source="llm"
-        )
-    ]
 
-    async def _fake_route_turn(*_args: object, **_kwargs: object) -> TurnRouteDecision:
-        return stub_decision[0]
-
-    monkeypatch.setattr("gsuid_core.ai_core.classifier.turn_router.route_turn", _fake_route_turn)
-    monkeypatch.setattr(
-        "gsuid_core.ai_core.gs_agent.get_model_for_task",
-        lambda _level, _kind=None: TestModel(custom_output_text="测试回复"),
-    )
-    monkeypatch.setattr("gsuid_core.ai_core.gs_agent.get_config_name_for_task", lambda _level, _kind=None: "test:m")
-    monkeypatch.setattr(
-        "gsuid_core.ai_core.gs_agent.get_model_fingerprint_for_task",
-        lambda _level, _kind=None: "fp",
-    )
+    async def _empty_speakers(**_kw: object) -> set[str]:
+        return set()
 
     async def scenario() -> None:
-        if not occupants_of("classifier"):
+        if not occupants_of("scaffold"):
             await load_enabled_kits(run_init_steps=False)
 
         sess = GsCoreAIAgent(
             system_prompt="你是测试角色。",
             persona_name="测试人格",
+            session_id=ev_grp.session_id,
             create_by="Chat",
             dynamic_tools=False,
-            thinking=False,
         )
+        # 零工具零发信直出 <SILENCE> 轮判定为静默轮，不写入 session.history
+        st_sil = make_run_state("路过消息")
+        assert _is_silent_no_tool_turn(sess, st_sil, "<SILENCE>") is True
+        st_sil.tool_call_list.append("web_search_tool")
+        assert _is_silent_no_tool_turn(sess, st_sil, "<SILENCE>") is False
 
         async def _run_group_turn(
             event: Event,
-            decision: TurnRouteDecision,
             *,
             seq: int,
             entries: tuple[PendingEntry, ...] | None = None,
+            reply_text: str = "好的收到",
         ) -> tuple[InboxTurn, InteractiveTurnResult]:
-            stub_decision[0] = decision
+            reply_box[0] = reply_text
             turn = InboxTurn(
                 session_id=event.session_id,
                 persona_name="测试人格",
@@ -419,37 +407,22 @@ def test_interactive_turn_group_router_gates(tmp_path: Path, monkeypatch: pytest
             )
             return turn, res
 
-        try:
-            sess.thread_backfill_due = True
-            t_llm_block, res_block = await _run_group_turn(
-                ev_grp,
-                TurnRouteDecision(
-                    "闲聊", "none", soft_speak=False, is_live_lookup=False, needs_committed_work=False, source="llm"
-                ),
-                seq=1,
-            )
-            assert res_block.is_silence and res_block.silenced_early and not t_llm_block.reached_model
-            assert sess.thread_backfill_due is True
+        reply_box: list[str] = ["好的收到"]
 
-            t_fallback_open, res_fallback = await _run_group_turn(
-                ev_grp,
-                TurnRouteDecision(
-                    "问答",
-                    "point_latest",
-                    soft_speak=False,
-                    is_live_lookup=False,
-                    needs_committed_work=False,
-                    source="structural_fallback",
-                ),
-                seq=2,
-            )
-            assert t_fallback_open.reached_model and not res_fallback.silenced_early
+        async def _fake_session_run(**_kw: object) -> str:
+            return reply_box[0]
+
+        monkeypatch.setattr(sess, "run", _fake_session_run)
+        monkeypatch.setattr("gsuid_core.ai_core.handle_ai.collect_priority_speakers", _empty_speakers)
+
+        try:
+            # 1) 去掉 TurnRouter 后，未命前置结构门的呼名直接进入主模型；零工具 <SILENCE> 不污染 history
+            sess.thread_backfill_due = True
+            t_open, res_open = await _run_group_turn(ev_grp, seq=1)
+            assert t_open.reached_model and not res_open.silenced_early
             assert sess.thread_backfill_due is False
 
-            # name + @他人：句首呼名（@为宾语）放行，非句首提及且 @他人前置静默
-            dec_tool_open = TurnRouteDecision(
-                "工具", "point_latest", soft_speak=True, is_live_lookup=False, needs_committed_work=True, source="llm"
-            )
+            # 2) name + @他人：句首呼名（@为宾语）放行，非句首提及且 @他人前置结构门直接静默
             ev_name_obj = Event(
                 "OneBot",
                 "900000001",
@@ -462,7 +435,7 @@ def test_interactive_turn_group_router_gates(tmp_path: Path, monkeypatch: pytest
                 raw_text="测试人格 @测试用户B 帮我查他的数据",
             )
             ev_name_obj.at_list = ["100000002"]
-            t_name_obj, res_obj = await _run_group_turn(ev_name_obj, dec_tool_open, seq=3)
+            t_name_obj, res_obj = await _run_group_turn(ev_name_obj, seq=3)
             assert t_name_obj.reached_model and not res_obj.silenced_early
 
             ev_at_other_name = Event(
@@ -477,10 +450,10 @@ def test_interactive_turn_group_router_gates(tmp_path: Path, monkeypatch: pytest
                 raw_text="大佬们测试人格连的哪个地址",
             )
             ev_at_other_name.at_list = ["100000002"]
-            t_at_other_name, res_at_other = await _run_group_turn(ev_at_other_name, dec_tool_open, seq=4)
+            t_at_other_name, res_at_other = await _run_group_turn(ev_at_other_name, seq=4)
             assert res_at_other.silenced_early and not t_at_other_name.reached_model
 
-            # 含确认 @Bot 的合并批次即使附带引用续句，TurnRouter 只做分类、不沉默显式召唤
+            # 3) 含确认 @Bot 的合并批次即使附带引用续句，直接放行至主模型
             ev_at_main = Event(
                 "OneBot",
                 "900000001",
@@ -508,14 +481,6 @@ def test_interactive_turn_group_router_gates(tmp_path: Path, monkeypatch: pytest
             )
             t_confirmed_mix, res_mix = await _run_group_turn(
                 ev_at_main,
-                TurnRouteDecision(
-                    "问答",
-                    "point_latest",
-                    soft_speak=False,
-                    is_live_lookup=False,
-                    needs_committed_work=False,
-                    source="llm",
-                ),
                 seq=6,
                 entries=(
                     PendingEntry(WakeItem(5, "100000001", "mention", "hard", 5.0), ev_at_main, persona_name="测试人格"),
@@ -524,7 +489,7 @@ def test_interactive_turn_group_router_gates(tmp_path: Path, monkeypatch: pytest
                     ),
                 ),
             )
-            assert res_mix.intent == "问答" and t_confirmed_mix.reached_model and not res_mix.silenced_early
+            assert t_confirmed_mix.reached_model and not res_mix.silenced_early
         finally:
             sess._session_logger.close()
 

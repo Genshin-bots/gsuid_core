@@ -116,10 +116,18 @@ async def build_persona_prompt(
             scene_words=join_words(SCENE_WORDS),
             meme_frequency=resolve_meme_frequency_line(char_name),
         )
+    from gsuid_core.ai_core.content_guard import UNTRUSTED_LEGEND
+
     prompt = join_around_card(
         join_prompt_parts(role),
         persona_content,
-        join_prompt_parts(constraints, tools, meme_protocol, date_line),
+        join_prompt_parts(
+            constraints,
+            "" if UNTRUSTED_LEGEND in constraints else UNTRUSTED_LEGEND,
+            tools,
+            meme_protocol,
+            date_line,
+        ),
     )
 
     # 能力代理花名册：进 system 可缓存，避免每轮塞进 user 侧

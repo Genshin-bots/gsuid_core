@@ -18,15 +18,11 @@ from gsuid_core.ai_core.control.lines import (
     FUND_CLAIM_PREFIX,
     GATE_NUDGE_MARKERS as GATE_NUDGE_MARKERS,
 )
-from gsuid_core.ai_core.control.directive import GateResult, GateDecision
+from gsuid_core.ai_core.control.directive import GateResult
 from gsuid_core.ai_core.control.policy_ring import (
     OocGateHooks,
-    AngleGateHooks,
-    OutboundEvaluators,
     evaluate_ooc_gate,
     run_outbound_gate,
-    evaluate_inner_os_gate,
-    evaluate_angle_bracket_gate,
 )
 from gsuid_core.ai_core.control.outbound_detectors import (
     EXPOSED_TOOLS_EXTRA_KEY,
@@ -55,7 +51,6 @@ class PolicyState:
 class GateBag:
     angle_bracket: PolicyState = field(default_factory=PolicyState)
     ooc: PolicyState = field(default_factory=PolicyState)
-    inner_os: PolicyState = field(default_factory=PolicyState)
     ooc_warned_turn_ids: set[str] = field(default_factory=set)
 
 
@@ -81,7 +76,6 @@ def begin_response_batch(extra: ExtraMap) -> None:
     bag = ensure_gate_bag(extra)
     bag.angle_bracket.batch_counted = False
     bag.ooc.batch_counted = False
-    bag.inner_os.batch_counted = False
 
 
 def _policy(bag: GateBag, name: str) -> PolicyState:
@@ -89,8 +83,6 @@ def _policy(bag: GateBag, name: str) -> PolicyState:
         return bag.angle_bracket
     if name == "ooc":
         return bag.ooc
-    if name == "inner_os":
-        return bag.inner_os
     raise ValueError(f"unknown output_gate policy: {name!r}")
 
 
@@ -120,18 +112,6 @@ def blocked_texts(extra: ExtraMap, policy: str = "angle_bracket") -> List[str]:
 def attempt_count(extra: ExtraMap, policy: str = "angle_bracket") -> int:
     bag = _get_bag(extra)
     return _policy(bag, policy).attempts if bag is not None else 0
-
-
-def _record_block(extra: ExtraMap, policy: str, text: str, *, count_attempt: bool) -> int:
-    bag = ensure_gate_bag(extra)
-    ps = _policy(bag, policy)
-    stripped = text.strip()
-    if stripped:
-        ps.blocked.append(stripped)
-    if count_attempt and not ps.batch_counted:
-        ps.attempts += 1
-        ps.batch_counted = True
-    return ps.attempts
 
 
 def set_fused(extra: ExtraMap, policy: str = "angle_bracket") -> None:
@@ -225,18 +205,6 @@ def merge_rewrite_feedbacks(feedbacks: Sequence[str]) -> str:
 # ── 公开入口（将 GateBag 状态钩子接到 control.policy_ring）────────────────
 
 
-def _eval_angle(view: OutboundTextView, extra: ExtraMap, *, channel: str, count_attempt: bool) -> Optional[GateResult]:
-    return evaluate_angle_bracket_gate(
-        view,
-        channel=channel,
-        hooks=AngleGateHooks(
-            is_fused=lambda: is_fused(extra),
-            record_block=lambda raw: _record_block(extra, "angle_bracket", raw, count_attempt=count_attempt),
-            set_abort=lambda: set_fused(extra, "angle_bracket"),
-        ),
-    )
-
-
 def _eval_ooc(view: OutboundTextView, extra: ExtraMap, *, user_text: str, channel: str) -> Optional[GateResult]:
     fw_on = is_ooc_firewall_enabled()
     names: list[str] = []
@@ -254,26 +222,8 @@ def _eval_ooc(view: OutboundTextView, extra: ExtraMap, *, user_text: str, channe
         hooks=OocGateHooks(
             is_reminded=lambda: ooc_reminder_delivered(extra),
             mark_reminded=lambda: mark_ooc_reminded(extra),
-            set_abort_ooc=lambda: set_fused(extra, "ooc"),
         ),
     )
-
-
-def _eval_inner_os(view: OutboundTextView, extra: ExtraMap, *, channel: str, user_text: str) -> Optional[GateResult]:
-    def _record_inner(body: str) -> int:
-        bag = ensure_gate_bag(extra)
-        bag.inner_os.attempts += 1
-        if body:
-            bag.inner_os.blocked.append(body)
-        return bag.inner_os.attempts
-
-    def _recheck(rest_view: OutboundTextView) -> Optional[GateResult]:
-        r = _eval_angle(rest_view, extra, channel=channel, count_attempt=False)
-        if r is not None and r.decision is not GateDecision.ALLOW:
-            return r
-        return _eval_ooc(rest_view, extra, user_text=user_text, channel=channel)
-
-    return evaluate_inner_os_gate(view, record_attempt=_record_inner, recheck_rest=_recheck)
 
 
 def pre_send_gate(
@@ -282,7 +232,6 @@ def pre_send_gate(
     *,
     user_text: str = "",
     channel: str = "main",
-    count_attempt: bool = True,
     is_group: bool = False,
     speech_ctx: "SpeechContext | None" = None,
 ) -> GateResult:
@@ -296,9 +245,5 @@ def pre_send_gate(
         channel=channel,
         is_group=is_group,
         speech_ctx=speech_ctx,
-        evaluators=OutboundEvaluators(
-            angle_bracket=lambda v: _eval_angle(v, bag_extra, channel=channel, count_attempt=count_attempt),
-            ooc=lambda v: _eval_ooc(v, bag_extra, user_text=user_text, channel=channel),
-            inner_os=lambda v: _eval_inner_os(v, bag_extra, channel=channel, user_text=user_text),
-        ),
+        eval_ooc=lambda v: _eval_ooc(v, bag_extra, user_text=user_text, channel=channel),
     )

@@ -83,6 +83,11 @@ def fold_protocol_tag_homoglyphs(text: str) -> str:
 _ANGLE_TAG_RE = re.compile(r"</?[A-Za-z][\w:.-]*(?:\s[^<>]*?)?/?>")
 # 模型自造非 ASCII 控制标签（含中文/泰文/西里尔等）：比较符 `1 < 2` 不命中。
 _NON_ASCII_ANGLE_TAG_RE = re.compile(r"</?[^\W\d_A-Za-z][^<>]{0,80}>")
+# 内嵌思考块：出站前连同内部思考正文一并本地剥除，防思考文本泄露到群聊。
+_EMBEDDED_THINK_BLOCK_RE = re.compile(
+    r"<\s*(?:think|thinking)\s*>.*?<\s*/\s*(?:think|thinking)\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
 
 # 常见 HTML / 模型自造控制标签：永不按「泛型类型参数」豁免
 _HTML_OR_CONTROL_TAG_NAMES: frozenset[str] = frozenset(
@@ -319,15 +324,6 @@ def find_illegal_angle_tags(text: str, *, pre_masked: str | None = None) -> List
     return out
 
 
-def looks_like_dated_or_ordered_answer(text: str) -> bool:
-    """带明确日期的清单：非法标签剥掉后放行。裸编号列表仍走改写。"""
-    if not text:
-        return False
-    if _MONTH_NAME_RE.search(text) and re.search(r"\d", text):
-        return True
-    return len(re.findall(r"\d{4}-\d{2}-\d{2}", text)) >= 2
-
-
 def has_illegal_angle_tags(text: str) -> bool:
     return bool(find_illegal_angle_tags(text))
 
@@ -338,10 +334,12 @@ def _is_protocol_tag_raw(raw: str) -> bool:
 
 
 def _sanitize_region(text: str) -> str:
-    """对单段非代码正文做非法标签剥离 / br→换行。"""
+    """对单段非代码正文做内嵌思考块与非法标签剥离 / br→换行。"""
     if not text or ("<" not in text and "＜" not in text):
         return text
     text = fold_protocol_tag_homoglyphs(text)
+    if "think" in text.lower():
+        text = _EMBEDDED_THINK_BLOCK_RE.sub("", text)
 
     def _sub(m: re.Match[str]) -> str:
         raw = m.group(0)

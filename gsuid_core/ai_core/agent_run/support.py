@@ -31,10 +31,6 @@ from gsuid_core.ai_core.session_logger import AISessionLogger
 from gsuid_core.ai_core.agent_run.state import RunOnceState
 from gsuid_core.ai_core.history_compact import _is_framework_prompt_content
 from gsuid_core.ai_core.control.directive import CONTROL_ENVELOPE_TAG
-from gsuid_core.ai_core.control.outbound_detectors import (  # noqa: F401
-    looks_like_report_speech as _looks_like_report_speech,
-    looks_like_capability_absence,
-)
 from gsuid_core.ai_core.capability_agents.delegation_contracts import (
     tool_call_targets_render_agent as _tool_call_targets_render_agent_core,
 )
@@ -181,9 +177,6 @@ def _first_real_user_prompt_part(history: Sequence[ModelMessage]) -> Optional[Us
     return None
 
 
-_SESSION_ANCHOR_NEEDLE = "【生活手账】"
-
-
 def _ensure_session_anchor_on_first_user(
     history: Sequence[ModelMessage],
     current: UserTurnText,
@@ -196,43 +189,21 @@ def _ensure_session_anchor_on_first_user(
     is_framework: bool = False,
     force_reanchor: bool = False,
 ) -> Tuple[UserTurnText, UserTurnText, InnerOsInjectWhere, float]:
-    """会话首轮锚点（生活手账 + INNER_OS），只往当前 request 追加，持久后进入 history[0]。"""
-    if is_framework:
+    """会话首轮角色沉浸锚点（仅在 enable_deepseek_rp 时挂 INNER_OS_MARKER）；生活手账已迁入 system_prompt。"""
+    del persona_name, group_id, user_id
+    if is_framework or not marker:
         return current, lean, "skipped", 0.0
 
     first = _first_real_user_prompt_part(history)
     if first is not None and not force_reanchor:
         return current, lean, "already", 0.0
 
-    if _user_content_contains(current, _SESSION_ANCHOR_NEEDLE) or (
-        marker and _user_content_contains(current, _INNER_OS_NEEDLE)
-    ):
+    if _user_content_contains(current, _INNER_OS_NEEDLE):
         return current, lean, "already", 0.0
 
-    anchor_parts: List[str] = []
-    latest_ts = 0.0
-    if persona_name:
-        from gsuid_core.ai_core.journal.manager import read_journal_for_context
-
-        journal_text, latest_ts = read_journal_for_context(
-            persona_name,
-            current_group_id=group_id,
-            current_user_id=user_id,
-            since_ts=0.0,
-        )
-        if journal_text:
-            anchor_parts.append(f"\n\n【生活手账】\n{journal_text}")
-
-    if marker:
-        anchor_parts.append(marker)
-
-    if not anchor_parts:
-        return current, lean, "skipped", 0.0
-
-    combined = "".join(anchor_parts)
-    new_current = _append_user_text(current, combined)
-    new_lean = _append_user_text(lean, combined) if lean else lean
-    return new_current, new_lean, "current", latest_ts
+    new_current = _append_user_text(current, marker)
+    new_lean = _append_user_text(lean, marker) if lean else lean
+    return new_current, new_lean, "current", 0.0
 
 
 # 交互式主 Agent 的 create_by 集合（交互脚手架/墙钟软预算适用范围；TEST=本地评测端点）

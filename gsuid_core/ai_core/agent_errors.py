@@ -32,6 +32,7 @@ ERROR_TIMEOUT_TEXT = "请求超时"
 NO_RESULT_TEXT = "Agent 执行完成，但未返回有效结果"
 
 _CONTROL_BLOCK_RE = re.compile(r"<control\b[^>]*>.*?</control>", re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<\s*(?:think|thinking)\s*>.*?<\s*/\s*(?:think|thinking)\s*>", re.DOTALL | re.IGNORECASE)
 _MAX_ITER_LEAK_RE = re.compile(r"⚠️\s*已达最大思考轮数[^\n]*(?:\n中间产物[^\n]*)?")
 _INTERNAL_CHANNEL_RE = re.compile(
     r"（这条是内部通道，不向用户解释。）|"
@@ -40,18 +41,25 @@ _INTERNAL_CHANNEL_RE = re.compile(
 
 
 def strip_framework_user_leaks(text: str) -> str:
-    """剥进用户可见正文的控制信封 / 超轮数 / 内部通道。空则调用方当沉默。
+    """剥进用户可见正文的控制信封 / 思考块 / 内部句柄 / 超轮数 / 内部通道。
 
     保留（至多一个）空行：``send_chat_result`` 靠 ``\\n\\s*\\n`` 拆多条气泡，
     早期版本这里 splitlines+join 把空行全压成单换行，等于让拆条永久失效。
     """
     if not text:
         return text
+    from gsuid_core.ai_core.protocol_text import _strip_resource_handles
+    from gsuid_core.ai_core.control.angle_guard import sanitize_illegal_angle_tags
+
     out = _CONTROL_BLOCK_RE.sub("", text)
+    if "think" in out.lower():
+        out = _THINK_BLOCK_RE.sub("", out)
     out = _MAX_ITER_LEAK_RE.sub("", out)
     out = _INTERNAL_CHANNEL_RE.sub("", out)
     if NO_RESULT_TEXT in out:
         out = out.replace(NO_RESULT_TEXT, "")
+    out = _strip_resource_handles(out)
+    out = sanitize_illegal_angle_tags(out)
     kept: list[str] = []
     for ln in out.split("\n"):
         if ln.strip():

@@ -1,6 +1,6 @@
 """线程视图渲染器：群聊/私聊时间线 → 单一块文本。
 
-主 Agent、TurnRouter、heartbeat、WebConsole 诊断共用本模块，禁止各自拼历史文本。
+主 Agent、heartbeat、WebConsole 诊断共用本模块，禁止各自拼历史文本。
 纯同步函数，输入 Sequence[MessageRecord]，无 LLM。
 """
 
@@ -13,12 +13,9 @@ from dataclasses import dataclass
 from gsuid_core.message_history import MessageRecord
 from gsuid_core.ai_core.control.lines import (
     THREAD_AT_MARK,
-    ROUTER_PRINCIPLE,
     THREAD_SENT_MARK,
     THREAD_REPLY_MARK,
     THREAD_RECEIPT_TAG,
-    ROUTER_PENDING_HEAD,
-    ROUTER_TIMELINE_HEAD,
     thread_view_header,
     omitted_lines_marker,
     pending_later_delivery_note,
@@ -31,7 +28,6 @@ from gsuid_core.ai_core.history_format import (
 )
 
 if TYPE_CHECKING:
-    from gsuid_core.ai_core.inbox.turn import InboxTurn
     from gsuid_core.ai_core.inbox.state import PendingEntry
 
 _PERSONA_SPEECH_LABEL = "闲聊回复"
@@ -42,7 +38,6 @@ _QUOTE_HOPS = 2
 _SLICE_MAX_AGE_S = 1800.0
 _SLICE_GROUP_RECENT_LIMIT = 15
 _SPAM_REPEAT_MIN = 3
-_ROUTER_RECENT_LIMIT = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,18 +620,6 @@ def _assistant_targets_uid(rec: MessageRecord, seq_index: dict[int, MessageRecor
     return False
 
 
-def _last_reply_to(seq_index: dict[int, MessageRecord], uid: str) -> int | None:
-    """最后一次回给 uid 的出站 seq。"""
-    best: int | None = None
-    for rec in seq_index.values():
-        link = rec.link
-        if link is None or not _assistant_targets_uid(rec, seq_index, uid):
-            continue
-        if best is None or link.seq > best:
-            best = link.seq
-    return best
-
-
 def _replies_around(seq_index: dict[int, MessageRecord], uid: str, entry_seq: int) -> tuple[int | None, int | None]:
     """分别返回 entry_seq 之前与之后最后一次回给 uid 的出站 seq。"""
     before: int | None = None
@@ -702,18 +685,15 @@ def format_pending_entry_line(
     entry: PendingEntry,
     seq_index: dict[int, MessageRecord],
     ctx: _RenderCtx,
-    *,
-    include_kind: bool = False,
 ) -> str:
-    """渲染单条待回应项行（主 Agent 待回应块与 TurnRouter 共享）。"""
+    """渲染主 Agent 待回应块中的单条待回应项。"""
     item = entry.item
     if entry.receipt is not None:
         plugin = entry.receipt.plugin_label or "插件"
         body = _one_line(entry.receipt.receipt_text or "[图片]", 100)
         who = _name_by_uid(seq_index, item.user_id)
-        prefix = f"★#{item.seq} receipt · " if include_kind else f"★#{item.seq} [命令回执] "
-        return f"{prefix}插件={plugin} · 触发者={who}「{body}」"
-    prefix = f"★#{item.seq} {item.kind} · " if include_kind else f"★#{item.seq} "
+        return f"★#{item.seq} [命令回执] 插件={plugin} · 触发者={who}「{body}」"
+    prefix = f"★#{item.seq} "
     rec = seq_index[item.seq] if item.seq in seq_index else None
     if rec is not None:
         markers = _at_markers(rec, seq_index) + _quote_marker(rec, seq_index, ctx.persona_name)
@@ -722,60 +702,3 @@ def format_pending_entry_line(
     else:
         head = f"{prefix}用户ID:{item.user_id}"
     return f"{head} · {_pending_fact(item.user_id, item.seq, seq_index)}"
-
-
-def render_router_view(
-    turn: InboxTurn,
-    records: Sequence[MessageRecord],
-    *,
-    relation_label: str = "",
-    group_rate_1m: int = 0,
-) -> str:
-    """精简线程视图 + 待判断列表 + 场景元信息，给 TurnRouter 读。"""
-    linked = [r for r in records if r.link is not None]
-    linked.sort(key=lambda r: r.link.seq if r.link is not None else 0)
-    seq_index = {r.link.seq: r for r in linked if r.link is not None}
-    pending = frozenset(e.item.seq for e in turn.entries)
-    ctx = _RenderCtx(
-        seq_index=seq_index,
-        persona_name=turn.persona_name,
-        session_id=turn.session_id or _first_meta_str(linked, "session_id"),
-        bot_id=str(turn.primary.event.bot_id or "") or _first_meta_str(linked, "bot_id"),
-        compact=True,
-    )
-    tail, _ = _select_group_slice(
-        linked,
-        pending_seqs=pending,
-        seq_index=seq_index,
-        group_recent_limit=_ROUTER_RECENT_LIMIT,
-    )
-    # 补入你上次回该说话人的最后一条（30 分钟内），便于判定 follow_self 续聊关系
-    last_reply_seq = _last_reply_to(seq_index, turn.primary.item.user_id)
-    if last_reply_seq is not None and last_reply_seq in seq_index:
-        tail_seqs = {r.link.seq for r in tail if r.link is not None}
-        if last_reply_seq not in tail_seqs:
-            anchor_ts = max(
-                (seq_index[s].timestamp for s in pending if s in seq_index),
-                default=(linked[-1].timestamp if linked else 0.0),
-            )
-            last_rec = seq_index[last_reply_seq]
-            if anchor_ts <= 0.0 or anchor_ts - last_rec.timestamp <= _SLICE_MAX_AGE_S:
-                tail = sorted([*tail, last_rec], key=lambda r: r.link.seq if r.link is not None else 0)
-
-    lines = _collapse_consecutive_repeats(tail, _render_lines(tail, ctx), pending, ctx)
-    out = [
-        ROUTER_TIMELINE_HEAD,
-        *(line.text for line in lines),
-        ROUTER_PENDING_HEAD,
-        *(format_pending_entry_line(e, seq_index, ctx, include_kind=True) for e in turn.entries),
-    ]
-    if relation_label or group_rate_1m > 0:
-        scene_parts: list[str] = []
-        if relation_label:
-            scene_parts.append(f"关系={relation_label}")
-        if group_rate_1m > 0:
-            scene_parts.append(f"近1分钟群消息={group_rate_1m}条")
-        scene_parts.append(f"触发={turn.primary.item.kind}")
-        out.append("[场景] " + " · ".join(scene_parts))
-    out.append(ROUTER_PRINCIPLE)
-    return "\n".join(out)

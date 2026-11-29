@@ -57,8 +57,8 @@ _TTL_DAYS = 30
 _FOLD_PRIVATE = 1200
 _FOLD_GROUP = 900
 _FOLD_CAPABILITY = 4000
-# 折叠卡内嵌要点上限（仅私聊；群聊主人格只留 summary，不当事实总线）
-_INLINE_HEAD_PRIVATE = 1400
+# 折叠卡内嵌要点上限（统一群/私聊，非长结构工具统一带紧凑预览）
+_INLINE_HEAD_MAX = 800
 # 只读/回读类：内容已在 artifact/FileOS 真身里，禁止再落一份 tool_output
 _SKIP_PERSIST_TOOLS = frozenset(
     {
@@ -184,11 +184,12 @@ def fold_card_for_main_prompt(
     card: PersistedHandleCard,
     *,
     content: str,
-    is_group: bool,
+    is_group: bool = False,
     render_allowed: bool = True,
 ) -> PersistedHandleCard:
-    """群聊：summary + 句柄，无 inline。私聊：可带要点供当面问答。"""
-    if is_group:
+    """统一折叠卡格式（无群/私聊分叉）：长结构交出图，其余附 ≤800 字紧凑预览。"""
+    del is_group
+    if card.long_structured:
         return PersistedHandleCard(
             id=card.id,
             kind=card.kind,
@@ -196,7 +197,7 @@ def fold_card_for_main_prompt(
             summary=card.summary,
             size_bytes=card.size_bytes,
             read_tool=card.read_tool,
-            long_structured=card.long_structured,
+            long_structured=True,
             inline_head="",
             speech_expand=False,
             render_allowed=render_allowed,
@@ -208,8 +209,8 @@ def fold_card_for_main_prompt(
         summary=card.summary,
         size_bytes=card.size_bytes,
         read_tool=card.read_tool,
-        long_structured=card.long_structured,
-        inline_head=extract_inline_head(content, max_chars=_INLINE_HEAD_PRIVATE),
+        long_structured=False,
+        inline_head=extract_inline_head(content, max_chars=_INLINE_HEAD_MAX),
         speech_expand=True,
         render_allowed=render_allowed,
     )
@@ -347,11 +348,16 @@ async def persist_subagent_result(
 
 
 _REMEMBER_FACT_TRUNC: int = 200
+_SKIP_SHORT_FACT_TOOLS = _SKIP_PERSIST_TOOLS | frozenset(
+    {"find_tools", "call_tool", "send_message_by_ai", "create_subagent"}
+)
 
 
 async def _remember_short_tool_fact(tool_name: str, content: str, ev: Optional[Event], session_id: str) -> None:
     from gsuid_core.ai_core.agent_run.support import tool_output_is_error
 
+    if (tool_name or "").strip() in _SKIP_SHORT_FACT_TOOLS:
+        return
     body = (content or "").strip()
     if not body or tool_output_is_error(body) or looks_like_handle_card(body):
         return

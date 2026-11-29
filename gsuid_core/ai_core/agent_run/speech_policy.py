@@ -17,16 +17,6 @@ from gsuid_core.ai_core.capability_agents.delegation_contracts import (
     tool_return_is_delegation_refusal as _tool_return_is_delegation_refusal,
 )
 
-# 整轮因此零输出时要回灌改口，不走出图。在途静默不在此列。
-ZERO_OUTPUT_VOICE_REASONS = frozenset(
-    {
-        "premature_delivery",
-        "process_meta",
-        "orchestration_leak",
-        "delivery_narration",
-    }
-)
-
 SpeechPolicy = Literal[
     "free",
     "silence_only",
@@ -99,19 +89,11 @@ class SpeechContext:
     user_asked_detail: bool = False
     forbid_title: str = ""
     user_text: str = ""
-    allow_render: bool = True
-    in_settle_exit: bool = False
-    render_obligation: bool = False
-    skip_report_exit: bool = False
     is_delivery_wake: bool = False
 
     @property
     def inflight(self) -> bool:
         return bool(self.pending_async or self.render_inflight)
-
-    @property
-    def renderable_pack(self) -> bool:
-        return bool(self.fact_pack_pending and self.allow_render)
 
 
 def normalize_speech_policy(policy: str) -> SpeechPolicy:

@@ -36,7 +36,6 @@ from gsuid_core.ai_core.control.lines import (
 
 if TYPE_CHECKING:
     from gsuid_core.ai_core.relationship import RelationshipView
-    from gsuid_core.ai_core.classifier.turn_router import TurnRouteDecision
 
 # ── 通用：说话人前缀剥离（群聊/评测消息形如「昵称(用户ID:123)：正文」）──
 _SPEAKER_PREFIX_RE = re.compile(r"^[^：:（()）\n]{1,16}\(用户ID:[^)]{1,24}\)[：:]\s*")
@@ -557,12 +556,11 @@ def scaffold_hints_from_graph(
     speaker_recall: bool = True,
     intent: str = "",
     persona_name: str | None = None,
-    route_decision: "TurnRouteDecision | None" = None,
 ) -> List[str]:
     """由 TurnGraph 生成硬边界脚手架提示（@他人寻址门 / 借楼消歧 / 省略跟进 / 漂移熔断）。"""
     from gsuid_core.ai_core.prompt_group.store import render_prompt
 
-    _ = (speaker_recall, intent, route_decision)
+    _ = (speaker_recall, intent)
 
     def _turn(key: str) -> str:
         body = render_prompt(persona_name, key)
@@ -581,21 +579,20 @@ def scaffold_hints_from_graph(
     return hints
 
 
-# 永冻通道核（13 个极简高频/控制面工具）：整会话 tools[] 线缆级不变，长尾工具走 find_tools + call_tool。
+# 永冻通道核（12 个高频/PTC/控制面工具）：整会话 tools[] 线缆级不变，长尾工具走 find_tools + call_tool。
 MAIN_AGENT_CORE_TOOLS: tuple[str, ...] = (
     "find_tools",
     "call_tool",
-    "run_code",
-    "create_subagent",
     "search_cognition",
     "read_handle",
-    "read_life_journal",
-    "send_message_by_ai",
     "web_search_tool",
     "read_image",
-    "load_skill",
+    "send_message_by_ai",
     "schedule_task",
-    "dispute_directive",
+    "create_subagent",
+    "run_code",
+    "read_life_journal",
+    "load_skill",
 )
 
 

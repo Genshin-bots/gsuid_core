@@ -27,84 +27,7 @@ from gsuid_core.ai_core.kits.registry import register_agent_kit
 if TYPE_CHECKING:
     from gsuid_core.ai_core.cognition import CogScope
     from gsuid_core.message_history.manager import EventLink
-    from gsuid_core.ai_core.classifier.turn_router import MemoryIntent
     from gsuid_core.ai_core.memory.retrieval.dual_route import MemoryContext
-
-# 记忆检索强度全部由前置路由的 memory_intent 决定；本模块不再扫文本猜语义。
-
-
-def _format_memory_catalog(mem: "MemoryContext", _query: str = "") -> str:
-    """标题目录卡：偏好极性 + episode 标题 + 边摘要，不灌 dual_route 正文。"""
-    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_overlaps_text
-
-    lines = ["[记忆目录]"]
-    shown = 0
-    cap = 6
-
-    def _add(text: str) -> bool:
-        nonlocal shown
-        body = text.replace("\n", " ").strip()
-        if not body:
-            return True
-        shown += 1
-        lines.append(f"{shown}. {body[:64]}")
-        return shown < cap
-
-    matched_prefs: List[str] = []
-    unmatched_prefs: List[str] = []
-    for pref in mem.preferences:
-        rule = pref["preference_rule"].replace("\n", " ").strip()
-        if not rule:
-            continue
-        pol = pref["polarity"]
-        tag = "勿" if pol == "dont" else ("须" if pol == "do" else "")
-        corr = "纠正过" if pref["is_correction"] else ""
-        mark = "/".join(part for part in (tag, corr) if part)
-        item = f"[{mark}] {rule}" if mark else rule
-        if _query and not query_overlaps_text(_query, rule):
-            unmatched_prefs.append(item)
-        else:
-            matched_prefs.append(item)
-    for item in matched_prefs:
-        if not _add(item):
-            break
-    if shown < cap:
-
-        def _asst(raw: str) -> bool:
-            low = raw.lstrip().lower()
-            return low.startswith("assistant:") or raw.lstrip().startswith("[我此前说过]")
-
-        from gsuid_core.ai_core.memory.privacy import prefix_group_tag
-
-        user_eps = [e for e in mem.episodes if not _asst(e["content"] or "")]
-        asst_eps = [e for e in mem.episodes if _asst(e["content"] or "")]
-        for ep in user_eps + asst_eps:
-            ts = (ep["valid_at"] or "").strip()[:10]
-            body = (ep["content"] or "").strip()
-            if mem.is_private and "scope_key" in ep and ep["scope_key"].startswith("group:"):
-                body = prefix_group_tag(ep["scope_key"], body)
-            if not _add(f"{ts} {body}" if ts else body):
-                break
-    if shown < cap:
-        for item in unmatched_prefs:
-            if not _add(item):
-                break
-    if shown < cap:
-        from gsuid_core.ai_core.memory.privacy import prefix_group_tag
-
-        for edge in mem.edges:
-            fact = edge["fact"].replace("\n", " ").strip()
-            if not fact:
-                continue
-            head = fact.split("。", 1)[0]
-            if mem.is_private and "scope_key" in edge and edge["scope_key"].startswith("group:"):
-                head = prefix_group_tag(edge["scope_key"], head)
-            if not _add(head):
-                break
-    if shown == 0:
-        return ""
-    lines.append("（详情 search_cognition / read_handle）")
-    return "\n".join(lines)
 
 
 def retrieve_query_for_search(query: str, persona_name: str = "") -> str:
@@ -124,33 +47,23 @@ def retrieve_query_for_search(query: str, persona_name: str = "") -> str:
     return body or query.strip()
 
 
-def memory_intent_from_ctx(ctx: AgentHookContext) -> "MemoryIntent":
-    """读取前置路由结论；缺失时按点查处理（不是按闲聊跳过）。"""
-    from gsuid_core.ai_core.memory.config import memory_config
-
-    decision = ctx.route_decision
-    if decision is None:
-        return "point_latest"
-    if decision.memory_intent == "none":
-        if not decision.is_live_lookup and (memory_config.evidence_mode or ctx.intent in ("问答", "工具")):
-            return "point_latest"
-    return decision.memory_intent
-
-
-def wants_evidence_injection(ctx: AgentHookContext) -> bool:
-    """有历史依赖或问答/工具意图就注入正文；纯寒暄只给目录卡（证据优先模式除外）。"""
-    from gsuid_core.ai_core.memory.config import memory_config
-
-    decision = ctx.route_decision
-    if decision is None:
-        return True
-    if decision.is_live_lookup and decision.memory_intent == "none":
-        return False
-    if memory_config.evidence_mode:
-        return True
-    if decision.memory_intent != "none":
-        return True
-    return ctx.intent in ("问答", "工具") or bool(decision.needs_committed_work)
+def _speaker_surfaces_from_ctx(ctx: AgentHookContext) -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    if ctx.user_id and ctx.user_id.strip():
+        uid = ctx.user_id.strip()
+        out.append(uid)
+        seen.add(uid)
+    ev = ctx.ev
+    if ev is not None and isinstance(ev.sender, dict):
+        for key in ("card", "nickname", "name"):
+            raw = ev.sender[key] if key in ev.sender else None
+            if isinstance(raw, str):
+                text = raw.strip()
+                if len(text) >= 2 and text not in seen:
+                    seen.add(text)
+                    out.append(text)
+    return tuple(out)
 
 
 def format_retrieved_memory(
@@ -160,34 +73,33 @@ def format_retrieved_memory(
     exclude_edge_ids: frozenset[str] = frozenset(),
     exclude_fact_sigs: frozenset[str] = frozenset(),
 ) -> str:
-    """Chat 短闲聊目录卡；问答/长问句走统一的 ``to_prompt_text``。"""
+    """统一走 ``to_prompt_text``（经相关度门过滤，无命中则返回空串）。"""
+    from gsuid_core.ai_core.kits.base import inject_memory_cap
+    from gsuid_core.ai_core.memory.group_profile import collect_persona_surfaces
+
     ctx.memory_covered = mem.covered
     q = retrieve_query_for_search(ctx.query, persona_name=ctx.persona_name or "")
-    if not wants_evidence_injection(ctx):
-        return _format_memory_catalog(mem, q)
-    from gsuid_core.ai_core.kits.base import inject_memory_cap
-
-    intent = memory_intent_from_ctx(ctx)
     cap = inject_memory_cap()
     speakers = ctx.priority_speakers if ctx.priority_speakers else None
     current = {ctx.user_id} if ctx.user_id else None
+    persona_surfaces = collect_persona_surfaces(ctx.persona_name) if ctx.persona_name else ()
     return mem.to_prompt_text(
         max_chars=max(120, cap - 60),
         query=q,
         priority_speakers=speakers,
         current_speaker_ids=current,
         now=ctx.clock_at,
-        memory_intent=intent,
+        memory_intent="point_latest",
         exclude_edge_ids=exclude_edge_ids,
         exclude_fact_sigs=exclude_fact_sigs,
+        recent_thread_text=ctx.thread_view_text,
+        speaker_names=_speaker_surfaces_from_ctx(ctx),
+        persona_surfaces=persona_surfaces,
     )
 
 
 def should_prefetch_memory(ctx: AgentHookContext) -> bool:
-    """私聊纯外部查数跳过个人历史预灌；群聊仍预取轻量记忆目录以防漏掉群内黑话/梗映射。"""
-    decision = ctx.route_decision
-    if decision is not None and decision.is_live_lookup and decision.memory_intent == "none" and not ctx.group_id:
-        return False
+    """私聊与群聊活跃唤醒轮预取记忆，群聊非唤醒旁白跳过。"""
     tg = ctx.turn_graph
     if tg is None or not tg.is_group:
         return True
@@ -417,13 +329,9 @@ class MemoryKit(AgentKit):
         if not should_prefetch_memory(ctx):
             return
         search_q = retrieve_query_for_search(ctx.query, persona_name=ctx.persona_name or "")
-        memory_intent = memory_intent_from_ctx(ctx)
-
-        pref_contexts: List[str] = []
-        if ctx.intent != "闲聊":
-            domains: Set[str] = set(relevant_preference_contexts(search_q))
-            domains.update(ctx.assembled_domains)
-            pref_contexts = list(domains)
+        domains: Set[str] = set(relevant_preference_contexts(search_q))
+        domains.update(ctx.assembled_domains)
+        pref_contexts: List[str] = list(domains)
         scope = cog_scope_from_ctx(ctx)
         top_k = int(memory_config.retrieval_top_k)
         mem = await dual_route_retrieve(
@@ -433,41 +341,21 @@ class MemoryKit(AgentKit):
             group_id=scope.group_id,
             top_k=top_k,
             enable_user_global=scope.enable_user_global,
-            # 说话人偏好由 load_speaker_preference_tail 单出口分域挂载，此处禁双写。
             inject_preferences=False,
             preference_contexts=pref_contexts,
             bot_id=scope.bot_id,
             bot_self_id=scope.bot_self_id,
             include_self=True,
             persona_name=scope.persona_name,
-            memory_intent=memory_intent,
+            memory_intent="point_latest",
             clock_at=ctx.clock_at,
         )
-        # 纯工具短句跳过跨周闲聊 Episode 注入，保留近 7 天或文档/清单证据。
-        if ctx.intent == "工具" and len(search_q) <= 24 and memory_intent == "point_latest" and not mem.covered:
-            from datetime import datetime, timedelta
-
-            from gsuid_core.ai_core.memory.retrieval.types import Episode
-            from gsuid_core.ai_core.memory.retrieval.lexical_cover import is_ingested_document_episode
-            from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import is_fact_sheet, parse_episode_valid_at
-
-            ref_now = ctx.clock_at if ctx.clock_at is not None else datetime.now()
-            cutoff = ref_now.replace(tzinfo=None) - timedelta(days=7)
-            kept_eps: list[Episode] = []
-            for ep in mem.episodes:
-                raw = ep["content"] or ""
-                if is_fact_sheet(ep) or is_ingested_document_episode(raw):
-                    kept_eps.append(ep)
-                    continue
-                dt = parse_episode_valid_at(ep["valid_at"] or "")
-                if dt is not None and dt.replace(tzinfo=None) >= cutoff:
-                    kept_eps.append(ep)
-            mem.episodes = kept_eps
         from gsuid_core.ai_core.memory.retrieval.types import Episode
-        from gsuid_core.ai_core.memory.retrieval.lexical import expand_lexical_recall
+        from gsuid_core.ai_core.memory.retrieval.lexical import expand_lexical_recall, expand_episode_neighbors
+        from gsuid_core.ai_core.memory.retrieval.lexical_query import looks_like_count_query
 
         reserved_turns: list[Episode] = []
-        if mem.covered or memory_intent == "none":
+        if mem.covered:
             mem.reserved_episodes = reserved_turns
         else:
             mem.episodes = await expand_lexical_recall(
@@ -477,35 +365,24 @@ class MemoryKit(AgentKit):
                 group_id=ctx.group_id,
                 clock=ctx.clock_at,
                 reserved=reserved_turns,
-                memory_intent=memory_intent,
+                memory_intent="point_latest",
                 bot_id=scope.bot_id,
             )
             mem.reserved_episodes = reserved_turns
-        if wants_evidence_injection(ctx):
-            from gsuid_core.ai_core.memory.retrieval.lexical import expand_episode_neighbors
-            from gsuid_core.ai_core.memory.retrieval.lexical_query import looks_like_count_query
-
-            # 跨会话演进与时间线模态优先保留广度，不在单会话邻条上消耗预算。
-            # 私聊严禁对 group:* 条目做邻条展开，防把同群他人相邻发言拉进私聊上下文。
-            if (
-                memory_intent not in ("timeline_order", "broad_summary")
-                and looks_like_count_query(search_q)
-                and not mem.temporal_mode
-            ):
-                if ctx.group_id:
-                    mem.episodes = await expand_episode_neighbors(mem.episodes)
-                else:
-                    non_grp = [
-                        ep
-                        for ep in mem.episodes
-                        if not (ep["scope_key"] if "scope_key" in ep else "").startswith("group:")
-                    ]
-                    grp_only = [
-                        ep for ep in mem.episodes if (ep["scope_key"] if "scope_key" in ep else "").startswith("group:")
-                    ]
-                    expanded = await expand_episode_neighbors(non_grp) if non_grp else []
-                    seen_ids = {ep["id"] for ep in expanded if "id" in ep}
-                    mem.episodes = [*expanded, *(ep for ep in grp_only if ("id" not in ep) or ep["id"] not in seen_ids)]
+        # 私聊严禁对 group:* 条目做邻条展开，防把同群他人相邻发言拉进私聊上下文。
+        if looks_like_count_query(search_q) and not mem.temporal_mode:
+            if ctx.group_id:
+                mem.episodes = await expand_episode_neighbors(mem.episodes)
+            else:
+                non_grp = [
+                    ep for ep in mem.episodes if not (ep["scope_key"] if "scope_key" in ep else "").startswith("group:")
+                ]
+                grp_only = [
+                    ep for ep in mem.episodes if (ep["scope_key"] if "scope_key" in ep else "").startswith("group:")
+                ]
+                expanded = await expand_episode_neighbors(non_grp) if non_grp else []
+                seen_ids = {ep["id"] for ep in expanded if "id" in ep}
+                mem.episodes = [*expanded, *(ep for ep in grp_only if ("id" not in ep) or ep["id"] not in seen_ids)]
         from gsuid_core.ai_core.memory.privacy import enforce_memory_privacy
         from gsuid_core.ai_core.migrations.cross_group_isolation_v1 import ensure_isolation_watermark_ts
 
@@ -515,29 +392,7 @@ class MemoryKit(AgentKit):
             user_id=ctx.user_id,
             watermark_ts=await ensure_isolation_watermark_ts(),
         )
-        from gsuid_core.ai_core.kits.base import BLOCK_CHAR_BUDGET
-        from gsuid_core.ai_core.memory.retrieval.anchor_lore import (
-            extract_at_targets,
-            build_anchor_lore_result,
-        )
-
-        anchor_res = await build_anchor_lore_result(
-            user_id=ctx.user_id,
-            group_id=ctx.group_id,
-            query=search_q,
-            at_targets=extract_at_targets(
-                ctx.inbound_link.at_targets if ctx.inbound_link is not None else None,
-                ctx.ev,
-            ),
-            max_chars=BLOCK_CHAR_BUDGET["anchor_lore"],
-        )
-        ctx.stash_retrieved("anchor_lore", anchor_res.text)
-        text = format_retrieved_memory(
-            ctx,
-            mem,
-            exclude_edge_ids=anchor_res.edge_ids,
-            exclude_fact_sigs=anchor_res.fact_sigs,
-        )
+        text = format_retrieved_memory(ctx, mem)
         if text:
             ctx.stash_retrieved("memory", text)
             logger.debug(t("log.ai.memory_retrieved_context_characters", p0=len(text)))
@@ -561,10 +416,8 @@ class MemoryKit(AgentKit):
 
         if not ai_config.get_config("cognition_prefetch_enable").data:
             return
-        intent = ctx.intent or ""
-        memory_dependent = ctx.route_decision is not None and ctx.route_decision.memory_intent != "none"
-        if intent not in ("问答", "工具") and not memory_dependent:
-            logger.debug(t("log.ai.cognition_prefetch_skip", reason=f"intent={intent or '-'} 且无历史依赖"))
+        if not should_prefetch_memory(ctx):
+            logger.debug(t("log.ai.cognition_prefetch_skip", reason="not_prefetchable"))
             return
 
         from gsuid_core.ai_core.cognition import ALL_KINDS, search_cognition
@@ -575,13 +428,13 @@ class MemoryKit(AgentKit):
             kinds=ALL_KINDS,
             scope=cog_scope_from_ctx(ctx),
             limit=8,
-            memory_intent=memory_intent_from_ctx(ctx),
+            memory_intent="point_latest",
         )
         if not hits:
             return
         block = render_cognition_block(ctx.query, hits, header="已检索·目录")
         ctx.stash_retrieved("cognition_prefetch", block)
-        logger.info(t("log.ai.cognition_prefetch", intent=intent or "-", n=len(hits)))
+        logger.info(t("log.ai.cognition_prefetch", intent="-", n=len(hits)))
 
     async def inject(self, ctx: AgentHookContext) -> None:
         """把 H05 暂存的检索结果写成正式 ``memory`` 块（预算已在检索侧生效）。"""
@@ -597,7 +450,6 @@ class MemoryKit(AgentKit):
             parts.append(meme_block)
         if not parts:
             return
-        parts.append("（需要更多细节请调 search_cognition / read_handle）")
         ctx.set_context_block("memory", "\n".join(parts))
 
     async def _meme_preinject(self, ctx: AgentHookContext) -> str:

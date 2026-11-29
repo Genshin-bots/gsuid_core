@@ -666,17 +666,12 @@ def _dispatch_tool_call_part(
 
 
 def _build_speech_context(host: RunOnceHost, st: RunOnceState, *, hard: int) -> SpeechContext:
-    from gsuid_core.ai_core.agent_node.registry import persona_allows_capability_agent
-
     fact_pending = bool(st.saw_structured_return and not st.delegated_render and not st.image_sent_this_run)
     gate_extra = _require_context(st).extra
     at_raw = gate_extra["at_user_id"] if "at_user_id" in gate_extra else None
     addr = str(at_raw) if isinstance(at_raw, str) and at_raw else ""
     if not addr and st.ev is not None and st.ev.user_id:
         addr = str(st.ev.user_id)
-    allow_render = (
-        not ("delivery_failed" in st.run_extra and st.run_extra["delivery_failed"] is True)
-    ) and persona_allows_capability_agent(host.persona_name, "render_agent")
     user_q = (
         st.ev.raw_text
         if st.ev is not None and st.ev.raw_text
@@ -696,7 +691,6 @@ def _build_speech_context(host: RunOnceHost, st: RunOnceState, *, hard: int) -> 
         user_asked_detail=False,
         forbid_title=non_master_title(addr, host.persona_name),
         user_text=user_q,
-        allow_render=allow_render,
     )
 
 

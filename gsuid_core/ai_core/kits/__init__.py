@@ -78,12 +78,10 @@ def _import_builtin_kits() -> None:
         evidence as evidence_kit,
         identity as identity_kit,
         scaffold as scaffold_kit,
-        classifier as classifier_kit,
         statistics as statistics_kit,
         favorability as favorability_kit,
         group_profile as group_profile_kit,
         self_cognition as self_cognition_kit,
-        decision_distill as decision_distill_kit,
         planning_context as planning_context_kit,
     )
 
@@ -95,8 +93,6 @@ def _import_builtin_kits() -> None:
         self_cognition_kit,
         group_profile_kit,
         planning_context_kit,
-        decision_distill_kit,
-        classifier_kit,
         inbox_kit,
         evidence_kit,
         scaffold_kit,

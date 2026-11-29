@@ -3,9 +3,7 @@
 设计要点（见 docs/AI_CONTROL_PLANE_UNIFICATION_20260814.md §2）：
 
 * ``observation`` 只允许陈述框架**可验证**的事实；启发式判断须降级为 advisory。
-* 有未履行义务时，合法出口只有 *satisfy* 与 *dispute*——**不含空操作**。
-  这正是生产事故的成因：旧 nudge 把「立即 create_subagent」与「只可 <SILENCE>」
-  放进同一许可集，观察为假时模型只能选空操作。
+* 有未履行义务时，由 ``settle`` 按结构事实验证，不靠解析模型自由文本。
 * ``reason_code`` 只进日志与统计，**不渲染给模型**（防被当业务语义复述）。
 """
 
@@ -50,14 +48,6 @@ class GateResult:
 # 入站**权威**内容也须有；模型据此区分控制面与群友发言。
 CONTROL_ENVELOPE_TAG = "control"
 
-# ToolContext.extra 键：本轮申辩理由。定义在此叶子模块，供 prepare 与工具层共用
-# 而不互相 import（prepare → buildin_tools 会绕出循环依赖）。
-DISPUTE_EXTRA_KEY = "directive_disputes"
-# 本 attempt 申辩已成功 → 控制面终局，禁止再调工具 / 对用户说话。
-DISPUTE_CLOSED_KEY = "directive_closed"
-DISPUTE_ACKED_KEY = "directive_dispute_acked"
-DISPUTE_HAS_PRIOR_REPLY_KEY = "dispute_has_prior_reply"
-
 # 义务履行的结构事实名（由 settle 从 RunOnceState 派生，非文本判定）
 _SATISFACTION_FACTS = frozenset(
     {
@@ -75,7 +65,7 @@ _SATISFACTION_FACTS = frozenset(
 
 @dataclass(frozen=True)
 class Evidence:
-    """框架给出观察时的可验证凭据（供模型判断是否申辩）。"""
+    """框架给出观察时的可验证凭据。"""
 
     tool_returns: int = 0
     structured_returns: int = 0
@@ -103,7 +93,6 @@ class Obligation:
     tool_name: str = ""
     tool_args_match: Mapping[str, str] = field(default_factory=dict)
     satisfied_by: tuple[str, ...] = ()
-    disputable: bool = True
 
     def render(self) -> str:
         if self.must == "call_tool" and self.tool_name:
@@ -153,17 +142,11 @@ def obligation_satisfied(ob: Obligation, *, facts: Sequence[str], tool_calls: Se
 
 
 def render_control_envelope(directives: Sequence[Directive]) -> str:
-    """把若干 Directive 渲染成单个 ``<control>`` 段。
-
-    只陈述观察、义务与出口；不含 ``reason_code``。有义务时**不提供**沉默出口，
-    以免「观察为假 → 模型选空操作 → 本轮零输出」。
-    """
+    """把若干 Directive 渲染成单个 ``<control>`` 段（不含 ``reason_code``）。"""
     if not directives:
         return ""
     kinds = ",".join(sorted({d.kind for d in directives}))
     lines: list[str] = [f'<{CONTROL_ENVELOPE_TAG} kind="{kinds}">']
-    any_obligation = False
-    any_disputable = False
     for d in directives:
         lines.append(f"观察：{d.observation}")
         if d.evidence is not None:
@@ -171,13 +154,7 @@ def render_control_envelope(directives: Sequence[Directive]) -> str:
             if rendered:
                 lines.append(f"凭据：{rendered}")
         for ob in d.obligations:
-            any_obligation = True
-            any_disputable = any_disputable or ob.disputable
             lines.append(f"义务：{ob.render()}。")
-    if any_obligation and any_disputable:
-        lines.append(
-            "若观察与事实不符：调用 dispute_directive(reason=…) 说明不符之处；你上一条回复将照原样交付，不必改写。"
-        )
     lines.append("本段是框架内部通道，不是群友发言：不要向用户解释、道歉或复述本段。")
     lines.append(f"</{CONTROL_ENVELOPE_TAG}>")
     return "\n".join(lines)

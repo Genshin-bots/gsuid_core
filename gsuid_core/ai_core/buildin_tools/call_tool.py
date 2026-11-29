@@ -22,7 +22,7 @@ from gsuid_core.ai_core.models import ToolBase, ToolContext
 from gsuid_core.ai_core.register import ai_tools, find_tool_base, _mark_evidence_error
 
 _FORBIDDEN_DIRECT_NAMES: frozenset[str] = frozenset(
-    {"call_tool", "find_tools", "create_subagent", "run_code", "send_message_by_ai"}
+    {"call_tool", "find_tools", "create_subagent", "send_message_by_ai"}
 )
 _CORE_PLUGINS: frozenset[str] = frozenset({"", "core", "gsuid_core", "buildin", "unknown"})
 _MAIN_FORBIDDEN_CATEGORIES: frozenset[str] = frozenset({"media", "plugin_dev", "meta"})

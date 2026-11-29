@@ -190,7 +190,7 @@ def test_ai_entries_consume_shared_assembly() -> None:
     assert {"run_interactive_turn", "build_session_system_prompt"} <= endpoint_calls
     assert endpoint_calls.isdisjoint({"dual_route_retrieve", "settle_turn"})
     assert endpoint_imports.isdisjoint({"dual_route_retrieve", "settle_turn", "classifier_service"})
-    assert "build_session_system_prompt" in _ast_calls_and_imports("gsuid_core/ai_core/ai_router.py")[0]
+    assert "build_session_system_prompt_with_meta" in _ast_calls_and_imports("gsuid_core/ai_core/ai_router.py")[0]
     assert "assemble_dynamic_context" in _ast_calls_and_imports("gsuid_core/ai_core/handle_ai.py")[0]
 
 
@@ -404,7 +404,7 @@ def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> Non
     import gsuid_core.ai_core.outbound as _outbound_mod
     from gsuid_core.ai_core.utils import sanitize_display_name, _build_relationship_description
     from gsuid_core.ai_core.outbound import QuoteResolve
-    from gsuid_core.ai_core.thread_view import render_delta, render_window, render_router_view
+    from gsuid_core.ai_core.thread_view import render_delta, render_window
     from gsuid_core.ai_core.inbox.blocks import quote_fact_lines, render_pending_block
     from gsuid_core.ai_core.evidence.store import Observation, get_evidence_store
     from gsuid_core.ai_core.history_format import is_persona_speech, remember_silence_handles
@@ -496,18 +496,7 @@ def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> Non
             private=False,
             session_id=sess_id,
         )
-        turn_ev = _make_turn(
-            6,
-            "100000004",
-            "name",
-            "hard",
-            base + 48,
-            session_id=sess_id,
-            group_id="70001",
-            raw_text="测试人格，帮我签到",
-        )
         assert "〔依据: 替测试用户B查" in delta_ev
-        assert "〔依据: 替测试用户B查" in render_router_view(turn_ev, ev_records)
         assert "〔依据: 替测试用户B查" in render_window(ev_records, persona_name="测试人格", session_id=sess_id)
     finally:
         store.observations.clear()
@@ -611,10 +600,6 @@ def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> Non
     turn_qself = _make_turn(
         17, "100000001", "quote_self", "soft", t_now, msg_id="q17", raw_text="测试一下这个", user_pm=0, reply_id="bot12"
     )
-    rview_q = render_router_view(turn_qself, slice_records, relation_label="主人", group_rate_1m=5)
-    assert "引用对象=你→本人" in rview_q and "[场景] 关系=主人 · 近1分钟群消息=5条 · 触发=quote_self" in rview_q
-    assert "(用户ID:" not in rview_q
-
     turn_rcpt = _make_turn(
         11,
         "100000099",
@@ -625,8 +610,6 @@ def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> Non
         raw_text="旧指令触发",
         receipt=ReceiptContext(None, "测试插件", "entry.py", "错误码 -400016"),
     )
-    rview_rcpt = render_router_view(turn_rcpt, slice_records)
-    assert "★#11 receipt · 插件=测试插件" in rview_rcpt and "你上次回他是" not in rview_rcpt
     pblock_rcpt = render_pending_block(turn_rcpt, slice_records)
     assert "★#11 [命令回执] 插件=测试插件" in pblock_rcpt and "AI(" not in pblock_rcpt
 
@@ -1057,3 +1040,71 @@ def test_prompt_dedup_self_model_guard_and_proactive_slimming(monkeypatch: pytes
     assert "7x24快讯" not in rendered_digest and "[图片 img_00000001]" not in rendered_digest
     assert "在线插件：" not in rendered_digest
     assert len(rendered_digest) <= AUTONOMY_DIGEST_MAX_CHARS
+
+    # 5) P3 契约：UNTRUSTED_LEGEND 全覆盖、prefix_probe 与 EvidenceKit 过滤
+    import time as _time
+
+    from gsuid_core.ai_core.base_prompts import join_framework_constraints
+    from gsuid_core.ai_core.prefix_probe import PrefixSnapshot, classify_prefix_break_with_pos
+    from gsuid_core.ai_core.content_guard import UNTRUSTED_LEGEND, wrap_untrusted
+    from gsuid_core.ai_core.kits.evidence import render_evidence_block
+    from gsuid_core.ai_core.evidence.store import Observation, get_evidence_store
+    from gsuid_core.ai_core.agent_node.models import AgentNode, compose_task_prompt
+
+    assert UNTRUSTED_LEGEND in dm_prompt and UNTRUSTED_LEGEND in grp_prompt
+    assert UNTRUSTED_LEGEND in join_framework_constraints(None, "任务指引")
+    cap_node = AgentNode(node_id="demo_cap", display_name="演示能力", prompt="你是能力代理", source="builtin")
+    assert UNTRUSTED_LEGEND in compose_task_prompt(cap_node)
+    assert wrap_untrusted("web_search", "正文") == '<untrusted source="web_search">\n正文\n</untrusted>'
+
+    # prefix_probe：正常追加对话历史不得误报 history_mid
+    snap_prev = PrefixSnapshot(
+        system_hash="s1",
+        tools_hash="t1",
+        tool_names=["find_tools"],
+        history_hashes=["h0", "h1"],
+        payloads=["u0", "a0"],
+    )
+    assert classify_prefix_break_with_pos(
+        snap_prev,
+        history_hashes=["h0", "h1", "h2"],
+        tools_hash="t1",
+        system_hash="s1",
+    ) == ("none", None, None)
+
+    # EvidenceKit：service="core" 的普通工具观测（即便 credential_owner 非空）不得触发凭据块注入
+    ev_sid = "test_ev_core_only_session"
+    store = get_evidence_store(ev_sid)
+    store.observations.clear()
+    store.append(
+        Observation(
+            obs_id="ob_core1",
+            session_id=ev_sid,
+            tool_name="web_search_tool",
+            service="core",
+            requested_by="100000001",
+            requested_by_seq=1,
+            credential_owner="100000001",
+            outcome="data",
+            observed_at=_time.time(),
+            summary="天气晴",
+            handle="",
+        )
+    )
+    assert asyncio.run(render_evidence_block(ev_sid, "OneBot", ["100000001"], ())) == ""
+
+    # _inject_master_title_hint 与既有 relationship 文本间必须带换行分隔符
+    from gsuid_core.ai_core.hooks.models import AgentHookContext
+    from gsuid_core.ai_core.hooks.points import AgentHookPoint
+    from gsuid_core.ai_core.context_assembly import _inject_master_title_hint
+
+    mt_ctx = AgentHookContext(
+        point=AgentHookPoint.COMPOSE_CONTEXT,
+        ev=grp_ev,
+        persona_name="测试人格",
+        relationship=long_rel,
+    )
+    mt_ctx.blocks["relationship"] = "与测试用户A 关系熟悉。"
+    monkeypatch.setattr("gsuid_core.ai_core.persona.settings.get_master_title", lambda _p: "主人")
+    _inject_master_title_hint(mt_ctx)
+    assert mt_ctx.blocks["relationship"].startswith("与测试用户A 关系熟悉。\n（系统：")

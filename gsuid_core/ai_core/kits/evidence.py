@@ -70,11 +70,7 @@ async def render_evidence_block(
         for rec in records
         if rec.user_id and rec.role == "user"
     }
-    cred_obs = [
-        o
-        for o in obs_list
-        if o.credential_owner is not None or o.outcome == "auth_required" or get_state_provider(o.service) is not None
-    ]
+    cred_obs = [o for o in obs_list if o.outcome == "auth_required" or get_state_provider(o.service) is not None]
     services = sorted({o.service for o in obs_list})
     live_parts: list[str] = []
     for service in services:

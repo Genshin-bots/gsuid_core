@@ -92,10 +92,12 @@ class AgentNode:
 
 
 def compose_task_prompt(node: AgentNode) -> str:
-    """task-mode 系统提示词 = 身份核 + 交付边界叠加层（节点可覆写）。"""
+    """task-mode 系统提示词 = 身份核 + 交付边界叠加层 + 外部资料栅栏图例。"""
+    from gsuid_core.ai_core.content_guard import append_untrusted_legend
+
     boundary = node.boundary_override or DELIVERY_BOUNDARY
     body = node.prompt_builder() if node.prompt_builder is not None else node.prompt
-    return f"{body.rstrip()}\n\n{boundary}"
+    return append_untrusted_legend(f"{body.rstrip()}\n\n{boundary}")
 
 
 def compose_plain_session_prompt(node: AgentNode, persona_name: str | None = None) -> str:

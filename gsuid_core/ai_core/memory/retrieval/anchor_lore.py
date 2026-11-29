@@ -46,6 +46,7 @@ from gsuid_core.ai_core.memory.retrieval.prompt_render import (
     fact_dedup_sig,
     _sensitive_fact_hit,
     _complete_fact_subject,
+    is_safe_near_duplicate,
     _get_sensitive_extra_terms,
 )
 
@@ -109,7 +110,7 @@ def _format_member_card(
     rumors: list[str] = []
     conflicts: list[str] = []
     card_facts: _CardFacts = []
-    seen_sig: set[str] = set()
+    seen_facts: list[str] = []
     by_id: dict[str, AIMemEdge] = {e.id: e for e in edges}
     emitted_conflict_ids: set[str] = set()
     member_thread_ids: set[str] = set()
@@ -124,10 +125,9 @@ def _format_member_card(
             continue
         if not is_current_speaker and _sensitive_fact_hit(fact, extra_sensitive):
             continue
-        sig = fact.casefold()[:24]
-        if sig in seen_sig:
+        if edge.resolution_state != "contradicted" and any(is_safe_near_duplicate(fact, prev) for prev in seen_facts):
             continue
-        seen_sig.add(sig)
+        seen_facts.append(fact)
         rendered = prefix_group_tag(edge.scope_key, fact) if is_private else fact
         if edge.resolution_state == "active":
             if len(verified) < (_MAX_SPEAKER_FACTS if is_current_speaker else _MAX_MENTIONED_FACTS):
@@ -143,6 +143,7 @@ def _format_member_card(
             emitted_conflict_ids.add(edge.id)
             pair_text = rendered
             pid = edge.contradicts_edge_id or ""
+            partner_entry: tuple[str, tuple[str, ...], str] | None = None
             if pid and pid in by_id and pid not in emitted_conflict_ids:
                 partner = by_id[pid]
                 pfact = _clean_fact(partner.fact)
@@ -150,8 +151,12 @@ def _format_member_card(
                     emitted_conflict_ids.add(pid)
                     p_rendered = prefix_group_tag(partner.scope_key, pfact) if is_private else pfact
                     pair_text = f"{rendered} ⇄ {p_rendered}"
+                    partner_entry = (partner.id or "", _fact_dedup_sigs(pfact, entity.name), p_rendered)
             if len(conflicts) < _MAX_RUMORS_PER_MEMBER:
                 conflicts.append(f"{MEMORY_RUMOR_DENIED_TAG}{pair_text}")
+                card_facts.append((edge.id or "", _fact_dedup_sigs(fact, entity.name), rendered))
+                if partner_entry is not None:
+                    card_facts.append(partner_entry)
 
     linked_threads: list[str] = []
     uid = (entity.user_id or "").strip()

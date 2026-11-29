@@ -6,6 +6,7 @@ import re
 from datetime import datetime, timezone
 
 from gsuid_core.ai_core.control.lines import CODE_FENCE_RE
+from gsuid_core.ai_core.memory.privacy import is_assistant_episode
 from gsuid_core.ai_core.memory.retrieval.types import Episode
 from gsuid_core.ai_core.memory.retrieval.lexical_query import (
     _HAS_DIGIT_RE,
@@ -33,11 +34,6 @@ def _without_ids(episodes: list[Episode], banned: set[str]) -> list[Episode]:
     if not banned:
         return episodes
     return [ep for ep in episodes if "id" not in ep or ep["id"] not in banned]
-
-
-def _assistant_turn(raw: str) -> bool:
-    low = raw.lstrip().lower()
-    return low.startswith("assistant:") or raw.lstrip().startswith("[我此前说过]")
 
 
 def parse_episode_valid_at(raw: str) -> datetime | None:
@@ -497,7 +493,7 @@ def keep_sum_values(episodes: list[Episode], query: str, cap: int = 24) -> list[
     seen_line: set[str] = set()
     for ep in episodes:
         raw = ep["content"] or ""
-        if _assistant_turn(raw) or not states_a_value(raw):
+        if is_assistant_episode(raw) or not states_a_value(raw):
             continue
         key = _normalized_line(raw)
         if key in seen_line:

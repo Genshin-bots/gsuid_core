@@ -497,7 +497,6 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
     from gsuid_core.ai_core.memory.config import MemoryConfig
     from gsuid_core.ai_core.self_cognition import collect_speaker_preference_rules
     from gsuid_core.ai_core.persona.settings import DEFAULT_ERROR_GENERIC
-    from gsuid_core.ai_core.classifier.turn_router import TurnIntent, MemoryIntent, TurnRouteDecision
     from gsuid_core.ai_core.memory.ingestion.algebra import _is_tautology_fact, _is_incomplete_fact
     from gsuid_core.ai_core.memory.retrieval.dual_route import _cap_self_scope_edges
     from gsuid_core.ai_core.memory.retrieval.lexical_query import looks_like_count_query
@@ -559,52 +558,159 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
     ):
         assert looks_like_count_query(q_text) is is_count
 
-    # 3) 检索意图、预取门控与 evidence_mode 预算上调
-    def _route_ctx(intent: TurnIntent, mem_intent: MemoryIntent, *, live: bool = False) -> AgentHookContext:
-        return AgentHookContext(
-            point=AgentHookPoint.RETRIEVE_CONTEXT,
-            intent=intent,
-            route_decision=TurnRouteDecision(intent, mem_intent, True, live, live),
-        )
+    # 3) P4 唯一相关度门 is_relevant / is_assistant_episode / is_safe_near_duplicate / 预取门 / 小窗跳过
+    from gsuid_core.ai_core.memory.privacy import is_assistant_episode
+    from gsuid_core.ai_core.self_cognition import render_speaker_preference_tail
+    from gsuid_core.ai_core.memory.observer import ObservationRecord
+    from gsuid_core.ai_core.interaction_scaffold import TurnGraph
+    from gsuid_core.ai_core.memory.retrieval.relevance import is_relevant
+    from gsuid_core.ai_core.memory.ingestion.window_router import _should_skip_window_router
+    from gsuid_core.ai_core.memory.retrieval.prompt_render import is_safe_near_duplicate
 
-    intent_cases: tuple[tuple[TurnIntent, MemoryIntent, str], ...] = (
-        ("问答", "none", "point_latest"),
-        ("闲聊", "none", "none"),
+    dm_ctx = AgentHookContext(point=AgentHookPoint.RETRIEVE_CONTEXT)
+    grp_lurk_ctx = AgentHookContext(
+        point=AgentHookPoint.RETRIEVE_CONTEXT,
+        turn_graph=TurnGraph("group", "路过一句", "测试人格", False, "100000001", call_to_self=False),
     )
-    for intent, mem_intent, expected_mem in intent_cases:
-        assert mem_kit.memory_intent_from_ctx(_route_ctx(intent, mem_intent)) == expected_mem
-    prefetch_cases: tuple[tuple[MemoryIntent, bool], ...] = (("point_latest", True), ("none", False))
-    for mem_intent, expected_prefetch in prefetch_cases:
-        assert mem_kit.should_prefetch_memory(_route_ctx("工具", mem_intent, live=True)) is expected_prefetch
+    grp_call_ctx = AgentHookContext(
+        point=AgentHookPoint.RETRIEVE_CONTEXT,
+        turn_graph=TurnGraph("group", "测试人格 帮我查下", "测试人格", True, "100000001", call_to_self=True),
+    )
+    assert mem_kit.should_prefetch_memory(dm_ctx) is True
+    assert mem_kit.should_prefetch_memory(grp_lurk_ctx) is False
+    assert mem_kit.should_prefetch_memory(grp_call_ctx) is True
 
-    chat_none_ctx = _route_ctx("闲聊", "none")
-    pure_live = _route_ctx("工具", "none", live=True)
-    assert mem_kit.wants_evidence_injection(chat_none_ctx) is False
     normal_cap = inject_memory_cap()
     monkeypatch.setattr(MemoryConfig, "evidence_mode", property(lambda _self: True))
-    assert mem_kit.memory_intent_from_ctx(chat_none_ctx) == "point_latest"
-    assert mem_kit.wants_evidence_injection(chat_none_ctx) is True
-    assert mem_kit.wants_evidence_injection(pure_live) is False
-    # 严格尊重 memory_inject_max_chars：无任何隐式宽档特判
     assert inject_memory_cap() == normal_cap
 
-    # 4) MemoryContext.to_prompt_text 点查过滤与说话人偏好 2-gram 去重
-    eps = [_episode(f"e{i}", f"无关日常片段 {i}", "group:group_1", score=0.0210 - i * 0.0001) for i in range(6)]
-    rendered_cap = MemoryContext(episodes=eps).to_prompt_text(4000, query="今天天气如何", wrap_recall=False)
+    # is_relevant 三路判定：单项有 rerank_score 时以精排为准；无 rerank_score 时回退 dense_score；最后看词面命中
+    assert is_relevant(query="你好", text="完全无关旧事", dense_score=0.90, rerank_score=0.10, floor=0.45) is False
+    assert is_relevant(query="你好", text="相关旧事", dense_score=0.10, rerank_score=0.72, floor=0.45) is True
     assert (
-        "无关日常片段 0" in rendered_cap and "无关日常片段 1" in rendered_cap and "无关日常片段 2" not in rendered_cap
+        is_relevant(
+            query="猫粮",
+            text="无词面重叠但向量贴合内容",
+            dense_score=0.72,
+            rerank_score=None,
+            floor=0.45,
+        )
+        is True
+    )
+    assert (
+        is_relevant(
+            query="猫粮",
+            text="无词面重叠且向量偏低内容",
+            dense_score=0.30,
+            rerank_score=None,
+            floor=0.45,
+        )
+        is False
+    )
+    assert is_relevant(query="天气如何", text="毫无关联的旧记录", dense_score=0.40, floor=0.45) is False
+    assert is_relevant(query="天气如何", text="昨天聊到天气", dense_score=0.62, floor=0.45) is True
+    # 单 2 字核心实词短查询（如 "猫粮呢"）放行精确词面命中；多实词查询单撞一个 2 字词仍拦截
+    assert is_relevant(query="猫粮呢", text="测试用户A: 猫粮买了皇家幼猫款", dense_score=None, floor=0.45) is True
+    assert is_relevant(query="猫粮呢", text="测试用户A: 昨天聊了旅游攻略", dense_score=None, floor=0.45) is False
+    assert (
+        is_relevant(query="今天猫粮和零食买哪款", text="测试用户A: 昨天买了点零食", dense_score=0.20, floor=0.45)
+        is False
+    )
+    assert (
+        is_relevant(
+            query="测试人格 测试用户A 看看",
+            text="测试用户A 昨天说了句话",
+            dense_score=0.20,
+            floor=0.45,
+            speaker_names=("测试用户A",),
+            persona_surfaces=("测试人格",),
+        )
+        is False
+    )
+    assert (
+        is_relevant(query="比亚迪汉续航怎么样", text="群友聊过比亚迪汉的实测续航", dense_score=0.20, floor=0.45) is True
+    )
+    # 本地 cross-encoder 原始 logits 经 _sigmoid 归一化到 [0, 1]，与远程 Reranker 共享 floor 量纲
+    from gsuid_core.ai_core.rag.reranker import _sigmoid
+
+    assert 0.49 < _sigmoid(0.0) < 0.51 and _sigmoid(0.3) > 0.45 and _sigmoid(-5.0) < 0.01
+    assert _sigmoid(1000.0) == 1.0 and _sigmoid(-1000.0) == 0.0
+
+    # is_assistant_episode 统一覆盖四类前缀
+    for asst_raw in ("assistant: 好的", "[我此前说过] 好的", "__assistant_1: 好的", "[会话摘要] 昨晚聊了游戏"):
+        assert is_assistant_episode(asst_raw) is True, asst_raw
+    assert is_assistant_episode("测试用户A: 明天出发") is False
+
+    # is_safe_near_duplicate 极性保护 + 数值一致保护
+    assert is_safe_near_duplicate("测试用户A 打算下周去云南旅游", "测试用户A 取消下周去云南旅游") is False
+    assert is_safe_near_duplicate("测试用户A 预算 3000 元买主机", "测试用户A 预算 5000 元买主机") is False
+    assert (
+        is_safe_near_duplicate(
+            "自动化助手已完成2025年11月9日的每日签到汇总，本群共3人成功。",
+            "自动化助手已完成2025年11月25日的每日签到汇总，本群共3人成功。",
+        )
+        is True
     )
 
-    rendered_stop = MemoryContext(
-        episodes=[*eps, _episode("p_stop", "测试用户A: 今天午饭吃面", "group:group_1")]
-    ).to_prompt_text(4000, query="今天天气如何", wrap_recall=False)
-    assert "今天午饭吃面" not in rendered_stop and "无关日常片段 0" in rendered_stop
+    # 仅极短单句无信息寒暄与纯图噪点跳过 MemWindowRouter；单条个人事实陈述与多条对话正常提取
+    now_obs = datetime.now(timezone.utc)
 
-    rendered_hit = MemoryContext(
-        episodes=[*eps, _episode("p_hit", "测试用户A: 猫粮牌子选了测试款", "group:group_1")]
-    ).to_prompt_text(4000, query="今天猫粮牌子是什么", wrap_recall=False)
-    assert 0 <= rendered_hit.find("猫粮牌子选了测试款") < rendered_hit.find("无关日常片段 0")
-    assert "无关日常片段 1" in rendered_hit and "无关日常片段 2" not in rendered_hit
+    def _obs(text: str) -> ObservationRecord:
+        return ObservationRecord(
+            raw_content=text,
+            speaker_id="100000001",
+            group_id="group_1",
+            scope_key="group:group_1",
+            timestamp=now_obs,
+            message_type="group_msg",
+            speaker_name="测试用户A",
+        )
+
+    assert _should_skip_window_router([_obs("今天吃面了")]) is True
+    assert _should_skip_window_router([_obs("[图片]")]) is True
+    assert _should_skip_window_router([_obs("以后别再用敬语叫我了")]) is False
+    assert _should_skip_window_router([_obs("我生日是3月15号")]) is False
+    assert _should_skip_window_router([_obs("我对花生严重过敏")]) is False
+    assert _should_skip_window_router([_obs("今天加班好累"), _obs("刚到家准备做饭")]) is False
+
+    # 4) MemoryContext.to_prompt_text 相关度门过滤（零命中返回空串）、broad_summary 线索保留与线程视图去重
+    from gsuid_core.ai_core.memory.retrieval.types import ThreadSummary
+
+    eps = [_episode(f"e{i}", f"无关日常片段 {i}", "group:group_1", score=0.0210 - i * 0.0001) for i in range(6)]
+    assert MemoryContext(episodes=eps).to_prompt_text(4000, query="今天天气如何", wrap_recall=False) == ""
+
+    sample_thread: ThreadSummary = {
+        "id": "th_1",
+        "title": "周末露营采购",
+        "summary": "正在讨论帐篷与炉具清单",
+        "status": "active",
+        "milestone_count": 2,
+        "last_active_at": "2026-11-29",
+    }
+    broad_rendered = MemoryContext(threads=[sample_thread]).to_prompt_text(
+        4000,
+        query="最近在聊什么",
+        memory_intent="broad_summary",
+        wrap_recall=False,
+    )
+    assert "周末露营采购" in broad_rendered and "帐篷与炉具" in broad_rendered
+
+    ep_hit = _episode("p_hit", "测试用户A: 猫粮牌子选了测试款", "group:group_1")
+    ep_thread_dup = _episode("p_dup", "测试用户A: 今天猫粮牌子选了皇家幼猫款", "group:group_1")
+    rendered_hit = MemoryContext(episodes=[*eps, ep_hit, ep_thread_dup]).to_prompt_text(
+        4000,
+        query="今天猫粮牌子是什么",
+        wrap_recall=False,
+        recent_thread_text="[12:00] 测试用户A: 今天猫粮牌子选了皇家幼猫款",
+    )
+    assert "猫粮牌子选了测试款" in rendered_hit
+    assert "皇家幼猫款" not in rendered_hit and "无关日常片段 0" not in rendered_hit
+
+    pref_rendered = render_speaker_preference_tail(
+        ["[2026-11-28] 回复尽量简短（原话：别写太长）", "[2026-11-28] 咖啡：喜欢喝热美式"]
+    )
+    assert "（原话" not in pref_rendered and "【当前说话人背景】" not in pref_rendered
+    assert "回复尽量简短" in pref_rendered and "喜欢喝热美式" in pref_rendered
 
     dedup_prefs = collect_speaker_preference_rules(
         [],
@@ -618,12 +724,12 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
     )
     assert len(dedup_prefs) == 2
 
-    # 5) 保守档精准裁剪：同模板刷屏折叠（保最新）、双日期合并、跨块去重、三级锚点行窗口与零命中尾4行回退
+    # 5) 安全去重折叠（保最新）、双日期合并、跨块去重、三级锚点行窗口与零命中尾4行回退
     ts_old = 1_762_646_400.0  # 2025-11-09
     ts_new = 1_764_028_800.0  # 2025-11-25
     edge_tpl_old = _mk_edge("e_tpl_old", "group:group_1")
     edge_tpl_old["source_name"] = "自动化助手"
-    edge_tpl_old["fact"] = "自动化助手已完成2025年11月9日的每日签到汇总，本群共1人成功、0人失败。"
+    edge_tpl_old["fact"] = "自动化助手已完成2025年11月9日的每日签到汇总，本群共3人成功、0人失败。"
     edge_tpl_old["valid_at_ts"] = ts_old
     edge_tpl_old["score"] = 0.85
     edge_tpl_new = _mk_edge("e_tpl_new", "group:group_1")
@@ -666,7 +772,7 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
         exclude_edge_ids=frozenset({"e_anchor_dup"}),
     )
     assert "三花猫" not in pruned_txt
-    assert "共3人成功" in pruned_txt and "共1人成功" not in pruned_txt
+    assert "2025年11月25日" in pruned_txt and "2025年11月9日" not in pruned_txt
     assert "测试用户B买了2张演唱会门票" in pruned_txt and "测试用户C买了3张演唱会门票" in pruned_txt
     assert "[2025-11-25] [2025-11-25]" not in pruned_txt
     assert "AlphaBox 固件昨天升级后重启变快了" in pruned_txt and "闲聊铺垫行 0" not in pruned_txt
@@ -678,7 +784,7 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
         wrap_recall=False,
         memory_intent="timeline_order",
     )
-    assert "共1人成功" in tl_txt and "共3人成功" in tl_txt
+    assert "2025年11月9日" in tl_txt and "2025年11月25日" in tl_txt
 
     fallback_txt = MemoryContext(episodes=[long_ep]).to_prompt_text(
         2000,

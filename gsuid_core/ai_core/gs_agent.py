@@ -7,7 +7,7 @@ import sys
 import time
 import uuid
 import asyncio
-from typing import TYPE_CHECKING, Any, List, Tuple, Union, Literal, TypeVar, Callable, Optional, Sequence, overload
+from typing import Any, List, Tuple, Union, Literal, TypeVar, Callable, Optional, Sequence, overload
 from datetime import datetime
 from dataclasses import dataclass
 
@@ -207,9 +207,6 @@ def _classify_terminal_error(exc: Exception, err_str: str, *, non_retryable: boo
 
 from gsuid_core.ai_core.agent_run import RunOnceMixin  # noqa: E402
 
-if TYPE_CHECKING:
-    from gsuid_core.ai_core.classifier.turn_router import TurnRouteDecision
-
 
 class GsCoreAIAgent(RunOnceMixin):
     """
@@ -312,8 +309,6 @@ class GsCoreAIAgent(RunOnceMixin):
         self.dynamic_tools: Optional[bool] = dynamic_tools
         # 本轮显式时钟（评测 HTTP clock_at）。生产 WS 为 None，检索回落墙上时钟。
         self.turn_clock: Optional[datetime] = None
-        # 前置路由结论（handle_ai 在 run 前写入）。内环脚手架只读，不重新扫文本。
-        self.route_decision: Optional["TurnRouteDecision"] = None
         # 预算归属 scope：(group_id, user_id, bot_id)。ev 缺失的自主入口经 bind_budget_scope
         # 显式绑定，使 Token 记入对应 Session 额度并受闸门约束；None=未绑定，回退 contextvar。
         self._budget_scope: Optional[Tuple[str, str, str]] = None
@@ -336,9 +331,6 @@ class GsCoreAIAgent(RunOnceMixin):
         self._run_sent_texts: set[str] = set()
         self._run_sent_order: List[str] = []
         self.read_image_ids: set[str] = set()
-        # 本用户轮内模型对框架校验的申辩理由（dispute_directive 写，settle 读）。
-        # 与 _run_sent_texts 同样同引用透传进纠正轮，使外层能看到内层的申辩。
-        self._run_disputes: List[str] = []
         # 最近一次 attempt 内已执行的工具名（与 _execute_run_once 的局部列表同引用）：
         self._last_attempt_tool_calls: List[str] = []
         # 纠正轮是新 RunOnceState；cleanup 把结构事实写到宿主，外层 settle 再并回父 st。
@@ -513,8 +505,8 @@ class GsCoreAIAgent(RunOnceMixin):
             self.thread_backfill_due = True
             new_first_user = _first_real_user_prompt_part(self.history)
             if old_first_user is not None and new_first_user is not old_first_user:
-                self._session_anchor_due = True
-                self._anchor_journal_ts = 0.0
+                if ai_config.get_config("enable_deepseek_rp").data:
+                    self._session_anchor_due = True
             self._session_logger.log_history_reset("auto_compact", {"before": before, "after": after})
         logger.debug(i18n_t("log.agent.history_processed_entries", p0=len(self.history)))
 
@@ -741,7 +733,6 @@ class GsCoreAIAgent(RunOnceMixin):
                 task_level="low",
                 task_kind=TASK_IMAGE_DESC_SUMMARY,
                 is_subagent=True,
-                thinking=False,
             )
             try:
                 summary = str(await summary_agent.run(prompt, return_mode="return")).strip()
@@ -850,7 +841,6 @@ class GsCoreAIAgent(RunOnceMixin):
         # 新一轮 run 则允许合法地再说同样的话。
         self._run_sent_texts = set()
         self._run_sent_order = []
-        self._run_disputes = []
         self._disable_direct_image_in_run = False
 
         max_attempts: int = ai_config.get_config("agent_max_run_attempts").data

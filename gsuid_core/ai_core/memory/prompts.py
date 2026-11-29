@@ -59,7 +59,8 @@ ALGEBRA_SYSTEM = """你是记忆五态代数抽取器。只输出一行 JSON，�
 4) thread_summary（可选）：若本话题关联故事线，输出更新后的 <=120 字故事线滚动摘要；否则 ""。
 5) preferences：仅抽针对助手未来回复方式、称呼、工具行为或输出规范的**长期**规则与纠错
    （严禁抽单次任务的局部调整、临时上下文细节或一次性提醒，禁输出 context="possession"/"location"）。
-   每条含 user_id / context（"general" 或具体能力域）/ rule / polarity（"do"|"dont"）/ correction（bool）。
+   每条含 user_id / context（通用全局行为填 "general"；凡带前提条件、限定话题或特定工具的规矩必须填具体能力域/场景词，
+   禁止笼统归入 "general"）/ rule（精炼陈述，禁止附「（原话：…）」括注）/ polarity（"do"|"dont"）/ correction（bool）。
 
 硬约束与五态规则：
 - 严禁从标有「助手上下文(禁抽事实)」或 __assistant_ 的行抽取任何实体或事实边；助手发言仅作理解人类短接话的参照。

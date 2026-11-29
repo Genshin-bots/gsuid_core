@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from gsuid_core.ai_core.relationship.engine import SettleOutcome
     from gsuid_core.ai_core.interaction_scaffold import TurnGraph
     from gsuid_core.ai_core.relationship.signals import TurnSignals
-    from gsuid_core.ai_core.classifier.turn_router import TurnRouteDecision
 
 
 class HookCapabilityError(RuntimeError):
@@ -51,6 +50,7 @@ class AgentHookContext:
     is_framework: bool = False
     inbound_link: Optional["EventLink"] = None
     query: str = ""
+    thread_view_text: str = ""
     # ── 装配 ──
     intent: Optional[str] = None
     blocks: Dict[str, str] = field(default_factory=dict)
@@ -70,16 +70,8 @@ class AgentHookContext:
     clock_at: Optional[datetime] = None
     relationship: Optional["RelationshipView"] = None
     gate_history: List["MessageRecord"] = field(default_factory=list)
-    # 收件箱轮次的 router 视图（时间线 + 待判断块），内核装配好供 classifier 只读。
-    router_view: str = ""
-    # 非空时 classifier 优先路由此文本（如命令回执摘要，避免把原命令当用户新委托）。
-    router_query: str = ""
     # 本轮唤醒类型（mention / name / quote_self / followup / receipt / private）。
     wake_kind: str = ""
-    # True 时跳过前置 LLM 路由，直接走确定性结构路由（如显式 @Bot 直通）。
-    skip_llm_router: bool = False
-    # CLASSIFY 点位唯一写入：下游 Gate / Memory / Scaffold 只读，不再各自扫文本。
-    route_decision: Optional["TurnRouteDecision"] = None
     assembled_domains: List[str] = field(default_factory=list)
     priority_speakers: Set[str] = field(default_factory=set)
     turn_graph: Optional["TurnGraph"] = None

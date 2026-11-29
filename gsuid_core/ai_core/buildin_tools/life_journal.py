@@ -11,7 +11,7 @@ from gsuid_core.ai_core.register import ai_tools
 @ai_tools(
     category="self",
     capability_domain="生活手账",
-    covers=["查看生活手账、最近在干嘛、自主探索、昨日回顾、今日行动流水、近期动态"],
+    covers=["生活手账", "看手账", "翻手账", "最近在干嘛", "自主探索", "昨日回顾", "今日行动流水", "近期动态"],
     aliases=["生活手账", "最近活动", "自主记录", "看看手账"],
     code_callable=False,
 )

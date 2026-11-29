@@ -166,7 +166,7 @@ def classify_prefix_break_with_pos(
             if prev_payloads[i].startswith("tool_return:") or curr_payloads[i].startswith("tool_return:"):
                 return "tool_return", i, tokens_before
         return "history_mid", i, tokens_before
-    if len(prev.history_hashes) != len(history_hashes):
+    if len(prev.history_hashes) > len(history_hashes):
         break_idx = n
         chars_before = sum(len(p) for p in prev_payloads[:break_idx])
         tokens_before = max(0, chars_before // 4)

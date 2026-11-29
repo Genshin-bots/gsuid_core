@@ -16,7 +16,7 @@ _BRIEF = (
 @ai_tools(
     category="buildin",
     brief=_BRIEF,
-    covers=["多次工具的批量调用、筛选对齐与汇总计算"],
+    covers=["批量调用", "筛选对齐", "汇总计算", "运行代码", "Python计算", "run_code"],
     aliases=["代码·批量汇总"],
     timeout=None,
     code_callable=False,

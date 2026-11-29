@@ -967,6 +967,14 @@ MEMORY_CONFIG: Dict[str, GSC] = {
         2000,
         options=[800, 2000, 4000, 8000, 16000],
     ),
+    "memory_relevance_floor": GsFloatConfig(
+        "记忆检索相关度下限",
+        "记忆检索相关度门阈值（开启 Reranker 时作用于 rerank 分，未开启时作用于原始余弦分）；"
+        "低于该值且未命中 FTS 精确词面的条目不注入（bge-small-zh 校准默认 0.45）",
+        0.45,
+        min_value=0.0,
+        max_value=1.0,
+    ),
     "evidence_mode": GsBoolConfig(
         "记忆证据优先模式",
         "默认关闭。开启后非纯实时查数轮次跳过目录卡、在 memory_inject_max_chars 预算内直接注入记忆证据正文，"

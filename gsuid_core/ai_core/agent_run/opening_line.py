@@ -184,9 +184,6 @@ def _gated_opening(text: str, tool_ctx: ToolContext, *, source: str = "create_su
     if not addr and ev is not None and ev.user_id:
         addr = str(ev.user_id)
     user_text = ev.raw_text if ev is not None and ev.raw_text else ""
-    from gsuid_core.ai_core.agent_node.registry import persona_allows_capability_agent
-
-    _allow_render = persona_allows_capability_agent(persona or None, "render_agent")
     _is_group = bool(ev is not None and ev.group_id)
     is_async_src = source in ("create_subagent", "background_tool")
     speech_ctx = SpeechContext(
@@ -198,7 +195,6 @@ def _gated_opening(text: str, tool_ctx: ToolContext, *, source: str = "create_su
         speech_len_hard=resolve_chat_style(persona).hard if persona else 0,
         forbid_title=non_master_title(addr, persona or None),
         user_text=user_text,
-        allow_render=_allow_render,
     )
     gr = pre_send_gate(body, extra, user_text=user_text, channel="tool", is_group=_is_group, speech_ctx=speech_ctx)
     if gr.decision is not GateDecision.ALLOW:

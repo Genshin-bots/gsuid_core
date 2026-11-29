@@ -289,11 +289,8 @@ from gsuid_core.ai_core.buildin_tools.life_journal import read_life_journal
 # 视频读取工具 - 通道核；有视频且模型声明 video 才露
 from gsuid_core.ai_core.buildin_tools.video_reader import read_video
 
-# 控制面工具 - 查在途委派 / 对框架校验申辩（非用户可见通道）
-from gsuid_core.ai_core.buildin_tools.control_tools import (
-    check_delegation,
-    dispute_directive,
-)
+# 控制面工具 - 查在途委派（非用户可见通道）
+from gsuid_core.ai_core.buildin_tools.control_tools import check_delegation
 
 # 统一审批交互工具。裁决走私聊确认码或审批中心。
 from gsuid_core.ai_core.buildin_tools.approval_tools import (
@@ -419,7 +416,6 @@ __all__ = [
     "create_subagent",
     # 控制面工具
     "check_delegation",
-    "dispute_directive",
     # 自我信息工具
     "get_self_persona_info",
     "get_self_info",

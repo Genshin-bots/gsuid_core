@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
+from gsuid_core.ai_core.memory.privacy import is_assistant_episode as _assistant_turn
 from gsuid_core.ai_core.memory.retrieval.types import Episode
 from gsuid_core.ai_core.memory.retrieval.event_time import effective_event_at
 from gsuid_core.ai_core.memory.retrieval.lexical_cover import (
@@ -30,7 +31,6 @@ from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import (
     _without_ids,
     is_fact_sheet,
     states_a_value,
-    _assistant_turn,
     is_session_read,
     _normalized_line,
     _topic_hit_count,

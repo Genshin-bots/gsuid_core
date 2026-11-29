@@ -113,6 +113,11 @@ class MemoryConfig:
         return mrc.get_config("memory_inject_max_chars").data
 
     @property
+    def memory_relevance_floor(self) -> float:
+        """记忆检索相关度门下限（Reranker 分或原始稠密余弦分）。"""
+        return float(mrc.get_config("memory_relevance_floor").data)
+
+    @property
     def evidence_mode(self) -> bool:
         """记忆证据优先模式：默认关闭；开启后跳过目录卡，在 memory_inject_max_chars 预算内直接注入证据正文。"""
         return bool(mrc.get_config("evidence_mode").data)

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
 import asyncio
@@ -560,10 +561,10 @@ async def _hybrid_search_episodes(
     for r in results:
         # valid_at_ts 是存储的时间戳，需要转换为字符串格式
         valid_at_ts = r["valid_at_ts"] if "valid_at_ts" in r else None
-        if valid_at_ts is not None:
+        if isinstance(valid_at_ts, (int, float)):
             from datetime import datetime, timezone
 
-            valid_at_str = datetime.fromtimestamp(valid_at_ts, tz=timezone.utc).isoformat()
+            valid_at_str = datetime.fromtimestamp(float(valid_at_ts), tz=timezone.utc).isoformat()
         else:
             valid_at_str = ""
         ep: Episode = {
@@ -573,6 +574,12 @@ async def _hybrid_search_episodes(
             "scope_key": r["scope_key"] if "scope_key" in r and isinstance(r["scope_key"], str) else "",
             "embedding": [],
         }
+        raw_score = r["score"] if "score" in r else None
+        if isinstance(raw_score, (int, float)):
+            ep["score"] = float(raw_score)
+        raw_dense = r["dense_score"] if "dense_score" in r else None
+        if isinstance(raw_dense, (int, float)):
+            ep["dense_score"] = float(raw_dense)
         sid = r["session_id"] if "session_id" in r else None
         if isinstance(sid, str) and sid:
             ep["session_id"] = sid
@@ -650,13 +657,17 @@ async def _hybrid_search_entities(
     entities: list["Entity"] = []
     for r in results:
         tag = r["tag"] if "tag" in r else []
+        tag_str = ",".join(str(x) for x in tag) if isinstance(tag, list) else str(tag)
+        raw_name = r["name"] if "name" in r else ""
+        raw_summary = r["summary"] if "summary" in r else ""
+        raw_score = r["score"] if "score" in r else 0.0
         ent: "Entity" = {
-            "id": r["id"],
-            "name": r["name"] if "name" in r else "",
-            "summary": r["summary"] if "summary" in r else "",
-            "entity_type": ",".join(tag) if isinstance(tag, list) else str(tag),
+            "id": str(r["id"]),
+            "name": raw_name if isinstance(raw_name, str) else str(raw_name),
+            "summary": raw_summary if isinstance(raw_summary, str) else str(raw_summary),
+            "entity_type": tag_str,
             "layer": 0,
-            "score": r["score"] if "score" in r else 0.0,
+            "score": float(raw_score) if isinstance(raw_score, (int, float)) else 0.0,
         }
         sk = r["scope_key"] if "scope_key" in r else ""
         if isinstance(sk, str) and sk:
@@ -761,7 +772,7 @@ async def _hybrid_search_edges(
             target_name = id_to_name[target_id]
 
         edge_item: "Edge" = {
-            "id": r["id"],
+            "id": str(r["id"]),
             "source_id": source_id,
             "target_id": target_id,
             "source_name": source_name,
@@ -776,8 +787,25 @@ async def _hybrid_search_edges(
             edge_item["resolution_state"] = resolution_state
         if scope_key:
             edge_item["scope_key"] = scope_key
+        raw_dense = r["dense_score"] if "dense_score" in r else None
+        if isinstance(raw_dense, (int, float)):
+            edge_item["dense_score"] = float(raw_dense)
         edges.append(edge_item)
     return edges
+
+
+def _cosine_sim(a: Sequence[float], b: Sequence[float]) -> float:
+    if not a or len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        na += x * x
+        nb += y * y
+    denom = math.sqrt(na) * math.sqrt(nb)
+    return (dot / denom) if denom > 0.0 else 0.0
 
 
 async def _hybrid_search_impl(
@@ -791,7 +819,7 @@ async def _hybrid_search_impl(
     session_ids: Optional[list[str]] = None,
     extra_must: Sequence[Condition] | None = None,
     extra_should: Sequence[Condition] | None = None,
-) -> list[dict]:
+) -> list[dict[str, object]]:
     """Qdrant Hybrid Search 实现：Dense + Sparse(BM25) 原生 RRF 融合
 
     检索机制（RRF 融合 / 稀疏降级纯 dense / 结构异常·索引崩溃降级空结果）统一走
@@ -830,8 +858,8 @@ async def _hybrid_search_impl(
         must.extend(extra_conds)
         scope_filter = Filter(must=must or None, should=should_conds)
 
-    # 余弦门仅下推至 dense 分支；混合检索 RRF 名次分不能作余弦硬筛。
-    # 融合精排交由上层 dual_route 的 Reranker 处理。
+    # 混合 RRF 时顺带取回 dense 向量以还原原始余弦分，避免 RRF 名次分污染相关度门。
+    use_pure_dense = query_sparse is None
     points = await hybrid_query(
         collection_name,
         query_dense,
@@ -840,8 +868,18 @@ async def _hybrid_search_impl(
         dense_using=dense_vector_name,
         query_filter=scope_filter,
         dense_score_threshold=score_threshold if score_threshold > 0 else None,
+        with_vectors=False if use_pure_dense else [dense_vector_name],
     )
-    results = [{"id": r.id, "score": r.score, **(r.payload or {})} for r in points]
+    results: list[dict[str, object]] = []
+    for r in points:
+        row: dict[str, object] = {"id": r.id, "score": r.score, **(r.payload or {})}
+        if use_pure_dense:
+            row["dense_score"] = float(r.score)
+        else:
+            vec = _dense_from_point_vector(r.vector, dense_vector_name)
+            if vec:
+                row["dense_score"] = round(_cosine_sim(query_dense, vec), 6)
+        results.append(row)
     return results
 
 
@@ -863,11 +901,12 @@ async def search_episodes(
     )
 
 
-def _dense_from_point_vector(vector: object) -> list[float]:
-    if isinstance(vector, dict) and "dense" in vector:
-        raw = vector["dense"]
-        if isinstance(raw, list):
-            return [float(x) for x in raw if isinstance(x, (int, float))]
+def _dense_from_point_vector(vector: object, vector_name: str = "dense") -> list[float]:
+    if isinstance(vector, dict):
+        if vector_name in vector and isinstance(vector[vector_name], list):
+            return [float(x) for x in vector[vector_name] if isinstance(x, (int, float))]
+        if "dense" in vector and isinstance(vector["dense"], list):
+            return [float(x) for x in vector["dense"] if isinstance(x, (int, float))]
     if isinstance(vector, list):
         return [float(x) for x in vector if isinstance(x, (int, float))]
     return []

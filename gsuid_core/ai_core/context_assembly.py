@@ -1,5 +1,6 @@
 """Agent 上下文装配共享层（§5.3 装配统一）：生产与评测共用 build_session_system_prompt 与 assemble_dynamic_context。"""
 
+import time
 import asyncio
 from typing import TYPE_CHECKING, Dict, List, Tuple, Optional
 
@@ -7,22 +8,43 @@ from gsuid_core.bot import Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
-from gsuid_core.ai_core.kits.base import (
-    BLOCK_CHAR_BUDGET,
-    join_named_blocks,
-)
+from gsuid_core.ai_core.kits.base import join_named_blocks
 from gsuid_core.ai_core.relationship import RelationshipView
 
 if TYPE_CHECKING:
     from gsuid_core.ai_core.hooks import AgentHookContext
 
 
-async def build_stable_context(event: Event, persona_name: str = "") -> str:
+async def _load_stable_journal_block(event: Event, persona_name: str) -> Tuple[str, float]:
+    """读取生活手账稳定块与最新时间戳，供建会话固化进 system_prompt（§D2）。"""
+    if not persona_name:
+        return "", time.time()
+    from gsuid_core.pool import to_thread
+    from gsuid_core.ai_core.journal.manager import read_journal_for_context
+
+    group_id = event.group_id if event.user_type != "direct" else None
+    journal_text, latest_ts = await to_thread(read_journal_for_context)(
+        persona_name,
+        current_group_id=group_id,
+        current_user_id=event.user_id,
+        since_ts=0.0,
+    )
+    ts = latest_ts if latest_ts > 0.0 else time.time()
+    if not journal_text:
+        return "", ts
+    return f"【生活手账】\n{journal_text}", ts
+
+
+async def build_stable_context(
+    event: Event,
+    persona_name: str = "",
+    *,
+    include_journal: bool = False,
+) -> str:
     """建 session / TTL 刷新时组装固化进 system_prompt 的慢变上下文（§优化 O-3）。
 
-    = self_model 自述块（bot/scope 级，**不含** per-user 关系行）+ 群画像/词汇映射。
+    = self_model 自述块（bot/scope 级，**不含** per-user 关系行）+ 群画像/称呼映射 + 生活手账。
     这些会话期内基本不变，进稳定前缀可跨轮命中缓存；关系/情绪/记忆/历史仍每轮进 user 侧。
-    任一子项失败不影响建 session（返回已拼到的部分）。
     """
     from gsuid_core.ai_core.memory.scope import scope_key_for_conversation
 
@@ -48,8 +70,19 @@ async def build_stable_context(event: Event, persona_name: str = "") -> str:
         surfaces = collect_persona_surfaces(persona_name)
         return await format_context_injection(scope_key, persona_surfaces=surfaces)
 
-    results = await asyncio.gather(_self_model_block(), _group_profile_block(), return_exceptions=True)
-    for name, r in zip(("self_model 稳定块", "群画像稳定块"), results):
+    async def _journal_block() -> str:
+        if not include_journal:
+            return ""
+        block, _ = await _load_stable_journal_block(event, persona_name)
+        return block
+
+    results = await asyncio.gather(
+        _self_model_block(),
+        _group_profile_block(),
+        _journal_block(),
+        return_exceptions=True,
+    )
+    for name, r in zip(("self_model 稳定块", "群画像稳定块", "生活手账稳定块"), results):
         if isinstance(r, BaseException):
             logger.debug(t("log.ai.contextassembly_name_injection", name=name, r=r))
         elif r:
@@ -82,18 +115,28 @@ async def fire_stable_context_hooks(event: Event, persona_name: str = "") -> str
     return "\n\n".join(parts)
 
 
-async def build_session_system_prompt(event: Event, persona_name: str, *, clock_date: str | None = None) -> str:
-    """session 级 system prompt 唯一装配点：persona + 群简介 + 稳定前缀（不含动态 mood，保前缀缓存）。"""
+async def build_session_system_prompt_with_meta(
+    event: Event,
+    persona_name: str,
+    *,
+    clock_date: str | None = None,
+) -> Tuple[str, float]:
+    """session 级 system prompt 唯一装配点，并返回手账基线时间戳（供 session._anchor_journal_ts 初始化）。"""
     from gsuid_core.ai_core.persona import build_persona_prompt
     from gsuid_core.ai_core.persona.group_context import get_group_context
 
     group_description = ""
     if event.group_id:
         group_description = await get_group_context(group_id=event.group_id)
-    # 套件（self_cognition / group_profile）走 H29 贡献稳定块；无套件时回落内核实现
-    extra_stable_context = await fire_stable_context_hooks(event, persona_name) or await build_stable_context(
-        event, persona_name
-    )
+    # 套件（self_cognition / group_profile）走 H29 贡献稳定块；无套件时回落内核实现（保 2 参兼容）
+    stable_core = await fire_stable_context_hooks(event, persona_name)
+    if not stable_core:
+        stable_core = await build_stable_context(event, persona_name)
+    journal_block, journal_ts = await _load_stable_journal_block(event, persona_name)
+    if journal_block and "【生活手账】" not in stable_core:
+        extra_stable_context = "\n\n".join(part for part in (stable_core, journal_block) if part)
+    else:
+        extra_stable_context = stable_core
     prompt = await build_persona_prompt(
         persona_name,
         group_description=group_description or None,
@@ -106,6 +149,12 @@ async def build_session_system_prompt(event: Event, persona_name: str, *, clock_
 
         if INBOX_READING_PROTOCOL not in prompt:
             prompt = f"{prompt}\n\n{INBOX_READING_PROTOCOL}"
+    return prompt, journal_ts
+
+
+async def build_session_system_prompt(event: Event, persona_name: str, *, clock_date: str | None = None) -> str:
+    """session 级 system prompt 唯一装配点：persona + 群简介 + 稳定前缀（不含动态 mood，保前缀缓存）。"""
+    prompt, _ = await build_session_system_prompt_with_meta(event, persona_name, clock_date=clock_date)
     return prompt
 
 
@@ -216,40 +265,11 @@ async def _populate_tail_blocks(
         if tail:
             ctx.blocks["speaker_preference"] = tail
 
-    allowed_blocks = suffix_allowed_blocks(ctx)
-    if (allowed_blocks is None or "memory" in allowed_blocks) and not ctx.skip_memory:
-        if "anchor_lore" in ctx.retrieved:
-            if ctx.retrieved["anchor_lore"]:
-                ctx.blocks["anchor_lore"] = ctx.retrieved["anchor_lore"]
-        else:
-            from gsuid_core.ai_core.memory.config import memory_config
-            from gsuid_core.ai_core.configs.ai_config import ai_config
-
-            if bool(ai_config.get_config("enable_memory").data) and memory_config.enable_retrieval:
-                from gsuid_core.ai_core.memory.retrieval.anchor_lore import (
-                    extract_at_targets,
-                    build_anchor_lore_block,
-                )
-
-                anchor_block = await build_anchor_lore_block(
-                    user_id=user_id,
-                    group_id=group_id,
-                    query=query,
-                    at_targets=extract_at_targets(
-                        ctx.inbound_link.at_targets if ctx.inbound_link is not None else None,
-                        event,
-                    ),
-                    max_chars=BLOCK_CHAR_BUDGET["anchor_lore"],
-                )
-                if anchor_block:
-                    ctx.blocks["anchor_lore"] = anchor_block
-
     persona_surfaces = collect_persona_surfaces(persona_name)
     alias_note = format_alias_bindings(strip_surfaces(query, persona_surfaces))
     if (
         not alias_note
         and history_context
-        and intent != "闲聊"
         and (
             len(strip_surfaces(query, persona_surfaces).strip()) <= 24
             or (ctx.turn_graph is not None and bool(ctx.turn_graph.ellipsis_followup))
@@ -301,8 +321,7 @@ def _ensure_kernel_blocks(ctx: "AgentHookContext") -> None:
         ctx.blocks["relationship"] = build_relationship_context(ctx.relationship)
     mem = ctx.retrieved["memory"] if "memory" in ctx.retrieved else ""
     if mem and "memory" not in ctx.blocks:
-        hint = "\n（需要更多细节请调 search_cognition）"
-        ctx.blocks["memory"] = f"[长期记忆]\n{mem}{hint}"
+        ctx.blocks["memory"] = f"[长期记忆]\n{mem}"
 
 
 # 收件箱结构块永远放行且不占产品帽：待回应列表与证据各有自身尺寸上限。
@@ -317,7 +336,6 @@ _ADDRESSED_FULL_BLOCKS: frozenset[str] = frozenset(
         "history",
         "plugin_hints",
         "speaker_preference",
-        "anchor_lore",
     }
     | _ALWAYS_SUFFIX_BLOCKS
 )
@@ -325,7 +343,7 @@ _ADDRESSED_FULL_BLOCKS: frozenset[str] = frozenset(
 _SUFFIX_PRODUCT_CAP = 300
 _SUFFIX_EXEMPT_BLOCKS: frozenset[str] = frozenset({"voice_anchor", "history", "speaker_preference"})
 _CAP_EXEMPT_BLOCKS: frozenset[str] = (
-    frozenset({"voice_anchor", "history", "memory", "speaker_preference", "anchor_lore"}) | _ALWAYS_SUFFIX_BLOCKS
+    frozenset({"voice_anchor", "history", "memory", "speaker_preference"}) | _ALWAYS_SUFFIX_BLOCKS
 )
 _SUFFIX_KEEP_ORDER: tuple[str, ...] = (
     "task",

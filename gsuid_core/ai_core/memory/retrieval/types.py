@@ -17,6 +17,8 @@ class Episode(TypedDict):
     speaker_ids: NotRequired[list[str]]
     kind: NotRequired[str]
     score: NotRequired[float]
+    dense_score: NotRequired[float]
+    rerank_score: NotRequired[float]
     retraction_note: NotRequired[str]
 
 
@@ -43,6 +45,8 @@ class Edge(TypedDict):
     fact: str
     weight: float
     score: float
+    dense_score: NotRequired[float]
+    rerank_score: NotRequired[float]
     valid_at_ts: Optional[float]
     invalid_at_ts: Optional[float]
     expired_at_ts: NotRequired[Optional[float]]

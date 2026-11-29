@@ -74,7 +74,7 @@ _SCHED_MUTATE_NAMES: frozenset[str] = frozenset(
 
 _SESSION_TOOL_CEILING: int = 24
 # 人格节点 tool_names 里的旧核工具：永冻主会话不再把它们钉进 tools[]，按需经 call_tool 调用。
-_FROZEN_CORE_RETIRED: frozenset[str] = frozenset({"read_video", "capability_map"})
+_FROZEN_CORE_RETIRED: frozenset[str] = frozenset({"read_video", "capability_map", "record_meme"})
 
 
 def should_skip_tool_search(
@@ -85,16 +85,13 @@ def should_skip_tool_search(
     has_active_task: bool,
     has_media: bool,
     call_to_self: bool,
-    intent: str = "",
 ) -> bool:
     """向量预检索是否跳过。点名必搜；旁观/在途短轮才跳。"""
     if in_flight_short:
         return True
     if followup_detected or has_active_task or has_media or call_to_self:
         return False
-    if is_group:
-        return True
-    return intent == "闲聊"
+    return is_group
 
 
 def is_group_send_extra(name: str) -> bool:
@@ -595,25 +592,14 @@ async def _recall_turn_seeds_stage(
             logger.debug(i18n_t("log.agent.load_contextual_pool", e=e))
 
     recall_limit = int(ai_config.get_config("tool_search_recall").data)
-    router_chat_only = (
-        host.route_decision is not None
-        and host.route_decision.intent == "闲聊"
-        and not host.route_decision.needs_committed_work
-        and not st.followup_detected
-        and not st.has_active_task
-        and not st.has_media
-    )
-    skip_search = router_chat_only or should_skip_tool_search(
+    skip_search = should_skip_tool_search(
         in_flight_short=st.in_flight_short,
         is_group=is_group,
         followup_detected=st.followup_detected,
         has_active_task=st.has_active_task,
         has_media=st.has_media,
         call_to_self=call_self,
-        intent=st.intent or "",
     )
-    if st.intent == "闲聊" and not st.followup_detected and not st.has_active_task and not host._recent_tool_families:
-        recall_limit = max(2, recall_limit // 2)
 
     turn_seeds: ToolList = []
     if not (query and not skip_search):

@@ -44,8 +44,9 @@ _MAX_NOTE_CHARS = 200
 # self_model 的合法列表字段
 _FIELDS = ("commitments", "preferences_learned", "recurring_topics", "self_notes")
 _ONTOLOGY_FIELD = "self_ontology"
-# 笔记里点名的用户。短数字（日期、版本）不算。
+# 笔记里点名的用户。短数字（日期、版本）不算；紧跟昵称后的括号 4 位以上数字视作用户 ID。
 _PINNED_SPEAKER_RE = re.compile(r"\d{5,}|[0-9A-Fa-f]{16,}")
+_PAREN_SPEAKER_ID_RE = re.compile(r"[\u4e00-\u9fffA-Za-z_]{1,20}[(（](\d{4,})[)）]")
 _USER_MENTION_RE = re.compile(r"(?:用户ID[:：\s]*|用户[:：\s]*)([a-zA-Z0-9_\-]+)")
 # 主人常驻自述槽（如常住地）。
 _STANDING_PREF_CONTEXTS = frozenset({"location"})
@@ -436,6 +437,8 @@ async def build_self_cognition_context(
 def note_applies_to_speaker(note: str, speaker_id: str) -> bool:
     """没点名的笔记人人可见；点了用户 ID 的只给那个人。"""
     pinned = set(_PINNED_SPEAKER_RE.findall(note))
+    for m in _PAREN_SPEAKER_ID_RE.finditer(note):
+        pinned.add(m.group(1))
     for m in _USER_MENTION_RE.finditer(note):
         pinned.add(m.group(1))
     if not pinned:
@@ -588,29 +591,30 @@ def collect_speaker_preference_rules(
     return out
 
 
-def render_speaker_preference_tail(rules: list[str]) -> str:
-    """当前说话人的偏好。拼在本轮 user 尾，入史前不留。"""
-    if not rules:
-        return ""
-    behavioral: list[str] = []
-    trivia: list[str] = []
-    for r in rules:
-        core = r.split("] ", 1)[-1] if r.startswith("[") and "] " in r else r
-        if "：" in core and not core.startswith("general："):
-            trivia.append(r)
-        else:
-            behavioral.append(r)
+_QUOTE_ANNOT_RE = re.compile(r"\s*[（(]\s*原话\s*[:：][^）)]*[）)]")
 
-    parts: list[str] = []
-    if behavioral:
-        header = "【当前说话人要求与习惯】只约束这一轮说话人；问句里没写到这些词也要遵守："
-        lines = [f"• {rule}" for rule in behavioral]
-        parts.append(f"{header}\n" + "\n".join(lines))
-    if trivia:
-        header = "【当前说话人背景】未被问及时无需刻意提及："
-        lines = [f"• {rule}" for rule in trivia]
-        parts.append(f"{header}\n" + "\n".join(lines))
-    return "\n\n".join(parts)
+
+def _strip_quote_annotation(rule: str) -> str:
+    return _QUOTE_ANNOT_RE.sub("", (rule or "").strip()).strip()
+
+
+def render_speaker_preference_tail(rules: list[str], *, max_chars: int = 600) -> str:
+    """当前说话人的偏好。拼在本轮 user 尾，入史前不留，整条装入不半句截断。"""
+    cleaned = [_strip_quote_annotation(r) for r in rules]
+    cleaned = [r for r in cleaned if r]
+    if not cleaned:
+        return ""
+    header = "【当前说话人要求与习惯】只约束这一轮说话人；问句里没写到这些词也要遵守："
+    lines: list[str] = []
+    used = len(header)
+    for rule in cleaned:
+        line = f"• {rule}"
+        add = len(line) + 1
+        if lines and used + add > max_chars:
+            break
+        lines.append(line)
+        used += add
+    return f"{header}\n" + "\n".join(lines) if lines else ""
 
 
 _MAX_GENERAL_PREFS = 4
@@ -665,7 +669,7 @@ async def load_speaker_preference_tail(
                 continue
             seen_ids.add(row.id)
             ctx_val = (row.target_context or "general").strip() or "general"
-            rule_text = (row.preference_rule or "").strip()
+            rule_text = _strip_quote_annotation(row.preference_rule or "")
             if len(rule_text) < 4 or ctx_val in ("possession", "location"):
                 continue
             if existing_text and rule_text in existing_text:

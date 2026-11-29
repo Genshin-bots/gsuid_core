@@ -834,7 +834,7 @@ async def pause_scheduled_task(
     task_id: str,
 ) -> str:
     """
-    暂停一个循环任务（之后可恢复）
+    暂停一个循环任务（之后可恢复；勿用 cancel_scheduled_task 代替暂停）
 
     当用户想暂时停止、但不彻底删除某个循环任务时调用此工具，触发场景如
     "先暂停那个任务""这阵子别执行了""暂停循环提醒"。

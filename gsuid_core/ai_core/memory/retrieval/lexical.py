@@ -11,6 +11,7 @@ from datetime import datetime
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from gsuid_core.ai_core.memory.privacy import is_assistant_episode as _assistant_turn
 from gsuid_core.ai_core.memory.retrieval.types import Episode
 from gsuid_core.ai_core.memory.retrieval.lexical_pack import pack_timeline_episodes
 from gsuid_core.ai_core.memory.retrieval.lexical_query import (
@@ -34,7 +35,6 @@ from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import (
     _extra_names,
     is_fact_sheet,
     states_a_value,
-    _assistant_turn,
     keep_sum_values,
     _topic_hit_count,
     diversify_episodes,

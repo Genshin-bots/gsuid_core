@@ -51,7 +51,7 @@ BLOCK_CHAR_BUDGET: Mapping[str, int] = {
     "inbox_pending": 600,
     "evidence": 400,
     "plugin_hints": 150,
-    "speaker_preference": 320,
+    "speaker_preference": 600,
     "anchor_lore": 420,
     "alias_binding": 280,
     "mention_hint": 240,
@@ -152,17 +152,10 @@ KIT_SLOTS: Tuple[KitSlot, ...] = (
     _slot("self_cognition", "gscore.self_cognition", "稳定前缀自述 + 每轮关系行"),
     _slot("group_profile", "gscore.group_profile", "稳定前缀群画像"),
     _slot("planning_context", "gscore.planning_context", "长任务文案 + has_actionable"),
-    _slot("classifier", "gscore.classifier", "意图分类"),
     _slot("inbox", "gscore.inbox", "收件箱待回应 / 相关往来块"),
     _slot("evidence", "gscore.evidence", "工具证据观测与实时凭据状态"),
     _slot("scaffold", "gscore.scaffold", "TurnGraph 消费 / 脚手架 hints"),
     _slot("statistics", "gscore.statistics", "统计记账（只上报，不扣减）"),
-    _slot(
-        "decision_distill",
-        "gscore.decision_distill",
-        "thinking 决策蒸馏（H08，可关）",
-        exclusive=False,
-    ),
     _slot("persona_identity", "gscore.identity", "身份锚（密封：不可关）", sealed=True),
 )
 

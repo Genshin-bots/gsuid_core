@@ -227,4 +227,4 @@ def format_skills_index(skill_map: Mapping[str, Skill], *, max_items: int = 12, 
     overflow = len(names) - max_items
     if overflow > 0:
         lines.append(f'…另有 {overflow} 个技能，需要时用 `call_tool("list_skills", {{}})` 查看。')
-    return "## 可用技能（启动快照，最新见 list_skills；按需 `load_skill(skill_name)`）\n" + "\n".join(lines)
+    return "## 可用技能（启动快照，按需 `load_skill(skill_name)`）\n" + "\n".join(lines)

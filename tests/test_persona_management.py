@@ -703,6 +703,25 @@ def test_journal_sanitization_routing_and_shard_isolation(
         assert "DRIVE:" not in g1_text and "用量已达上限" not in g1_text
         assert "三大指数回落" in g1_text and "note:alpha:隔夜盘点小记" in g1_text
 
+        # 【生活手账】进入 system_prompt 稳定块，不再拼接至 history[0]
+        from gsuid_core.ai_core.context_assembly import build_session_system_prompt_with_meta
+        from gsuid_core.ai_core.agent_run.support import _ensure_session_anchor_on_first_user
+        from gsuid_core.ai_core.configs.ai_config import ai_config
+
+        async def _fake_load_persona(name: str) -> str:
+            return f"你是测试角色 {name}。"
+
+        monkeypatch.setattr("gsuid_core.ai_core.persona.processor.load_persona", _fake_load_persona)
+        ev_g1 = Event("OneBot", "900000001", "mj1", "group", "group_1", "100000001", {}, 6)
+        sys_prompt, j_ts = await build_session_system_prompt_with_meta(ev_g1, "alpha")
+        assert "【生活手账】" in sys_prompt and "三大指数回落" in sys_prompt and j_ts > 0.0
+        monkeypatch.setattr(ai_config.get_config("enable_deepseek_rp"), "data", False)
+        anchor_out, anchor_lean, where, anchor_ts = _ensure_session_anchor_on_first_user(
+            [], "首轮问句", "首轮问句", persona_name="alpha", group_id="group_1"
+        )
+        assert anchor_out == "首轮问句" and anchor_lean == "首轮问句" and where == "skipped" and anchor_ts == 0.0
+        assert "【生活手账】" not in anchor_out and "[生活手账]" not in anchor_out
+
         # 4. 跨行静默巡检折叠与跨日残留过滤
         await jm.record_journal_entry(
             jstorage.JournalEntry(now, "2026-11-18", "09:30", "周期巡检", "<<NO_BROADCAST>>", group_id="group_quiet"),

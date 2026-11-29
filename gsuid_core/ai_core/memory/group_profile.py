@@ -19,9 +19,8 @@ from gsuid_core.logger import logger
 # 群组画像 state_store 内部保留 scope，避免与业务 scope 冲突。
 _PROFILE_SCOPE = "__gscore_group_profile__"
 
-# 词汇映射表与标签的容量上限，防止无限膨胀
+# 词汇映射表的容量上限，防止无限膨胀
 _MAX_TERM_MAPPINGS = 60
-_MAX_TAGS = 40
 # A-4：群成员称呼表容量上限
 _MAX_MEMBER_ALIASES = 60
 # A-4：单个称呼最多绑定的用户数（同名多人时保留多个候选，超限丢弃最早绑定的）
@@ -439,21 +438,20 @@ async def format_context_injection(
 ) -> str:
     """生成可注入对话的【当前群聊语境】文本。
 
-    默认只留成员称呼（system 稳定块）。词汇映射走 ``format_group_term_mappings``。
+    仅输出确定性成员称呼映射（与按需开启的群黑话词表），不把故事线或流水标签写入 system_prompt。
     """
     profile = await get_group_profile(scope_key)
-    tags = _rank_tags(profile["tag_counts"], top_n=6)
     term_mappings = (
         _redact_persona_colliding_terms(profile["term_mappings"], persona_surfaces) if include_term_mappings else {}
     )
     alias_ids = profile["member_alias_ids"]
     certain, conflicting, colliding = _partition_member_aliases(alias_ids, persona_surfaces)
 
-    if not tags and not term_mappings and not certain and not conflicting and not colliding:
+    if not term_mappings and not certain and not conflicting and not colliding:
         return ""
 
     lines: List[str] = ["【当前群聊语境】"]
-    alias_budget = max(80, max_chars // 2)
+    alias_budget = max(80, max_chars // 2) if term_mappings else max_chars
     if certain:
         lines.append(
             "群成员称呼（仅供认人，确定称呼对应哪个用户ID；与长期记忆中的身份冲突时信这个。"
@@ -477,10 +475,6 @@ async def format_context_injection(
             if sum(len(line) for line in lines) + len(entry) > alias_budget:
                 break
             lines.append(entry)
-    if tags:
-        tag_line = f"主要话题: {'、'.join(tags)}"
-        if sum(len(line) for line in lines) + len(tag_line) <= max_chars:
-            lines.append(tag_line)
     if term_mappings:
         lines.append("语境说明（群内特有词汇）:")
         for alias, formal in list(term_mappings.items())[:12]:

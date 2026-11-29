@@ -1688,9 +1688,16 @@ def test_frozen_session_wire_tools_stable_across_turns(
         ctx.drop_tools("read_life_journal")
 
     async def _scenario() -> None:
+        from gsuid_core.ai_core.buildin_tools.web_search import _format_results_for_model
+        from gsuid_core.ai_core.planning.tool_output_store import PersistedHandleCard, looks_like_handle_card
+        from gsuid_core.ai_core.planning.tool_output_helper import fold_card_for_main_prompt
+
         baseline = await _wire("你好呀")
         names = [n for n, _, _ in baseline]
-        assert "find_tools" in names and "call_tool" in names and "load_skill" in names
+        assert len(names) == 12
+        assert "find_tools" in names and "call_tool" in names and "search_cognition" in names
+        assert "load_skill" in names and "run_code" in names and "read_life_journal" in names
+        assert "dispute_directive" not in names and "record_meme" not in names
         recalled[0] = long_tail
         assert await _wire("帮我看看这张图", intent="工具", images=["img_00000001"]) == baseline
         assert await _wire("帮我抓一下 https://example.com 的内容", intent="工具", tome=True) == baseline
@@ -1698,6 +1705,41 @@ def test_frozen_session_wire_tools_stable_across_turns(
         assert await _wire("看看插件源码", aside=(True, (aside_tool,))) == baseline
         assert await _wire("@别人 你说呢", addr_gated=True) == baseline
         assert await _wire("再查一下", intent="工具") == baseline
+
+        # web_search_tool 返回单层 <untrusted source="web_search"> 紧凑句柄卡且不被二次折叠
+        search_card = _format_results_for_model(
+            [
+                {
+                    "title": "广州天气预报",
+                    "url": "https://www.weather.example.com/gz",
+                    "published_date": "2026-11-28",
+                    "content": "今日晴转多云，气温22度。" * 10,
+                }
+            ],
+            query="广州天气",
+            handle_id="to_abc123456789",
+        )
+        assert search_card.startswith('<untrusted source="web_search">')
+        assert "[persisted id=to_abc123456789]" in search_card
+        assert "https://www.weather.example.com/gz" in search_card
+        assert looks_like_handle_card(search_card) is True
+
+        # 句柄卡统一格式（无群/私聊分叉）：非长结构带紧凑 inline_head，长结构留空交 render_agent
+        raw_card = PersistedHandleCard(
+            id="to_111", kind="tool_output", mime="text/plain", summary="摘要", size_bytes=1200, long_structured=False
+        )
+        grp_folded = fold_card_for_main_prompt(
+            raw_card, content="https://example.com/raw\n核心事实内容：今日降雨概率20%。", is_group=True
+        )
+        dm_folded = fold_card_for_main_prompt(
+            raw_card, content="https://example.com/raw\n核心事实内容：今日降雨概率20%。", is_group=False
+        )
+        assert grp_folded.inline_head == dm_folded.inline_head and "核心事实内容" in grp_folded.inline_head
+        assert "https://example.com/raw" not in grp_folded.inline_head
+        long_card = PersistedHandleCard(
+            id="to_222", kind="tool_output", mime="text/markdown", summary="长表", size_bytes=4000, long_structured=True
+        )
+        assert fold_card_for_main_prompt(long_card, content="|a|b|\n|---|---|\n|1|2|", is_group=False).inline_head == ""
 
     try:
         asyncio.run(_scenario())
@@ -3530,6 +3572,18 @@ def test_chinese_skills_and_compact_roster_contracts(tmp_path: Path, monkeypatch
         assert any("plugin_developer_agent" in h for h in master_hints)
         expanded = complete_kernel_family_names(["load_skill"], exclusive=set())
         assert "load_skill" in expanded and "run_skill_script" not in expanded
+
+        # 退出常驻核的工具（run_code / read_life_journal）可经 find_tools 钉住并由 call_tool 放行
+        from gsuid_core.ai_core.rag.tools import trigger_keyword_hits
+        from gsuid_core.ai_core.buildin_tools.call_tool import _FORBIDDEN_DIRECT_NAMES
+        from gsuid_core.ai_core.planning.tool_output_helper import _SKIP_SHORT_FACT_TOOLS
+
+        assert "run_code" not in _FORBIDDEN_DIRECT_NAMES
+        assert {"search_cognition", "find_tools", "read_handle", "send_message_by_ai"} <= _SKIP_SHORT_FACT_TOOLS
+        hit_journal = {tb.name for tb in trigger_keyword_hits("查看生活手账最近在干嘛", include_builtin=True)}
+        assert "read_life_journal" in hit_journal
+        hit_code = {tb.name for tb in trigger_keyword_hits("运行代码 汇总计算", include_builtin=True)}
+        assert "run_code" in hit_code
     finally:
         unregister_agent_node("_test_plugin_specialist")
         unregister_tool("_demo_pack_only_tool")

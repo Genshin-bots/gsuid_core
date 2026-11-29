@@ -272,6 +272,8 @@ def _exclude_assistant_turns(content: ColumnElement[str]) -> ColumnElement[bool]
     return and_(
         not_(func.lower(trimmed).startswith("assistant:")),
         not_(trimmed.startswith("[我此前说过]")),
+        not_(trimmed.startswith("__assistant_")),
+        not_(trimmed.startswith("[会话摘要]")),
     )
 
 

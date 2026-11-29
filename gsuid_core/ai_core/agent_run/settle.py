@@ -22,10 +22,7 @@ from pydantic_ai.settings import ModelSettings
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core import wall_clock, output_gate
-from gsuid_core.ai_core.const import (
-    _STICKY_FAMILY_TURNS,
-    _PROGRESSIVE_TOOLS_SKIP_INTENTS,
-)
+from gsuid_core.ai_core.const import _STICKY_FAMILY_TURNS
 from gsuid_core.ai_core.delivery import send_chat_result, extract_pure_meme_query
 from gsuid_core.ai_core.register import find_tool_base
 from gsuid_core.ai_core.agent_errors import (
@@ -355,20 +352,6 @@ class _SettleRingBridge:
     def sent_texts(self) -> set[str]:
         return self.host._run_sent_texts
 
-    @property
-    def dispute_count(self) -> int:
-        return len(self.host._run_disputes)
-
-    def latest_dispute_preview(self) -> str:
-        return self.host._run_disputes[-1][:120] if self.host._run_disputes else ""
-
-    @property
-    def attempt_tool_calls(self) -> Sequence[str]:
-        return self.host._last_attempt_tool_calls
-
-    def model_declares_video(self) -> bool:
-        return self.host._model_declares_video()
-
     async def try_correction_pass(
         self,
         st: RunOnceState,
@@ -461,28 +444,49 @@ def _record_prefix_break_probe_for(host: RunOnceHost, st: RunOnceState, new_msgs
     )
 
 
+def _is_silent_no_tool_turn(host: RunOnceHost, st: RunOnceState, raw_output: object) -> bool:
+    """零工具、零出站且直接输出 <SILENCE> 的旁白轮，不写入持久会话历史。"""
+    if host.is_subagent or host.create_by not in _MAIN_PERSONA_CREATE_BY:
+        return False
+    if st.fw_msg or st.output_type is not None:
+        return False
+    if (
+        st.tool_call_list
+        or st.main_channel_sends > 0
+        or st.image_sent_this_run
+        or host._run_sent_texts
+        or st.ooc_blocked
+        or st.ab_abort
+        or st.presentation_withheld
+    ):
+        return False
+    return isinstance(raw_output, str) and is_silence_marker(raw_output.strip())
+
+
 async def _settle_history_and_output_gate(host: RunOnceHost, st: RunOnceState, result: Any) -> None:
     """写入前缀快照、精简历史并收尾输出闸门。"""
     new_msgs = result.new_messages()
-    _record_prefix_break_probe_for(host, st, new_msgs)
-    _relean_user_turn(
-        new_msgs,
-        st.lean_user_message,
-        strip_hint_texts=(
-            _THRASH_FUSE_NUDGE,
-            *output_gate.GATE_NUDGE_MARKERS,
-            *_correction_nudge_markers(),
-        ),
-    )
-    new_msgs = [m for m in new_msgs if not (isinstance(m, ModelRequest) and len(m.parts) == 0)]
-    new_msgs = _dedupe_delivery_cards(new_msgs)
-    new_msgs = _drop_unsent_text_from_tail(new_msgs, st.unsent_texts)
+    skip_history = _is_silent_no_tool_turn(host, st, result.output)
+    _record_prefix_break_probe_for(host, st, [] if skip_history else new_msgs)
+    if not skip_history:
+        _relean_user_turn(
+            new_msgs,
+            st.lean_user_message,
+            strip_hint_texts=(
+                _THRASH_FUSE_NUDGE,
+                *output_gate.GATE_NUDGE_MARKERS,
+                *_correction_nudge_markers(),
+            ),
+        )
+        new_msgs = [m for m in new_msgs if not (isinstance(m, ModelRequest) and len(m.parts) == 0)]
+        new_msgs = _dedupe_delivery_cards(new_msgs)
+        new_msgs = _drop_unsent_text_from_tail(new_msgs, st.unsent_texts)
 
-    # 前缀缓存红线（§1.7）：主会话禁止事后改写已入缓存的 ToolReturnPart；
-    # 内联视觉二进制仅在超 4 张高水位时成批剥离，低水位保持前缀零断链。
-    host.history.extend(new_msgs)
-    if host.create_by in _MAIN_PERSONA_CREATE_BY:
-        prune_stale_chat_images(host.history)
+        # 前缀缓存红线（§1.7）：主会话禁止事后改写已入缓存的 ToolReturnPart；
+        # 内联视觉二进制仅在超 4 张高水位时成批剥离，低水位保持前缀零断链。
+        host.history.extend(new_msgs)
+        if host.create_by in _MAIN_PERSONA_CREATE_BY:
+            prune_stale_chat_images(host.history)
     ctx_dyn = st.context
     if ctx_dyn is not None:
         host._last_run_find_tools_names = sorted(ctx_dyn.dynamic_tool_names)
@@ -506,7 +510,7 @@ def _update_post_run_tool_signals(host: RunOnceHost, st: RunOnceState) -> None:
             if dom:
                 host._recent_tool_families[dom] = _STICKY_FAMILY_TURNS
 
-    if host.create_by in ["Chat", "Agent"] and st.intent not in _PROGRESSIVE_TOOLS_SKIP_INTENTS:
+    if host.create_by in ["Chat", "Agent"]:
         if st.tool_call_list:
             host._consecutive_no_tool_rounds = 0
             host._unmet_tool_promise = False
@@ -644,9 +648,7 @@ def _record_settle_journal_for(host: RunOnceHost, st: RunOnceState, final_msg: s
     if is_direct and not req_uid:
         return
 
-    meta_tools = frozenset(
-        {"find_tools", "call_tool", "search_cognition", "read_handle", "read_life_journal", "dispute_directive"}
-    )
+    meta_tools = frozenset({"find_tools", "call_tool", "search_cognition", "read_handle", "read_life_journal"})
     substantive_tools = [tn for tn in (st.tool_call_list or []) if tn not in meta_tools]
     ordered_bubbles: list[str] = [t_s.strip() for t_s in host._run_sent_order if t_s.strip() and "<SILENCE>" not in t_s]
     for extra_txt in sorted(host._run_sent_texts):
@@ -906,12 +908,6 @@ async def _finalize_settle_text(
 
     host._session_logger.log_run_end()
 
-    from gsuid_core.ai_core.agent_node.registry import persona_allows_capability_agent
-
-    allow_render = (
-        not ("delivery_failed" in st.run_extra and st.run_extra["delivery_failed"] is True)
-    ) and persona_allows_capability_agent(host.persona_name, "render_agent")
-
     async def _resend_fab_blocked() -> None:
         for bt in st.fab_blocked:
             if bt in host._run_sent_texts:
@@ -935,7 +931,6 @@ async def _finalize_settle_text(
             st=st,
             result_msg=result_msg,
             match_msg=match_msg,
-            allow_render=allow_render,
             resend_fab_blocked=_resend_fab_blocked,
         ),
     )

@@ -625,22 +625,24 @@ def _longest_cover_in_text(covers: Sequence[str], text: str) -> int:
 
 
 _PIN_CATEGORIES = frozenset({"by_trigger", "common"})
+_FIND_PIN_CATEGORIES = frozenset({"by_trigger", "common", "self", "buildin"})
 
 
-def trigger_keyword_hits(text: str, *, limit: int = 4) -> list[ToolBase]:
-    """by_trigger / common 的 covers 整段出现在原话里则钉住。更长的命令词排前面。"""
+def trigger_keyword_hits(text: str, *, limit: int = 4, include_builtin: bool = False) -> list[ToolBase]:
+    """covers 整段出现在原话里则钉住（find_tools 含非核心 self/buildin）；更长词排前面。"""
     utterance = text.strip()
     if not utterance or limit < 1:
         return []
+    allowed_cats = _FIND_PIN_CATEGORIES if include_builtin else _PIN_CATEGORIES
     registered = get_registered_tools()
     scored: list[tuple[int, str, ToolBase]] = []
     for category, bucket in registered.items():
-        if category not in _PIN_CATEGORIES:
+        if category not in allowed_cats:
             continue
         for name, tb in bucket.items():
             if tb.hide_from_main:
                 continue
-            hit = _longest_cover_in_text(tb.covers, utterance)
+            hit = _longest_cover_in_text((*tb.covers, *tb.aliases), utterance)
             if hit <= 0:
                 continue
             scored.append((hit, name, tb))
@@ -708,7 +710,7 @@ def collect_domain_tools(
         skip |= {name for name, tb in get_all_tools().items() if not scope.tool_enabled(name)}
     out: list[_NamedTool] = []
     seen: set[str] = set()
-    for tb in trigger_keyword_hits(query, limit=per_domain_limit):
+    for tb in trigger_keyword_hits(query, limit=per_domain_limit, include_builtin=True):
         if tb.name in skip or tb.name in seen:
             continue
         seen.add(tb.name)

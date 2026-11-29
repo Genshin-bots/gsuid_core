@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 import asyncio
 from typing import TYPE_CHECKING, Literal, TypedDict
 
@@ -137,6 +138,37 @@ def _parse_output(raw: str, count: int, force_settle: bool) -> WindowRouteOutput
     return {"clusters": clusters, "open_lines": open_lines}
 
 
+_TRIVIAL_SINGLE_MAX_CHARS = 6
+_CORRECTION_OR_PREF_RE = re.compile(
+    r"以后|以后别|不要再|别再|记住|偏好|习惯|称呼|叫我|纠正|取消|不买了|退掉|"
+    r"不是我|没说过|辟谣|澄清|改叫|改用|别用|不要用|禁止|永远|下次"
+)
+_NOISE_ONLY_RE = re.compile(
+    r"^(?:\s*(?:\[图片[^\]]*\]|https?://\S+|[\W_]+|"
+    r"早|早安|晚安|好|好的|嗯|嗯嗯|哦|哦哦|哈+|草|牛|强|行|可|是|对|啊|呀|哦豁|ok|yes|no|\?+|！+)\s*)+$",
+    re.IGNORECASE,
+)
+
+
+def _should_skip_window_router(records: list["ObservationRecord"]) -> bool:
+    """全为纯图片/链接/短寒暄，或单条极短无数字无纠错闲聊时跳过 LLM 路由，避免误伤安静私聊事实抽提。"""
+    human = [r for r in records if not (r.is_assistant_context or r.speaker_id.startswith("__assistant_"))]
+    if not human:
+        return True
+    texts = [(r.raw_content or "").strip() for r in human]
+    if all((not txt) or _NOISE_ONLY_RE.match(txt) is not None for txt in texts):
+        return True
+    if len(human) == 1:
+        only = texts[0]
+        if (
+            len(only) <= _TRIVIAL_SINGLE_MAX_CHARS
+            and not any(ch.isdigit() for ch in only)
+            and not _CORRECTION_OR_PREF_RE.search(only)
+        ):
+            return True
+    return False
+
+
 async def route_window(
     scope_key: str,
     records: list["ObservationRecord"],
@@ -144,10 +176,12 @@ async def route_window(
     *,
     force_settle: bool = False,
 ) -> WindowRouteOutput:
-    """Pass 1 入口；不可用或输出非法时退化为整窗 episode_only。"""
+    """Pass 1 入口；小窗/纯噪声或不可用时退化为整窗 episode_only。"""
     if not records:
         return {"clusters": [], "open_lines": []}
     fallback = _fallback(records)
+    if _should_skip_window_router(records):
+        return fallback
 
     import os
 
@@ -181,7 +215,6 @@ async def route_window(
             task_level="low",
             is_subagent=True,
             dynamic_tools=False,
-            thinking=False,
             scope_key=scope_key,
         )
         try:

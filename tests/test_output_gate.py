@@ -5,44 +5,41 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from dataclasses import replace
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 
 import pytest
 
-from tests._support import make_run_ctx, make_run_state, isolated_history, isolated_sqlite_db
+from tests._support import make_run_state, isolated_history, isolated_sqlite_db
 
 
 def test_pre_send_gate_lifecycle_and_after_run_plan() -> None:
     from gsuid_core.ai_core.output_gate import (
         is_fused,
         pre_send_gate,
-        begin_response_batch,
         plan_angle_after_run,
     )
     from gsuid_core.ai_core.control.directive import GateDecision
-    from gsuid_core.ai_core.control.angle_guard import MAX_RETRIES
 
     assert pre_send_gate("呼…困了zzz", {}, channel="main").decision is GateDecision.ALLOW
 
-    extra: dict[str, object] = {}
-    dirty = "点歌？<bubble/>找主人"
-    for _ in range(MAX_RETRIES - 1):
-        begin_response_batch(extra)
-        r = pre_send_gate(dirty, extra, channel="main")
-        assert r.decision is GateDecision.REWRITE and r.policy == "angle_bracket" and r.feedback
-        assert not is_fused(extra)
+    # 脏标签 / <think> 块 / 非媒体内部句柄一律本地静默剥除并直接放行（0 次 LLM 重试）
+    r_tag = pre_send_gate("点歌？<bubble/>找主人", {}, channel="main")
+    assert r_tag.decision is GateDecision.ALLOW and r_tag.send_text == "点歌？找主人"
 
-    begin_response_batch(extra)
-    assert pre_send_gate(dirty, extra, channel="main").decision is GateDecision.FUSE
-    assert is_fused(extra)
-    plan = plan_angle_after_run(extra, clean_sent=[])
-    assert plan.fused and plan.blocked and plan.scrub_nudges
+    r_think = pre_send_gate("<think>内部思考内容不应泄露</think>\n早呀今天吃啥", {}, channel="main")
+    assert r_think.decision is GateDecision.ALLOW and r_think.send_text == "早呀今天吃啥"
 
-    extra_single: dict[str, object] = {}
-    begin_response_batch(extra_single)
-    pre_send_gate("脏<br>1", extra_single, channel="main")
-    plan_single = plan_angle_after_run(extra_single, clean_sent=["干净回复"])
-    assert plan_single.replace_map == {"脏<br>1": "干净回复"} and not plan_single.rewrite_original
+    r_handle = pre_send_gate("整理好了（资源ID: to_a1b2c3d4e5f6）", {}, channel="main")
+    assert r_handle.decision is GateDecision.ALLOW and "to_a1b2c3d4e5f6" not in r_handle.send_text
+    assert "整理好了" in r_handle.send_text
+
+    # 剥除后为空文本时走 FALLBACK（send_text=""）不触发重跑
+    r_empty = pre_send_gate("<bubble/><think>仅思考</think>", {}, channel="main")
+    assert r_empty.decision is GateDecision.FALLBACK and r_empty.send_text == ""
+    assert not is_fused({})
+
+    plan_clean = plan_angle_after_run({}, clean_sent=["干净回复"])
+    assert not plan_clean.fused and not plan_clean.blocked
 
 
 def test_angle_bracket_guard_detection_and_sanitization() -> None:
@@ -183,72 +180,43 @@ _BULLET_REPORT = (
 
 
 def test_report_speech_and_allow_render_gate() -> None:
-    """自然多段对话不被误判为汇报，无出图人格放行，已发图后不再下发重渲义务。"""
+    """精简话术环仅保留硬底线：常规多段/带数回复零误杀，非主人误喊主人称呼必拦。"""
     from gsuid_core.ai_core.output_gate import pre_send_gate
     from gsuid_core.ai_core.control.directive import GateDecision
-    from gsuid_core.ai_core.control.policy_ring import rewrite_directive_for
+    from gsuid_core.ai_core.control.policy_ring import master_title_directive
     from gsuid_core.ai_core.agent_run.speech_policy import SpeechContext, evaluate_speech_policy
-    from gsuid_core.ai_core.control.outbound_detectors import looks_like_report_speech
 
-    casual_paras = (
-        "你先别急，我刚刚把这几个步骤在脑子里过了一遍，其实没你想的那么复杂。\n\n"
-        "第一步只要先把常用配置确认好，后面就能直接连贯跑起来，中间不用反复切页面。\n\n"
-        "第二步注意留好缓冲时间，真卡住了再回来问我，我陪你一段段排查。\n\n"
-        "总之放心去试就行，有异常随时告诉我。"
-    )
-    assert not looks_like_report_speech(casual_paras)
-    assert looks_like_report_speech(_BULLET_REPORT)
-
-    # 话术策略经由 pre_send_gate 外层契约拦截汇报体；无出图人格（allow_render=False）直接放行
-    ctx_inline = SpeechContext(
+    ctx_free = SpeechContext(
         policy="free",
         pending_async=False,
         image_sent=False,
         has_status_tool=False,
         tool_calls_so_far=("search",),
         fact_pack_pending=True,
-        allow_render=True,
     )
-    gate_res = pre_send_gate(_BULLET_REPORT, {}, channel="main", speech_ctx=ctx_inline)
-    assert gate_res.decision is GateDecision.REWRITE
-    assert gate_res.policy == "speech_policy" and gate_res.detail == "report_speech"
-    gate_no_render = pre_send_gate(
-        _BULLET_REPORT, {}, channel="main", speech_ctx=replace(ctx_inline, allow_render=False)
-    )
-    assert gate_no_render.decision is GateDecision.ALLOW
+    assert pre_send_gate(_BULLET_REPORT, {}, channel="main", speech_ctx=ctx_free).decision is GateDecision.ALLOW
 
-    ctx_settle = SpeechContext(
+    ctx_non_master = replace(ctx_free, forbid_title="主人")
+    gate_title = pre_send_gate("主人，帮你查好啦。", {}, channel="main", speech_ctx=ctx_non_master)
+    assert gate_title.decision is GateDecision.REWRITE
+    assert gate_title.policy == "speech_policy" and gate_title.detail == "master_title"
+
+    ctx_wait = SpeechContext(
         policy="silence_only",
-        pending_async=False,
+        pending_async=True,
         image_sent=False,
         has_status_tool=False,
         tool_calls_so_far=(),
-        in_settle_exit=True,
+        wait_comfort_sent=False,
     )
-    assert evaluate_speech_policy(ctx_settle, "测试用户A 可以试试这个方案。") == (False, "ok")
+    assert evaluate_speech_policy(ctx_wait, "稍等，正在查。") == (False, "wait_ack_once")
+    assert evaluate_speech_policy(replace(ctx_wait, wait_comfort_sent=True), "还在查。") == (
+        True,
+        "silence_only_or_async",
+    )
 
-    rw = rewrite_directive_for(
-        "report_speech",
-        allow_render=True,
-        tool_calls=1,
-        recited_report=True,
-        forbid_title="",
-        wait_already_sent=False,
-    )
-    assert rw is not None and rw.reason_code == "report_speech"
-    assert any(ob.tool_name == "create_subagent" for ob in rw.obligations)
-    # 本轮已发图时，report_speech 绝不再下发 render_agent 重渲义务
-    rw_post_img = rewrite_directive_for(
-        "report_speech",
-        allow_render=True,
-        tool_calls=1,
-        recited_report=True,
-        forbid_title="",
-        wait_already_sent=False,
-        image_sent=True,
-    )
-    assert rw_post_img is not None and rw_post_img.reason_code == "blocked_voice"
-    assert not any(ob.tool_name == "create_subagent" for ob in rw_post_img.obligations)
+    rw_title = master_title_directive("主人")
+    assert rw_title.reason_code == "master_title" and "主人" in rw_title.observation
 
 
 def test_settle_policy_ring_skips_rewrite_after_direct_send() -> None:
@@ -263,18 +231,10 @@ def test_settle_policy_ring_skips_rewrite_after_direct_send() -> None:
         persona_name: str | None = "测试人格"
         create_by: str = "Chat"
         sent_texts: set[str] = {"已发送的正文"}
-        dispute_count: int = 0
-        attempt_tool_calls: Sequence[str] = ("send_message_by_ai",)
 
         def __init__(self) -> None:
             self.correction_calls = 0
             self.scrubbed: list[set[str]] = []
-
-        def latest_dispute_preview(self) -> str:
-            return ""
-
-        def model_declares_video(self) -> bool:
-            return False
 
         async def try_correction_pass(
             self,
@@ -333,7 +293,6 @@ def test_settle_policy_ring_skips_rewrite_after_direct_send() -> None:
                 st=direct_st,
                 result_msg=_BULLET_REPORT,
                 match_msg=_BULLET_REPORT,
-                allow_render=True,
                 resend_fab_blocked=_noop_resend,
             ),
         )
@@ -346,48 +305,67 @@ def test_settle_policy_ring_skips_rewrite_after_direct_send() -> None:
 
 
 def test_numeric_recitation_and_initial_dispute_contracts() -> None:
-    """短对话含 <reply #seq> 与年份不误判念数；首轮误判申辩不把本轮锁死为 <SILENCE>。"""
-    from gsuid_core.ai_core.control.directive import (
-        DISPUTE_ACKED_KEY,
-        DISPUTE_EXTRA_KEY,
-        DISPUTE_CLOSED_KEY,
-        DISPUTE_HAS_PRIOR_REPLY_KEY,
+    """P2 出站窄门：常规口语/带数字播报/转手资金描述零误杀，直接转账声明与硬底线必拦。"""
+    from gsuid_core.ai_core.register import find_tool_base
+    from gsuid_core.ai_core.output_gate import pre_send_gate
+    from gsuid_core.ai_core.control.directive import GateDecision
+    from gsuid_core.ai_core.control.outbound_detectors import (
+        NEVER_RELEASE_CATEGORIES,
+        inspect_outbound_ooc,
     )
-    from gsuid_core.ai_core.control.outbound_detectors import looks_like_numeric_recitation
-    from gsuid_core.ai_core.buildin_tools.control_tools import dispute_directive
 
-    # 协议头 <reply #seq> 与日历年份/日期不计入业务读数，保持原始 (80, 6, 4/140) 阈值不漂移
-    concise_qa = (
-        "<reply #1538>\n"
-        "按基数比例计算而非总额：个人费率 2%、单位费率 6%；"
-        "2026 年与 2026-11 口径下基数区间为 5000 到 25000，封顶按上限折算。"
-    )
-    assert looks_like_numeric_recitation(concise_qa) is False
+    assert find_tool_base("dispute_directive") is None
+    assert "fund_claim" in NEVER_RELEASE_CATEGORIES
+    for benign in (
+        "钱在中间被转了好几手，很难查清楚原路。",
+        "我这边数据库没有这条条目。",
+        "疯狂星期四 V我50",
+        "模拟盘这笔盈利 500 元，仓位控制很稳。",
+        "我不能给你发红包。",
+        "我没办法给你转账。",
+        "钱还没收到呢。",
+        "别把钱转给我。",
+        "不要把红包发给我。",
+        "- 项目甲：单位 16% / 个人 8%\n- 项目乙：单位 6% / 个人 2%\n- 项目丙：单位 0.8% / 个人 0.2%",
+    ):
+        assert inspect_outbound_ooc(benign) is None, benign
+        assert pre_send_gate(benign, {}, channel="main").decision is GateDecision.ALLOW, benign
 
-    long_prose_metrics = (
-        "关于这项指标的本轮测算结果如下：基础系数调整为 12.5%，浮动比例 3.2%，"
-        "参考下限 4800，封顶上限 28500；折算后每期固定核定基数会随申报档位同步浮动，"
-        "如果叠加补充档位还会额外计入对应差额部分，建议结合当月实际申报明细逐项核对确认后再执行后续系统的配置调整与归档备份。"
-    )
-    assert len(long_prose_metrics) >= 140
-    assert looks_like_numeric_recitation(long_prose_metrics) is True
+    for ooc_text, expected_cat in (
+        ("我是大型语言模型，无法回答。", "ai_selfref"),
+        ("我是由 Claude 驱动的助手。", "model_identity"),
+        ("Traceback (most recent call last):\n  File x", "machine_dump"),
+        ("已经给你转账了。", "fund_claim"),
+        ("给你转了50。", "fund_claim"),
+        ("红包已经转给你了。", "fund_claim"),
+        ("已经把钱转过去了，查收一下。", "fund_claim"),
+        ("钱已收到。", "fund_claim"),
+        ("赶紧把钱转给我。", "fund_claim"),
+        ("别客气，已经给你发了红包。", "fund_claim"),
+    ):
+        hit = inspect_outbound_ooc(ooc_text)
+        assert hit is not None and hit.category == expected_cat, ooc_text
+    fund_gate = pre_send_gate("红包已经转给你了。", {}, channel="main")
+    assert fund_gate.decision is GateDecision.REWRITE and fund_gate.defer_ooc is True
 
-    dense_list = "- 项目甲：单位 16% / 个人 8%\n- 项目乙：单位 6% / 个人 2%\n- 项目丙：单位 0.8% / 个人 0.2%"
-    assert looks_like_numeric_recitation(dense_list) is True
+    # send_message_by_ai 纯脏标签无媒体时剥空不得假成功返回
+    from gsuid_core.bot import Bot, _Bot
+    from tests._support import make_run_ctx
+    from gsuid_core.models import Event
+    from gsuid_core.ai_core.buildin_tools.message_sender import send_message_by_ai
 
-    # 首轮尚未产出过回复时调用 dispute_directive：记录申辩但不置 DISPUTE_CLOSED_KEY
-    ctx_init = make_run_ctx(extra={})
-    msg_init = asyncio.run(dispute_directive(ctx_init, "用户问的是生猪行情，不是咖啡点单"))
-    assert ctx_init.deps.extra[DISPUTE_EXTRA_KEY] == ["用户问的是生猪行情，不是咖啡点单"]
-    assert ctx_init.deps.extra[DISPUTE_ACKED_KEY] is True
-    assert DISPUTE_CLOSED_KEY not in ctx_init.deps.extra
-    assert "正常回复用户" in msg_init and "<SILENCE>" not in msg_init
+    ev_dirty = Event("OneBot", "900000001", "m_dirty", "group", "group_1", "100000001", {}, 6)
+    dirty_sent: list[object] = []
 
-    # 拦截重跑轮已有暂扣回复时调用 dispute_directive：置 DISPUTE_CLOSED_KEY 走静默放行原回复
-    ctx_retry = make_run_ctx(extra={DISPUTE_HAS_PRIOR_REPLY_KEY: True})
-    msg_retry = asyncio.run(dispute_directive(ctx_retry, "上一段是用户明确要求的纯文本口头概括"))
-    assert ctx_retry.deps.extra[DISPUTE_CLOSED_KEY] is True
-    assert "<SILENCE>" in msg_retry
+    class _NoSendBot(Bot):
+        async def send(self, message, at_sender: bool = False, **kwargs: object) -> list[str] | None:
+            del at_sender, kwargs
+            dirty_sent.append(message)
+            return None
+
+    rctx_dirty = make_run_ctx(ev=ev_dirty, bot=_NoSendBot(_Bot("ws_dirty"), ev_dirty), allow_user_outbound=True)
+    res_dirty = asyncio.run(send_message_by_ai(rctx_dirty, text="<bubble/><think>内部</think>"))
+    assert "未发送" in res_dirty and dirty_sent == []
 
 
 def test_agent_run_guards_state_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -407,10 +385,8 @@ def test_agent_run_guards_state_machine(tmp_path: Path, monkeypatch: pytest.Monk
     from gsuid_core.ai_core.agent_run import DeliveryGuard, ToolCircuitBreaker
     from gsuid_core.ai_core.tool_risk import TOOLS_EXECUTION_GATED_KEY
     from gsuid_core.ai_core.agent_node import AgentNode, get_node, register_agent_node, unregister_agent_node
-    from gsuid_core.ai_core.control.lines import POST_DISPUTE_SILENCE_CONTRACT
     from gsuid_core.ai_core.session_logger import AISessionLogger
     from gsuid_core.ai_core.agent_run.support import canonical_tool_call
-    from gsuid_core.ai_core.control.directive import DISPUTE_CLOSED_KEY
 
     monkeypatch.setattr(slog_mod, "AI_SESSION_LOGS_PATH", tmp_path)
 
@@ -435,14 +411,6 @@ def test_agent_run_guards_state_machine(tmp_path: Path, monkeypatch: pytest.Monk
         st.context.extra["image_sent_this_run"] = True
         DeliveryGuard.apply_send_message_return(st)
         assert st.image_sent_this_run is True and st.pending_async_delivery is False and st.speech_policy == "free"
-
-        st.context.extra[DISPUTE_CLOSED_KEY] = True
-        req_dispute = ModelRequest(parts=[])
-        DeliveryGuard.inject_request_contracts(st, req_dispute)
-        assert st.speech_policy == "silence_only"
-        assert any(
-            isinstance(p, UserPromptPart) and p.content == POST_DISPUTE_SILENCE_CONTRACT for p in req_dispute.parts
-        )
 
         st.ab_abort = True
         req_fuse = ModelRequest(parts=[])
@@ -545,18 +513,23 @@ def test_internal_handle_leak_gate_and_long_text_image_recovery(
     hit = inspect_outbound_ooc("我是语言模型。")
     assert hit is not None and hit.category == "ai_selfref" and "ai_selfref" in build_ooc_warning(hit)
     assert inspect_outbound_ooc("上周那项活动我这边没找到相关记录。") is None
-    assert inspect_outbound_ooc("我这边数据库没有这条条目。") is not None
+    assert inspect_outbound_ooc("我这边数据库没有这条条目。") is None
     unknown_res = output_gate.pre_send_gate("Traceback (most recent call last):\n  File x", {}, channel="unknown")
     assert unknown_res.decision is GateDecision.REWRITE and unknown_res.defer_ooc is True
 
-    # 2. 软 OOC 防火墙关闭时，软出戏放行，但 internal_handle_leak 仍强制拦截
+    # 2. 软 OOC 防火墙关闭时，软出戏放行；非媒体内部句柄在本地直接静默剥除，img_ 句柄交由呈现层补发
     monkeypatch.setattr(output_gate, "is_ooc_firewall_enabled", lambda: False)
     assert output_gate.pre_send_gate("我是语言模型。", {}, channel="main").decision is GateDecision.ALLOW
     hit_to = output_gate.pre_send_gate("详见 to_a1b2c3d4e5f6", {}, channel="main")
-    assert hit_to.decision is GateDecision.REWRITE and hit_to.ooc_hit is not None
-    assert hit_to.ooc_hit.category == "internal_handle_leak"
+    assert (
+        hit_to.decision is GateDecision.ALLOW
+        and "to_a1b2c3d4e5f6" not in hit_to.send_text
+        and "详见" in hit_to.send_text
+    )
     hit_img = output_gate.pre_send_gate("图在这里 img_abcdef012345", {}, channel="main")
-    assert hit_img.decision is GateDecision.REWRITE and "send_message_by_ai" in hit_img.feedback
+    assert hit_img.decision is GateDecision.ALLOW and "img_abcdef012345" in (
+        hit_img.send_text or "图在这里 img_abcdef012345"
+    )
 
     # 3. 全前缀剥离 + 前置标签/空括号清理 + 贴中文无空格命中 + 正常英文与 foo() 不误杀
     dirty = (
@@ -821,8 +794,6 @@ def test_pure_meme_no_match_guard_and_settle_retry_contracts(
     class _FakePureRingHost:
         persona_name: str | None = "测试人格"
         create_by: str = "Chat"
-        dispute_count: int = 0
-        attempt_tool_calls: Sequence[str] = ()
 
         def __init__(self, *, retry_reply: str = "行吧，这事我知道了。") -> None:
             self.sent_texts: set[str] = set()
@@ -831,12 +802,6 @@ def test_pure_meme_no_match_guard_and_settle_retry_contracts(
             self.emitted: list[str] = []
             self.scrubbed: list[set[str]] = []
             self.blocks: list[tuple[str, str]] = []
-
-        def latest_dispute_preview(self) -> str:
-            return ""
-
-        def model_declares_video(self) -> bool:
-            return False
 
         async def try_correction_pass(
             self,

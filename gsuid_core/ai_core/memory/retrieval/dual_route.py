@@ -41,6 +41,7 @@ from .route_helpers import (
     _edge_to_typed as _edge_to_typed,
     _merge_episodes,
     _rerank_entities,
+    _rerank_episodes,
     _on_pref_task_done,
     _rrf_fuse_episodes,
     _apply_intent_edges,
@@ -533,6 +534,8 @@ async def _finalize_memory_context(
 
     ranked_entities = await _rerank_entities(query, s1.entities, top_k * 2, reranker_factory=reranker_factory)
     ranked_edges = await _rerank_edges(query, s1.edges, top_k * 2, reranker_factory=reranker_factory)
+    if memory_intent == "point_latest" and not covered and episodes:
+        episodes = await _rerank_episodes(query, episodes, reranker_factory=reranker_factory)
     ranked_edges = await _apply_intent_edges(memory_intent, ranked_edges, scope_keys, clock_at=clock_at)
     ranked_edges = _cap_self_scope_edges(ranked_edges, scope_keys)
     thread_summaries = (

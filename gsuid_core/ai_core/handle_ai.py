@@ -23,7 +23,7 @@ from gsuid_core.ai_core.inbox.turn import (
     reset_turn,
     single_turn_from_event,
 )
-from gsuid_core.ai_core.thread_view import render_delta, render_router_view
+from gsuid_core.ai_core.thread_view import render_delta
 from gsuid_core.ai_core.relationship import RelationshipView, fetch_relationship, collect_priority_speakers
 from gsuid_core.message_history.link import EventLink
 from gsuid_core.ai_core.content_guard import GuardFlags, annotate_untrusted_message_ex
@@ -42,7 +42,6 @@ from gsuid_core.ai_core.trigger_bridge import MockBot
 from gsuid_core.ai_core.followup_window import (
     note_hard_trigger,
     record_soft_reply,
-    record_gate_outcome,
     record_gate_silence,
 )
 from gsuid_core.ai_core.inbox.scheduler import TurnOutcome, set_turn_runner
@@ -400,7 +399,6 @@ async def run_interactive_turn(
     if not hook_ctx.gate_history and hist_records:
         hook_ctx.gate_history = hist_records[-15:]
     hook_ctx.prev_turn_used_tools = prev_turn_used_tools(session.history, current_user_id=str(event.user_id or ""))
-    # 线程视图必须先于 CLASSIFY 渲染：TurnRouter 在 H03 里读 router_view 与 pending 列表。
     delta_text = render_delta(
         render_records,
         from_seq=turn.from_seq,
@@ -413,83 +411,14 @@ async def run_interactive_turn(
         bot_id=bot_id,
     )
     hook_ctx.wake_kind = turn.primary.item.kind
-    if turn.primary.receipt is not None:
-        _rcpt_plugin = turn.primary.receipt.plugin_label or "插件"
-        _rcpt_body = (turn.primary.receipt.receipt_text or "[图片]").strip()[:200]
-        hook_ctx.router_query = f"[命令回执] 插件={_rcpt_plugin} 内容={_rcpt_body}"
-    # 确认含真实 @Bot 的批次不因前置路由早退静音，但仍统一走 TurnRouter 获取准确意图与记忆模态
-    has_confirmed_mention = False
-    if inbox_turn is not None and bool(event.group_id):
-        _seq_map = {r.link.seq: r.link for r in render_records if r.link is not None}
-
-        def _is_confirmed_mention(entry_seq: int, entry_kind: str, entry_ev: Event) -> bool:
-            if entry_kind != "mention":
-                return False
-            if not (entry_ev.reply_id or entry_ev.reply):
-                return True
-            if entry_ev.quote_auto_at:
-                return False
-            _lnk = _seq_map[entry_seq] if entry_seq in _seq_map else None
-            return bool(_lnk is not None and _lnk.reply_to_author not in (None, "self"))
-
-        has_confirmed_mention = any(_is_confirmed_mention(e.item.seq, e.item.kind, e.event) for e in turn.entries)
-    _relation_label = "主人" if rel.is_master else (rel.zone.value if rel.scored else "普通群友")
-    _anchor_ts = hook_ctx.clock_at.timestamp() if hook_ctx.clock_at is not None else time.time()
-    _group_rate_1m = (
-        sum(1 for r in render_records if r.role == "user" and 0.0 <= _anchor_ts - r.timestamp <= 60.0)
-        if event.group_id
-        else 0
-    )
-    hook_ctx.router_view = render_router_view(
-        turn,
-        render_records,
-        relation_label=_relation_label,
-        group_rate_1m=_group_rate_1m,
-    )
     await fire_hooks(AgentHookPoint.CLASSIFY, hook_ctx)
     intent = hook_ctx.intent or ""
 
-    # 二段入站门：LLM 路由可用时认 TurnRouter.soft_speak；含确认 @Bot 的批次只分类不沉默整轮。
-    router_gated = bool(
-        soft_triggered
-        or (
-            inbox_turn is not None
-            and bool(event.group_id)
-            and not has_confirmed_mention
-            and hook_ctx.route_decision is not None
-            and (
-                hook_ctx.route_decision.source == "llm"
-                or (
-                    turn.primary.item.kind == "name"
-                    and hook_ctx.route_decision.addressing == "to_other"
-                    and not hook_ctx.route_decision.soft_speak
-                )
-            )
-        )
-    )
-    reactive_ok = True
-    if router_gated:
-        reactive_ok = bool(hook_ctx.route_decision is not None and hook_ctx.route_decision.soft_speak)
-        if reactive_ok:
-            if soft_triggered:
-                record_gate_outcome("llm_speak")
-                logger.info(t("log.ai.gscore_soft_trigger_silent_2"))
-        else:
-            if soft_triggered:
-                record_gate_outcome("llm_silence")
-                logger.info(t("log.ai.gscore_soft_trigger_silent"))
-            else:
-                logger.info(t("log.ai.gscore_router_gate_silent"))
-
     _has_active = hook_ctx.has_actionable or _recent_tool or bool(hook_ctx.prev_turn_used_tools)
-    policy_ok = allow_group_speak(turn_graph, has_active_task=_has_active, rel=rel)
-    reactive_blocked = router_gated and not reactive_ok
-    speak_ok = policy_ok and not reactive_blocked
-    if not speak_ok:
-        if not (reactive_blocked and policy_ok):
-            logger.info(t("log.ai.gscore_group_open_gate_silence"))
-            if settle:
-                await _settle_silent_turn(event, bot_id, query, intent, rel, hook_ctx.persona_name or "")
+    if not allow_group_speak(turn_graph, has_active_task=_has_active, rel=rel):
+        logger.info(t("log.ai.gscore_group_open_gate_silence"))
+        if settle:
+            await _settle_silent_turn(event, bot_id, query, intent, rel, hook_ctx.persona_name or "")
         _count_soft_silence()
         return InteractiveTurnResult("", "<SILENCE>", True, False, intent, True, rel)
     logger.info(t("log.ai.gscore_ai_intent_mode", intent=intent or "-"))
@@ -497,7 +426,6 @@ async def run_interactive_turn(
         enqueue_ts = time.time()
 
     await session.refresh_model_if_changed()
-    # 线程视图 delta 已在 CLASSIFY 前渲染（路由要看同一份时间线），这里直接入 payload。
     user_messages, guard_flags = await prepare_media_payload(
         [(e.item.seq, e.event) for e in turn.entries],
         delta_text,
@@ -507,6 +435,7 @@ async def run_interactive_turn(
     await apply_summary_guard(event, user_messages)
     stamp_current_time(user_messages, now=hook_ctx.clock_at)
 
+    hook_ctx.thread_view_text = delta_text or (history_context or "")
     hook_ctx.assembled_domains = session.get_assembled_capability_domains()
     hook_ctx.priority_speakers = await collect_priority_speakers(
         bot_id=bot_id,
@@ -521,7 +450,6 @@ async def run_interactive_turn(
     if enqueue_ts is not None:
         enqueue_ts = time.time()
 
-    session.route_decision = hook_ctx.route_decision
     hook_ctx.recent_report_titles = recent_report_titles(session.history)
     # 群聊与私聊冷启动增量均已在 B 轨线程视图里，仅评测显式传入时透传 history_context。
     hist_block = history_context if history_context is not None else ""

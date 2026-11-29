@@ -158,9 +158,9 @@ async def read_session(
         around: 可选 #id 或 episode_id，展开附近原文
         radius: 展开半径，默认 6
     """
-    from gsuid_core.ai_core.memory.privacy import excise_group_episode_content_for_user
+    from gsuid_core.ai_core.memory.privacy import is_assistant_episode, excise_group_episode_content_for_user
     from gsuid_core.ai_core.memory.database.models import AIMemEpisode
-    from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import _assistant_turn, _speaker_stripped
+    from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import _speaker_stripped
 
     sid = (session_id or "").strip()
     if not sid:
@@ -179,7 +179,7 @@ async def read_session(
     safe_rows: list[tuple[AIMemEpisode, str]] = []
     for row in raw_rows:
         content = row.content or ""
-        if _assistant_turn(content):
+        if is_assistant_episode(content):
             continue
         if is_private and row.scope_key.startswith("group:"):
             # 私聊严禁展开其他群友在群内的原话。

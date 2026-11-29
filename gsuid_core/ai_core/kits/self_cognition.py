@@ -34,20 +34,12 @@ class SelfCognitionKit(AgentKit):
             ctx.set_context_block("self_model", text)
 
     async def voice_anchor(self, ctx: AgentHookContext) -> None:
-        """当前关系档位的一句口气（只改语气，不改该不该办事）+ 复读提示。
-
-        角色固定口吻（Style）已在会话 system_prompt 中注入，不再每轮于 user 侧重复注入。
-        """
+        """仅在检测到近几条复读时注入一行提醒；好感档位口气已在人设卡与关系行给定，不每轮重复。"""
         if not ctx.persona_name:
             return
-        parts: list[str] = []
-        # voice 在「未打分」时为空串：没依据就不注入口气，别凭空编一个冷淡立场
-        if ctx.relationship is not None and ctx.relationship.voice:
-            parts.append(f"（对这个人的口气：{ctx.relationship.voice}）")
-        lines = [self._repetition_hint(ctx), "".join(parts)]
-        block = "\n".join(s for s in lines if s)
-        if block:
-            ctx.set_context_block("voice_anchor", block)
+        rep = self._repetition_hint(ctx)
+        if rep:
+            ctx.set_context_block("voice_anchor", rep)
 
     @staticmethod
     def _repetition_hint(ctx: AgentHookContext) -> str:

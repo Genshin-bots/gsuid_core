@@ -29,14 +29,15 @@ def framework_constraints(persona_name: str | None) -> str:
 
 
 def join_framework_constraints(persona_name: str | None, body: str) -> str:
-    """正文里还没有框架底线时，附在末尾。底线为空则原样返回。"""
+    """正文里还没有框架底线或外部栅栏图例时，附在末尾。"""
+    from gsuid_core.ai_core.content_guard import append_untrusted_legend
+
     block = framework_constraints(persona_name)
-    if not block or block in body:
-        return body
-    stripped = body.rstrip()
-    if not stripped:
-        return block
-    return f"{stripped}\n\n{block}"
+    out = body
+    if block and block not in out:
+        stripped = out.rstrip()
+        out = block if not stripped else f"{stripped}\n\n{block}"
+    return append_untrusted_legend(out)
 
 
 INBOX_READING_PROTOCOL = (

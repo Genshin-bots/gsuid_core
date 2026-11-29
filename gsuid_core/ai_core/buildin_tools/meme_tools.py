@@ -212,7 +212,7 @@ def _get_persona_for_event(ev: Event) -> str | None:
 @ai_tools(
     category="common",
     capability_domain="群聊黑话",
-    covers=["登记新梗、记录群聊黑话、固化梗词典"],
+    covers=["登记新梗", "记录群聊黑话", "固化梗词典", "记录新梗"],
     aliases=["群聊黑话·记梗"],
     code_callable=False,
 )

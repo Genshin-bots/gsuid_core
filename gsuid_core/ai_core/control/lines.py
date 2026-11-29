@@ -139,8 +139,6 @@ POST_TOOL_OUTPUT_CONTRACT = (
     "委派出图时不必对用户说话；不要把整表当台词念。）"
 )
 
-POST_DISPUTE_SILENCE_CONTRACT = "（系统：申辩已记录，本轮控制面结束。只输出 <SILENCE>。禁止再调工具，禁止对用户说话。）"
-
 POST_TOOL_OUTPUT_CONTRACT_CAPABILITY = (
     "（系统：本轮已有工具返回。你是能力代理——必须把结果整理成 **Markdown 或 JSON 事实包** "
     "交付主人格（条目/日期/数字/来源/时点/依据），或 artifact_put 持久化。"
@@ -614,12 +612,6 @@ def pending_later_delivery_note(entry_seq: int, delivered_seq: int) -> str:
 # 当轮动态块头（入史前剥除；正文组装在 inbox/blocks.py）
 PENDING_BLOCK_HEAD = "（待你回应）"
 RECEIPT_CONTEXT_HEAD = "（回执上下文）"
-ROUTER_TIMELINE_HEAD = "[近期时间线]"
-ROUTER_PENDING_HEAD = "[待判断]"
-ROUTER_PRINCIPLE = (
-    "原则：被引用或含你名字不等于在叫你（叫别人、群友互聊提及、紧接他人提问后引用你旧消息当指代物回答对方、其他Bot播报均无关）；"
-    "复读或起哄紧邻上文你刚公开答复过的同一件事（无替他人查的〔依据〕）无需再回。"
-)
 
 # 证据块与工具结果前缀（§4.6；出站〔依据〕标签与 MCP 凭据状态）
 EVIDENCE_BLOCK_HEAD = "（证据）"
@@ -654,11 +646,6 @@ CAPABILITY_OR_DEV_LEAK_RE: Final[re.Pattern[str]] = re.compile(
     r"|没有.{0,6}对应工具"
     rf"|(?:{TOOL_OR_API_TERM}|配置|服务).{{0,12}}(?:没配|没好|失败|报错|不可用|还没|未配置|配好)"
 )
-PROCESS_META_CORE_PATTERN: Final[str] = (
-    r"时效存疑|自己再验|数据没刷|没刷出来|没法.{0,8}编数字|"
-    r"回炉了?你再|回炉|系统校验|框架[·・.]任务|产物句柄|"
-    r"交给主人格|主人格发|（系统提示|\[框架[·・.]|禁止再检索|禁止把句柄|禁止念"
-)
 INTERNAL_HANDLE_HINTS: Final[tuple[str, ...]] = (
     "res_",
     "img_",
@@ -687,13 +674,9 @@ INTERNAL_ARTIFACT_TOKEN_PATTERN: Final[str] = (
     r"\blist_persisted_outputs\b|\bgrep_persisted_outputs\b|\bweb_search_tool\b|"
     r"\bweb_search\b|\bfind_tools\b|\bcall_tool\b|\bschedule_task\b|\bread_life_journal\b|"
     r"\brender_html_to_image\b|\brender_agent\b|"
-    r"\bresearch_agent\b|\bcheck_delegation\b|\bdispute_directive\b|"
+    r"\bresearch_agent\b|\bcheck_delegation\b|"
     r"\bagent_profile\s*=|\bimage_ids?\s*=|"
     + INTERNAL_HANDLE_PATTERN
     + r"|persisted\s+id|\btool_return\b|\blong_structured\b|\binline_head\b|"
     r"\bhow_to_read\b|\bKanban\b|artifact\s*:|资源ID\s*:|产物句柄"
-)
-INTERNAL_LEAK_RE: Final[re.Pattern[str]] = re.compile(
-    rf"(?:{PROCESS_META_CORE_PATTERN}|{INTERNAL_ARTIFACT_TOKEN_PATTERN})",
-    re.IGNORECASE,
 )

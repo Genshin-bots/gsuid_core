@@ -51,8 +51,8 @@ def chrono_diverse_episodes(episodes: list[Episode], cap: int) -> list[Episode]:
     """按 session 轮询取词面不重复的 turn，避免第一段套话占满 N 栏。"""
     if cap <= 0 or not episodes:
         return []
+    from gsuid_core.ai_core.memory.privacy import is_assistant_episode
     from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import (
-        _assistant_turn,
         _skip_order_noise,
         _speaker_stripped,
     )
@@ -60,7 +60,7 @@ def chrono_diverse_episodes(episodes: list[Episode], cap: int) -> list[Episode]:
     clean: list[Episode] = []
     seen: set[str] = set()
     for ep in sorted(episodes, key=lambda e: str(e["valid_at"] if "valid_at" in e else "")):
-        if _assistant_turn(ep["content"] or ""):
+        if is_assistant_episode(ep["content"] or ""):
             continue
         raw = _speaker_stripped(ep["content"] or "")
         if _skip_order_noise(raw):
@@ -244,13 +244,13 @@ async def recall_thread_candidates(
             if sid not in keep:
                 keep.append(sid)
     per_sess = max(8, cap_n * 2)
-    from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import _assistant_turn
+    from gsuid_core.ai_core.memory.privacy import is_assistant_episode
 
     rows = await AIMemEpisode.list_by_sessions(keep, limit=8000)
     by_sid: dict[str, list[Episode]] = {}
     for row in rows:
         ep = _episode_typed(row)
-        if _assistant_turn(ep["content"] or ""):
+        if is_assistant_episode(ep["content"] or ""):
             continue
         sid = ep["session_id"] if "session_id" in ep else ""
         if not sid:
@@ -265,7 +265,7 @@ async def recall_thread_candidates(
             eid = ep["id"] if "id" in ep else ""
             if eid and eid in have:
                 continue
-            if _assistant_turn(ep["content"] or ""):
+            if is_assistant_episode(ep["content"] or ""):
                 continue
             if eid:
                 have.add(eid)

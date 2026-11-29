@@ -10,10 +10,6 @@
 # L3 会话驻留：一个能力族被使用后，继续在随后多少轮里保持常驻（兜底紧邻的追问）。
 _STICKY_FAMILY_TURNS = 2
 
-# 仅影响「连续无工具强制提醒 / 计数」豁免，**不再**用作向量预装/工具池硬门。
-# 分类器会误判闲聊，工具装配不能因 intent=闲聊 砍召回。
-_PROGRESSIVE_TOOLS_SKIP_INTENTS = ("闲聊",)
-
 # 工具自动装配白名单：列表内的 create_by 未显式传参时执行向量装配。
 _AGENTIC_CREATE_BY = ("SubAgent", "Chat", "Agent", "AutoPlanner", "ScheduledTask_Exec")
 
@@ -54,7 +50,6 @@ SHORT_RUN_CREATE_BY = frozenset(
         "ImageUnderstand",
         "ImageDescSummary",
         "MemeTagger",
-        "DecisionDistill",
         "CapabilityEvaluator",
         "EvalJudge",
         "CoreAIControlBTW",
