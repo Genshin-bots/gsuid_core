@@ -42,6 +42,7 @@ from gsuid_core.webconsole.ai_memory_curation import (
     batch_entity_edge_counts,
     load_entity_detail_payload,
     reconcile_scope_index_full,
+    resolve_participants_batch,
     resolve_thread_participants_batch,
 )
 from gsuid_core.ai_core.memory.database.models import (
@@ -66,6 +67,12 @@ if TYPE_CHECKING:
 # WebConsole 端点捕获的"合法运行时/DB 故障"：这些应转成 status=1 返回给前端
 # 而**不**包括编程错误（KeyError/AttributeError/TypeError/NameError 等）——后者应
 _RUNTIME_ERRORS = (SQLAlchemyError, asyncio.TimeoutError, OSError, ValueError)
+
+
+class EdgeEntityInfo(TypedDict):
+    name: str
+    avatar_url: str
+
 
 _VIRTUAL_L1: tuple[tuple[str, str, str], ...] = (
     ("virt:L1:attribute", "人物与实体属性", "attribute"),
@@ -676,15 +683,19 @@ async def list_episodes(
 
             result = await session.execute(query)
             episodes = result.scalars().all()
+            speakers_by_index = await resolve_participants_batch(
+                [(ep.scope_key, [s for s in ep.speaker_ids if isinstance(s, str)]) for ep in episodes]
+            )
 
             items = []
-            for ep in episodes:
+            for index, ep in enumerate(episodes):
                 items.append(
                     {
                         "id": ep.id,
                         "scope_key": ep.scope_key,
                         "content": ep.content,
                         "speaker_ids": ep.speaker_ids,
+                        "speakers": speakers_by_index[index],
                         "valid_at": str(ep.valid_at) if ep.valid_at else None,
                         "created_at": str(ep.created_at) if ep.created_at else None,
                         "qdrant_id": ep.qdrant_id,
@@ -1201,8 +1212,40 @@ async def list_edges(
             result = await session.execute(query)
             edges = result.scalars().all()
 
+            entity_ids: list[str] = []
+            for edge in edges:
+                for entity_id in (edge.source_entity_id, edge.target_entity_id):
+                    if entity_id and entity_id not in entity_ids:
+                        entity_ids.append(entity_id)
+            edge_entity_lookup: dict[str, EdgeEntityInfo] = {}
+            lookup_chunk_size = 500
+            for chunk_start in range(0, len(entity_ids), lookup_chunk_size):
+                entity_stmt = select(
+                    col(AIMemEntity.id),
+                    col(AIMemEntity.name),
+                    col(AIMemEntity.avatar_url),
+                ).where(col(AIMemEntity.id).in_(entity_ids[chunk_start : chunk_start + lookup_chunk_size]))
+                for entity_id_raw, name_raw, avatar_raw in (await session.execute(entity_stmt)).all():
+                    if not isinstance(entity_id_raw, str):
+                        continue
+                    avatar = avatar_raw if isinstance(avatar_raw, str) else ""
+                    edge_entity_lookup[entity_id_raw] = {
+                        "name": name_raw if isinstance(name_raw, str) else "",
+                        "avatar_url": avatar if is_valid_avatar_url(avatar) else "",
+                    }
+
             items = []
             for edge in edges:
+                source_info = (
+                    edge_entity_lookup[edge.source_entity_id]
+                    if edge.source_entity_id in edge_entity_lookup
+                    else {"name": "", "avatar_url": ""}
+                )
+                target_info = (
+                    edge_entity_lookup[edge.target_entity_id]
+                    if edge.target_entity_id in edge_entity_lookup
+                    else {"name": "", "avatar_url": ""}
+                )
                 items.append(
                     {
                         "id": edge.id,
@@ -1210,6 +1253,10 @@ async def list_edges(
                         "fact": edge.fact,
                         "source_entity_id": edge.source_entity_id,
                         "target_entity_id": edge.target_entity_id,
+                        "source_entity_name": source_info["name"],
+                        "source_avatar_url": source_info["avatar_url"],
+                        "target_entity_name": target_info["name"],
+                        "target_avatar_url": target_info["avatar_url"],
                         "valid_at": str(edge.valid_at) if edge.valid_at else None,
                         "invalid_at": str(edge.invalid_at) if edge.invalid_at else None,
                         "expired_at": str(edge.expired_at) if edge.expired_at else None,
@@ -1470,7 +1517,31 @@ async def list_preferences(
                 .limit(page_size)
             )
             rows = (await session.execute(query)).scalars().all()
-            items = [_preference_to_dict(p) for p in rows]
+            participants_by_index = await resolve_participants_batch(
+                [(p.scope_key, [p.user_id] if isinstance(p.user_id, str) else []) for p in rows]
+            )
+            scope_keys: list[str] = []
+            for pref in rows:
+                if pref.scope_key not in scope_keys:
+                    scope_keys.append(pref.scope_key)
+            scope_meta_map = await _load_scope_display_meta(session, scope_keys)
+
+            items = []
+            for index, pref in enumerate(rows):
+                item = _preference_to_dict(pref)
+                participant_list = participants_by_index[index]
+                participant = participant_list[0] if participant_list else None
+                fallback_user_name = pref.user_id if isinstance(pref.user_id, str) else ""
+                scope_meta = (
+                    scope_meta_map[pref.scope_key]
+                    if pref.scope_key in scope_meta_map
+                    else {"display_name": "", "avatar_url": "", "speaker_previews": []}
+                )
+                item["user_name"] = participant["name"] if participant is not None else fallback_user_name
+                item["user_avatar_url"] = participant["avatar_url"] if participant is not None else ""
+                item["scope_display_name"] = scope_meta["display_name"]
+                item["scope_avatar_url"] = scope_meta["avatar_url"]
+                items.append(item)
 
             return {
                 "status": 0,

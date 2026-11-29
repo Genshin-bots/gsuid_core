@@ -63,7 +63,7 @@ GET /api/BatchPush/targets
 | `bot_id` | string | 按**平台** bot_id 过滤目标（空=全部） |
 | `bot_self_id` | string | 过滤返回的 `bot_self_ids` 子集（目标表本身无此字段） |
 | `kind` | string | `all` / `group` / `user` |
-| `q` | string | 模糊搜索 label / value |
+| `q` | string | 模糊搜索 label / value / name |
 | `limit` | int | 1–1000，默认 200 |
 | `offset` | int | 页偏移 |
 
@@ -82,7 +82,15 @@ GET /api/BatchPush/targets
     }
   ],
   "items": [
-    { "kind": "group", "bot_id": "onebot", "bot_self_id": "", "label": "onebot · 123", "value": "g:123|onebot" }
+    {
+      "kind": "group",
+      "bot_id": "onebot",
+      "bot_self_id": "",
+      "label": "onebot · 123",
+      "value": "g:123|onebot",
+      "name": "示例群",
+      "avatar_url": "https://example.com/group.png"
+    }
   ],
   "total": 1,
   "limit": 200,
@@ -94,6 +102,7 @@ GET /api/BatchPush/targets
 - `bots`：当前 active WS 连接（用于 `push_bot`）
 - `bot_self_ids`：已知机器人账号实例（统计库 + 历史 session），用于 `push_bot_self_id` 选择器
 - `items[].value` 默认为两段格式；前端在提交时可按所选账号追加 `|{bot_self_id}`
+- `items[].name` / `items[].avatar_url`：群名/昵称与头像（`user_name`/`user_icon`、`group_name`/`group_icon` 清洗后；占位值与不可访问地址输出为空串）
 
 **前端 `/batch-push`（gsuid_hub）**：
 

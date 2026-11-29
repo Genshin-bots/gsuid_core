@@ -175,7 +175,7 @@ class MemeFilter:
         source_url: str,
     ) -> None:
         """预筛 -> 400px 归一化后按落盘哈希去重 -> 归入「群聊采集」包并按需触发打标。"""
-        from gsuid_core.ai_core.meme.tagger import enqueue_tag, is_tagging_enabled
+        from gsuid_core.ai_core.meme.tagger import enqueue_tag
         from gsuid_core.ai_core.meme.library import MemeLibrary
         from gsuid_core.ai_core.meme.pack_model import PackStore
 
@@ -215,5 +215,4 @@ class MemeFilter:
 
         if record is not None:
             await cls.increment_daily_count(source_group)
-            if is_tagging_enabled():
-                await enqueue_tag(record.meme_id)
+            await enqueue_tag(record.meme_id)

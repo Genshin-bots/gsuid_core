@@ -234,7 +234,7 @@ POST /api/meme/upload
 POST /api/meme/{meme_id}/retag
 ```
 
-强制加入 VLM 识别队列（`mode="retag_overwrite"`, `force_run=true`，不受 `meme_vlm_enable` 开关限制）。已在线记录（`tagged`/`manual`）保持可检索直至覆盖完成；`rejected` / `pending_manual` 会先切回 `pending`。
+强制加入 VLM 识别队列（`mode="retag_overwrite"`）。已在线记录（`tagged`/`manual`）保持可检索直至覆盖完成；`rejected` / `pending_manual` 会先切回 `pending`。
 
 **响应**:
 
@@ -515,7 +515,7 @@ POST /api/meme/purge_rejected
 POST /api/meme/batch_retag_pending
 ```
 
-批量触发强制 VLM 识别（`force_run=true`，不受 `meme_vlm_enable` 限制）。支持可选 JSON 请求体，不传体时默认 `mode="incomplete"`：
+批量触发强制 VLM 识别。支持可选 JSON 请求体，不传体时默认 `mode="incomplete"`：
 
 ```json
 {

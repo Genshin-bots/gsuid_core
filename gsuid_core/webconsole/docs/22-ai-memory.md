@@ -160,6 +160,13 @@ GET /api/ai/memory/episodes
                 "scope_key": "group:789012",
                 "content": "聚合后的对话文本",
                 "speaker_ids": ["user001", "user002"],
+                "speakers": [
+                    {
+                        "user_id": "user001",
+                        "name": "用户一",
+                        "avatar_url": "https://example.com/avatar/user001.png"
+                    }
+                ],
                 "valid_at": "2026-11-08 10:30:00",
                 "created_at": "2026-11-08 10:30:00",
                 "qdrant_id": "uuid-string"
@@ -406,6 +413,10 @@ GET /api/ai/memory/edges
                 "fact": "实体A喜欢实体B",
                 "source_entity_id": "uuid-string",
                 "target_entity_id": "uuid-string",
+                "source_entity_name": "实体A",
+                "source_avatar_url": "https://example.com/avatar/a.png",
+                "target_entity_name": "实体B",
+                "target_avatar_url": "https://example.com/avatar/b.png",
                 "valid_at": "2026-11-08 10:30:00",
                 "invalid_at": null,
                 "created_at": "2026-11-08 10:30:00",
@@ -674,6 +685,10 @@ GET /api/ai/memory/preferences
                 "id": "uuid-string",
                 "scope_key": "user_global:12345",
                 "user_id": "12345",
+                "user_name": "用户一",
+                "user_avatar_url": "https://example.com/avatar/user001.png",
+                "scope_display_name": "用户一",
+                "scope_avatar_url": "https://example.com/avatar/user001.png",
                 "target_context": "general",
                 "preference_rule": "调用生成图片类工具时默认用竖图",
                 "polarity": "do",

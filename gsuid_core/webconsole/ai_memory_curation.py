@@ -94,50 +94,62 @@ async def batch_entity_edge_counts(entity_ids: Sequence[str]) -> dict[str, Entit
     return counts
 
 
-async def resolve_thread_participants_batch(
-    threads: Sequence[AIMemThread],
-) -> dict[str, list[ParticipantInfo]]:
-    """批量解析故事线参与者的名称与真实头像（优先同 scope 实体，其次 CoreUser）。"""
-    if not threads or async_maker is None:
-        return {}
+async def resolve_participants_batch(
+    groups: Sequence[tuple[str, list[str]]],
+) -> list[list[ParticipantInfo]]:
+    """批量解析任意用户 ID 组的名称与真实头像（优先同 scope 实体，其次 CoreUser）。"""
+    if not groups or async_maker is None:
+        return [[] for _ in groups]
+
     all_uids: set[str] = set()
     scopes: set[str] = set()
-    thread_uids: dict[str, list[str]] = {}
-    for th in threads:
-        uids = th.get_participant_uids()
-        thread_uids[th.id] = uids
-        all_uids.update(uids)
-        if th.scope_key:
-            scopes.add(th.scope_key)
+    group_uids: list[list[str]] = []
+    for scope_key, user_ids in groups:
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for raw_uid in user_ids:
+            uid = raw_uid.strip()
+            if not uid or uid in seen:
+                continue
+            seen.add(uid)
+            deduped.append(uid)
+            all_uids.add(uid)
+        group_uids.append(deduped)
+        if scope_key:
+            scopes.add(scope_key)
     if not all_uids:
-        return {th.id: [] for th in threads}
+        return [[] for _ in groups]
 
     entity_map: dict[tuple[str, str], tuple[str, str]] = {}
-    async with async_maker() as session:
-        stmt = (
-            select(
-                col(AIMemEntity.scope_key),
-                col(AIMemEntity.user_id),
-                col(AIMemEntity.name),
-                col(AIMemEntity.avatar_url),
+    if scopes:
+        async with async_maker() as session:
+            stmt = (
+                select(
+                    col(AIMemEntity.scope_key),
+                    col(AIMemEntity.user_id),
+                    col(AIMemEntity.name),
+                    col(AIMemEntity.avatar_url),
+                )
+                .where(
+                    col(AIMemEntity.scope_key).in_(list(scopes)),
+                    col(AIMemEntity.user_id).in_(list(all_uids)),
+                )
+                .order_by(desc(col(AIMemEntity.is_speaker)), desc(col(AIMemEntity.updated_at)))
             )
-            .where(
-                col(AIMemEntity.scope_key).in_(list(scopes)),
-                col(AIMemEntity.user_id).in_(list(all_uids)),
-            )
-            .order_by(desc(col(AIMemEntity.is_speaker)), desc(col(AIMemEntity.updated_at)))
-        )
-        for sk, uid, name, av in (await session.execute(stmt)).all():
-            if isinstance(sk, str) and isinstance(uid, str) and (sk, uid) not in entity_map:
-                avatar = str(av or "").strip()
-                entity_map[(sk, uid)] = (str(name or "").strip(), avatar if is_valid_avatar_url(avatar) else "")
+            for sk, uid, name, av in (await session.execute(stmt)).all():
+                if isinstance(sk, str) and isinstance(uid, str) and (sk, uid) not in entity_map:
+                    avatar = str(av or "").strip()
+                    entity_map[(sk, uid)] = (
+                        str(name or "").strip(),
+                        avatar if is_valid_avatar_url(avatar) else "",
+                    )
 
     core_map = await batch_lookup_core_users(list(all_uids))
-    out: dict[str, list[ParticipantInfo]] = {}
-    for th in threads:
+    out: list[list[ParticipantInfo]] = []
+    for index, (scope_key, _user_ids) in enumerate(groups):
         plist: list[ParticipantInfo] = []
-        for uid in thread_uids[th.id]:
-            ename, eav = entity_map[(th.scope_key, uid)] if (th.scope_key, uid) in entity_map else ("", "")
+        for uid in group_uids[index]:
+            ename, eav = entity_map[(scope_key, uid)] if (scope_key, uid) in entity_map else ("", "")
             cname, cav = core_map[uid] if uid in core_map else ("", "")
             plist.append(
                 {
@@ -146,8 +158,19 @@ async def resolve_thread_participants_batch(
                     "avatar_url": eav or cav,
                 }
             )
-        out[th.id] = plist
+        out.append(plist)
     return out
+
+
+async def resolve_thread_participants_batch(
+    threads: Sequence[AIMemThread],
+) -> dict[str, list[ParticipantInfo]]:
+    """批量解析故事线参与者的名称与真实头像。"""
+    if not threads or async_maker is None:
+        return {}
+    groups = [(th.scope_key, th.get_participant_uids()) for th in threads]
+    participants = await resolve_participants_batch(groups)
+    return {th.id: participants[index] for index, th in enumerate(threads)}
 
 
 def _serialize_edge_for_drawer(
@@ -1042,6 +1065,7 @@ __all__ = [
     "merge_entity_records",
     "patch_entity_record",
     "reconcile_scope_index_full",
+    "resolve_participants_batch",
     "resolve_thread_participants_batch",
     "split_entity_records",
 ]

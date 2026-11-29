@@ -1,9 +1,9 @@
 """表情包 VLM 结构化打标引擎
 
 支持三种模式：
-- ``auto``：后台自动打标，受 ``meme_vlm_enable`` 开关控制；
-- ``retag_overwrite``：控制台单张重新识别，``force_run=True`` 免开关阻塞，存量在线热覆盖；
-- ``complete_missing``：控制台批量识别待补全，``force_run=True``，已入库记录保留手填非空字段。
+- ``auto``：后台自动打标；
+- ``retag_overwrite``：控制台单张重新识别，存量在线热覆盖；
+- ``complete_missing``：控制台批量识别待补全，已入库记录保留手填非空字段。
 """
 
 from __future__ import annotations
@@ -34,7 +34,6 @@ class TagJob:
 
     meme_id: str
     mode: TagMode = "auto"
-    force_run: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,14 +54,10 @@ class MemeTagResult:
 _tag_queue: asyncio.Queue[TagJob] = asyncio.Queue(maxsize=1000)
 _queued_jobs: set[tuple[str, TagMode]] = set()
 
-# 打标信号量
-_tag_semaphore: Optional[asyncio.Semaphore] = None
-
 # 打标 worker 与扫描任务引用
 _worker_task: Optional[asyncio.Task[None]] = None
 _scanner_task: Optional[asyncio.Task[None]] = None
 
-_TAG_PAUSE_POLL_SEC: int = 5
 _PENDING_SCAN_INTERVAL_SEC: int = 300
 
 # 旧版无情绪信息量的泛词，避免污染细粒度情绪标签
@@ -71,11 +66,6 @@ _NEGATIVE_USAGE_SPLIT_RE = re.compile(
     r"[。；;，,]\s*(?:不适合|不宜|不要用于|请勿用于|切勿用于|避免用于|不建议用于|勿用于)"
     r"|(?:不适合|不宜|不要用于|请勿用于|避免用于|不建议用于)"
 )
-
-
-def is_tagging_enabled() -> bool:
-    """是否允许后台自动执行 VLM 打标（控制台主动识别走 force_run=True 不受此限制）。"""
-    return bool(meme_config.get_config("meme_vlm_enable").data)
 
 
 TAG_PROMPT = """你是一个聊天表情包检索标注专家。
@@ -234,36 +224,16 @@ def _resolve_tag_task_level() -> Literal["high", "low"]:
     return "low"
 
 
-def _ensure_semaphore() -> asyncio.Semaphore:
-    global _tag_semaphore
-    if _tag_semaphore is None:
-        raw_count = meme_config.get_config("meme_vlm_semaphore").data
-        count = int(raw_count) if isinstance(raw_count, int) and raw_count > 0 else 1
-        _tag_semaphore = asyncio.Semaphore(count)
-    return _tag_semaphore
-
-
 async def start_tag_worker() -> None:
     """启动后台打标 worker 与 pending 定时扫描（幂等）。"""
-    global _tag_semaphore, _worker_task, _scanner_task
-
-    raw_count = meme_config.get_config("meme_vlm_semaphore").data
-    semaphore_count = int(raw_count) if isinstance(raw_count, int) and raw_count > 0 else 1
-    _tag_semaphore = asyncio.Semaphore(semaphore_count)
+    global _worker_task, _scanner_task
 
     if _worker_task is None or _worker_task.done():
         _worker_task = asyncio.create_task(_tag_worker_loop())
     if _scanner_task is None or _scanner_task.done():
         _scanner_task = asyncio.create_task(_pending_scanner_loop())
 
-    state = "running" if is_tagging_enabled() else "standby"
-    logger.info(
-        t(
-            "log.meme.tagging_worker_concurrency_limit",
-            semaphore_count=semaphore_count,
-            state=state,
-        )
-    )
+    logger.info(t("log.meme.tagging_worker_started"))
 
 
 async def stop_tag_worker() -> None:
@@ -289,20 +259,13 @@ async def stop_tag_worker() -> None:
     logger.info(t("log.meme.meme_worker_stop_tagging_stopped"))
 
 
-async def enqueue_tag(
-    meme_id: str,
-    *,
-    mode: TagMode = "auto",
-    force_run: bool = False,
-) -> bool:
-    """将打标任务加入队列。控制台主动触发传 force_run=True，不受 meme_vlm_enable 阻塞。"""
-    if not force_run and not is_tagging_enabled():
-        return False
+async def enqueue_tag(meme_id: str, *, mode: TagMode = "auto") -> bool:
+    """将打标任务加入队列。"""
     job_key = (meme_id, mode)
     if job_key in _queued_jobs:
         return True
     try:
-        _tag_queue.put_nowait(TagJob(meme_id=meme_id, mode=mode, force_run=force_run))
+        _tag_queue.put_nowait(TagJob(meme_id=meme_id, mode=mode))
     except asyncio.QueueFull:
         logger.warning(t("log.meme.tagging_queue_full_dropping", p0=_tag_queue.maxsize, meme_id=meme_id))
         return False
@@ -312,30 +275,13 @@ async def enqueue_tag(
 
 
 async def _tag_worker_loop() -> None:
-    """打标 worker 主循环：自动任务受开关控制，控制台主动任务（force_run）始终立即消费。"""
-    was_enabled: Optional[bool] = None
+    """打标 worker 主循环：单 worker 顺序消费，逐条打标。"""
     while True:
         try:
-            enabled = is_tagging_enabled()
-            if enabled != was_enabled:
-                if enabled:
-                    logger.info(t("log.meme.vlm_tagging_enabled_consume"))
-                elif was_enabled is not None:
-                    logger.info(t("log.meme.vlm_tagging_disabled_pausing"))
-                was_enabled = enabled
-
-            try:
-                job = await asyncio.wait_for(_tag_queue.get(), timeout=_TAG_PAUSE_POLL_SEC)
-            except asyncio.TimeoutError:
-                continue
-
+            job = await _tag_queue.get()
             job_key = (job.meme_id, job.mode)
             try:
-                if not job.force_run and not is_tagging_enabled():
-                    continue
-                sem = _ensure_semaphore()
-                async with sem:
-                    await _tag_single(job)
+                await _tag_single(job)
             finally:
                 _queued_jobs.discard(job_key)
                 _tag_queue.task_done()
@@ -352,19 +298,15 @@ async def _tag_worker_loop() -> None:
 
 
 async def _pending_scanner_loop() -> None:
-    """定期扫描未打标的 pending 图片并加入队列（仅在 meme_vlm_enable=True 时扫描）。"""
+    """定期扫描未打标的 pending 图片并加入队列。"""
     await asyncio.sleep(30)
 
     while True:
         try:
-            if not is_tagging_enabled():
-                await asyncio.sleep(_TAG_PAUSE_POLL_SEC)
-                continue
-
             pending_records = await AiMemeRecord.get_pending_records(limit=50)
             if pending_records:
                 for record in pending_records:
-                    await enqueue_tag(record.meme_id, mode="auto", force_run=False)
+                    await enqueue_tag(record.meme_id, mode="auto")
                 logger.info(t("log.meme.periodic_scan_adding_pending", p0=len(pending_records)))
 
             await asyncio.sleep(_PENDING_SCAN_INTERVAL_SEC)

@@ -1,7 +1,7 @@
 """表情包模块配置项
 
 使用 StringConfig 管理，配置文件名 meme_config，
-存于 data/plugins_configs/meme_config.json。
+存于 data/ai_core/meme_config.json。
 
 部分参数为固定常量，不允许用户修改。
 """
@@ -11,7 +11,6 @@ from typing import Dict, List
 from gsuid_core.data_store import get_res_path
 from gsuid_core.utils.plugins_config.models import (
     GSC,
-    GsIntConfig,
     GsBoolConfig,
     GsFloatConfig,
 )
@@ -49,20 +48,10 @@ MEME_MIN_HEIGHT: int = 60
 # ── 可配置项 ──
 
 CONFIG_DEFAULT: Dict[str, GSC] = {
-    "meme_vlm_enable": GsBoolConfig(
-        title="启用 VLM 打标",
-        desc="总开关，关闭后停止所有 VLM 打标功能",
-        data=False,
-    ),
     "meme_auto_collect": GsBoolConfig(
         title="自动采集群聊图片",
-        desc="开启后自动监听群聊中的图片并入库",
+        desc="开启后自动收集群聊图片入库，并调用模型打标",
         data=False,
-    ),
-    "meme_vlm_semaphore": GsIntConfig(
-        title="VLM 打标并发上限",
-        desc="同时进行 VLM 打标的任务数上限",
-        data=1,
     ),
     "meme_nsfw_threshold": GsFloatConfig(
         title="NSFW 分数阈值(0~1)",

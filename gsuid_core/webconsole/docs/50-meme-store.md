@@ -9,6 +9,7 @@
 - 市场条目的 `repo` 必须命中白名单（当前仅官方仓库），否则条目在解析期被丢弃；预览代理与克隆不会跟随目录指向任意主机。
 - 预打标 `tags.json` 中 `nsfw_score` 超过本地 `meme_nsfw_threshold` 的表情按 `rejected` 入库：不进包、不同步向量，安装结果以 `rejected` 计数返回。
 - 自定义 URL 安装登记克隆后的真实分支；更新 / 卸载会彻底清理不再归属任何包的纯市场来源表情（文件、记录、向量）。
+- `/api/meme-store/list` 的 `series_list` 附带 `cover_store_id` / `cover_commit`，对应该系列在目录中第一个包的封面，供控制台展示系列图标。
 
 ## 端点一览
 

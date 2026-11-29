@@ -769,7 +769,7 @@ async def retag_meme(
     meme_id: str,
     _: Dict[str, Any] = Depends(require_auth),
 ) -> Dict[str, Any]:
-    """主动强制重新打标（无视 meme_vlm_enable；在线记录保持可检索直至覆盖完成）。"""
+    """主动强制重新打标（在线记录保持可检索直至覆盖完成）。"""
     try:
         record = await AiMemeRecord.get_by_meme_id(meme_id)
         if not record:
@@ -784,7 +784,7 @@ async def retag_meme(
         elif record.status == "pending_manual":
             await AiMemeRecord.update_record(meme_id, {"status": "pending"})
 
-        enqueued = await enqueue_tag(meme_id, mode="retag_overwrite", force_run=True)
+        enqueued = await enqueue_tag(meme_id, mode="retag_overwrite")
         if not enqueued:
             return {"status": 1, "msg": "打标队列已满，请稍后再试", "data": None}
 
@@ -975,7 +975,7 @@ async def batch_retag_pending(
     req: Optional[MemeBatchRetagRequest] = Body(default=None),
     _: Dict[str, Any] = Depends(require_auth),
 ) -> Dict[str, Any]:
-    """批量触发强制识别（无视 meme_vlm_enable；在线记录保持在线热更新）。"""
+    """批量触发强制识别（在线记录保持在线热更新）。"""
     try:
         from gsuid_core.ai_core.meme.tagger import TagMode, enqueue_tag
         from gsuid_core.ai_core.meme.pack_model import PackStore
@@ -1016,7 +1016,7 @@ async def batch_retag_pending(
                 if record.status == "rejected":
                     await PackStore.prepare_retag(record.meme_id)
                     await AiMemeRecord.update_record(record.meme_id, {"status": "pending"})
-                enqueued = await enqueue_tag(record.meme_id, mode=tag_mode, force_run=True)
+                enqueued = await enqueue_tag(record.meme_id, mode=tag_mode)
                 if enqueued:
                     success_ids.append(record.meme_id)
                 else:

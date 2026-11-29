@@ -1650,15 +1650,14 @@ def test_meme_dual_scale_collection_and_admin_contracts(tmp_path: Path, monkeypa
             monkeypatch.setattr(meme_api, "get_memes_base_path", lambda: tmp_path / "memes")
             monkeypatch.setattr(persona_store, "is_repo_pack", lambda name: name == "市场只读包")
 
-            enqueued_jobs: list[tuple[str, str, bool]] = []
+            enqueued_jobs: list[tuple[str, str]] = []
 
             async def _fake_enqueue(
                 meme_id: str,
                 *,
                 mode: str = "auto",
-                force_run: bool = False,
             ) -> bool:
-                enqueued_jobs.append((meme_id, mode, force_run))
+                enqueued_jobs.append((meme_id, mode))
                 return True
 
             async def _noop_sync(_rec: AiMemeRecord) -> None:
@@ -1668,7 +1667,6 @@ def test_meme_dual_scale_collection_and_admin_contracts(tmp_path: Path, monkeypa
                 return None
 
             monkeypatch.setattr(meme_tagger, "enqueue_tag", _fake_enqueue)
-            monkeypatch.setattr(meme_tagger, "is_tagging_enabled", lambda: True)
             monkeypatch.setattr(meme_library.MemeLibrary, "sync_to_qdrant", staticmethod(_noop_sync))
             monkeypatch.setattr(meme_library, "write_member_payloads", _noop_payloads)
             monkeypatch.setattr(meme_api, "write_member_payloads", _noop_payloads)
@@ -1730,8 +1728,7 @@ def test_meme_dual_scale_collection_and_admin_contracts(tmp_path: Path, monkeypa
             bool_matched = qlocal_match(LocalMatchValue(value=False))
             assert isinstance(bool_matched, qm.MatchValue) and bool_matched.value is False
 
-            # 批量停用与强制重识别（即使关闭 meme_vlm_enable 也应 force_run=True 入队，且在线记录不降级）
-            monkeypatch.setattr(meme_tagger, "is_tagging_enabled", lambda: False)
+            # 批量停用与强制重识别（在线记录不降级）
             dis_res = await batch_update_memes(
                 MemeBatchUpdateRequest(meme_ids=[col_id], enabled=False),
                 _user=fake_admin,
@@ -1743,7 +1740,7 @@ def test_meme_dual_scale_collection_and_admin_contracts(tmp_path: Path, monkeypa
             enqueued_jobs.clear()
             retag_res = await retag_meme(col_id, _={})
             assert retag_res["status"] == 0
-            assert enqueued_jobs == [(col_id, "retag_overwrite", True)]
+            assert enqueued_jobs == [(col_id, "retag_overwrite")]
             still_online = await AiMemeRecord.get_by_meme_id(col_id)
             assert still_online is not None and still_online.status == "tagged"
 
@@ -1753,7 +1750,7 @@ def test_meme_dual_scale_collection_and_admin_contracts(tmp_path: Path, monkeypa
             enqueued_jobs.clear()
             batch_res = await batch_retag_pending(MemeBatchRetagRequest(mode="incomplete"), _={})
             assert batch_res["status"] == 0
-            assert enqueued_jobs == [(col_id, "complete_missing", True)]
+            assert enqueued_jobs == [(col_id, "complete_missing")]
 
     asyncio.run(_scenario())
 

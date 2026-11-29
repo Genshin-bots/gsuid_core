@@ -59,6 +59,8 @@ class StoreMemePackItem(TypedDict):
 class SeriesCountItem(TypedDict):
     name: str
     count: int
+    cover_store_id: str
+    cover_commit: str
 
 
 def _build_store_item(
@@ -120,13 +122,21 @@ async def meme_store_list(
     items = [_build_store_item(entry, installed, bound_by_pack_id) for entry in catalog]
 
     series_counter: dict[str, int] = {}
+    series_representative: dict[str, StoreMemePackItem] = {}
     for item in items:
         s_name = item["series"]
         if not s_name:
             continue
         series_counter[s_name] = (series_counter[s_name] if s_name in series_counter else 0) + 1
+        if s_name not in series_representative:
+            series_representative[s_name] = item
     series_list: list[SeriesCountItem] = [
-        SeriesCountItem(name=name, count=cnt)
+        SeriesCountItem(
+            name=name,
+            count=cnt,
+            cover_store_id=series_representative[name]["id"],
+            cover_commit=series_representative[name]["commit"],
+        )
         for name, cnt in sorted(series_counter.items(), key=lambda pair: (-pair[1], pair[0]))
     ]
 

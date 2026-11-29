@@ -58,25 +58,6 @@ async def init_meme_module():
 
     start_collect_worker()
 
-    # 4. 处理 inbox 中遗留的待打标图片（仅在 VLM 打标启用时；关闭时由 worker/scanner
-    #    在网页控制台开启 meme_vlm_enable 后自动补回 pending 记录）
-    from gsuid_core.ai_core.meme.config import meme_config
-
-    if meme_config.get_config("meme_vlm_enable").data:
-        try:
-            from gsuid_core.ai_core.meme.tagger import enqueue_tag
-            from gsuid_core.ai_core.meme.database_model import AiMemeRecord
-
-            pending_records = await AiMemeRecord.get_pending_records(limit=50)
-            for record in pending_records:
-                await enqueue_tag(record.meme_id)
-            if pending_records:
-                logger.info(t("log.meme.added_legacy_records_tagging", p0=len(pending_records)))
-        except Exception as e:
-            logger.warning(t("log.meme.process_legacy_record", e=e))
-    else:
-        logger.info(t("log.meme.vlm_tagging_enabled"))
-
     logger.info(t("log.meme.module_initialization_2"))
 
 
