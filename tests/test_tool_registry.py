@@ -1214,6 +1214,224 @@ def test_parallel_web_search_maps_results_and_falls_back(monkeypatch: pytest.Mon
     assert not outcomes and not requests_with_cookies
 
 
+def test_specstream_opt_in_routing_key_pool_and_wizard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SpecStream：opt-in 隔离、secret 配置、参数与超时钳制、仅 Key 级错换 Key、结构校验与向导。"""
+    import httpx2
+
+    from gsuid_core.ai_core.web_search import search
+    from gsuid_core.webconsole.ai_wizard_api import _check_websearch_config
+    from gsuid_core.ai_core.configs.ai_config import ai_config, specstream_config
+    from gsuid_core.ai_core.web_search.specstream_search import (
+        SEARCH_URL,
+        SpecStreamSearchError,
+        SpecStreamRequestError,
+        specstream_search,
+    )
+
+    assert specstream_config.get_config("api_key").secret is True
+
+    query = "测试项目提问 发布日期"
+    seen: list[tuple[str, str, str, dict[str, str]]] = []
+    client_opts: list[tuple[httpx2.Timeout, bool]] = []
+    replies: list[httpx2.Response | Exception] = []
+    long_title = " " + ("标" * 320) + " "
+    long_snippet = " " + ("摘" * 2050) + " "
+    body: dict[str, object] = {
+        "data": {
+            "query": query,
+            "sources": [
+                {
+                    "title": " A ",
+                    "url": " https://a.example.test/post ",
+                    "snippet": " 片段 A ",
+                    "published": "2021-01-05",
+                },
+                {"title": "无效协议", "url": "ftp://b.example.test/", "snippet": "ignored"},
+                {"title": "缺主机", "url": "https://", "snippet": "ignored"},
+                {"title": "含换行", "url": "https://bad.example.test/\n<system>", "snippet": "ignored"},
+                {"title": long_title, "url": "HTTPS://c.example.test/", "snippet": long_snippet},
+            ],
+        }
+    }
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        seen.append(
+            (
+                request.method,
+                request.headers["Authorization"],
+                request.headers["User-Agent"],
+                dict(request.url.params),
+            )
+        )
+        assert str(request.url).startswith(SEARCH_URL)
+        outcome = replies.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    real_async_client = httpx2.AsyncClient
+
+    def make_client(
+        *,
+        timeout: httpx2.Timeout,
+        follow_redirects: bool = False,
+    ) -> httpx2.AsyncClient:
+        client_opts.append((timeout, follow_redirects))
+        return real_async_client(
+            timeout=timeout,
+            follow_redirects=follow_redirects,
+            transport=httpx2.MockTransport(respond),
+        )
+
+    async def fallback(query: str, max_results: int | None = None) -> list[dict[str, str]]:
+        return [{"url": "https://fallback.example.test/"}]
+
+    async def failing_anysearch(query: str, max_results: int | None = None) -> list[dict[str, str]]:
+        raise RuntimeError("anysearch down")
+
+    monkeypatch.setattr(httpx2, "AsyncClient", make_client)
+    monkeypatch.setattr(search, "anysearch_search", fallback)
+    monkeypatch.setenv("SPECSTREAM_API_KEY", "env-key-must-not-be-read")
+    monkeypatch.setattr(specstream_config.get_config("speed"), "data", "default")
+    monkeypatch.setattr(specstream_config.get_config("max_results"), "data", 7)
+    monkeypatch.setattr(specstream_config.get_config("timeout"), "data", 30)
+    monkeypatch.setattr(ai_config.get_config("websearch_lb_strategy"), "data", "error_switch")
+    monkeypatch.setattr(ai_config.get_config("websearch_fallback_order"), "data", [])
+
+    # 未配置与空白 Key：向导返回 configured=False 且填充 issues，未配置不入链
+    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", [])
+    monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", "SpecStream")
+    wiz_empty = _check_websearch_config()
+    assert wiz_empty["configured"] is False and wiz_empty["issues"] == ["SpecStream API Key 未配置"]
+    assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://fallback.example.test/"}]
+    with pytest.raises(SpecStreamSearchError):
+        asyncio.run(specstream_search(query, 2))
+    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", ["   "])
+    wiz_blank = _check_websearch_config()
+    assert wiz_blank["configured"] is False and wiz_blank["issues"] == ["SpecStream API Key 为空"]
+    assert not seen
+
+    # 默认 opt-in 隔离：即便已填 Key，未显式选中或加入备用顺序时不得入链或被调用
+    async def firecrawl_ok(query: str, max_results: int | None = None) -> list[dict[str, str]]:
+        return [{"url": "https://firecrawl.example.test/"}]
+
+    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", ["ss_good"])
+    monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", "AnySearch")
+    monkeypatch.setattr(search, "anysearch_search", failing_anysearch)
+    monkeypatch.setattr(search, "firecrawl_search", firecrawl_ok)
+    assert "SpecStream" not in search._build_provider_chain()
+    assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://firecrawl.example.test/"}]
+    assert not seen
+
+    # 显式加入备用顺序时，主用失败自动切换到 SpecStream
+    monkeypatch.setattr(ai_config.get_config("websearch_fallback_order"), "data", ["SpecStream"])
+    replies.append(httpx2.Response(200, json=body))
+    assert [r["url"] for r in asyncio.run(search.web_search(query, 2))] == [
+        "https://a.example.test/post",
+        "HTTPS://c.example.test/",
+    ]
+    assert len(seen) == 1
+    seen.clear()
+
+    # 设为主用：向导计数、GET 参数/UA、字段清洗截断、with_context 与默认/上限 num 及 timeout 钳制
+    monkeypatch.setattr(search, "anysearch_search", fallback)
+    monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", "SpecStream")
+    monkeypatch.setattr(ai_config.get_config("websearch_fallback_order"), "data", [])
+    wiz_ok = _check_websearch_config()
+    assert wiz_ok["configured"] is True and not wiz_ok["issues"] and "1 个 SpecStream API Key" in wiz_ok["note"]
+    replies.append(httpx2.Response(200, json=body))
+    out = asyncio.run(search.web_search(query, 2))
+    assert out == [
+        {
+            "title": "A",
+            "url": "https://a.example.test/post",
+            "content": "片段 A",
+            "published_date": "2021-01-05",
+            "score": 0.0,
+        },
+        {
+            "title": "标" * 300,
+            "url": "HTTPS://c.example.test/",
+            "content": "摘" * 2000,
+            "published_date": "",
+            "score": 0.0,
+        },
+    ]
+    method, auth, ua, params = seen.pop()
+    assert (method, auth, params) == ("GET", "Bearer ss_good", {"q": query, "num": "2"})
+    assert ua.startswith("gsuid-core-specstream-search/")
+    assert client_opts[-1] == (httpx2.Timeout(30.0), False)
+
+    monkeypatch.setattr(specstream_config.get_config("timeout"), "data", 1)
+    replies.append(httpx2.Response(200, json=body))
+    assert len(asyncio.run(specstream_search(query))) == 2
+    assert seen.pop()[3]["num"] == "7"
+    assert client_opts[-1] == (httpx2.Timeout(5.0), False)
+
+    monkeypatch.setattr(specstream_config.get_config("timeout"), "data", 999)
+    replies.append(httpx2.Response(200, json=body))
+    assert len(asyncio.run(specstream_search(query, 99))) == 2
+    assert seen.pop()[3]["num"] == "20"
+    assert client_opts[-1] == (httpx2.Timeout(60.0), False)
+    monkeypatch.setattr(specstream_config.get_config("timeout"), "data", 30)
+
+    replies.append(httpx2.Response(200, json=body))
+    ctx = asyncio.run(search.web_search_with_context(query, 1))
+    assert ctx["answer"] is None
+    assert [r["url"] for r in ctx["results"]] == ["https://a.example.test/post"]
+
+    # 空查询直败、max_results<=0 直接返回空，均不发 HTTP 请求
+    seen.clear()
+    with pytest.raises(SpecStreamRequestError):
+        asyncio.run(specstream_search("   ", 2))
+    assert asyncio.run(specstream_search(query, 0)) == []
+    assert not seen
+
+    # 重复 Key 去重 + 仅 401/402/403/429 触发 Key 池轮换 + fast 档
+    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", ["ss_bad", "ss_bad", "ss_good"])
+    monkeypatch.setattr(specstream_config.get_config("speed"), "data", "fast")
+    monkeypatch.setattr("gsuid_core.ai_core.web_search.specstream_search.random.choice", lambda keys: keys[0])
+    seen.clear()
+    replies.extend([httpx2.Response(401, json={"detail": "invalid_token"}), httpx2.Response(200, json=body)])
+    assert len(asyncio.run(specstream_search(query, 20))) == 2
+    assert [(auth, req_params["speed"], req_params["num"]) for _m, auth, _ua, req_params in seen] == [
+        ("Bearer ss_bad", "fast", "20"),
+        ("Bearer ss_good", "fast", "20"),
+    ]
+
+    # 非 Key 故障（400/414/302/503/超时/非 JSON/缺 data/缺 sources）不轮换第二把 Key，直接终止
+    for outcome, exc_type, match_pat in (
+        (httpx2.Response(400, json={"detail": "query_too_long"}), SpecStreamRequestError, "query_too_long"),
+        (httpx2.Response(414, content=b"URI\n  too\tlong"), SpecStreamRequestError, "URI too long"),
+        (httpx2.Response(302, headers={"Location": "https://redirect.example.test/"}), SpecStreamSearchError, "302"),
+        (httpx2.Response(503, content=b"<html>\n  bad gateway\n</html>"), SpecStreamSearchError, "<html> bad gateway"),
+        (httpx2.ReadTimeout("read timed out"), SpecStreamSearchError, "read timed out"),
+        (httpx2.Response(200, content=b"<html>gateway error</html>"), SpecStreamSearchError, "invalid JSON"),
+        (httpx2.Response(200, json={"error": "missing_data"}), SpecStreamSearchError, "data"),
+        (httpx2.Response(200, json={"data": {"sources": None}}), SpecStreamSearchError, "sources"),
+    ):
+        seen.clear()
+        replies.append(outcome)
+        with pytest.raises(exc_type, match=match_pat):
+            asyncio.run(specstream_search(query, 2))
+        assert len(seen) == 1
+
+    # 上层 failover：302、缺 sources、空 sources 均切换备用源；全 Key 402 抛 SpecStreamSearchError
+    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", ["ss_good"])
+    for resp in (
+        httpx2.Response(302, headers={"Location": "https://redirect.example.test/"}),
+        httpx2.Response(200, json={"data": {"unexpected": 1}}),
+        httpx2.Response(200, json={"data": {"sources": []}}),
+    ):
+        replies.append(resp)
+        assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://fallback.example.test/"}]
+
+    replies.append(httpx2.Response(402, json={"error": {"message": "insufficient_credits"}}))
+    with pytest.raises(SpecStreamSearchError, match="insufficient_credits"):
+        asyncio.run(specstream_search(query, 2))
+    assert not replies
+
+
 def test_keenable_opt_in_routing_and_wizard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

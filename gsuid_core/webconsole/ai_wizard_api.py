@@ -228,6 +228,22 @@ def _check_websearch_config() -> Dict[str, Any]:
     elif provider == "Parallel":
         result["configured"] = True
         result["note"] = "Parallel 通过公开 MCP 端点搜索，无需 API Key"
+    elif provider == "SpecStream":
+        from gsuid_core.ai_core.configs.ai_config import specstream_config
+
+        api_keys = specstream_config.get_config("api_key").data
+        valid_keys = (
+            list(dict.fromkeys(k.strip() for k in api_keys if isinstance(k, str) and k.strip()))
+            if isinstance(api_keys, list)
+            else ([api_keys.strip()] if isinstance(api_keys, str) and api_keys.strip() else [])
+        )
+        if not api_keys or (isinstance(api_keys, list) and len(api_keys) == 0):
+            result["issues"].append("SpecStream API Key 未配置")
+        elif not valid_keys:
+            result["issues"].append("SpecStream API Key 为空")
+        else:
+            result["configured"] = True
+            result["note"] = f"已配置 {len(valid_keys)} 个 SpecStream API Key"
     elif provider == "MCP":
         # MCP 作为 web search 提供方，检查是否有相关工具
         try:
