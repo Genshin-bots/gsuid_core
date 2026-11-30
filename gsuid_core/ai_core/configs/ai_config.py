@@ -545,8 +545,8 @@ EXA_CONFIG: Dict[str, GSC] = {
 SPECSTREAM_CONFIG: Dict[str, GSC] = {
     "api_key": GsListStrConfig(
         "SpecStream API密钥",
-        "指定 SpecStream Search API 的密钥（Bearer），请前往 https://specstream.ai/workspace 的 Agents & API 页面创建。"
-        "支持多 Key 池轮询",
+        "指定 SpecStream Search API 的密钥（Bearer），仅读取本配置（不读环境变量）。"
+        "请前往 https://specstream.ai/workspace 的 Agents & API 页面创建。支持多 Key 池轮询",
         [],
         options=[],
     ),
@@ -557,9 +557,15 @@ SPECSTREAM_CONFIG: Dict[str, GSC] = {
         max_value=20,
         options=[5, 10, 15, 20],
     ),
+    "timeout": GsIntConfig(
+        "请求超时(秒)",
+        "调用 SpecStream Search API 的超时时间",
+        30,
+        options=[10, 15, 20, 30, 45, 60],
+    ),
     "speed": GsStrConfig(
         "搜索档位",
-        "default 为标准档（每千次 5 美元）；fast 约 1 秒返回搜索结果与摘要（每千次 1 美元）",
+        "default：标准档，结果更完整；fast：低延迟档，更快返回结果与摘要",
         "default",
         options=["default", "fast"],
     ),

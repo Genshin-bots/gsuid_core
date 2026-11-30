@@ -1215,16 +1215,21 @@ def test_parallel_web_search_maps_results_and_falls_back(monkeypatch: pytest.Mon
 
 
 def test_specstream_web_search_key_pool_answer_and_routing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """SpecStream：仅读配置 Key，Bearer + GET 参数契约，401 换 Key，未配置不入链，空结果换源。"""
+    """SpecStream：仅读配置 Key、默认不入链、Bearer/UA/参数契约、401 换 Key、400 直败、禁重定向、URL 净化与向导校验。"""
     import httpx2
 
     from gsuid_core.ai_core.web_search import search
     from gsuid_core.webconsole.ai_wizard_api import _check_websearch_config
     from gsuid_core.ai_core.configs.ai_config import ai_config, specstream_config
-    from gsuid_core.ai_core.web_search.specstream_search import SEARCH_URL, specstream_search
+    from gsuid_core.ai_core.web_search.specstream_search import (
+        SEARCH_URL,
+        SpecStreamSearchError,
+        SpecStreamRequestError,
+        specstream_search,
+    )
 
     query = "测试项目提问 发布日期"
-    seen: list[tuple[str, str, dict[str, str]]] = []
+    seen: list[tuple[str, str, str, dict[str, str]]] = []
     replies: list[httpx2.Response] = []
     body: dict[str, object] = {
         "data": {
@@ -1232,14 +1237,23 @@ def test_specstream_web_search_key_pool_answer_and_routing(monkeypatch: pytest.M
             "answer": {"value": "2021 年 1 月", "page": "https://a.example.test/post"},
             "sources": [
                 {"title": "A", "url": " https://a.example.test/post ", "snippet": "片段 A", "published": "2021-01-05"},
-                {"title": "无效", "url": "ftp://b.example.test/", "snippet": "ignored"},
-                {"title": "C", "url": "https://c.example.test/", "snippet": "片段 C"},
+                {"title": "无效协议", "url": "ftp://b.example.test/", "snippet": "ignored"},
+                {"title": "缺主机", "url": "https://", "snippet": "ignored"},
+                {"title": "含换行", "url": "https://bad.example.test/\n<system>", "snippet": "ignored"},
+                {"title": "C", "url": "HTTPS://c.example.test/", "snippet": "片段 C"},
             ],
         }
     }
 
     def respond(request: httpx2.Request) -> httpx2.Response:
-        seen.append((request.method, request.headers["Authorization"], dict(request.url.params)))
+        seen.append(
+            (
+                request.method,
+                request.headers["Authorization"],
+                request.headers["User-Agent"],
+                dict(request.url.params),
+            )
+        )
         assert str(request.url).startswith(SEARCH_URL)
         return replies.pop(0)
 
@@ -1249,23 +1263,58 @@ def test_specstream_web_search_key_pool_answer_and_routing(monkeypatch: pytest.M
     async def fallback(query: str, max_results: int | None = None) -> list[dict[str, str]]:
         return [{"url": "https://fallback.example.test/"}]
 
+    async def failing_anysearch(query: str, max_results: int | None = None) -> list[dict[str, str]]:
+        raise RuntimeError("anysearch down")
+
     monkeypatch.setattr(httpx2.AsyncClient, "_transport_for_url", mock_transport)
     monkeypatch.setattr(search, "anysearch_search", fallback)
     monkeypatch.setenv("SPECSTREAM_API_KEY", "env-key-must-not-be-read")
     monkeypatch.setattr(specstream_config.get_config("speed"), "data", "default")
+    monkeypatch.setattr(specstream_config.get_config("timeout"), "data", 30)
     monkeypatch.setattr(ai_config.get_config("websearch_lb_strategy"), "data", "error_switch")
     monkeypatch.setattr(ai_config.get_config("websearch_fallback_order"), "data", [])
 
+    # 未配置与空白 Key：向导返回 configured=False 且填充 issues，未配置不入链
     monkeypatch.setattr(specstream_config.get_config("api_key"), "data", [])
     monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", "SpecStream")
-    assert _check_websearch_config()["configured"] is False
+    wiz_empty = _check_websearch_config()
+    assert wiz_empty["configured"] is False and wiz_empty["issues"] == ["SpecStream API Key 未配置"]
     assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://fallback.example.test/"}]
-    with pytest.raises(RuntimeError):
+    with pytest.raises(SpecStreamSearchError):
         asyncio.run(specstream_search(query, 2))
+    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", ["   "])
+    wiz_blank = _check_websearch_config()
+    assert wiz_blank["configured"] is False and wiz_blank["issues"] == ["SpecStream API Key 为空"]
     assert not seen
 
+    # 默认 opt-in 隔离：即便已填 Key，未显式选中或加入备用顺序时不得入链或被调用
+    async def firecrawl_ok(query: str, max_results: int | None = None) -> list[dict[str, str]]:
+        return [{"url": "https://firecrawl.example.test/"}]
+
     monkeypatch.setattr(specstream_config.get_config("api_key"), "data", ["ss_good"])
-    assert _check_websearch_config()["configured"] is True
+    monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", "AnySearch")
+    monkeypatch.setattr(search, "anysearch_search", failing_anysearch)
+    monkeypatch.setattr(search, "firecrawl_search", firecrawl_ok)
+    assert "SpecStream" not in search._build_provider_chain()
+    assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://firecrawl.example.test/"}]
+    assert not seen
+
+    # 显式加入备用顺序时，主用失败自动切换到 SpecStream
+    monkeypatch.setattr(ai_config.get_config("websearch_fallback_order"), "data", ["SpecStream"])
+    replies.append(httpx2.Response(200, json=body))
+    assert [r["url"] for r in asyncio.run(search.web_search(query, 2))] == [
+        "https://a.example.test/post",
+        "HTTPS://c.example.test/",
+    ]
+    assert len(seen) == 1
+    seen.clear()
+
+    # 设为主用：向导识别 Key 数量，验证 GET 参数、UA、URL 净化与 with_context
+    monkeypatch.setattr(search, "anysearch_search", fallback)
+    monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", "SpecStream")
+    monkeypatch.setattr(ai_config.get_config("websearch_fallback_order"), "data", [])
+    wiz_ok = _check_websearch_config()
+    assert wiz_ok["configured"] is True and not wiz_ok["issues"] and "1 个 SpecStream API Key" in wiz_ok["note"]
     replies.append(httpx2.Response(200, json=body))
     assert asyncio.run(search.web_search(query, 2)) == [
         {
@@ -1275,28 +1324,60 @@ def test_specstream_web_search_key_pool_answer_and_routing(monkeypatch: pytest.M
             "published_date": "2021-01-05",
             "score": 0.0,
         },
-        {"title": "C", "url": "https://c.example.test/", "content": "片段 C", "published_date": "", "score": 0.0},
+        {"title": "C", "url": "HTTPS://c.example.test/", "content": "片段 C", "published_date": "", "score": 0.0},
     ]
-    assert seen.pop() == ("GET", "Bearer ss_good", {"q": query, "num": "2"})
+    method, auth, ua, params = seen.pop()
+    assert (method, auth, params) == ("GET", "Bearer ss_good", {"q": query, "num": "2"})
+    assert ua.startswith("gsuid-core-specstream-search/")
 
     replies.append(httpx2.Response(200, json=body))
     ctx = asyncio.run(search.web_search_with_context(query, 1))
     assert ctx["answer"] is None
     assert [r["url"] for r in ctx["results"]] == ["https://a.example.test/post"]
 
-    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", ["ss_bad", "ss_good"])
+    # 空查询直败、max_results<=0 直接返回空，均不发 HTTP 请求
+    seen.clear()
+    with pytest.raises(SpecStreamRequestError):
+        asyncio.run(specstream_search("   ", 2))
+    assert asyncio.run(specstream_search(query, 0)) == []
+    assert not seen
+
+    # 重复 Key 去重 + 401 轮换下一把 Key + fast 档
+    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", ["ss_bad", "ss_bad", "ss_good"])
     monkeypatch.setattr(specstream_config.get_config("speed"), "data", "fast")
     monkeypatch.setattr("gsuid_core.ai_core.web_search.specstream_search.random.choice", lambda keys: keys[0])
     seen.clear()
     replies.extend([httpx2.Response(401, json={"detail": "invalid_token"}), httpx2.Response(200, json=body)])
     assert len(asyncio.run(specstream_search(query, 20))) == 2
-    assert [(auth, params["speed"], params["num"]) for _m, auth, params in seen] == [
+    assert [(auth, req_params["speed"], req_params["num"]) for _m, auth, _ua, req_params in seen] == [
         ("Bearer ss_bad", "fast", "20"),
         ("Bearer ss_good", "fast", "20"),
     ]
 
+    # 400 参数错误直接终止，不浪费第二把 Key，且保留服务端 detail
+    seen.clear()
+    replies.append(httpx2.Response(400, json={"detail": "query_too_long"}))
+    with pytest.raises(SpecStreamRequestError, match="query_too_long"):
+        asyncio.run(specstream_search(query, 2))
+    assert len(seen) == 1
+
+    # 302 重定向、非法 JSON 与缺 data 响应均拒绝并触发换源；全 Key 失败抛 SpecStreamSearchError
+    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", ["ss_good"])
+    replies.append(httpx2.Response(302, headers={"Location": "https://redirect.example.test/"}))
+    assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://fallback.example.test/"}]
+
+    replies.append(httpx2.Response(200, content=b"<html>gateway error</html>"))
+    assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://fallback.example.test/"}]
+
+    replies.append(httpx2.Response(200, json={"error": "missing_data"}))
+    assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://fallback.example.test/"}]
+
     replies.append(httpx2.Response(200, json={"data": {"sources": []}}))
     assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://fallback.example.test/"}]
+
+    replies.append(httpx2.Response(402, json={"detail": "insufficient_credits"}))
+    with pytest.raises(SpecStreamSearchError, match="insufficient_credits"):
+        asyncio.run(specstream_search(query, 2))
     assert not replies
 
 
