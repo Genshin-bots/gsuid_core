@@ -100,7 +100,7 @@ AI_CONFIG: Dict[str, GSC] = {
         "网络搜索服务提供方（主用）",
         "指定网络搜索的主用提供方。未配置或主用无 Key 时走 AnySearch 匿名额度。"
         "Parallel 无需 API Key，选用后会将搜索词发送给 Parallel。"
-        "SpecStream 需在 specstream_config 填写 API Key。"
+        "SpecStream 需在「框架配置 → GsCore AI SpecStream搜索配置」（specstream_config.json）填写 API Key。"
         "多源策略非「无」时，失败会按备用顺序切换到其它已配置源",
         "AnySearch",
         options=[
@@ -549,6 +549,7 @@ SPECSTREAM_CONFIG: Dict[str, GSC] = {
         "请前往 https://specstream.ai/workspace 的 Agents & API 页面创建。支持多 Key 池轮询",
         [],
         options=[],
+        secret=True,
     ),
     "max_results": GsIntConfig(
         "最大搜索结果数",
@@ -559,8 +560,9 @@ SPECSTREAM_CONFIG: Dict[str, GSC] = {
     ),
     "timeout": GsIntConfig(
         "请求超时(秒)",
-        "调用 SpecStream Search API 的超时时间",
+        "调用 SpecStream Search API 的超时时间，默认 30 秒，范围 5–60 秒",
         30,
+        max_value=60,
         options=[10, 15, 20, 30, 45, 60],
     ),
     "speed": GsStrConfig(

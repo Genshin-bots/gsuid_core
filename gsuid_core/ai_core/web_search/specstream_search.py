@@ -21,14 +21,22 @@ from .date_utils import normalize_published_date
 SEARCH_URL = "https://api.specstream.ai/v1/web-search"
 _USER_AGENT = "gsuid-core-specstream-search/1.0"
 _MAX_NUM = 20
+_MIN_TIMEOUT_SEC = 5
+_MAX_TIMEOUT_SEC = 60
+_MAX_TITLE_CHARS = 300
+_MAX_SNIPPET_CHARS = 2000
 
 
 class SpecStreamSearchError(RuntimeError):
     """SpecStream 搜索失败（鉴权/额度/网络/响应异常等），供上层多源切换捕获。"""
 
 
+class SpecStreamKeyError(SpecStreamSearchError):
+    """SpecStream Key 级错误（401/402/403/429），仅此类错误触发 Key 池轮换。"""
+
+
 class SpecStreamRequestError(SpecStreamSearchError):
-    """SpecStream 请求参数错误（400/422 或空查询），换 Key 不会成功，直接终止轮询。"""
+    """SpecStream 请求参数错误（400/414/422 或空查询），换 Key 不会成功，直接终止。"""
 
 
 def _get_api_key_pool() -> list[str]:
@@ -56,7 +64,7 @@ def _clamp_num(n: int) -> int:
 
 def _timeout_sec() -> float:
     n = _as_int(specstream_config.get_config("timeout").data, 30)
-    return float(max(5, min(n, 120)))
+    return float(max(_MIN_TIMEOUT_SEC, min(n, _MAX_TIMEOUT_SEC)))
 
 
 def _speed() -> str:
@@ -82,6 +90,10 @@ def _str_field(item: dict[str, object], key: str) -> str:
     return str(item[key])
 
 
+def _compact_text(raw: str, limit: int = 200) -> str:
+    return " ".join(raw.split())[:limit]
+
+
 def _is_source_url(url: str) -> bool:
     if not url.lower().startswith(("http://", "https://")) or any(
         ch.isspace() or not ch.isprintable() or ch in "<>" for ch in url
@@ -94,20 +106,19 @@ def _is_source_url(url: str) -> bool:
 
 
 def _data_of(payload: object) -> dict[str, object]:
-    """取出 ``{"data": {...}}`` 中的对象；结构不符时抛 ValueError 以触发换源。"""
+    """取出 ``{"data": {...}}`` 中的对象；结构不符时抛 SpecStreamSearchError 以触发换源。"""
     root = _as_str_dict(payload)
     data = _as_str_dict(root["data"]) if root is not None and "data" in root else None
     if data is None:
-        raise ValueError("SpecStream 响应缺少 data 对象")
+        raise SpecStreamSearchError("SpecStream 响应缺少 data 对象")
     return data
 
 
 def _parse_results(data: dict[str, object], max_results: int) -> list[dict[str, str | float]]:
+    if "sources" not in data or not isinstance(data["sources"], list):
+        raise SpecStreamSearchError("SpecStream 响应缺少 sources 列表")
     results: list[dict[str, str | float]] = []
-    raw_items = data["sources"] if "sources" in data else None
-    if not isinstance(raw_items, list):
-        return results
-    for raw_item in raw_items:
+    for raw_item in data["sources"]:
         if len(results) >= max_results:
             break
         item = _as_str_dict(raw_item)
@@ -119,9 +130,9 @@ def _parse_results(data: dict[str, object], max_results: int) -> list[dict[str, 
         published = normalize_published_date(item["published"]) if "published" in item else ""
         results.append(
             {
-                "title": _str_field(item, "title"),
+                "title": _str_field(item, "title").strip()[:_MAX_TITLE_CHARS],
                 "url": url,
-                "content": _str_field(item, "snippet"),
+                "content": _str_field(item, "snippet").strip()[:_MAX_SNIPPET_CHARS],
                 "published_date": published or "",
                 "score": 0.0,
             }
@@ -133,16 +144,24 @@ def _error_detail(resp: httpx2.Response) -> str:
     try:
         payload: object = resp.json()
     except ValueError:
-        text = resp.text.strip()[:200]
+        text = _compact_text(resp.text)
         return f": {text}" if text else ""
     mapped = _as_str_dict(payload)
     if mapped is not None:
         for key in ("detail", "message", "error"):
-            if key in mapped and mapped[key] is not None:
-                val = str(mapped[key]).strip()
-                if val:
-                    return f": {val[:200]}"
-    text = resp.text.strip()[:200]
+            if key not in mapped or mapped[key] is None:
+                continue
+            nested = _as_str_dict(mapped[key])
+            if nested is not None:
+                for sub_key in ("detail", "message", "code"):
+                    if sub_key in nested and nested[sub_key] is not None:
+                        sub_val = _compact_text(str(nested[sub_key]))
+                        if sub_val:
+                            return f": {sub_val}"
+            val = _compact_text(str(mapped[key]))
+            if val:
+                return f": {val}"
+    text = _compact_text(resp.text)
     return f": {text}" if text else ""
 
 
@@ -153,14 +172,14 @@ def _raise_for_status(resp: httpx2.Response) -> None:
     if 300 <= status < 400:
         raise SpecStreamSearchError(f"SpecStream unexpected redirect HTTP {status}")
     detail = _error_detail(resp)
-    if status in (400, 422):
+    if status in (400, 414, 422):
         raise SpecStreamRequestError(f"SpecStream bad request HTTP {status}{detail}")
     if status in (401, 403):
-        raise SpecStreamSearchError(f"SpecStream auth HTTP {status}{detail}")
+        raise SpecStreamKeyError(f"SpecStream auth HTTP {status}{detail}")
     if status == 402:
-        raise SpecStreamSearchError(f"SpecStream credits HTTP 402{detail}")
+        raise SpecStreamKeyError(f"SpecStream credits HTTP 402{detail}")
     if status == 429:
-        raise SpecStreamSearchError(f"SpecStream rate limit HTTP 429{detail}")
+        raise SpecStreamKeyError(f"SpecStream rate limit HTTP 429{detail}")
     raise SpecStreamSearchError(f"SpecStream HTTP {status}{detail}")
 
 
@@ -208,14 +227,16 @@ async def specstream_search(
         remaining.remove(api_key)
         try:
             data = await _get_search(cleaned_query, num, api_key)
-        except SpecStreamRequestError:
-            raise
-        except (SpecStreamSearchError, httpx2.HTTPError, OSError, ValueError, TypeError) as e:
+        except SpecStreamKeyError as e:
             last_err = e
             if remaining:
                 tail = api_key[-4:] if len(api_key) > 4 else "key"
-                logger.warning(t("log.ai.websearch_specstream_api_key_trying", p0=tail))
+                logger.warning(t("log.ai.websearch_specstream_api_key_trying", p0=tail, e=e))
             continue
+        except SpecStreamSearchError:
+            raise
+        except (httpx2.HTTPError, OSError, ValueError) as e:
+            raise SpecStreamSearchError(f"SpecStream request failed: {e}") from e
         results = _parse_results(data, num)
         logger.info(t("log.ai.websearch_specstream_search_query", query=cleaned_query, p0=len(results)))
         return results
