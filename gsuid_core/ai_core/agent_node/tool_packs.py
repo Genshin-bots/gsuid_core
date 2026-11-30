@@ -53,6 +53,10 @@ _TASK_BASICS_TOOLS: List[str] = [
     "web_search_tool",
     "web_fetch_tool",
     "read_handle",
+    "load_skill",
+    "list_skills",
+    "read_skill_resource",
+    "run_skill_script",
     "run_code",
     "list_persisted_outputs",
 ]

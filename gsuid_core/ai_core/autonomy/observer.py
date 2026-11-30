@@ -19,12 +19,15 @@ from gsuid_core.ai_core.autonomy.models import (
 )
 from gsuid_core.ai_core.autonomy.select import (
     GROUP_CAP,
+    GROUP_LINE_CAP,
+    GROUP_LINE_CHARS,
     CARE_COOLDOWN_SECONDS,
     GROUP_LOOKBACK_SECONDS,
     _age_label,
     care_floor,
     eligible_user_ids,
     minimum_score_for,
+    is_noise_group_line,
     assemble_care_targets,
 )
 from gsuid_core.ai_core.database.models import UserFavorability, AIAutonomyActivity
@@ -145,8 +148,8 @@ async def build_observation(persona_name: str, *, now: float | None = None) -> O
     from gsuid_core.ai_core.agent_node.registry import list_nodes
 
     journal_text, _ = await to_thread(read_journal_for_context)(persona_name)
-    nodes = list_nodes()
-    roster = [f"{n.node_id}: {n.display_name}" for n in nodes[:15]]
+    nodes = [n for n in list_nodes() if n.in_roster]
+    roster = [f"{n.node_id}: {n.display_name}" for n in nodes[:8]]
     return ObservationDigest(
         persona_name=persona_name,
         bot_id=bot_id,
@@ -159,7 +162,6 @@ async def build_observation(persona_name: str, *, now: float | None = None) -> O
         arc_max_hops=traits.arc_persistence,
         care_targets=care,
         group_digests=groups,
-        available_plugins_summary=_plugin_names(),
         recently_used_tools=recent_tools,
         in_flight_tasks=in_flight,
         recent_proactive_records=proactive_records,
@@ -240,9 +242,15 @@ async def _groups(
     for line in ordered:
         if line.group_id is None:
             continue
-        group_lines = [item for item in sorted(lines, key=lambda item: item.ts) if item.group_id == line.group_id][-15:]
+        group_lines = [
+            item
+            for item in sorted(lines, key=lambda item: item.ts)
+            if item.group_id == line.group_id and not is_noise_group_line(item.text)
+        ][-GROUP_LINE_CAP:]
         recent = [
-            f"{'[你]' if item.role == 'assistant' else item.user_name}: {item.text[:160]}" for item in group_lines
+            f"{'[你]' if item.role == 'assistant' else item.user_name}: "
+            f"{' '.join(item.text.split())[:GROUP_LINE_CHARS]}"
+            for item in group_lines
         ]
         found.append(
             GroupObservation(
@@ -347,14 +355,6 @@ def _mood(persona_name: str) -> float:
     return score
 
 
-def _plugin_names() -> list[str]:
-    from gsuid_core.sv import SL
-
-    names = [name for name in SL.plugins if isinstance(name, str) and name]
-    names.sort()
-    return names[:30]
-
-
 def _master_ids() -> list[str]:
     raw = core_config.get_config("masters")
     if not isinstance(raw, list):
@@ -410,7 +410,6 @@ def _empty(persona_name: str) -> ObservationDigest:
         mood_score=0.0,
         care_targets=[],
         group_digests=[],
-        available_plugins_summary=[],
         recently_used_tools=[],
         in_flight_tasks=[],
         recent_proactive_records=[],

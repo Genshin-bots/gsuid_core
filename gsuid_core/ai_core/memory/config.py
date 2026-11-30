@@ -109,17 +109,17 @@ class MemoryConfig:
 
     @property
     def memory_inject_max_chars(self) -> int:
-        """单次注入对话上下文的记忆文本最大字符数（Token 预算）"""
+        """单次注入对话上下文的记忆文本严格最大字符数（唯一真值源）"""
         return mrc.get_config("memory_inject_max_chars").data
 
     @property
-    def memory_inject_wide_chars(self) -> int:
-        """逐份材料覆盖 / 长时序题的记忆总帽（``inject_memory_cap`` 的宽档）。"""
-        return self._eo_int("memory_inject_wide_chars", 48000, stored=True)
+    def memory_relevance_floor(self) -> float:
+        """记忆检索相关度门下限（Reranker 分或原始稠密余弦分）。"""
+        return float(mrc.get_config("memory_relevance_floor").data)
 
     @property
     def evidence_mode(self) -> bool:
-        """记忆证据优先模式：默认关闭；开启后跳过目录卡并直接按宽档注入证据正文。"""
+        """记忆证据优先模式：默认关闭；开启后跳过目录卡，在 memory_inject_max_chars 预算内直接注入证据正文。"""
         return bool(mrc.get_config("evidence_mode").data)
 
     @property
@@ -201,6 +201,32 @@ class MemoryConfig:
         指定被动感知的范围
         """
         return mrc.get_config("memory_session").data
+
+    @property
+    def external_bot_ids(self) -> list[str]:
+        """同群外部第三方机器人账号列表（不进长期记忆与图片记忆）。"""
+        raw = mrc.get_config("external_bot_ids").data
+        if not isinstance(raw, list):
+            return []
+        return [str(x).strip() for x in raw if str(x).strip()]
+
+    @property
+    def window_max_messages(self) -> int:
+        """单窗最大聚合消息条数（默认 50）。"""
+        val = self._eo_int("window_max_messages", 50, stored=True)
+        return max(10, val)
+
+    @property
+    def window_idle_seconds(self) -> int:
+        """窗口空闲刷盘等待秒数（默认 480）。"""
+        val = self._eo_int("window_idle_seconds", 480, stored=True)
+        return max(30, val)
+
+    @property
+    def window_max_age_seconds(self) -> int:
+        """窗口自首条消息起算的最长驻留秒数（默认 3600）。"""
+        val = self._eo_int("window_max_age_seconds", 3600, stored=True)
+        return max(120, val)
 
 
 # 全局单例

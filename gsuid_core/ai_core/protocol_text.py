@@ -321,11 +321,41 @@ def _strip_special_control_tokens(text: str) -> str:
 
 _RESOURCE_HANDLE_RE = re.compile(rf"`*(?:{INTERNAL_HANDLE_PATTERN})`*", re.IGNORECASE)
 _RESOURCE_HANDLE_HINTS = INTERNAL_HANDLE_HINTS
-_HANDLE_UNIT = rf"(?:(?:内部句柄|产物句柄|资源\s*ID|句柄)\s*[:：]\s*)?`*(?:{INTERNAL_HANDLE_PATTERN})`*"
+_HANDLE_UNIT = rf"(?:(?:内部句柄|产物句柄|资源\s*ID|句柄|persisted\s+id)\s*[:：=]\s*)?`*(?:{INTERNAL_HANDLE_PATTERN})`*"
 _HANDLE_STRIP_RE = re.compile(
     rf"(?:\(\s*{_HANDLE_UNIT}\s*\)|（\s*{_HANDLE_UNIT}\s*）|\[\s*{_HANDLE_UNIT}\s*\]|【\s*{_HANDLE_UNIT}\s*】|{_HANDLE_UNIT})",
     re.IGNORECASE,
 )
+
+# 非媒体内部句柄（to_ / sa_ / dlg_ / note: / kb_* / journal:）：出站闸直接本地剥除，
+# 保留 res_/img_/aud_/vid_/fil_ 留给呈现层按需补发图片后再清理。
+_NON_MEDIA_HANDLE_HINTS: tuple[str, ...] = ("to_", "sa_", "dlg_", "note:", "kb_plugin:", "kb_kbdoc:", "journal:")
+_NON_MEDIA_HANDLE_PATTERN = (
+    r"(?<![A-Za-z0-9_])(?:to|sa)_[0-9a-fA-F]{6,}(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])dlg_[0-9a-fA-F-]{8,}(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])note:[^\s:：,，。；;、？！!?）)\]】」』`\"'<>]+:[^\s:：,，。；;、？！!?）)\]】」』`\"'<>]+"
+    r"|(?<![A-Za-z0-9_])(?:kb_plugin|kb_kbdoc):[^\s：,，。；;、？！!?）)\]】」』`\"'<>]+"
+    r"|(?<![A-Za-z0-9_])journal:[^\s:：,，。；;、？！!?）)\]】」』`\"'<>]+:[^\s：,，。；;、？！!?）)\]】」』`\"'<>]*\d{4}-\d{2}(?:-\d{2})?"
+)
+_NON_MEDIA_HANDLE_UNIT = (
+    rf"(?:(?:内部句柄|产物句柄|资源\s*ID|句柄|persisted\s+id)\s*[:：=]\s*)?`*(?:{_NON_MEDIA_HANDLE_PATTERN})`*"
+)
+_NON_MEDIA_HANDLE_STRIP_RE = re.compile(
+    rf"(?:\(\s*{_NON_MEDIA_HANDLE_UNIT}\s*\)|（\s*{_NON_MEDIA_HANDLE_UNIT}\s*）|"
+    rf"\[\s*{_NON_MEDIA_HANDLE_UNIT}\s*\]|【\s*{_NON_MEDIA_HANDLE_UNIT}\s*】|{_NON_MEDIA_HANDLE_UNIT})",
+    re.IGNORECASE,
+)
+
+
+def strip_non_media_handles(text: str) -> str:
+    """本地剥除 to_/sa_/dlg_/note:/kb_*/journal: 非媒体句柄，零 LLM 重跑。"""
+    lower = text.lower()
+    if not any(h in lower for h in _NON_MEDIA_HANDLE_HINTS):
+        return text
+    cleaned = _NON_MEDIA_HANDLE_STRIP_RE.sub("", text)
+    if cleaned != text:
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return cleaned
 
 
 def _strip_resource_handles(text: str) -> str:

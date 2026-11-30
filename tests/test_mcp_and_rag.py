@@ -562,6 +562,24 @@ def test_evidence_block_groups_and_credential_invalidation(monkeypatch: pytest.M
     monkeypatch.setattr(providers, "get_state_provider", lambda service: stub if service == svc else None)
 
     async def scenario() -> None:
+        # 普通插件非凭据观测已在时间线带〔依据:…〕，证据块不重复转储
+        store.append(
+            Observation(
+                obs_id="ob_plain01",
+                session_id=sid,
+                tool_name="plain_query",
+                service="PlainPlugin",
+                requested_by="100000001",
+                requested_by_seq=2,
+                credential_owner=None,
+                outcome="data",
+                observed_at=time.time() - 40,
+                summary="普通公开查询",
+                handle="",
+            )
+        )
+        assert await render_evidence_block(sid, bot, target_uids=["100000002"], records=[]) == ""
+
         store.append(
             Observation(
                 obs_id="ob_test01",
@@ -583,7 +601,7 @@ def test_evidence_block_groups_and_credential_invalidation(monkeypatch: pytest.M
         ]
 
         block = await render_evidence_block(sid, bot, target_uids=["100000002"], records=records)
-        assert "（证据）" in block and "替别人查的：" in block and "ob_test01" in block
+        assert "（证据）" in block and "ob_test01" in block and "ob_plain01" not in block
         assert "替测试用户A查" in block and "已绑定" in block and "测试用户B" in block
         assert "缺凭据" in block
 
@@ -859,25 +877,71 @@ def test_cognition_rendering_and_hub_selection(tmp_path: Path, monkeypatch: pyte
     assert "弱相关" not in rendered_only_weak
 
     async def scenario() -> None:
+        from gsuid_core.ai_core.self_cognition import note_applies_to_speaker
+        from gsuid_core.ai_core.cognition.types import MEMORY_KINDS
+        from gsuid_core.ai_core.cognition.facade import kinds_from_names, strip_speaker_from_query
+        from gsuid_core.ai_core.buildin_tools.rag_search import (
+            OTHER_PAGE,
+            EPISODE_PAGE,
+            KNOWLEDGE_CATALOG,
+            _CatalogRow,
+            format_knowledge_catalog,
+        )
+
+        # kinds 分组别名解析、空结果不诱导反复重搜、括号 4 位用户 ID 笔记隔离
+        assert MEMORY_KINDS <= kinds_from_names({"memory"})
+        assert CogKind.SELF_NOTE in kinds_from_names({"note", "journal"})
+        assert "换一种问法重试" not in render_cognition_block("未命中查询", [])
+        assert note_applies_to_speaker("测试用户B(2001) 喜欢喝拿铁", "100000001") is False
+        assert note_applies_to_speaker("测试用户B(2001) 喜欢喝拿铁", "2001") is True
+
+        # 说话人 ID 与昵称剥离、结构化事实在前且单页受 2000 字帽约束、目录合入单层 untrusted
+        assert (
+            strip_speaker_from_query("100000001 测试用户A 喜欢喝什么", "100000001", speaker_names=("测试用户A",))
+            == "喜欢喝什么"
+        )
+        assert strip_speaker_from_query("测试用户A", "100000001", speaker_names=("测试用户A",)) == "测试用户A"
+        assert (OTHER_PAGE, EPISODE_PAGE, KNOWLEDGE_CATALOG) == (6, 6, 5)
+        cat_txt = format_knowledge_catalog(
+            [
+                _CatalogRow("章节一", "kb_plugin:d1", -1, ("预览A",)),
+                _CatalogRow("章节二", "kb_plugin:d2", -1, ("预览B",)),
+            ],
+            {},
+        )
+        assert cat_txt.count("<untrusted") == 1 and "章节一" in cat_txt and "章节二" in cat_txt
+
+        # 结构化事实排在对话片段前，单页总字符不超过 2000（整条分页）
+        big_eps = [
+            CognitiveHit(
+                kind=CogKind.EPISODE, id=f"ep_big_{i}", title="", summary="甲" * 340, score=0.9, high_confidence=True
+            )
+            for i in range(8)
+        ]
+        ordered_pages = line_pages([*big_eps, strong_fact])
+        assert ordered_pages and ordered_pages[0][0].id == "fact_1"
+        assert len(ordered_pages) >= 2 and all(
+            sum(len(h.render_line(i + 1)) for i, h in enumerate(p)) <= 2050 for p in ordered_pages
+        )
+
         clear_entity_index()
         try:
             async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="cog-hub.db"):
                 id1 = await AICogNode.upsert(kind=CogKind.ENTITY, ref="world:demo:h1", title="测试专名实体")
                 id2 = await AICogNode.upsert(kind=CogKind.ENTITY, ref="world:demo:h2", title="测试词条二")
                 id3 = await AICogNode.upsert(kind=CogKind.ENTITY, ref="world:demo:h3", title="测试词条三")
-                id4 = await AICogNode.upsert(kind=CogKind.ENTITY, ref="world:demo:h4", title="测试词条四")
-                assert id1 is not None and id2 is not None and id3 is not None and id4 is not None
+                assert id1 is not None and id2 is not None and id3 is not None
 
+                # CogKind.ENTITY 不再触发二跳盲展世界枢纽，仅 query 直提专名或 KNOWLEDGE 命中才展开
                 hits = [
                     CognitiveHit(kind=CogKind.ENTITY, id=f"node_{id2}", title="测试词条二", summary="", score=0.9),
                     CognitiveHit(kind=CogKind.ENTITY, id=f"node_{id3}", title="测试词条三", summary="", score=0.8),
-                    CognitiveHit(kind=CogKind.ENTITY, id=f"node_{id4}", title="测试词条四", summary="", score=0.7),
                 ]
                 shown, extra_titles = await hub_mod._hubs_from_hits(
                     hits, "测试专名实体", scope=CogScope(group_id="", user_id="")
                 )
-                assert [n.title for n in shown] == ["测试专名实体", "测试词条二"]
-                assert extra_titles == ["测试词条三", "测试词条四"]
+                assert [n.title for n in shown] == ["测试专名实体"]
+                assert extra_titles == []
         finally:
             clear_entity_index()
 

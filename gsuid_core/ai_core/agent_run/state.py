@@ -121,8 +121,6 @@ class RunOnceState:
     opening_missed: bool = False
     # 有活跃任务且本轮真人句很短：瘦检索、跳过群画像标签，保住委派查询工具。
     in_flight_short: bool = False
-    # 点名且本轮检索装上了查询工具：零工具事实回答要拦。
-    entity_routed: bool = False
     # 出图委派已收到异步 ack / 完成回执；失败回执在未 ack 时回滚抢先静默。
     render_ack_seen: bool = False
     # 主通道已成功发送的台词段数（单轮出站配额兜底，见 4.10）
@@ -186,6 +184,7 @@ class RunOnceState:
     # 已开始的模型请求次数。超轮数拿不到 result.usage，用量按请求累加。
     model_requests: int = 0
     iter_nudged: bool = False
+    usage_requests: int = 0
     usage_input_tokens: int = 0
     usage_output_tokens: int = 0
     usage_cache_read_tokens: int = 0

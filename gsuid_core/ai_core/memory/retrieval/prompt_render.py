@@ -14,14 +14,18 @@ from dataclasses import field, dataclass
 
 from gsuid_core.ai_core.content_guard import wrap_untrusted
 from gsuid_core.ai_core.control.lines import (
-    SPEECH_ACT_HINT,
     MEMORY_STAGING_NOTE,
     MEMORY_CONFLICT_NOTE,
+    MEMORY_RUMOR_DENIED_TAG,
+    MEMORY_RETRACTED_EDGE_TAG,
+    MEMORY_SUPERSEDED_EDGE_TAG,
     MEMORY_TIMELINE_ORDER_NOTE,
-    MEMORY_SPEAKER_ISOLATION_NOTE,
+    MEMORY_RUMOR_UNCONFIRMED_TAG,
 )
 from gsuid_core.ai_core.memory.config import memory_config
+from gsuid_core.ai_core.memory.privacy import is_assistant_episode
 from gsuid_core.ai_core.memory.ingestion.algebra import _DANGLING_FACT_RE
+from gsuid_core.ai_core.memory.retrieval.relevance import is_relevant
 
 from .types import (
     Edge,
@@ -32,7 +36,7 @@ from .types import (
     ThreadSummary,
     MemoryEventCue,
 )
-from .event_time import event_at_from_text
+from .event_time import effective_event_at, event_at_from_text
 
 MemoryIntent = str
 _UNTRUSTED_WRAP_OVERHEAD = len(wrap_untrusted("memory_recall", ""))
@@ -41,6 +45,13 @@ _TS_MAX = 4_102_444_800.0
 
 _TRIVIA_FACT_RE = re.compile(r"(提及|提到|询问|聊到|讨论|说起|谈到)")
 _IDENTITY_FACT_KEYWORDS = ("本人是", "就是", "叫做", "别名")
+_TEMPLATE_DATE_RE = re.compile(r"\d{4}[-年/]\d{1,2}[-月/]\d{1,2}日?|\d{1,2}月\d{1,2}日")
+_TEMPLATE_TIME_RE = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")
+_TEMPLATE_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+_TEMPLATE_PUNCT_RE = re.compile(r"[\s，,。\.！!？\?：:；;、（）()\[\]【】「」『』\"'`~·—\-_]+")
+_DIALOGUE_EP_CAP = 520
+_DIALOGUE_FALLBACK_LINES = 4
+_DIALOGUE_FALLBACK_CHARS = 320
 
 _SENSITIVE_FACT_RE = re.compile(
     r"催婚|相亲|离婚|分手|出轨|怀孕|堕胎|"
@@ -101,6 +112,11 @@ def _sensitive_fact_hit(fact: str, extra_terms: Sequence[str] = ()) -> bool:
     return any(w in fact or w in normalized for w in extra_terms)
 
 
+def fact_dedup_sig(fact: str) -> str:
+    """规范化事实前 24 字指纹，供长期记忆块与人物锚点块共用去重。"""
+    return fact.strip().lower().replace(" ", "")[:24]
+
+
 def _fact_mentions_speaker(edge: Edge, speaker_ids: set[str] | set[object]) -> bool:
     blob = f"{edge['source_name'] or ''}|{edge['fact'] or ''}"
     for sid in speaker_ids:
@@ -131,14 +147,131 @@ def _ts_to_dt(ts: float | int | None) -> datetime | None:
 
 
 def _edge_date_prefix(e: Edge) -> str:
+    """仅保留与主日期不同的补充日期标签，避免同一天输出两个 [YYYY-MM-DD]。"""
     said = _ts_to_dt(e["valid_at_ts"] if "valid_at_ts" in e else None)
     if said is None:
         return ""
-    stamp = f"[{said.strftime('%Y-%m-%d')}] "
+    said_str = said.strftime("%Y-%m-%d")
+    stamp = coalesce_ts(e)
+    stamp_str = datetime.fromtimestamp(stamp).strftime("%Y-%m-%d") if 0 < stamp <= _TS_MAX else ""
+    parts: list[str] = []
+    if said_str and said_str != stamp_str:
+        parts.append(f"[{said_str}] ")
     ev = event_at_from_text(e["fact"] or "", said)
     if ev.date() != said.date():
-        stamp += f"[发生 {ev.strftime('%Y-%m-%d')}] "
-    return stamp
+        ev_str = ev.strftime("%Y-%m-%d")
+        if ev_str != stamp_str:
+            parts.append(f"[发生 {ev_str}] ")
+    return "".join(parts)
+
+
+def _template_jaccard(a: frozenset[str], b: frozenset[str]) -> float:
+    if not a or not b:
+        return 0.0
+    union = len(a | b)
+    return (len(a & b) / union) if union else 0.0
+
+
+def _extract_fact_anchors(pairs: Sequence[tuple[Edge, str]]) -> frozenset[str]:
+    """从本轮入围核心事实抽取三级锚点词（完整实体名 + 去实体名后的显著词），防人名被拆成噪点二元组。"""
+    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens
+
+    anchors: set[str] = set()
+    for edge, fact in pairs:
+        body = fact
+        for field_name in ("source_name", "target_name"):
+            if field_name in edge:
+                raw_name = str(edge[field_name] or "").strip()
+                if len(raw_name) >= 2 and raw_name not in _EPISODE_STOP_WORDS:
+                    anchors.add(raw_name.casefold())
+                    body = body.replace(raw_name, " ")
+        for tok in query_tokens(body):
+            low = tok.casefold()
+            if len(low) >= 2 and low not in _EPISODE_STOP_WORDS:
+                anchors.add(low)
+            if len(anchors) >= 32:
+                return frozenset(anchors)
+    return frozenset(anchors)
+
+
+def _join_lines_budget(lines: Sequence[str], max_chars: int) -> str:
+    taken = _take_lines(list(lines), max_chars, sep_len=1)
+    if taken and len(taken[0]) > max_chars:
+        return taken[0][: max(1, max_chars - 1)] + "…"
+    return "\n".join(taken)
+
+
+def _excerpt_dialogue_window(
+    raw: str,
+    *,
+    query: str,
+    speaker_anchors: frozenset[str],
+    fact_anchors: frozenset[str],
+    max_chars: int = _DIALOGUE_EP_CAP,
+    radius: int = 2,
+    fallback_tail_lines: int = _DIALOGUE_FALLBACK_LINES,
+    fallback_max_chars: int = _DIALOGUE_FALLBACK_CHARS,
+) -> str:
+    """多行群聊片段的三级锚点行窗口裁剪；无命中回退末尾最新若干行。"""
+    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens
+
+    lines = [ln.rstrip() for ln in raw.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return raw[:max_chars]
+
+    q_anchors = [tok.casefold() for tok in query_tokens(query) if len(tok) >= 2 and tok not in _EPISODE_STOP_WORDS]
+    sp_anchors = [s.casefold() for s in speaker_anchors if len(s) >= 2]
+    f_anchors = [f for f in fact_anchors if len(f) >= 2]
+
+    scored: list[tuple[float, int]] = []
+    for idx, ln in enumerate(lines):
+        low = ln.casefold()
+        score = 0.0
+        q_hits = sum(1 for tok in q_anchors if tok in low)
+        if q_hits:
+            score += min(q_hits, 3) * 3.0
+        if any(sp in low for sp in sp_anchors):
+            score += 2.0
+        f_score = sum(2.0 if len(tok) >= 4 else 1.0 for tok in f_anchors if tok in low)
+        if f_score > 0.0:
+            score += min(f_score, 8.0)
+        if score > 0.0:
+            scored.append((score, idx))
+
+    if not scored:
+        tail = lines[-fallback_tail_lines:]
+        omitted = len(lines) > len(tail)
+        budget = min(max_chars, fallback_max_chars)
+        body = _join_lines_budget(tail, max(40, budget - (2 if omitted else 0)))
+        return f"…\n{body}" if omitted and body else body
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    chosen_centers: list[int] = []
+    for _, idx in scored:
+        if all(abs(idx - c) > radius * 2 for c in chosen_centers):
+            chosen_centers.append(idx)
+            if len(chosen_centers) >= 2:
+                break
+
+    intervals: list[tuple[int, int]] = []
+    for center in sorted(chosen_centers):
+        lo = max(0, center - radius)
+        hi = min(len(lines) - 1, center + radius)
+        if intervals and lo <= intervals[-1][1] + 1:
+            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], hi))
+        else:
+            intervals.append((lo, hi))
+
+    out_lines: list[str] = []
+    if intervals[0][0] > 0:
+        out_lines.append("…")
+    for pos, (lo, hi) in enumerate(intervals):
+        if pos > 0:
+            out_lines.append("…")
+        out_lines.extend(lines[lo : hi + 1])
+    if intervals[-1][1] < len(lines) - 1:
+        out_lines.append("…")
+    return _join_lines_budget(out_lines, max_chars)
 
 
 def _complete_fact_subject(fact: str, source_name: str) -> str:
@@ -168,14 +301,15 @@ def _edge_stamp(edge: Edge) -> str:
     return f" · {datetime.fromtimestamp(stamp).strftime('%Y-%m-%d')}"
 
 
-def _take_lines(items: list[str], budget: int) -> list[str]:
+def _take_lines(items: list[str], budget: int, *, sep_len: int = 0) -> list[str]:
     out: list[str] = []
     used = 0
     for line in items:
-        if used + len(line) > budget and out:
+        add = len(line) + (sep_len if out else 0)
+        if used + add > budget and out:
             break
         out.append(line)
-        used += len(line)
+        used += add
     return out
 
 
@@ -196,24 +330,32 @@ def _take_even_lines(items: list[str], budget: int) -> list[str]:
     return out
 
 
-def _take_head_tail_lines(items: list[str], budget: int) -> list[str]:
+def _take_uniform_span_lines(items: list[str], budget: int) -> list[str]:
+    """全时段均匀采样（二分中点优先），保留起、中、终各段而不砍掉中段。"""
     n = len(items)
     if n == 0:
         return []
     if sum(len(x) for x in items) <= budget:
-        return items
+        return list(items)
+    order: list[int] = [0]
+    if n > 1:
+        order.append(n - 1)
+    queue: list[tuple[int, int]] = [(0, n - 1)] if n > 2 else []
+    q_idx = 0
+    while q_idx < len(queue):
+        lo, hi = queue[q_idx]
+        q_idx += 1
+        mid = (lo + hi) // 2
+        if mid > lo and mid < hi:
+            order.append(mid)
+            if mid - lo > 1:
+                queue.append((lo, mid))
+            if hi - mid > 1:
+                queue.append((mid, hi))
     keep: set[int] = set()
     used = 0
-    i, j = 0, n - 1
-    left = True
-    while i <= j:
-        idx = i if left else j
+    for idx in order:
         ln = len(items[idx])
-        if left:
-            i += 1
-        else:
-            j -= 1
-        left = not left
         if used + ln > budget and keep:
             continue
         keep.add(idx)
@@ -221,50 +363,167 @@ def _take_head_tail_lines(items: list[str], budget: int) -> list[str]:
     return [items[k] for k in range(n) if k in keep]
 
 
-def _assistant_turn(raw: str) -> bool:
-    low = raw.lstrip().lower()
-    return low.startswith("assistant:") or raw.lstrip().startswith("[我此前说过]")
+_POLARITY_CHANGE_MARKERS: tuple[str, ...] = (
+    "不要",
+    "不用",
+    "不能",
+    "不可",
+    "别",
+    "勿",
+    "禁止",
+    "严禁",
+    "避免",
+    "不再",
+    "没去",
+    "不去",
+    "没有",
+    "取消",
+    "放弃",
+    "撤销",
+    "撤回",
+    "退掉",
+    "改去",
+    "改为",
+    "换成",
+    "作废",
+    "不",
+    "never",
+    "don't",
+    "dont",
+    "avoid",
+    "cancel",
+    "no ",
+)
+_EP_STAMP_PREFIX_RE = re.compile(r"^(?:\[\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?\]\s*)+")
+_EP_TAG_PREFIX_RE = re.compile(r"^(?:\[(?:群:[^\]]+|我此前说过|发生\s+[^\]]+|已撤回[^\]]*|已更新[^\]]*)\]\s*)+")
+_EP_SPEAKER_PREFIX_RE = re.compile(
+    r"^\s*[^\n:：]{1,60}?(?:\((?:用户ID[:：])?[0-9A-Za-z_.-]{1,64}\))?\s*(?:->\s*回复[^\n:：]*|@[^\n:：]*)?[:：]\s*"
+)
+
+
+def _has_polarity_marker(text: str) -> bool:
+    low = (text or "").casefold()
+    return any(m in low for m in _POLARITY_CHANGE_MARKERS)
+
+
+def _strip_dates_times(text: str) -> str:
+    body = _TEMPLATE_DATE_RE.sub("", text.casefold())
+    return _TEMPLATE_TIME_RE.sub("", body)
+
+
+def is_safe_near_duplicate(a: str, b: str, *, jaccard_floor: float = 0.78) -> bool:
+    """唯一安全去重判定：极性/状态变更词不一致绝不合并，数值须一致且高重合。"""
+    sa = (a or "").strip()
+    sb = (b or "").strip()
+    if not sa or not sb:
+        return False
+    if _has_polarity_marker(sa) != _has_polarity_marker(sb):
+        return False
+    no_dt_a = _strip_dates_times(sa)
+    no_dt_b = _strip_dates_times(sb)
+    norm_a = _TEMPLATE_PUNCT_RE.sub("", no_dt_a)
+    norm_b = _TEMPLATE_PUNCT_RE.sub("", no_dt_b)
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+    if _TEMPLATE_NUM_RE.findall(no_dt_a) != _TEMPLATE_NUM_RE.findall(no_dt_b):
+        return False
+    if len(norm_a) < 6 or len(norm_b) < 6:
+        return False
+    ga = frozenset(norm_a[i : i + 2] for i in range(len(norm_a) - 1))
+    gb = frozenset(norm_b[i : i + 2] for i in range(len(norm_b) - 1))
+    return _template_jaccard(ga, gb) >= jaccard_floor
+
+
+def _strip_episode_message_prefix(raw: str) -> str:
+    body = (raw or "").strip()
+    body = _EP_STAMP_PREFIX_RE.sub("", body)
+    body = _EP_TAG_PREFIX_RE.sub("", body)
+    body = _EP_SPEAKER_PREFIX_RE.sub("", body)
+    return body.strip()
+
+
+def _episode_in_thread_view(raw: str, thread_view_text: str) -> bool:
+    """若记忆片段单条正文已原样出现在本轮线程视图中，则跳过以防同轮复读。"""
+    if not thread_view_text or not raw:
+        return False
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if len(lines) != 1:
+        return False
+    body = _strip_episode_message_prefix(lines[0])
+    return len(body) >= 6 and body in thread_view_text
+
+
+def _dedup_episodes_keep_newest(episodes: list[Episode]) -> list[Episode]:
+    """用 is_safe_near_duplicate 去重片段；真重复保留 valid_at 最新者（平手留更长）。"""
+    kept: list[Episode] = []
+    for ep in episodes:
+        cur_raw = (ep["content"] or "").strip()
+        if not cur_raw:
+            continue
+        cur_ts = (ep["valid_at"] or "").strip()
+        merged_idx = -1
+        for idx, prev in enumerate(kept):
+            prev_raw = (prev["content"] or "").strip()
+            if is_safe_near_duplicate(cur_raw, prev_raw):
+                merged_idx = idx
+                prev_ts = (prev["valid_at"] or "").strip()
+                if (cur_ts, len(cur_raw)) > (prev_ts, len(prev_raw)):
+                    kept[idx] = ep
+                break
+        if merged_idx < 0:
+            kept.append(ep)
+    return kept
+
+
+def _episode_relevance_scores(ep: Episode) -> tuple[float | None, float | None]:
+    rr = float(ep["rerank_score"]) if "rerank_score" in ep else None
+    if "dense_score" in ep:
+        return float(ep["dense_score"]), rr
+    if "score" in ep:
+        sc = float(ep["score"])
+        # RRF 融合分在 ~0.01..0.05 区间，不是余弦分；>0.1 视为直传相似度分（如测试夹具）。
+        if sc > 0.1:
+            return sc, rr
+    return None, rr
 
 
 def _filter_point_lookup_episodes(
     episodes: list[Episode],
     query: str,
     *,
-    dense_anchor_cap: int = 2,
     direct_hit_cap: int = 6,
+    relevance_floor: float | None = None,
+    speaker_names: Sequence[str] = (),
+    persona_surfaces: Sequence[str] = (),
 ) -> list[Episode]:
-    """点查/闲聊剥离低相关纯稠密凑数片段，保留双路/词面命中与至多 2 条顶部语义锚点。"""
-    if not episodes or not query.strip():
-        return episodes[: max(dense_anchor_cap, 2)]
+    """点查统一走 is_relevant 相关度门 + 安全去重，无命中返回空列表。"""
+    if not episodes:
+        return []
+    if not query.strip():
+        return _dedup_episodes_keep_newest(episodes)[:direct_hit_cap]
     from gsuid_core.ai_core.memory.retrieval.lexical_cover import is_ingested_document_episode
-    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens, token_in_text
     from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import is_fact_sheet
 
-    substantive = [tok for tok in query_tokens(query) if tok not in _EPISODE_STOP_WORDS and len(tok) >= 2]
-    direct_hits: list[Episode] = []
-    dense_anchors: list[Episode] = []
+    passed: list[Episode] = []
     for ep in episodes:
         raw = ep["content"] or ""
-        raw_lower = raw.lower()
-        has_lex = bool(substantive) and any(token_in_text(tok, raw_lower) for tok in substantive)
         if is_fact_sheet(ep) or is_ingested_document_episode(raw):
-            direct_hits.append(ep)
+            passed.append(ep)
             continue
-        if "score" not in ep:
-            if has_lex:
-                direct_hits.append(ep)
-            continue
-        sc = float(ep["score"] or 0.0)
-        # RRF >= 0.022 代表命中 FTS5 精确路或 Dense+FTS 双路共识
-        if sc >= 0.022 or has_lex:
-            direct_hits.append(ep)
-        elif sc >= 0.0203 and len(dense_anchors) < dense_anchor_cap:
-            dense_anchors.append(ep)
-    if direct_hits:
-        if not any("score" in h for h in direct_hits) and dense_anchors:
-            return (direct_hits + dense_anchors)[:direct_hit_cap]
-        return direct_hits[:direct_hit_cap]
-    return dense_anchors
+        dense_sc, rerank_sc = _episode_relevance_scores(ep)
+        if is_relevant(
+            query=query,
+            text=raw,
+            dense_score=dense_sc,
+            rerank_score=rerank_sc,
+            floor=relevance_floor,
+            speaker_names=speaker_names,
+            persona_surfaces=persona_surfaces,
+        ):
+            passed.append(ep)
+    return _dedup_episodes_keep_newest(passed)[:direct_hit_cap]
 
 
 @dataclass
@@ -336,6 +595,52 @@ class MemoryContext:
             "（各规则按其触发条件适用；未写明条件的按字面最小范围理解，不扩大化）\n" + "\n".join(taken)
         )
 
+    def _render_threads_block(
+        self,
+        max_chars: int,
+        intent: str,
+        *,
+        query: str = "",
+        speaker_names: Sequence[str] = (),
+        persona_surfaces: Sequence[str] = (),
+    ) -> str | None:
+        if not self.threads or intent != "broad_summary":
+            return None
+        from gsuid_core.ai_core.memory.retrieval.relevance import extract_query_content_tokens
+
+        thread_budget = int(max_chars * 0.18)
+        # 泛问（如「最近在聊什么」）抽不出实词，直接列出活跃故事线；指定主题时再按相关度过滤。
+        has_topic_tokens = bool(
+            query.strip()
+            and extract_query_content_tokens(
+                query,
+                speaker_names=speaker_names,
+                persona_surfaces=persona_surfaces,
+            )
+        )
+        lines: list[str] = []
+        for th in self.threads[:6]:
+            title = (th["title"] if "title" in th else "").strip()
+            summary = (th["summary"] if "summary" in th else "").strip()
+            if not title and not summary:
+                continue
+            if has_topic_tokens and not is_relevant(
+                query=query,
+                text=f"{title} {summary}",
+                speaker_names=speaker_names,
+                persona_surfaces=persona_surfaces,
+            ):
+                continue
+            status = th["status"] if "status" in th else "active"
+            stamp = (th["last_active_at"] if "last_active_at" in th else "")[:10]
+            meta = f"{status}·{stamp}" if stamp else status
+            body = f"{title}：{summary}" if (title and summary) else (title or summary)
+            lines.append(f"• [{meta}] {body[:140]}")
+        taken = _take_lines(lines, thread_budget)
+        if not taken:
+            return None
+        return "【故事线主轴】\n" + "\n".join(taken)
+
     def _render_edges_block(
         self,
         max_chars: int,
@@ -343,10 +648,16 @@ class MemoryContext:
         priority_speakers: Optional[set[str] | set[object]],
         current_speaker_ids: Optional[set[str] | set[object]],
         query: str,
-    ) -> str | None:
+        *,
+        exclude_edge_ids: frozenset[str] = frozenset(),
+        exclude_fact_sigs: frozenset[str] = frozenset(),
+        relevance_floor: float | None = None,
+        speaker_names: Sequence[str] = (),
+        persona_surfaces: Sequence[str] = (),
+    ) -> tuple[str | None, frozenset[str]]:
         if not self.edges:
-            return None
-        fact_budget = int(max_chars * (0.15 if intent == "timeline_order" else 0.55))
+            return None, frozenset()
+        fact_budget = int(max_chars * (0.15 if intent == "timeline_order" else 0.45))
         edges = list(self.edges[: memory_config.search_edge_count])
 
         def _edge_rank(e: Edge) -> tuple[int, int, float, float]:
@@ -362,68 +673,136 @@ class MemoryContext:
         else:
             edges.sort(key=_edge_rank)
 
-        conflict = any(("resolution_state" in e and e["resolution_state"] == "contradicted") for e in edges)
-        staging = any(("resolution_state" in e and e["resolution_state"] == "staging") for e in edges)
+        from gsuid_core.ai_core.memory.retrieval.lexical_query import looks_like_sum_query, looks_like_count_query
+
         keep_versions = intent == "version_diff"
+        allow_template_fold = not (
+            keep_versions
+            or intent == "timeline_order"
+            or looks_like_count_query(query)
+            or looks_like_sum_query(query, memory_intent=intent)
+        )
         now_ts = time.time()
         extra_sensitive = _get_sensitive_extra_terms()
-        fact_lines: list[str] = []
-        seen_facts: set[str] = set()
-        has_self_edge = False
 
-        for i, e in enumerate(edges, start=1):
+        # 收集矛盾边及其配对边 ID：豁免 0.35 裁切并强制成对相邻渲染。
+        partner_map: dict[str, str] = {}
+        contradicted_ids: set[str] = set()
+        for e in edges:
+            eid = e["id"]
+            st = e["resolution_state"] if "resolution_state" in e else "active"
+            cid = e["contradicts_edge_id"] if "contradicts_edge_id" in e and e["contradicts_edge_id"] else ""
+            if st == "contradicted":
+                if eid:
+                    contradicted_ids.add(eid)
+                if cid:
+                    contradicted_ids.add(cid)
+                    if eid:
+                        partner_map[eid] = cid
+                        partner_map.setdefault(cid, eid)
+
+        eligible: list[tuple[Edge, str]] = []
+        eligible_by_id: dict[str, tuple[Edge, str]] = {}
+        seen_facts: set[str] = set()
+
+        for e in edges:
+            eid = e["id"]
+            state = e["resolution_state"] if "resolution_state" in e else "active"
+            if state == "retracted" and not keep_versions:
+                continue
             invalid_at = e["invalid_at_ts"]
             if invalid_at and invalid_at < now_ts and not keep_versions:
                 continue
-            if e["weight"] < memory_config.min_edge_weight:
+            is_conflict_member = bool(eid and eid in contradicted_ids) or state == "contradicted"
+            if not is_conflict_member and eid and eid in exclude_edge_ids:
+                continue
+            if e["weight"] < memory_config.min_edge_weight and not is_conflict_member:
                 continue
             fact = _complete_fact_subject(e["fact"], e["source_name"])
             if not fact or _DANGLING_FACT_RE.search(fact):
                 continue
-            # 语义相关性防线：剔除仅因同日期/低分召回且与问句实体完全无关的边
-            sc = float(e["score"] or 0.0) if "score" in e else 0.0
-            if sc < 0.35 and query.strip():
-                from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens
-
-                stop_words = (
-                    "今天",
-                    "昨天",
-                    "明天",
-                    "现在",
-                    "刚才",
-                    "如何",
-                    "怎样",
-                    "什么",
-                    "查查",
-                    "帮我",
-                    "一下",
-                    "问问",
-                )
-                substantive = [tok for tok in query_tokens(query) if tok not in stop_words]
+            if query.strip() and not is_conflict_member:
+                edge_rerank = float(e["rerank_score"]) if "rerank_score" in e else None
+                if "dense_score" in e:
+                    edge_dense: float | None = float(e["dense_score"])
+                elif "score" in e and float(e["score"]) > 0.0:
+                    edge_dense = float(e["score"])
+                else:
+                    edge_dense = None
                 s_name = str(e["source_name"] or "") if "source_name" in e else ""
                 t_name = str(e["target_name"] or "") if "target_name" in e else ""
-                if substantive and not any(tok in fact or tok in s_name or tok in t_name for tok in substantive):
+                edge_blob = f"{s_name} {t_name} {fact}".strip()
+                if not is_relevant(
+                    query=query,
+                    text=edge_blob,
+                    dense_score=edge_dense,
+                    rerank_score=edge_rerank,
+                    floor=relevance_floor,
+                    speaker_names=speaker_names,
+                    persona_surfaces=persona_surfaces,
+                ):
                     continue
             if _sensitive_fact_hit(fact, extra_sensitive) and not (
                 current_speaker_ids and _fact_mentions_speaker(e, current_speaker_ids)
             ):
                 continue
-            sig = fact.strip().lower().replace(" ", "")[:24]
-            if sig in seen_facts:
+            sig = fact_dedup_sig(fact)
+            if not is_conflict_member and (sig in seen_facts or sig in exclude_fact_sigs):
                 continue
+            if not is_conflict_member and allow_template_fold:
+                ts_cur = coalesce_ts(e)
+                dup_idx = -1
+                for idx, (prev_e, prev_fact) in enumerate(eligible):
+                    if is_safe_near_duplicate(fact, prev_fact):
+                        dup_idx = idx
+                        if (ts_cur, len(fact)) > (coalesce_ts(prev_e), len(prev_fact)):
+                            eligible[idx] = (e, fact)
+                            seen_facts.add(sig)
+                            if eid:
+                                eligible_by_id[eid] = (e, fact)
+                        break
+                if dup_idx >= 0:
+                    continue
             seen_facts.add(sig)
+            eligible.append((e, fact))
+            if eid:
+                eligible_by_id[eid] = (e, fact)
 
+        ordered_pairs: list[tuple[Edge, str]] = []
+        emitted_ids: set[str] = set()
+        max_inject = memory_config.fact_max_inject
+        for e, fact in eligible:
+            eid = e["id"]
+            if eid and eid in emitted_ids:
+                continue
+            if len(ordered_pairs) >= max_inject:
+                break
+            ordered_pairs.append((e, fact))
+            if eid:
+                emitted_ids.add(eid)
+                pid = partner_map[eid] if eid in partner_map else ""
+                if pid and pid in eligible_by_id and pid not in emitted_ids:
+                    ordered_pairs.append(eligible_by_id[pid])
+                    emitted_ids.add(pid)
+
+        fact_lines: list[str] = []
+        has_conflict = False
+        has_staging = False
+        for i, (e, fact) in enumerate(ordered_pairs, start=1):
             state = e["resolution_state"] if "resolution_state" in e else "active"
             mark = ""
             if "scope_key" in e and e["scope_key"].startswith("self:"):
-                has_self_edge = True
                 mark = "[自我经历] "
-            if state == "contradicted":
-                mark += "⚠️[存在未消解矛盾] "
+            if state == "contradicted" or (e["id"] and e["id"] in contradicted_ids):
+                has_conflict = True
+                mark += MEMORY_RUMOR_DENIED_TAG
             elif state == "staging":
-                mark += "[待证实传闻] "
-            elif state == "superseded" and intent == "version_diff":
-                mark += "[已于后续更新] "
+                has_staging = True
+                mark += MEMORY_RUMOR_UNCONFIRMED_TAG
+            elif state == "retracted" and keep_versions:
+                mark += MEMORY_RETRACTED_EDGE_TAG
+            elif state == "superseded" and keep_versions:
+                mark += MEMORY_SUPERSEDED_EDGE_TAG
 
             is_id = any(k in fact for k in _IDENTITY_FACT_KEYWORDS)
             dt_prefix = _edge_date_prefix(e)
@@ -435,22 +814,20 @@ class MemoryContext:
             else:
                 rendered_fact = fact
             fact_lines.append(f"• [记录 #{i}{_edge_stamp(e)}] {dt_prefix}{mark}{id_tag}{rendered_fact}")
-            if len(fact_lines) >= memory_config.fact_max_inject:
-                break
 
         taken = _take_lines(fact_lines, fact_budget)
         if not taken:
-            return None
+            return None, frozenset()
+        emitted_pairs = ordered_pairs[: len(taken)]
+        fact_anchors = _extract_fact_anchors(emitted_pairs)
         header = "【核心事实 - 与当前问题相关】"
         if intent == "timeline_order":
             header += MEMORY_TIMELINE_ORDER_NOTE
-        if conflict:
+        if has_conflict:
             header += MEMORY_CONFLICT_NOTE
-        if staging:
+        if has_staging:
             header += MEMORY_STAGING_NOTE
-        if has_self_edge:
-            header += MEMORY_SPEAKER_ISOLATION_NOTE
-        return header + "\n" + "\n".join(taken)
+        return header + "\n" + "\n".join(taken), fact_anchors
 
     def _format_episode_lines(
         self,
@@ -461,6 +838,8 @@ class MemoryContext:
         doc_cap: int,
         query: str,
         intent: str,
+        speaker_anchors: frozenset[str] = frozenset(),
+        fact_anchors: frozenset[str] = frozenset(),
     ) -> list[str]:
         from gsuid_core.ai_core.register import service_changed_at
         from gsuid_core.ai_core.memory.retrieval.lexical_cover import is_ingested_document_episode
@@ -498,20 +877,29 @@ class MemoryContext:
                 undated.append(f"{grp_prefix}{prefix}{raw[:doc_cap]}")
                 continue
             if is_fact_sheet(ep):
-                shown = raw[:4800]
-            elif _assistant_turn(raw) and len(raw) > ep_cap:
+                shown = raw[:doc_cap]
+            elif is_assistant_episode(raw) and len(raw) > ep_cap:
                 from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import (
                     excerpt_keep_numbers,
                     excerpt_around_ordinal,
                 )
 
-                shown = excerpt_around_ordinal(raw, query, max(ep_cap, 900))
+                shown = excerpt_around_ordinal(raw, query, ep_cap)
                 if not shown:
                     shown = excerpt_keep_numbers(raw, ep_cap)
-            if intent == "broad_summary" and _assistant_turn(raw):
+            elif "\n" in raw and len(raw) > ep_cap:
+                shown = _excerpt_dialogue_window(
+                    raw,
+                    query=query,
+                    speaker_anchors=speaker_anchors,
+                    fact_anchors=fact_anchors,
+                    max_chars=ep_cap,
+                )
+            if intent == "broad_summary" and is_assistant_episode(raw):
                 from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import excerpt_around_tokens
 
                 shown = excerpt_around_tokens(raw, query, 480) or shown
+            retract_prefix = ep["retraction_note"] if "retraction_note" in ep and ep["retraction_note"] else ""
             ts = (ep["valid_at"] or "").strip()[:19].replace("T", " ")
             if ts:
                 stamp = f"[{ts}] "
@@ -520,9 +908,9 @@ class MemoryContext:
                     ev = event_at_from_text(raw, said)
                     if ev.date() != said.date():
                         stamp += f"[发生 {ev.strftime('%Y-%m-%d')}] "
-                dated.append(f"{stamp}{grp_prefix}{prefix}{shown}")
+                dated.append(f"{retract_prefix}{stamp}{grp_prefix}{prefix}{shown}")
             else:
-                undated.append(f"{grp_prefix}{prefix}{shown}")
+                undated.append(f"{retract_prefix}{grp_prefix}{prefix}{shown}")
         return dated + undated
 
     def _split_episode_buckets(
@@ -569,6 +957,12 @@ class MemoryContext:
         intent: str,
         query: str,
         now: datetime | None,
+        speaker_anchors: frozenset[str] = frozenset(),
+        fact_anchors: frozenset[str] = frozenset(),
+        relevance_floor: float | None = None,
+        recent_thread_text: str = "",
+        speaker_names: Sequence[str] = (),
+        persona_surfaces: Sequence[str] = (),
     ) -> tuple[str | None, str | None, str | None]:
         """返回 (顺序骨架块, 值演进块, 主对话片段块) 三个可选片段。"""
         from gsuid_core.ai_core.memory.retrieval.event_time import query_only_item_cap
@@ -597,12 +991,12 @@ class MemoryContext:
         self_budget = 0 if (cross_session or not old_self) else min(int(max_chars * 0.10), max(0, ep_budget // 5))
         recent_budget = 0 if (cross_session or not recent_self) else min(int(ep_budget * 0.25), 400)
         other_budget = max(0, ep_budget - self_budget - recent_budget)
-        ep_cap = 480 if (self.temporal_mode or intent == "timeline_order") else 1000
+        ep_cap = min(max_chars, 480 if (self.temporal_mode or intent == "timeline_order") else _DIALOGUE_EP_CAP)
         parallel_q = wants_parallel_document_coverage(query, memory_intent=intent) or self.covered
         doc_cap = (
             max_chars
-            if parallel_q
-            else (12000 if looks_like_set_query(query, memory_intent=intent) else max(ep_cap, 2400))
+            if (parallel_q or looks_like_set_query(query, memory_intent=intent))
+            else min(max_chars, max(ep_cap, 1200))
         )
 
         if self.temporal_mode and self.time_range is not None:
@@ -616,7 +1010,7 @@ class MemoryContext:
             other_eps = [e for e in other_eps if _in_win(e)] + [e for e in other_eps if not _in_win(e)]
 
         if intent in ("timeline_order", "broad_summary"):
-            ep_cap = 480 if not self.covered else max(ep_cap, 4800)
+            ep_cap = min(max_chars, 480 if not self.covered else max(ep_cap, 1200))
         haystack = list(other_eps)
 
         if self.covered:
@@ -644,7 +1038,7 @@ class MemoryContext:
         if intent in ("timeline_order", "broad_summary"):
             sheet_tail = [e for e in packed if is_fact_sheet(e)]
             core_packed = [e for e in packed if not is_fact_sheet(e)]
-            core_packed.sort(key=lambda e: str(e["valid_at"] if "valid_at" in e else ""))
+            core_packed.sort(key=effective_event_at)
             packed = core_packed + sheet_tail
 
         skeleton_block: str | None = None
@@ -671,8 +1065,14 @@ class MemoryContext:
         if not self.inject_ids:
             self.inject_ids = [e["id"] for e in packed if "id" in e]
 
-        user_eps = [e for e in packed if not _assistant_turn(e["content"] or "")]
-        asst_eps = [e for e in packed if _assistant_turn(e["content"] or "")]
+        if recent_thread_text:
+            packed = [e for e in packed if not _episode_in_thread_view(e["content"] or "", recent_thread_text)]
+            recent_self = [
+                e for e in recent_self if not _episode_in_thread_view(e["content"] or "", recent_thread_text)
+            ]
+
+        user_eps = [e for e in packed if not is_assistant_episode(e["content"] or "")]
+        asst_eps = [e for e in packed if is_assistant_episode(e["content"] or "")]
 
         reserved_block_out: str | None = None
         if (
@@ -693,7 +1093,14 @@ class MemoryContext:
 
         def _fmt(eps: list[Episode], *, self_mark: bool) -> list[str]:
             return self._format_episode_lines(
-                eps, self_mark=self_mark, ep_cap=ep_cap, doc_cap=doc_cap, query=query, intent=intent
+                eps,
+                self_mark=self_mark,
+                ep_cap=ep_cap,
+                doc_cap=doc_cap,
+                query=query,
+                intent=intent,
+                speaker_anchors=speaker_anchors,
+                fact_anchors=fact_anchors,
             )
 
         if intent in ("timeline_order", "broad_summary"):
@@ -701,10 +1108,10 @@ class MemoryContext:
             sheet_eps = [e for e in user_eps if is_fact_sheet(e)]
             want_asst = intent == "broad_summary" and bool(asst_eps)
             user_share = (other_budget * 3) // 4 if want_asst else other_budget
-            taken = _take_head_tail_lines(_fmt(core_user_eps, self_mark=False), user_share)
+            taken = _take_uniform_span_lines(_fmt(core_user_eps, self_mark=False), user_share)
             used_chars = sum(len(x) for x in taken)
             if want_asst and other_budget - used_chars > 120:
-                taken = taken + _take_head_tail_lines(_fmt(asst_eps, self_mark=False), other_budget - used_chars)
+                taken = taken + _take_uniform_span_lines(_fmt(asst_eps, self_mark=False), other_budget - used_chars)
                 used_chars = sum(len(x) for x in taken)
             if sheet_eps and other_budget - used_chars > 200:
                 taken = taken + _take_lines(_fmt(sheet_eps, self_mark=False), other_budget - used_chars)
@@ -723,8 +1130,34 @@ class MemoryContext:
             taken = _take_lines(_fmt(user_eps, self_mark=False), count_budget)
         else:
             if not self.covered and not cross_session:
-                user_eps = _filter_point_lookup_episodes(user_eps, query, dense_anchor_cap=2)
-                asst_eps = _filter_point_lookup_episodes(asst_eps, query, dense_anchor_cap=0)
+                user_eps = _filter_point_lookup_episodes(
+                    user_eps,
+                    query,
+                    relevance_floor=relevance_floor,
+                    speaker_names=speaker_names,
+                    persona_surfaces=persona_surfaces,
+                )
+                asst_eps = _filter_point_lookup_episodes(
+                    asst_eps,
+                    query,
+                    relevance_floor=relevance_floor,
+                    speaker_names=speaker_names,
+                    persona_surfaces=persona_surfaces,
+                )
+                recent_self = _filter_point_lookup_episodes(
+                    recent_self,
+                    query,
+                    relevance_floor=relevance_floor,
+                    speaker_names=speaker_names,
+                    persona_surfaces=persona_surfaces,
+                )
+                old_self = _filter_point_lookup_episodes(
+                    old_self,
+                    query,
+                    relevance_floor=relevance_floor,
+                    speaker_names=speaker_names,
+                    persona_surfaces=persona_surfaces,
+                )
             ep_taken = _fmt(user_eps, self_mark=False)
             if self.covered and self.cover_ids:
                 cover_eps = [ep for ep in user_eps if "id" in ep and str(ep["id"]) in self.cover_ids]
@@ -762,32 +1195,51 @@ class MemoryContext:
         wrap_recall: bool = True,
         now: datetime | None = None,
         memory_intent: str | None = None,
+        exclude_edge_ids: frozenset[str] = frozenset(),
+        exclude_fact_sigs: frozenset[str] = frozenset(),
+        recent_thread_text: str = "",
+        speaker_names: Sequence[str] = (),
+        persona_surfaces: Sequence[str] = (),
+        relevance_floor: float | None = None,
     ) -> str:
         intent = memory_intent or self.memory_intent
         parts: list[str] = []
         self.inject_ids = []
         self.skeleton_ids = []
-        speech_noted = False
-
-        def _speech(block: str) -> str:
-            nonlocal speech_noted
-            if speech_noted:
-                return block
-            speech_noted = True
-            return "（" + SPEECH_ACT_HINT + "）\n" + block
 
         if self.low_evidence:
             parts.append("【检索提示】记忆中没有与该问题直接相关的证据。")
 
+        thread_block = self._render_threads_block(
+            max_chars,
+            intent,
+            query=query,
+            speaker_names=speaker_names,
+            persona_surfaces=persona_surfaces,
+        )
+        if thread_block is not None:
+            parts.append(thread_block)
+
         ev_block = self._render_events_block(intent)
         if ev_block is not None:
-            parts.append(_speech(ev_block))
+            parts.append(ev_block)
 
         pref_block = self._render_preferences_block(max_chars)
 
-        edge_block = self._render_edges_block(max_chars, intent, priority_speakers, current_speaker_ids, query)
+        edge_block, fact_anchors = self._render_edges_block(
+            max_chars,
+            intent,
+            priority_speakers,
+            current_speaker_ids,
+            query,
+            exclude_edge_ids=exclude_edge_ids,
+            exclude_fact_sigs=exclude_fact_sigs,
+            relevance_floor=relevance_floor,
+            speaker_names=speaker_names,
+            persona_surfaces=persona_surfaces,
+        )
         if edge_block is not None:
-            parts.append(_speech(edge_block))
+            parts.append(edge_block)
 
         if self.conflicts:
             conf_lines = [f"• {s[:300]}" for s in self.conflicts[:6]]
@@ -810,19 +1262,32 @@ class MemoryContext:
             used = sum(len(p) for p in parts) + 2 * len(parts) + pref_used + _UNTRUSTED_WRAP_OVERHEAD
             ep_budget = max_chars - used
             if ep_budget > 120:
+                sp_anchors_set: set[str] = set()
+                for group_sp in (priority_speakers, current_speaker_ids):
+                    if group_sp:
+                        for s in group_sp:
+                            sv = str(s).strip()
+                            if sv:
+                                sp_anchors_set.add(sv)
                 skel_block, reserved_block, ep_block = self._render_episodes_section(
                     max_chars=max_chars,
                     ep_budget=ep_budget,
                     intent=intent,
                     query=query,
                     now=now,
+                    speaker_anchors=frozenset(sp_anchors_set),
+                    fact_anchors=fact_anchors,
+                    relevance_floor=relevance_floor,
+                    recent_thread_text=recent_thread_text,
+                    speaker_names=speaker_names,
+                    persona_surfaces=persona_surfaces,
                 )
                 if skel_block is not None:
                     parts.append(skel_block)
                 if reserved_block is not None:
-                    parts.append(_speech(reserved_block))
+                    parts.append(reserved_block)
                 if ep_block is not None:
-                    parts.append(_speech(ep_block))
+                    parts.append(ep_block)
 
         blocks: list[str] = [pref_block] if pref_block else []
         if parts:

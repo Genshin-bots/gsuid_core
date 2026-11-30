@@ -236,6 +236,7 @@ def _patch_task_model_env(
     high_2nd: str = "",
     low_2nd: str = "",
     overrides: Mapping[str, object] | None = None,
+    graph: Mapping[str, object] | None = None,
 ) -> None:
     from gsuid_core.ai_core.configs import provider_config_manager
     from gsuid_core.ai_core.configs.ai_config import ai_config
@@ -251,9 +252,42 @@ def _patch_task_model_env(
         "high_level_2nd_provider_config_name": high_2nd,
         "low_level_2nd_provider_config_name": low_2nd,
         "task_model_overrides": {} if overrides is None else overrides,
+        "task_model_graph": {} if graph is None else graph,
     }
     for key, value in values.items():
         monkeypatch.setattr(ai_config.get_config(key), "data", value)
+
+
+def _install_save_cfg_stub(
+    monkeypatch: pytest.MonkeyPatch,
+    stored: dict[str, list[str]],
+    stored_graph: dict[str, object],
+) -> None:
+    """把 ai_config.set_config 桩成内存写回：覆盖/图谱进给定 dict，四槽位就地 patching。"""
+    from gsuid_core.ai_core.configs.ai_config import ai_config
+
+    def _save_cfg(key: str, val: object) -> bool:
+        if key == "task_model_overrides" and isinstance(val, dict):
+            stored.clear()
+            for tk_k, tk_v in val.items():
+                if isinstance(tk_k, str) and isinstance(tk_v, list):
+                    stored[tk_k] = [str(x) for x in tk_v]
+            return True
+        if key == "task_model_graph" and isinstance(val, dict):
+            stored_graph.clear()
+            stored_graph.update(val)
+            return True
+        if key in {
+            "high_level_provider_config_name",
+            "low_level_provider_config_name",
+            "high_level_2nd_provider_config_name",
+            "low_level_2nd_provider_config_name",
+        }:
+            monkeypatch.setattr(ai_config.get_config(key), "data", val)
+            return True
+        return False
+
+    monkeypatch.setattr(ai_config, "set_config", _save_cfg)
 
 
 def test_task_model_override_routing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -330,16 +364,22 @@ def test_task_model_api_and_agent_refresh(tmp_path: Path, monkeypatch: pytest.Mo
     from gsuid_core.ai_core.configs.ai_config import ai_config
     from gsuid_core.ai_core.configs.task_kinds import TASK_TURN_ROUTER
     from gsuid_core.webconsole.ai_task_models_api import (
+        TaskGraphBody,
+        TaskGraphPosIn,
+        TaskGraphNodeIn,
         TaskOverrideBody,
         set_ai_task_model,
         get_ai_task_models,
         clear_ai_task_model,
+        clear_all_ai_task_models,
+        save_ai_task_model_graph,
     )
     from gsuid_core.ai_core.capability_agents.runner import reopen_capability_agent
 
     monkeypatch.setattr(slog_mod, "AI_SESSION_LOGS_PATH", tmp_path)
 
     stored: dict[str, list[str]] = {}
+    stored_graph: dict[str, object] = {}
     _patch_task_model_env(
         monkeypatch,
         openai_configs={"MiniMAX", "Backup", "RenderCfg"},
@@ -347,16 +387,10 @@ def test_task_model_api_and_agent_refresh(tmp_path: Path, monkeypatch: pytest.Mo
         low="openai++MiniMAX",
         low_2nd="openai++Backup",
         overrides=stored,
+        graph=stored_graph,
     )
 
-    def _save_cfg(key: str, val: dict[str, list[str]]) -> bool:
-        if key != "task_model_overrides":
-            return False
-        stored.clear()
-        stored.update(val)
-        return True
-
-    monkeypatch.setattr(ai_config, "set_config", _save_cfg)
+    _install_save_cfg_stub(monkeypatch, stored, stored_graph)
     admin = make_session_record("admin")
 
     async def scenario() -> None:
@@ -471,7 +505,144 @@ def test_task_model_api_and_agent_refresh(tmp_path: Path, monkeypatch: pytest.Mo
         assert cleaned["data"] is not None
         assert "capability_agent:test_cap_render" not in cleaned["data"]["orphans"]
 
+        # 存量同配置（high === low）默认合成仍保留 slot_high + slot_low 双星核
+        reset_resp = await clear_all_ai_task_models(admin)
+        assert reset_resp["data"] is not None
+        synth_same = reset_resp["data"]["graph"]
+        assert [n["id"] for n in synth_same["nodes"]] == ["slot_high", "slot_low"]
+        assert synth_same["nodes"][0]["primary"] == "openai++MiniMAX"
+        assert synth_same["nodes"][1]["primary"] == "openai++MiniMAX"
+        assert synth_same["nodes"][1]["secondary"] == "openai++Backup"
+
+        # 新增用户（high="" & low=""）合成两个未配置占位星核，连线已预置，但直接保存未选配置的连线会被拦截
+        monkeypatch.setattr(ai_config.get_config("high_level_provider_config_name"), "data", "")
+        monkeypatch.setattr(ai_config.get_config("low_level_provider_config_name"), "data", "")
+        monkeypatch.setattr(ai_config.get_config("low_level_2nd_provider_config_name"), "data", "")
+        new_user_resp = await get_ai_task_models(admin)
+        assert new_user_resp["data"] is not None
+        new_graph = new_user_resp["data"]["graph"]
+        assert [n["primary"] for n in new_graph["nodes"]] == ["", ""]
+        assert new_graph["edges"]["chat"] == "slot_high"
+        assert new_graph["edges"]["turn_router"] == "slot_low"
+
+        unconfigured_save = await save_ai_task_model_graph(
+            TaskGraphBody(
+                nodes=[
+                    TaskGraphNodeIn(id="slot_high", primary="MiniMAX", role="high"),
+                    TaskGraphNodeIn(id="slot_low", primary="", role="low"),
+                ],
+                edges={"chat": "slot_high", "turn_router": "slot_low"},
+            ),
+            admin,
+        )
+        assert unconfigured_save["status"] == 1 and "尚未选择模型配置" in unconfigured_save["msg"]
+
+        # 星型图谱原子保存：3 星核 + 内建备用配置 + 独立路由同步高低档及引用保护
+        saved_resp = await save_ai_task_model_graph(
+            TaskGraphBody(
+                nodes=[
+                    TaskGraphNodeIn(
+                        id="slot_high",
+                        primary="MiniMAX",
+                        secondary="Backup",
+                        role="high",
+                        pos=TaskGraphPosIn(x=-220.0, y=0.0),
+                    ),
+                    TaskGraphNodeIn(id="slot_low", primary="Backup", role="low"),
+                    TaskGraphNodeIn(id="hub_autonomy", primary="RenderCfg", role="custom"),
+                ],
+                edges={"chat": "slot_high", "turn_router": "slot_low", "autonomy": "hub_autonomy"},
+            ),
+            admin,
+        )
+        assert saved_resp["status"] == 0 and saved_resp["data"] is not None
+        assert ai_config.get_config("high_level_provider_config_name").data == "openai++MiniMAX"
+        assert ai_config.get_config("high_level_2nd_provider_config_name").data == "openai++Backup"
+        assert ai_config.get_config("low_level_provider_config_name").data == "openai++Backup"
+        assert models.resolve_task_route("high", "autonomy").primary == "openai++RenderCfg"
+        assert models.resolve_task_route("high", "chat").secondary == "openai++Backup"
+        active_refs = models.list_active_provider_config_refs("RenderCfg")
+        assert "autonomy" in active_refs and "图谱节点:hub_autonomy" in active_refs
+
+        # 校验重复默认角色与非有限坐标拒绝
+        dup_role_resp = await save_ai_task_model_graph(
+            TaskGraphBody(
+                nodes=[
+                    TaskGraphNodeIn(id="h1", primary="MiniMAX", role="high"),
+                    TaskGraphNodeIn(id="h2", primary="Backup", role="high"),
+                ],
+                edges={"chat": "h1", "turn_router": "h2"},
+            ),
+            admin,
+        )
+        assert dup_role_resp["status"] == 1 and "最多只能有一个" in dup_role_resp["msg"]
+
+        nan_pos_resp = await save_ai_task_model_graph(
+            TaskGraphBody(
+                nodes=[
+                    TaskGraphNodeIn(
+                        id="slot_high",
+                        primary="MiniMAX",
+                        role="high",
+                        pos=TaskGraphPosIn(x=float("nan"), y=0.0),
+                    ),
+                ],
+                edges={"chat": "slot_high", "turn_router": "slot_high"},
+            ),
+            admin,
+        )
+        assert nan_pos_resp["status"] == 1 and "有限数值" in nan_pos_resp["msg"]
+
+        # 单任务 PUT/DELETE 与已持久化图谱保持同步，后续再次保存图谱不会回滚单任务改动
+        single_put = await set_ai_task_model("scheduled_task", TaskOverrideBody(primary="RenderCfg"), admin)
+        assert single_put["status"] == 0 and single_put["data"] is not None
+        assert single_put["data"]["graph"]["edges"]["scheduled_task"] == "hub_autonomy"
+        single_del = await clear_ai_task_model("scheduled_task", admin)
+        assert single_del["status"] == 0 and single_del["data"] is not None
+        assert single_del["data"]["graph"]["edges"]["scheduled_task"] == "slot_high"
+
+        # 保留插件临时卸载期间的 orphan 覆盖，且当 chat 离开 role=high 时晚注册任务对齐 chat 锚点
+        stored["capability_agent:unloaded_plugin_agent"] = ["openai++RenderCfg", ""]
+        reanchor_resp = await save_ai_task_model_graph(
+            TaskGraphBody(
+                nodes=[
+                    TaskGraphNodeIn(id="slot_high", primary="MiniMAX", role="high"),
+                    TaskGraphNodeIn(id="slot_low", primary="Backup", role="low"),
+                    TaskGraphNodeIn(id="hub_chat", primary="RenderCfg", role="custom"),
+                ],
+                edges={"chat": "hub_chat", "turn_router": "slot_low", "autonomy": "slot_high"},
+            ),
+            admin,
+        )
+        assert reanchor_resp["status"] == 0 and reanchor_resp["data"] is not None
+        assert "capability_agent:unloaded_plugin_agent" in reanchor_resp["data"]["orphans"]
+        stored_edges = stored_graph["edges"]
+        assert isinstance(stored_edges, dict)
+        del stored_edges["scheduled_task"]
+        late_check = await get_ai_task_models(admin)
+        assert late_check["data"] is not None
+        assert late_check["data"]["graph"]["edges"]["scheduled_task"] == "hub_chat"
+        late_by_id = {k["id"]: k for k in late_check["data"]["kinds"]}
+        assert late_by_id["scheduled_task"]["effective"]["primary"] == "openai++RenderCfg"
+
     asyncio.run(scenario())
+
+    # 验证 TokenUsage.add 默认 request_count=0（聚合不虚增）且 record_token_usage 按真实请求数累加
+    from gsuid_core.ai_core.statistics.manager import StatisticsManager
+    from gsuid_core.ai_core.statistics.dataclass_models import BotState, TokenUsage
+
+    agg_bucket = TokenUsage()
+    agg_bucket.add(100, 20)
+    agg_bucket.add(200, 40)
+    assert agg_bucket.request_count == 0
+    stats_mgr = StatisticsManager()
+    prev_state = stats_mgr._bot_state
+    stats_mgr._bot_state = BotState()
+    try:
+        stats_mgr.record_token_usage("gpt-4o", "CapabilityAgent", 1200, 300, request_count=6)
+        assert stats_mgr._bot_state.token_by_type["capabilityagent"].request_count == 6
+    finally:
+        stats_mgr._bot_state = prev_state
 
     log_entries: list[SessionLogEntry] = [
         {
@@ -490,6 +661,151 @@ def test_task_model_api_and_agent_refresh(tmp_path: Path, monkeypatch: pytest.Mo
     usage = extract_session_usage(log_entries)
     by_model = {u["model"]: u["input_tokens"] for u in usage["models"]}
     assert by_model == {"m-pre": 10, "m-run": 50}
+
+
+def test_task_model_graph_anchor_materialization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """连锚点物化为档位引用或不写覆盖；显式快照只连非锚点节点；旧槽位写入后档位引用不漂移。"""
+    import gsuid_core.ai_core.session_logger as slog_mod
+    from gsuid_core.ai_core.configs import models
+    from gsuid_core.ai_core.agent_node import AgentNode, register_agent_node, unregister_agent_node
+    from gsuid_core.webconsole.ai_task_models_api import (
+        TaskGraphBody,
+        TaskGraphNodeIn,
+        TaskOverrideBody,
+        set_ai_task_model,
+        get_ai_task_models,
+        save_ai_task_model_graph,
+    )
+    from gsuid_core.webconsole.provider_config_api import set_task_config
+
+    monkeypatch.setattr(slog_mod, "AI_SESSION_LOGS_PATH", tmp_path)
+
+    stored: dict[str, list[str]] = {}
+    stored_graph: dict[str, object] = {}
+    _patch_task_model_env(
+        monkeypatch,
+        openai_configs={"MiniMAX", "Backup", "RenderCfg", "Fast"},
+        high="openai++MiniMAX",
+        low="openai++Backup",
+        overrides=stored,
+        graph=stored_graph,
+    )
+    _install_save_cfg_stub(monkeypatch, stored, stored_graph)
+    admin = make_session_record("admin")
+
+    def _base_nodes() -> list[TaskGraphNodeIn]:
+        return [
+            TaskGraphNodeIn(id="slot_high", primary="MiniMAX", role="high"),
+            TaskGraphNodeIn(id="slot_low", primary="Backup", role="low"),
+            TaskGraphNodeIn(id="hub_x", primary="Fast", role="custom"),
+        ]
+
+    async def scenario() -> None:
+        # 显式覆盖与高档配置同名时，合成仍冻结到独立 custom 节点而非连上 slot_high
+        put_exp = await set_ai_task_model("subagent", TaskOverrideBody(primary="MiniMAX"), admin)
+        assert put_exp["status"] == 0 and put_exp["data"] is not None
+        synth_nodes = {n["id"]: n for n in put_exp["data"]["graph"]["nodes"]}
+        sub_edge = put_exp["data"]["graph"]["edges"]["subagent"]
+        assert sub_edge != "slot_high" and synth_nodes[sub_edge]["role"] == "custom"
+        assert synth_nodes[sub_edge]["primary"] == "openai++MiniMAX"
+
+        # 跨档连锚点物化为档位引用；连本档锚点不写覆盖；连 custom 节点写显式快照
+        save1 = await save_ai_task_model_graph(
+            TaskGraphBody(
+                nodes=_base_nodes(),
+                edges={
+                    "chat": "slot_high",
+                    "turn_router": "slot_low",
+                    "subagent": "slot_low",
+                    "eval_judge": "slot_high",
+                    "autonomy": "slot_high",
+                    "scheduled_task": "hub_x",
+                },
+            ),
+            admin,
+        )
+        assert save1["status"] == 0
+        assert stored["subagent"] == ["@low", ""]
+        assert stored["eval_judge"] == ["@high", ""]
+        assert "autonomy" not in stored
+        assert stored["scheduled_task"] == ["openai++Fast", ""]
+
+        # 旧槽位接口改低档配置：锚点节点就地同步，@low 覆盖跟随而非漂移
+        legacy = await set_task_config("low", {"config_name": "openai++RenderCfg"}, {})
+        assert legacy["status"] == 0
+        assert models.resolve_task_route("high", "subagent").primary == "openai++RenderCfg"
+        assert models.resolve_task_route("high", "eval_judge").primary == "openai++MiniMAX"
+        graph_nodes = stored_graph["nodes"]
+        assert isinstance(graph_nodes, list)
+        slot_low_row = next(n for n in graph_nodes if isinstance(n, dict) and n["id"] == "slot_low")
+        assert slot_low_row["primary"] == "openai++RenderCfg"
+        # 连非锚点节点的显式快照不受档位写入影响
+        assert models.resolve_task_route("high", "scheduled_task").primary == "openai++Fast"
+
+        # 缺边任务按覆盖反推连线：删边后 GET 重建回 hub_x 而非默认锚点
+        stored_edges = stored_graph["edges"]
+        assert isinstance(stored_edges, dict) and "scheduled_task" in stored_edges
+        del stored_edges["scheduled_task"]
+        rebuild = await get_ai_task_models(admin)
+        assert rebuild["data"] is not None
+        assert rebuild["data"]["graph"]["edges"]["scheduled_task"] == "hub_x"
+
+        # follows_caller 任务 PUT 拒绝；存量覆盖在图谱保存后保留
+        rejected = await set_ai_task_model("image_understand", TaskOverrideBody(primary="RenderCfg"), admin)
+        assert rejected["status"] == 1 and "跟随调用方" in rejected["msg"]
+        stored["image_understand"] = ["openai++RenderCfg", ""]
+        save2 = await save_ai_task_model_graph(
+            TaskGraphBody(
+                nodes=_base_nodes(),
+                edges={"chat": "slot_high", "turn_router": "slot_low", "scheduled_task": "hub_x"},
+            ),
+            admin,
+        )
+        assert save2["status"] == 0
+        assert stored["image_understand"] == ["openai++RenderCfg", ""]
+
+        # 已拆分子代理连锚点物化为档位引用，连 custom 节点写快照
+        node_sub = AgentNode(
+            node_id="test_anchor_sub",
+            display_name="测试锚点子代理",
+            prompt="test",
+            when_to_use="测试锚点",
+            source="builtin",
+            plugin="core",
+        )
+        node_snap = AgentNode(
+            node_id="test_snap_sub",
+            display_name="测试快照子代理",
+            prompt="test",
+            when_to_use="测试快照",
+            source="builtin",
+            plugin="core",
+        )
+        register_agent_node(node_sub)
+        register_agent_node(node_snap)
+        try:
+            save3 = await save_ai_task_model_graph(
+                TaskGraphBody(
+                    nodes=_base_nodes(),
+                    edges={
+                        "chat": "slot_high",
+                        "turn_router": "slot_low",
+                        "scheduled_task": "hub_x",
+                        "capability_agent:test_anchor_sub": "slot_low",
+                        "capability_agent:test_snap_sub": "hub_x",
+                    },
+                    split_subagents=["capability_agent:test_anchor_sub", "capability_agent:test_snap_sub"],
+                ),
+                admin,
+            )
+            assert save3["status"] == 0
+            assert stored["capability_agent:test_anchor_sub"] == ["@low", ""]
+            assert stored["capability_agent:test_snap_sub"] == ["openai++Fast", ""]
+        finally:
+            unregister_agent_node("test_anchor_sub")
+            unregister_agent_node("test_snap_sub")
+
+    asyncio.run(scenario())
 
 
 def test_model_http_proxy_pool_isolation_and_leak_guard() -> None:
@@ -1201,3 +1517,361 @@ def test_session_logs_task_kind_filter_and_categories(
         assert orphan_item["updated_at_str"] is not None
 
     asyncio.run(scenario())
+
+
+def test_meme_dual_scale_collection_and_admin_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """双轨缩放(400px不放大/128px出站缓存)、群聊采集归包、强制补全与批量启停契约。"""
+    import io
+
+    from PIL import Image
+
+    import gsuid_core.ai_core.meme.tagger as meme_tagger
+    import gsuid_core.webconsole.meme_api as meme_api
+    import gsuid_core.ai_core.meme.library as meme_library
+    import gsuid_core.ai_core.persona.store as persona_store
+    from gsuid_core.models import Event
+    from gsuid_core.segment import Message
+    from gsuid_core.ai_core.meme.filter import MemeFilter
+    from gsuid_core.ai_core.meme.tagger import (
+        MemeTagResult,
+        _merge_complete_missing,
+        _strip_negative_usage_clauses,
+    )
+    from gsuid_core.webconsole.meme_api import (
+        MemeUpdateRequest,
+        MemeBatchRetagRequest,
+        MemeBatchUpdateRequest,
+        retag_meme,
+        update_meme,
+        batch_update_memes,
+        batch_retag_pending,
+    )
+    from gsuid_core.ai_core.meme.observer import (
+        _MAX_BASE64_SOURCE_CHARS,
+        _source_dedupe_key,
+        _extract_image_urls,
+    )
+    from gsuid_core.ai_core.meme.normalize import (
+        prepare_meme_image,
+        is_known_outbound_meme,
+        record_outbound_variant,
+        clear_outbound_meme_cache,
+        evict_outbound_meme_cache,
+        prepare_outbound_meme_bytes,
+    )
+    from gsuid_core.ai_core.meme.pack_model import COLLECTED_PACK_ID, PackStore
+    from gsuid_core.ai_core.meme.database_model import AiMemeRecord
+
+    def _make_png(w: int, h: int, color: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    # 1. 双轨缩放：小图不放大，大图短边缩至 400px，出站缓存短边缩至 128px
+    small_png = _make_png(200, 240, (80, 120, 200))
+    prep_small = prepare_meme_image(small_png, "image/png")
+    assert (prep_small.width, prep_small.height) == (200, 240)
+
+    large_png = _make_png(800, 600, (200, 80, 80))
+    prep_large = prepare_meme_image(large_png, "image/png")
+    assert min(prep_large.width, prep_large.height) == 400
+    assert (prep_large.width, prep_large.height) == (533, 400)
+
+    clear_outbound_meme_cache()
+    out_bytes = prepare_outbound_meme_bytes("cache_m1", prep_large.data, prep_large.mime)
+    with Image.open(io.BytesIO(out_bytes)) as out_im:
+        assert min(out_im.size) == 128
+        out_w, out_h = out_im.size
+    assert prepare_outbound_meme_bytes("cache_m1", b"ignored_on_cache_hit", "image/png") == out_bytes
+    # 未发送（未登记）时不误判；发送成功登记后精确字节与平台重压 JPEG 均识别为已发出副本
+    assert is_known_outbound_meme(out_bytes, out_w, out_h) is False
+    record_outbound_variant("cache_m1", out_bytes)
+    assert is_known_outbound_meme(out_bytes, out_w, out_h) is True
+    other_128 = _make_png(128, 128, (10, 200, 30))
+    assert is_known_outbound_meme(other_128, 128, 128) is False
+    evict_outbound_meme_cache("cache_m1")
+    assert is_known_outbound_meme(out_bytes, out_w, out_h) is False
+
+    grad_im = Image.new("RGB", (400, 400))
+    grad_im.putdata([((x * 3) % 256, (y * 5) % 256, ((x + y) * 2) % 256) for y in range(400) for x in range(400)])
+    grad_buf = io.BytesIO()
+    grad_im.save(grad_buf, format="PNG")
+    grad_out = prepare_outbound_meme_bytes("cache_grad", grad_buf.getvalue(), "image/png")
+    record_outbound_variant("cache_grad", grad_out)
+    rejpg_buf = io.BytesIO()
+    with Image.open(io.BytesIO(grad_out)) as grad_128:
+        gw, gh = grad_128.size
+        grad_128.convert("RGB").save(rejpg_buf, format="JPEG", quality=75)
+    assert is_known_outbound_meme(rejpg_buf.getvalue(), gw, gh) is True
+    evict_outbound_meme_cache("cache_grad")
+
+    # base64 超限直拒与 O(1) 采样指纹区分
+    oversized_b64 = "base64://" + ("A" * (_MAX_BASE64_SOURCE_CHARS + 10))
+    ev_b64 = Event("OneBot", "900000001", "m_b64", "group", "group_1", "100000001", {}, 6)
+    ev_b64.content = [Message("image", oversized_b64), Message("image", "base64://abcd")]
+    assert _extract_image_urls(ev_b64) == ["base64://abcd"]
+    big_a = "base64://" + ("A" * 8000) + "XXXX" + ("A" * 8000)
+    big_b = "base64://" + ("A" * 8000) + "YYYY" + ("A" * 8000)
+    assert _source_dedupe_key(big_a) != _source_dedupe_key(big_b)
+
+    # 2. 负向适用句清洗与 complete_missing 手填保护
+    assert _strip_negative_usage_clauses("适合用于轻松吐槽，不适合用于严肃道歉。") == "适合用于轻松吐槽"
+    existing_rec = AiMemeRecord(
+        meme_id="m_keep",
+        file_path="common/m_keep.png",
+        title="手写标题",
+        description="旧短描述",
+        ocr_text="",
+        custom_tags=["手填标签"],
+        emotion_tags=[],
+        usage_hint="",
+        status="manual",
+        enabled=True,
+    )
+    vlm_tag = MemeTagResult(
+        is_meme=True,
+        title="模型新标题",
+        description="这是一段超过二十五字的详细客观画面描写，用来验证旧短描述会被平滑升级补全。",
+        ocr_text="图中配字",
+        custom_tags=["模型标签"],
+        emotion_tags=["吐槽", "无语"],
+        usage_hint="适合用于群聊调侃与轻松吐槽",
+        nsfw_score=0.0,
+    )
+    m_title, m_desc, m_ocr, m_custom, m_emo, m_usage = _merge_complete_missing(existing_rec, vlm_tag)
+    assert m_title == "手写标题"
+    assert m_custom == ["手填标签"]
+    assert m_ocr == "图中配字" and m_emo == ["吐槽", "无语"] and "吐槽" in m_usage
+    assert len(m_desc) >= 25
+
+    async def _scenario() -> None:
+        async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="meme-v2-admin.db"):
+            monkeypatch.setattr(meme_library, "get_memes_base_path", lambda: tmp_path / "memes")
+            monkeypatch.setattr(meme_api, "get_memes_base_path", lambda: tmp_path / "memes")
+            monkeypatch.setattr(persona_store, "is_repo_pack", lambda name: name == "市场只读包")
+
+            enqueued_jobs: list[tuple[str, str]] = []
+
+            async def _fake_enqueue(
+                meme_id: str,
+                *,
+                mode: str = "auto",
+            ) -> bool:
+                enqueued_jobs.append((meme_id, mode))
+                return True
+
+            async def _noop_sync(_rec: AiMemeRecord) -> None:
+                return None
+
+            async def _noop_payloads(_ids: list[str] | None = None, *, strict: bool = True) -> None:
+                return None
+
+            monkeypatch.setattr(meme_tagger, "enqueue_tag", _fake_enqueue)
+            monkeypatch.setattr(meme_library.MemeLibrary, "sync_to_qdrant", staticmethod(_noop_sync))
+            monkeypatch.setattr(meme_library, "write_member_payloads", _noop_payloads)
+            monkeypatch.setattr(meme_api, "write_member_payloads", _noop_payloads)
+
+            # 3. 群聊采集自动归入「群聊采集」包并立即触发入队
+            MemeFilter._daily_counts.clear()
+            MemeFilter._rejected_ids.clear()
+            await MemeFilter.enqueue(small_png, "image/png", 200, 240, "group_1", "100000001", "")
+            assert len(enqueued_jobs) == 1
+            col_id = enqueued_jobs[0][0]
+            col_rec = await AiMemeRecord.get_by_meme_id(col_id)
+            assert col_rec is not None and col_rec.pending_pack_id == COLLECTED_PACK_ID
+
+            # 4. 补齐语义并上线，验证在线 retag 不降级为 pending 且走强制模式
+            await PackStore.apply_successful_tag(col_id)
+            pack_user = await PackStore.create_pack("自建包")
+            pack_repo = await PackStore.create_pack("市场只读包")
+            upd_res = await update_meme(
+                col_id,
+                MemeUpdateRequest(
+                    title="测试标题",
+                    ocr_text="配字测试",
+                    usage_hint="适合用于日常调侃",
+                    description="短",
+                    status="tagged",
+                    pack_ids=[pack_user.pack_id],
+                ),
+                _={},
+            )
+            assert upd_res["status"] == 0
+            assert await PackStore.pack_ids_of_meme(col_id) == [pack_user.pack_id]
+
+            # 市场只读包修改受阻
+            fake_admin = make_session_record("admin")
+            repo_err = await batch_update_memes(
+                MemeBatchUpdateRequest(meme_ids=[col_id], add_pack_id=pack_repo.pack_id),
+                _user=fake_admin,
+            )
+            assert repo_err["status"] == 1
+
+            # 静态路由 /api/meme/stats 必须注册在 /api/meme/{meme_id} 之前，避免被路径参数吞掉
+            from fastapi.routing import APIRoute
+            from qdrant_client.http import models as qm
+
+            from gsuid_core.ai_core.rag.qlocal import _match as qlocal_match
+            from gsuid_core.webconsole.app_app import app as web_app
+            from gsuid_core.ai_core.rag.qmodels import MatchValue as LocalMatchValue
+
+            meme_get_paths = [
+                r.path
+                for r in web_app.routes
+                if isinstance(r, APIRoute)
+                and r.methods is not None
+                and "GET" in r.methods
+                and r.path.startswith("/api/meme/")
+            ]
+            assert meme_get_paths.index("/api/meme/stats") < meme_get_paths.index("/api/meme/{meme_id}")
+            # 本地 Qdrant 布尔匹配必须保留 bool，避免 enabled=False 被误转为整数 0
+            bool_matched = qlocal_match(LocalMatchValue(value=False))
+            assert isinstance(bool_matched, qm.MatchValue) and bool_matched.value is False
+
+            # 批量停用与强制重识别（在线记录不降级）
+            dis_res = await batch_update_memes(
+                MemeBatchUpdateRequest(meme_ids=[col_id], enabled=False),
+                _user=fake_admin,
+            )
+            assert dis_res["status"] == 0
+            after_dis = await AiMemeRecord.get_by_meme_id(col_id)
+            assert after_dis is not None and after_dis.enabled is False
+
+            enqueued_jobs.clear()
+            retag_res = await retag_meme(col_id, _={})
+            assert retag_res["status"] == 0
+            assert enqueued_jobs == [(col_id, "retag_overwrite")]
+            still_online = await AiMemeRecord.get_by_meme_id(col_id)
+            assert still_online is not None and still_online.status == "tagged"
+
+            # 已填齐 title 与 usage_hint 的精简记录不再误标为待补全；缺 usage_hint 时才入队补全
+            assert await AiMemeRecord.list_incomplete_records() == []
+            await AiMemeRecord.update_record(col_id, {"usage_hint": ""})
+            enqueued_jobs.clear()
+            batch_res = await batch_retag_pending(MemeBatchRetagRequest(mode="incomplete"), _={})
+            assert batch_res["status"] == 0
+            assert enqueued_jobs == [(col_id, "complete_missing")]
+
+    asyncio.run(_scenario())
+
+
+def test_meme_semantic_retrieval_and_selector_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """二元词面防误召、exact title/ocr 穿透、停用隔离、相对分差截断与小包防死锁。"""
+    import gsuid_core.ai_core.meme.library as meme_library
+    import gsuid_core.ai_core.meme.selector as meme_selector
+    from gsuid_core.ai_core.meme.library import (
+        ScoredMeme,
+        MemeLibrary,
+        compute_lexical_score,
+        extract_lexical_terms,
+    )
+    from gsuid_core.ai_core.meme.selector import pick, commit_pick, select_from_scored
+    from gsuid_core.ai_core.meme.pack_model import PackStore
+    from gsuid_core.ai_core.meme.database_model import AiMemeRecord
+
+    # 1. 严格二元词以上：禁止单字拆词误命中（「害羞」不命中「害怕」）
+    assert extract_lexical_terms("害羞")[1] == ["害羞"]
+    rec_fear = AiMemeRecord(
+        meme_id="m_fear",
+        file_path="common/f.png",
+        title="害怕发抖",
+        emotion_tags=["害怕", "日常", "卖萌"],
+        status="tagged",
+        enabled=True,
+    )
+    assert compute_lexical_score("害羞", rec_fear) == 0.0
+    # 泛化老标签仅作极小 tie-breaker（<=0.03），不能单独凑分穿透
+    assert compute_lexical_score("日常 卖萌", rec_fear) <= 0.03
+    # title 精确命中获得高词面分（>=0.55）
+    assert compute_lexical_score("害怕发抖", rec_fear) >= 0.55
+
+    # 2. 相对分差 0.78 截断 + 小包防死锁（不因 1 张/2 张包被全部排除而 PICK_EXHAUSTED）
+    rec_hi = AiMemeRecord(meme_id="m_hi", file_path="common/hi.png", title="高分表情", status="tagged")
+    rec_lo = AiMemeRecord(meme_id="m_lo", file_path="common/lo.png", title="低分噪声", status="tagged")
+    meme_selector._recent_sent.clear()
+    meme_selector._send_cooldowns.clear()
+    chosen, reason = select_from_scored(
+        [ScoredMeme(rec_hi, 0.90, 0.90, 0.0), ScoredMeme(rec_lo, 0.55, 0.55, 0.0)],
+        [],
+        threshold=0.45,
+    )
+    assert chosen is not None and chosen.meme_id == "m_hi" and reason == "ok"
+    assert "sess_sel_1" not in meme_selector._send_cooldowns
+
+    # 单张候选在纯表情模式下允许连续复用（不死锁）
+    commit_pick("sess_sel_1", "m_hi")
+    chosen_pure, _ = select_from_scored(
+        [ScoredMeme(rec_hi, 0.90, 0.90, 0.0)],
+        ["m_hi"],
+        threshold=0.45,
+        allow_immediate_repeat=True,
+    )
+    assert chosen_pure is not None and chosen_pure.meme_id == "m_hi"
+
+    async def _scenario() -> None:
+        async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="meme-v2-search.db"):
+
+            async def _no_embed(_text: str) -> list[float] | None:
+                return None
+
+            monkeypatch.setattr(meme_library, "_embed_text", _no_embed)
+
+            pack = await PackStore.create_pack("测试检索包")
+            await PackStore.replace_binds("测试人格", [pack.pack_id])
+            rec_on = AiMemeRecord(
+                meme_id="m_ocr_on",
+                file_path="common/on.png",
+                title="先吃饭吧",
+                ocr_text="事已至此先吃饭吧",
+                description="卡通角色端着饭碗淡定摆手",
+                emotion_tags=["摆烂", "淡定"],
+                usage_hint="适合用于聊不下去了顺势转移到吃饭",
+                status="tagged",
+                enabled=True,
+            )
+            rec_off = AiMemeRecord(
+                meme_id="m_ocr_off",
+                file_path="common/off.png",
+                title="先吃饭吧停用版",
+                ocr_text="事已至此先吃饭吧",
+                status="tagged",
+                enabled=False,
+            )
+            await AiMemeRecord.insert_record(rec_on)
+            await AiMemeRecord.insert_record(rec_off)
+            await PackStore.add_member(pack.pack_id, rec_on.meme_id)
+            await PackStore.add_member(pack.pack_id, rec_off.meme_id)
+
+            # exact ocr_text 穿透（即使向量模型离线），且停用表情严格被排除
+            hits = await MemeLibrary.search_scored(
+                "事已至此先吃饭吧",
+                pack_ids=(pack.pack_id,),
+                top_k=5,
+                score_threshold=0.45,
+                include_disabled=False,
+            )
+            assert [h.record.meme_id for h in hits] == ["m_ocr_on"]
+
+            # 管理端 include_disabled=True 可查到停用项
+            admin_hits = await MemeLibrary.search_scored(
+                "事已至此先吃饭吧",
+                pack_ids=(pack.pack_id,),
+                top_k=5,
+                score_threshold=0.45,
+                include_disabled=True,
+            )
+            assert {h.record.meme_id for h in admin_hits} == {"m_ocr_on", "m_ocr_off"}
+
+            # pick(commit=False) 命中但不消费冷却
+            meme_selector._send_cooldowns.clear()
+            meme_selector._recent_sent.clear()
+            picked, pick_reason = await pick(
+                "事已至此先吃饭吧",
+                persona="测试人格",
+                session_id="sess_pick_1",
+                commit=False,
+            )
+            assert picked is not None and picked.meme_id == "m_ocr_on" and pick_reason == "ok"
+            assert "sess_pick_1" not in meme_selector._send_cooldowns
+
+    asyncio.run(_scenario())

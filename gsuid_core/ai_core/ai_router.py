@@ -26,7 +26,7 @@ from gsuid_core.ai_core.configs.task_kinds import TASK_CHAT
 from .persona import persona_config_manager
 from .gs_agent import GsCoreAIAgent, create_agent
 from .resource import PERSONA_PATH
-from .context_assembly import build_session_system_prompt
+from .context_assembly import build_session_system_prompt_with_meta
 
 # 主人权限与关系温度正交：权限由 masters 决定，温度由真实分数决定。
 
@@ -62,7 +62,7 @@ async def _maybe_refresh_stable_prompt(session: GsCoreAIAgent, event: Event, per
         return
     session.system_prompt_built_at = time.time()
 
-    session.system_prompt = await build_session_system_prompt(event, persona_name)
+    session.system_prompt, session._anchor_journal_ts = await build_session_system_prompt_with_meta(event, persona_name)
     logger.debug(t("log.ai.ai_router_stable_prefix_ttl_ok", p0=session.session_id))
 
 
@@ -126,9 +126,9 @@ async def _get_or_create_ai_session(
     if persona_name is None:
         raise ValueError(t("log.ai.session_id_persona", session_id=session_id))
 
-    # O-3：persona + 群简介 + 慢变稳定前缀（self_model/群画像）→ system_prompt，
-    # 装配统一走 context_assembly（评测端点同源）；活跃会话由 _maybe_refresh_stable_prompt 按 TTL 刷新。
-    base_persona = await build_session_system_prompt(event, persona_name)
+    # O-3：persona + 群简介 + 慢变稳定前缀（self_model/群画像/生活手账）→ system_prompt，
+    # 装配统一走 context_assembly（评测端点同源）；手账基线时间戳同步给 session，避免首轮重复增量。
+    base_persona, journal_ts = await build_session_system_prompt_with_meta(event, persona_name)
     source_mtime = _get_persona_mtime(persona_name)
 
     session = create_agent(
@@ -140,6 +140,7 @@ async def _get_or_create_ai_session(
         session_id=session_id,
     )
     session.persona_source_mtime = source_mtime
+    session._anchor_journal_ts = journal_ts
 
     registry.set_ai_session(session_id, session)
     # B-3 修复：函数入口（_get_or_create_ai_session 顶部）已调过一次

@@ -19,7 +19,7 @@ from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core import output_gate
 from gsuid_core.ai_core.control import angle_guard as angle_bracket_guard
-from gsuid_core.ai_core.delivery import send_chat_result
+from gsuid_core.ai_core.delivery import send_chat_result, extract_pure_meme_query
 from gsuid_core.ai_core.thinking import _split_embedded_thinking
 from gsuid_core.ai_core.control.lines import (
     TOOL_FAIL_FUSE_NUDGE,
@@ -56,10 +56,9 @@ from gsuid_core.ai_core.agent_run.support import (
     _tool_return_is_effectual_write,
     _update_thrash_streak_for_response,
 )
-from gsuid_core.ai_core.control.directive import DISPUTE_CLOSED_KEY, GateDecision
+from gsuid_core.ai_core.control.directive import GateDecision
 from gsuid_core.ai_core.agent_run.opening_line import take_opening_result
 from gsuid_core.ai_core.agent_run.speech_policy import (
-    ZERO_OUTPUT_VOICE_REASONS,
     MAIN_CHANNEL_VISIBLE_LIMIT,
     SpeechContext,
     content_is_render_candidate,
@@ -71,7 +70,6 @@ from gsuid_core.ai_core.capability_agents.delegation_contracts import (
     POST_TOOL_FAIL_CONTRACT as _POST_TOOL_FAIL_CONTRACT,
     POST_TOOL_OUTPUT_CONTRACT as _POST_TOOL_OUTPUT_CONTRACT,
     PENDING_DELEGATION_OPENING as _PENDING_DELEGATION_OPENING,
-    POST_DISPUTE_SILENCE_CONTRACT as _POST_DISPUTE_SILENCE_CONTRACT,
     POST_TOOL_FAIL_CONTRACT_RENDER as _POST_TOOL_FAIL_CONTRACT_RENDER,
     POST_TOOL_OUTPUT_CONTRACT_RENDER as _POST_TOOL_OUTPUT_CONTRACT_RENDER,
     POST_TOOL_FAIL_CONTRACT_CAPABILITY as _POST_TOOL_FAIL_CONTRACT_CAPABILITY,
@@ -143,13 +141,6 @@ class DeliveryGuard:
             st.ab_abort = True
             output_gate.mark_fuse_injected(extra)
             request.parts = [*request.parts, UserPromptPart(content=angle_bracket_guard.build_fuse_warning())]
-
-        if DISPUTE_CLOSED_KEY in extra and extra[DISPUTE_CLOSED_KEY]:
-            st.speech_policy = "silence_only"
-            if not any(
-                isinstance(p, UserPromptPart) and p.content == _POST_DISPUTE_SILENCE_CONTRACT for p in request.parts
-            ):
-                request.parts = [*request.parts, UserPromptPart(content=_POST_DISPUTE_SILENCE_CONTRACT)]
 
     @staticmethod
     def apply_send_message_return(st: RunOnceState) -> None:
@@ -269,17 +260,6 @@ class DeliveryGuard:
         """记录话术策略拦截状态并丢弃同轮流式预览。"""
         st.last_block_reason = why
         record_output_block(st, session_logger, why, text)
-        # 只记排版失配；不得回写 saw_structured_return（由真实 ToolReturn 置位）。
-        if why in ("report_speech", "empty_handoff", "persona_length_breach"):
-            if text not in st.presentation_withheld:
-                st.presentation_withheld.append(text)
-                st.presentation_withheld_reasons.append(why)
-            if st.context is not None:
-                st.context.extra["dispute_has_prior_reply"] = True
-        elif why == "numeric_recitation" or why in ZERO_OUTPUT_VOICE_REASONS:
-            st.presentation_withheld_reasons.append(why)
-            if st.context is not None:
-                st.context.extra["dispute_has_prior_reply"] = True
         logger.info(
             i18n_t(
                 "log.agent.silent_skipping_text",
@@ -301,6 +281,7 @@ class DeliveryGuard:
         resp_unsent: list[str],
         discard_preview: Callable[[str], None],
         try_send_gated: Callable[[str, str | None], Awaitable[bool]],
+        defer_pure_meme: bool = False,
     ) -> bool:
         """运行 pre_send_gate / 假完成 / 单轮出站上限并下发可见文本；返回更新后的 attempt 计数标识。"""
         if st.bot and text and st.return_mode in ["always", "by_bot"]:
@@ -310,7 +291,6 @@ class DeliveryGuard:
                 _require_context(st).extra,
                 user_text=user_raw,
                 channel="main",
-                count_attempt=not ab_attempt_counted,
                 is_group=bool(st.ev is not None and st.ev.group_id),
                 speech_ctx=speech_ctx,
             )
@@ -415,6 +395,15 @@ class DeliveryGuard:
                     )
                 )
                 resp_unsent.append(text)
+                discard_preview(text)
+                return ab_attempt_counted
+
+            if (
+                defer_pure_meme
+                and not st.fake_done_retry
+                and st.ev is not None
+                and extract_pure_meme_query(text) is not None
+            ):
                 discard_preview(text)
                 return ab_attempt_counted
 

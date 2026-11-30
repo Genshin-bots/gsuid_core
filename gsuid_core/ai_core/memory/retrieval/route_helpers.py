@@ -74,10 +74,35 @@ async def _rerank_edges(
     kept: list[Edge] = []
     for score, item in ranked[:top_k]:
         item["score"] = score
+        item["rerank_score"] = score
         if score < memory_config.min_edge_rerank_score:
             continue
         kept.append(item)
     return kept
+
+
+async def _rerank_episodes(
+    query: str,
+    items: list[Episode],
+    *,
+    cap: int = 24,
+    reranker_factory: Callable[[], RerankerProvider | None] | None = None,
+) -> list[Episode]:
+    """启用 Reranker 时为候选 Episode 写入 rerank_score 并按分重排。"""
+    if not items or not query.strip():
+        return items
+    rr = reranker_factory() if reranker_factory is not None else get_reranker()
+    if rr is None:
+        return items
+    head = items[:cap]
+    texts = [(ep["content"] or "")[:400] for ep in head]
+    scores = list(await _run_sync_rerank(rr, query, texts))
+    if len(scores) != len(head):
+        return items
+    for score, ep in zip(scores, head):
+        ep["rerank_score"] = score
+    ranked_head = [ep for _, ep in sorted(zip(scores, head), key=lambda x: x[0], reverse=True)]
+    return ranked_head + items[cap:]
 
 
 def _merge_episodes(*lists: Sequence[Episode]) -> list[Episode]:
@@ -169,6 +194,8 @@ async def _refresh_edges_from_db(edges: list[Edge], scope_keys: list[str]) -> li
         return edges
     ids = [e["id"] for e in edges if e["id"]]
     score_by_id = {e["id"]: (e["score"], e["weight"]) for e in edges if e["id"]}
+    dense_by_id = {e["id"]: e["dense_score"] for e in edges if e["id"] and "dense_score" in e}
+    rerank_by_id = {e["id"]: e["rerank_score"] for e in edges if e["id"] and "rerank_score" in e}
     async with async_maker() as session:
         result = await session.execute(select(AIMemEdge).where(col(AIMemEdge.id).in_(ids)))
         rows = list(result.scalars().all())
@@ -181,6 +208,10 @@ async def _refresh_edges_from_db(edges: list[Edge], scope_keys: list[str]) -> li
         if typed is not None:
             if row.id in score_by_id:
                 typed["score"], typed["weight"] = score_by_id[row.id]
+            if row.id in dense_by_id:
+                typed["dense_score"] = dense_by_id[row.id]
+            if row.id in rerank_by_id:
+                typed["rerank_score"] = rerank_by_id[row.id]
             by_id[row.id] = typed
     refreshed = [by_id[e["id"]] if e["id"] in by_id else e for e in edges]
 
@@ -247,7 +278,7 @@ async def _apply_intent_edges(
         filtered = [
             e
             for e in ranked_edges
-            if ("resolution_state" not in e or e["resolution_state"] in ("active", "contradicted"))
+            if ("resolution_state" not in e or e["resolution_state"] in ("active", "contradicted", "staging"))
         ]
         blocking: set[tuple[str, str]] = set()
         for e in filtered:
@@ -266,7 +297,12 @@ async def _apply_intent_edges(
         ]
 
     if intent == "broad_summary":
-        return [e for e in ranked_edges if ("edge_kind" not in e or e["edge_kind"] in ("attribute", "relation"))]
+        return [
+            e
+            for e in ranked_edges
+            if ("resolution_state" not in e or e["resolution_state"] not in ("superseded", "retracted"))
+            and ("edge_kind" not in e or e["edge_kind"] in ("attribute", "relation"))
+        ]
 
     if intent == "version_diff":
         from gsuid_core.ai_core.memory.database.models import AIMemEdge
@@ -294,7 +330,7 @@ async def _apply_intent_edges(
 
         threads: list[tuple[str, str]] = []
         for sk in scope_keys:
-            for th in await AIMemThread.list_active(sk, limit=20):
+            for th in await AIMemThread.list_by_scope(sk, limit=40):
                 threads.append((sk, th.id))
         extra_edges: list[Edge] = []
         milestone_names: dict[str, str] = {}
@@ -466,6 +502,32 @@ async def _fetch_temporal_episodes(
     return merged
 
 
+async def _prefetch_episode_vectors(episodes: list[Episode], *, limit: int = 120) -> None:
+    """单链接聚类前批量补齐 Qdrant 稠密向量，避免因缺向量退化为无语义均分。"""
+    if not episodes:
+        return
+    missing: list[str] = []
+    for ep in episodes[:limit]:
+        eid = ep["id"] if "id" in ep else ""
+        emb = ep["embedding"] if "embedding" in ep else []
+        if eid and not emb:
+            missing.append(eid)
+    if not missing:
+        return
+    from gsuid_core.ai_core.memory.vector.ops import retrieve_episode_dense_vectors
+
+    try:
+        vecs = await retrieve_episode_dense_vectors(missing)
+    except (OSError, RuntimeError, ValueError):
+        return
+    if not vecs:
+        return
+    for ep in episodes:
+        eid = ep["id"] if "id" in ep else ""
+        if eid and eid in vecs:
+            ep["embedding"] = vecs[eid]
+
+
 async def _select_order_stages(
     query: str,
     episodes: list[Episode],
@@ -473,13 +535,13 @@ async def _select_order_stages(
     *,
     reranker_factory: Callable[[], RerankerProvider | None] | None = None,
 ) -> list[Episode]:
-    from gsuid_core.ai_core.memory.retrieval.event_time import temporal_search_query
+    from gsuid_core.ai_core.memory.privacy import is_assistant_episode
+    from gsuid_core.ai_core.memory.retrieval.event_time import effective_event_at, temporal_search_query
     from gsuid_core.ai_core.memory.retrieval.lexical_pack import (
         _embedding_map,
         pack_first_mention_episodes,
     )
     from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import (
-        _assistant_turn,
         _topic_hit_count,
         _skip_order_noise,
         _speaker_stripped,
@@ -491,7 +553,7 @@ async def _select_order_stages(
     user: list[Episode] = []
     for ep in episodes:
         raw = ep["content"] or ""
-        if _assistant_turn(raw) or _skip_order_noise(_speaker_stripped(raw)):
+        if is_assistant_episode(raw) or _skip_order_noise(_speaker_stripped(raw)):
             continue
         user.append(ep)
     if not user:
@@ -499,16 +561,8 @@ async def _select_order_stages(
     topic = temporal_search_query(query) or query
     if topic and len(user) > 120:
         user = sorted(user, key=lambda e: -_topic_hit_count(topic, e["content"] or ""))[:120]
-        user.sort(key=lambda e: str(e["valid_at"] if "valid_at" in e else ""))
-    missing = [e["id"] for e in user if "id" in e and not (e["embedding"] if "embedding" in e else [])]
-    if missing:
-        from gsuid_core.ai_core.memory.vector.ops import retrieve_episode_dense_vectors
-
-        vecs = await retrieve_episode_dense_vectors(missing)
-        for e in user:
-            eid = e["id"] if "id" in e else ""
-            if eid and eid in vecs:
-                e["embedding"] = vecs[eid]
+    user.sort(key=effective_event_at)
+    await _prefetch_episode_vectors(user, limit=120)
     rr = reranker_factory() if reranker_factory is not None else get_reranker()
     pool = user
     if rr is not None and topic:
@@ -541,21 +595,22 @@ def _rrf_fuse_episodes(
     fts_eps: list[Episode],
     keep_assistant: bool,
 ) -> list[Episode]:
-    from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import _assistant_turn
+    from gsuid_core.ai_core.memory.privacy import is_assistant_episode
 
     scores: dict[str, float] = {}
     ep_map: dict[str, Episode] = {}
     for rank, ep in enumerate(dense_eps):
         eid = ep["id"]
         ep_map[eid] = ep
-        asst = _assistant_turn(ep["content"] or "")
+        asst = is_assistant_episode(ep["content"] or "")
         mult = 0.8 if asst and not keep_assistant else 1.25
         prev = scores[eid] if eid in scores else 0.0
         scores[eid] = prev + (1.0 / (60.0 + rank)) * mult
     for rank, ep in enumerate(fts_eps):
         eid = ep["id"]
-        ep_map[eid] = ep
-        asst = _assistant_turn(ep["content"] or "")
+        if eid not in ep_map:
+            ep_map[eid] = ep
+        asst = is_assistant_episode(ep["content"] or "")
         mult = 0.8 if asst and not keep_assistant else 1.5
         prev = scores[eid] if eid in scores else 0.0
         scores[eid] = prev + (1.0 / (60.0 + rank)) * mult

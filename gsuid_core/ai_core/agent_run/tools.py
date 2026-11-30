@@ -16,11 +16,9 @@ from gsuid_core.ai_core import (
     interaction_scaffold,
 )
 from gsuid_core.ai_core.const import (
-    _SKILLS_CREATE_BY,
     _AGENTIC_CREATE_BY,
 )
 from gsuid_core.ai_core.models import ToolContext
-from gsuid_core.ai_core.skills import skills_toolset
 from gsuid_core.ai_core.register import find_tool_base, get_tools_by_capability_domain
 from gsuid_core.ai_core.thinking import _normalize_thinking_tags
 from gsuid_core.ai_core.rag.tools import (
@@ -31,10 +29,13 @@ from gsuid_core.ai_core.rag.tools import (
     align_seeds_to_context_plugin,
     search_tools_with_entity_routing,
 )
-from gsuid_core.ai_core.tool_risk import TOOLS_EXECUTION_GATED_KEY, skill_tool_visible
+from gsuid_core.ai_core.tool_risk import TOOLS_EXECUTION_GATED_KEY
 from gsuid_core.ai_core.tool_health import STATE_DRIVEN_FAMILY_DOMAINS
 from gsuid_core.ai_core.tool_safety import build_tool_safety_capability
-from gsuid_core.ai_core.control.lines import turn_seed_hint_line
+from gsuid_core.ai_core.control.lines import (
+    turn_seed_hint_line,
+    turn_capability_agent_hint_line,
+)
 from gsuid_core.ai_core.agent_run.host import RunOnceHost
 from gsuid_core.ai_core.agent_run.state import (
     RunOnceState,
@@ -73,7 +74,7 @@ _SCHED_MUTATE_NAMES: frozenset[str] = frozenset(
 
 _SESSION_TOOL_CEILING: int = 24
 # 人格节点 tool_names 里的旧核工具：永冻主会话不再把它们钉进 tools[]，按需经 call_tool 调用。
-_FROZEN_CORE_RETIRED: frozenset[str] = frozenset({"read_video", "capability_map"})
+_FROZEN_CORE_RETIRED: frozenset[str] = frozenset({"read_video", "capability_map", "record_meme"})
 
 
 def should_skip_tool_search(
@@ -84,16 +85,13 @@ def should_skip_tool_search(
     has_active_task: bool,
     has_media: bool,
     call_to_self: bool,
-    intent: str = "",
 ) -> bool:
     """向量预检索是否跳过。点名必搜；旁观/在途短轮才跳。"""
     if in_flight_short:
         return True
     if followup_detected or has_active_task or has_media or call_to_self:
         return False
-    if is_group:
-        return True
-    return intent == "闲聊"
+    return is_group
 
 
 def is_group_send_extra(name: str) -> bool:
@@ -223,8 +221,8 @@ async def select_turn_hint_names(
     return await _hintable(prio), await _hintable(rag)
 
 
-# 回想核内只有 search_cognition；attach_article 走 find_tools，避免每轮写工具进 schema。
-_KERNEL_NO_FAMILY_CLOSE_DOMAINS = frozenset({"回想"})
+# 回想/技能核内只保留只读入口；写/脚本等长尾工具走 find_tools/call_tool，防非永冻会话整族展开。
+_KERNEL_NO_FAMILY_CLOSE_DOMAINS = frozenset({"回想", "技能"})
 
 
 def complete_kernel_family_names(core_names: Sequence[str], *, exclusive: set[str]) -> list[str]:
@@ -441,6 +439,9 @@ def _stabilize_session_toolset_for(host: RunOnceHost, core: ToolList, ctx_tags: 
 
 
 async def _build_core_tools_for(host: RunOnceHost, caller_tools: ToolList) -> tuple[ToolList, set[str]]:
+    # 定时任务显式传入精简工具核时不叠加 Chat 社交核，但仍保留后续语义召回与渐进式提示。
+    if host.create_by == "ScheduledTask_Exec" and caller_tools:
+        return list(caller_tools), {t.name for t in caller_tools}
     return await build_core_tools(
         caller_tools,
         persona_name=host.persona_name,
@@ -576,7 +577,7 @@ async def _recall_turn_seeds_stage(
     core_names: set[str],
     is_group: bool,
     call_self: bool,
-) -> tuple[ToolList, list[str]]:
+) -> tuple[ToolList, list[str], bool]:
     """第三层语义与实体路由召回：仅产成本轮种子候选，不直接改动 tools[]。"""
     ctx_tags: list[str] = []
     ctx_scope_key = ""
@@ -591,29 +592,18 @@ async def _recall_turn_seeds_stage(
             logger.debug(i18n_t("log.agent.load_contextual_pool", e=e))
 
     recall_limit = int(ai_config.get_config("tool_search_recall").data)
-    router_chat_only = (
-        host.route_decision is not None
-        and host.route_decision.intent == "闲聊"
-        and not host.route_decision.needs_committed_work
-        and not st.followup_detected
-        and not st.has_active_task
-        and not st.has_media
-    )
-    skip_search = router_chat_only or should_skip_tool_search(
+    skip_search = should_skip_tool_search(
         in_flight_short=st.in_flight_short,
         is_group=is_group,
         followup_detected=st.followup_detected,
         has_active_task=st.has_active_task,
         has_media=st.has_media,
         call_to_self=call_self,
-        intent=st.intent or "",
     )
-    if st.intent == "闲聊" and not st.followup_detected and not st.has_active_task and not host._recent_tool_families:
-        recall_limit = max(2, recall_limit // 2)
 
     turn_seeds: ToolList = []
     if not (query and not skip_search):
-        return turn_seeds, ctx_tags
+        return turn_seeds, ctx_tags, False
 
     search_query = interaction_scaffold.build_tool_search_query(
         query,
@@ -632,7 +622,6 @@ async def _recall_turn_seeds_stage(
         ALIAS_ROUTE_TEXT_KEY,
         ALIAS_PLUGIN_EXTRA_KEY,
         ALIAS_PLUGIN_EXPLICIT_EXTRA_KEY,
-        plugins_in_text,
     )
 
     if st.ev is not None and st.ev.raw_text:
@@ -664,28 +653,12 @@ async def _recall_turn_seeds_stage(
         scope_key=ctx_scope_key,
         ignore_surfaces=ignore,
     )
-    found = recall.found
-    turn_seeds = recall.seeds
-    scan = recall.scan_text
     if recall.lock.plugin:
         st.run_extra[ALIAS_PLUGIN_EXTRA_KEY] = recall.lock.plugin
         st.run_extra[ALIAS_PLUGIN_EXPLICIT_EXTRA_KEY] = recall.lock.explicit
-        if scan:
-            st.run_extra[ALIAS_ROUTE_TEXT_KEY] = scan
-    if call_self and st.intent != "闲聊":
-        routed = plugins_in_text(scan)
-        # 向量检索命中不算。要实体路由真正装上该插件的工具。
-        if len(utter) >= 12 and routed:
-            wanted = {name for name in routed if name}
-
-            def _mounted(tool_name: str) -> bool:
-                base = find_tool_base(tool_name)
-                return base is not None and bool(base.plugin) and base.plugin in wanted
-
-            hit = any(_mounted(tool.name) for tool in found) or any(_mounted(name) for name in core_names)
-            if hit:
-                st.entity_routed = True
-    return turn_seeds, ctx_tags
+        if recall.scan_text:
+            st.run_extra[ALIAS_ROUTE_TEXT_KEY] = recall.scan_text
+    return recall.seeds, ctx_tags, True
 
 
 async def _collect_priority_seeds(
@@ -752,6 +725,61 @@ async def _collect_priority_seeds(
     return priority_seeds
 
 
+_OFF_ROSTER_HINT_CAP = 2
+
+
+def _collect_off_roster_agent_hints(
+    turn_seeds: Sequence[_NamedTool],
+    *,
+    query: str,
+    persona_name: str | None,
+    caller_is_master: bool = False,
+    cap: int = _OFF_ROSTER_HINT_CAP,
+) -> list[str]:
+    """收集当轮命中、但未常驻花名册的专职代理（过滤仅主人节点，供 user 侧 1 行动态补位）。"""
+    from gsuid_core.ai_core.tool_risk import node_requires_master
+    from gsuid_core.ai_core.agent_node.registry import (
+        get_node,
+        owning_nodes_of_tools,
+        is_off_roster_capability_node,
+        persona_allows_capability_agent,
+        match_off_roster_capability_nodes,
+    )
+
+    exclusive = _capability_exclusive_tool_names()
+    candidate_ids: list[str] = []
+    seen: set[str] = set()
+
+    def _add(node_id: str) -> None:
+        if node_id and node_id not in seen:
+            seen.add(node_id)
+            candidate_ids.append(node_id)
+
+    excl_seed_names = [s.name for s in turn_seeds if s.name and s.name in exclusive]
+    if excl_seed_names:
+        for owners in owning_nodes_of_tools(excl_seed_names).values():
+            for nid in owners:
+                _add(nid)
+    if query:
+        for nid in match_off_roster_capability_nodes(query, cap=max(cap * 2, 4)):
+            _add(nid)
+
+    hints: list[str] = []
+    for nid in candidate_ids:
+        if len(hints) >= cap:
+            break
+        node = get_node(nid)
+        if node is None or not is_off_roster_capability_node(node):
+            continue
+        if node_requires_master(node) and not caller_is_master:
+            continue
+        if not persona_allows_capability_agent(persona_name, nid):
+            continue
+        label = (node.display_name or "").strip()
+        hints.append(f"`{nid}`（{label}）" if label and label != nid else f"`{nid}`")
+    return hints
+
+
 async def _inject_progressive_exposure(
     st: RunOnceState,
     *,
@@ -759,6 +787,8 @@ async def _inject_progressive_exposure(
     turn_seeds: ToolList,
     query: str,
     did_strip_exclusive: bool,
+    persona_name: str | None = None,
+    search_ran: bool = True,
 ) -> None:
     """确保 find_tools/call_tool 在表、将本轮提示种子注入 user 侧，并保底 create_subagent。"""
     if any(t.name == "find_tools" for t in st.tools):
@@ -815,6 +845,20 @@ async def _inject_progressive_exposure(
             if hint_names:
                 st.hinted_seed_names = hint_names
                 logger.debug(i18n_t("log.agent.turn_seed_hinted", n=len(hint_names), names=hint_names))
+        if search_ran:
+            from gsuid_core.ai_core.tool_risk import event_is_master
+
+            agent_hints = _collect_off_roster_agent_hints(
+                turn_seeds,
+                query=query,
+                persona_name=persona_name,
+                caller_is_master=event_is_master(st.ev),
+            )
+            if agent_hints:
+                st.final_user_message = _append_user_text(
+                    st.final_user_message,
+                    turn_capability_agent_hint_line("；".join(agent_hints)),
+                )
 
     need_subagent = did_strip_exclusive
     deleg_pid = ""
@@ -1065,7 +1109,7 @@ class ToolsPhase:
                 if self._recent_tool_families:
                     self._recent_tool_families = {d: t - 1 for d, t in self._recent_tool_families.items() if t - 1 > 0}
 
-                turn_seeds, ctx_tags = await _recall_turn_seeds_stage(
+                turn_seeds, ctx_tags, search_ran = await _recall_turn_seeds_stage(
                     self,
                     st,
                     query=qy,
@@ -1114,6 +1158,8 @@ class ToolsPhase:
                     turn_seeds=turn_seeds,
                     query=qy,
                     did_strip_exclusive=did_strip_exclusive,
+                    persona_name=self.persona_name,
+                    search_ran=search_ran,
                 )
 
                 logger.debug(
@@ -1140,9 +1186,6 @@ class ToolsPhase:
 
     def _run_once_build_agent_meta(self: RunOnceHost, st: RunOnceState) -> object:
         """构建 pydantic-ai Agent 与流式统计元数据；返回 Agent 实例。"""
-        _skills_ts = skills_toolset if st.frozen_core else skills_toolset.filtered(skill_tool_visible)
-        _keep_skills = not st.addr_gated or bool(self._session_toolset_frozen)
-        _toolsets = [_skills_ts] if self.create_by in _SKILLS_CREATE_BY and _keep_skills else []
         if self.model:
             _base_settings: ModelSettings = self.model.settings.copy() if self.model.settings else ModelSettings()
             if self._wire_max_tokens is not None:
@@ -1182,7 +1225,6 @@ class ToolsPhase:
             system_prompt=self.system_prompt or "你是一个智能助手, 简短的一句话回答问题即可。",
             model_settings=_model_settings,
             tools=st.tools,
-            toolsets=_toolsets,
             capabilities=_caps,
             retries=3,
             output_type=st.output_type or str,

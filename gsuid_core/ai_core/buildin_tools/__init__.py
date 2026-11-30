@@ -252,6 +252,14 @@ from gsuid_core.ai_core.buildin_tools.rag_search import (
 # Web 搜索工具
 from gsuid_core.ai_core.buildin_tools.web_search import web_search_tool
 
+# 中文技能读写与脚本执行工具（load_skill 进通道核，其余按需经 call_tool 调用）
+from gsuid_core.ai_core.buildin_tools.skill_tools import (
+    load_skill,
+    list_skills,
+    run_skill_script,
+    read_skill_resource,
+)
+
 # 用户头像工具 - 按用户ID取头像并注册到RM，返回图片ID
 from gsuid_core.ai_core.buildin_tools.avatar_tools import get_user_avatar
 from gsuid_core.ai_core.buildin_tools.chat_history import read_chat_history
@@ -281,11 +289,8 @@ from gsuid_core.ai_core.buildin_tools.life_journal import read_life_journal
 # 视频读取工具 - 通道核；有视频且模型声明 video 才露
 from gsuid_core.ai_core.buildin_tools.video_reader import read_video
 
-# 控制面工具 - 查在途委派 / 对框架校验申辩（非用户可见通道）
-from gsuid_core.ai_core.buildin_tools.control_tools import (
-    check_delegation,
-    dispute_directive,
-)
+# 控制面工具 - 查在途委派（非用户可见通道）
+from gsuid_core.ai_core.buildin_tools.control_tools import check_delegation
 
 # 统一审批交互工具。裁决走私聊确认码或审批中心。
 from gsuid_core.ai_core.buildin_tools.approval_tools import (
@@ -297,9 +302,12 @@ from gsuid_core.ai_core.buildin_tools.approval_tools import (
     request_master_approval,
 )
 
-# A-4：群成员称呼 / 身份确定性记忆
+# A-4：群成员称呼 / 身份确定性记忆与人物档案
 from gsuid_core.ai_core.buildin_tools.identity_tools import (
     remember_user_alias,
+)
+from gsuid_core.ai_core.buildin_tools.memory_dossier import (
+    lookup_person_memory,
 )
 
 # 消息发送工具 - 主动发送消息
@@ -395,8 +403,9 @@ __all__ = [
     "request_master_approval",
     # 好感度管理工具（仅主人绝对值覆盖；增量由框架结算）
     "set_user_favorability",
-    # 群成员称呼 / 身份
+    # 群成员称呼 / 身份与人物档案
     "remember_user_alias",
+    "lookup_person_memory",
     # 表情包工具
     "collect_meme",
     "search_meme",
@@ -407,7 +416,6 @@ __all__ = [
     "create_subagent",
     # 控制面工具
     "check_delegation",
-    "dispute_directive",
     # 自我信息工具
     "get_self_persona_info",
     "get_self_info",
@@ -429,7 +437,11 @@ __all__ = [
     "cancel_scheduled_task",
     "pause_scheduled_task",
     "resume_scheduled_task",
-    # 技能安装工具（限主人）
+    # 技能工具与安装工具
+    "load_skill",
+    "list_skills",
+    "read_skill_resource",
+    "run_skill_script",
     "install_skill",
     # 动态工具发现与零缓存击穿执行器
     "find_tools",

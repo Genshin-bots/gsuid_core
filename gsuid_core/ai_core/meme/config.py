@@ -1,7 +1,7 @@
 """表情包模块配置项
 
 使用 StringConfig 管理，配置文件名 meme_config，
-存于 data/plugins_configs/meme_config.json。
+存于 data/ai_core/meme_config.json。
 
 部分参数为固定常量，不允许用户修改。
 """
@@ -11,7 +11,6 @@ from typing import Dict, List
 from gsuid_core.data_store import get_res_path
 from gsuid_core.utils.plugins_config.models import (
     GSC,
-    GsIntConfig,
     GsBoolConfig,
     GsFloatConfig,
 )
@@ -31,11 +30,14 @@ MEME_TAG_INTERVAL_SEC: int = 3
 # 发送时排除最近 N 张已发送的图片
 MEME_RECENT_EXCLUDE_COUNT: int = 10
 
-# 每次检索的候选池大小（候选池内做加权随机采样，越大随机性/多样性越强）
-MEME_PICK_CANDIDATE_COUNT: int = 12
+# 每次检索的候选池大小（收紧为 4 剔除凑数项）
+MEME_PICK_CANDIDATE_COUNT: int = 4
 
 # 单文件最大大小（KB），超过此大小的图片将被忽略
-MEME_MAX_FILE_KB: int = 512
+MEME_MAX_FILE_KB: int = 2048
+
+# 入站采集最大边长（px）
+MEME_MAX_EDGE: int = 1280
 
 # 最小图片宽度（px）
 MEME_MIN_WIDTH: int = 60
@@ -46,20 +48,10 @@ MEME_MIN_HEIGHT: int = 60
 # ── 可配置项 ──
 
 CONFIG_DEFAULT: Dict[str, GSC] = {
-    "meme_vlm_enable": GsBoolConfig(
-        title="启用 VLM 打标",
-        desc="总开关，关闭后停止所有 VLM 打标功能",
-        data=False,
-    ),
     "meme_auto_collect": GsBoolConfig(
         title="自动采集群聊图片",
-        desc="开启后自动监听群聊中的图片并入库",
+        desc="开启后自动收集群聊图片入库，并调用模型打标",
         data=False,
-    ),
-    "meme_vlm_semaphore": GsIntConfig(
-        title="VLM 打标并发上限",
-        desc="同时进行 VLM 打标的任务数上限",
-        data=1,
     ),
     "meme_nsfw_threshold": GsFloatConfig(
         title="NSFW 分数阈值(0~1)",

@@ -69,6 +69,11 @@ AI_CONFIG: Dict[str, GSC] = {
         ),
         {},
     ),
+    "task_model_graph": GsDictConfig(
+        "任务模型节点图谱",
+        "存储 AI 配置页星型节点路由图谱的星核节点、任务连线、已拆分能力代理与布局坐标。",
+        {},
+    ),
     "embedding_provider": GsStrConfig(
         "嵌入模型服务提供方",
         "指定嵌入模型提供方",
@@ -265,10 +270,9 @@ AI_CONFIG: Dict[str, GSC] = {
     ),
     "agent_max_history": GsIntConfig(
         "对话历史保留条数",
-        "单会话注入模型的最大历史消息条数。工具型 run 单轮产生 10+ 条消息, 过小会导致"
-        "几乎每轮触发 compact、provider 前缀缓存反复失效(方案五); 调大可记住更多上文、"
-        "减少 compact, 但更费 Token、也更易超出模型上下文",
-        50,
+        "单会话注入模型的最大历史消息条数。默认 15 兼顾上下文连续性与 Token 成本；"
+        "调大可记住更多上文，但在群聊间隔超 30 分钟缓存过期后显著拉高输入成本",
+        15,
         options=[10, 15, 20, 30, 40, 50, 80, 120],
     ),
     "suppress_intermediate_text": GsBoolConfig(
@@ -967,6 +971,31 @@ MEMORY_CONFIG: Dict[str, GSC] = {
         "按人格配置",
         options=["按人格配置", "全部群聊"],
     ),
+    "external_bot_ids": GsListStrConfig(
+        "同群外部机器人账号列表",
+        "同群其他机器人的平台用户 ID（如 QQ 号）。"
+        "外部 Bot 消息保留在短期会话历史供当场引用，但拦截在长期记忆与图片记忆之外",
+        [],
+        options=[],
+    ),
+    "window_max_messages": GsIntConfig(
+        "记忆聚合单窗消息上限",
+        "单个摄入窗口最多聚合的消息条数，放宽至 50 条以保留完整多轮对话语境",
+        50,
+        options=[28, 40, 50, 65, 80],
+    ),
+    "window_idle_seconds": GsIntConfig(
+        "记忆聚合空闲刷盘秒数",
+        "群聊安静超过该秒数且累积满 6 条消息后触发刷盘（默认 480 秒即 8 分钟），避免短暂停顿切碎对话",
+        480,
+        options=[180, 300, 480, 600, 900],
+    ),
+    "window_max_age_seconds": GsIntConfig(
+        "记忆聚合窗口最长驻留秒数",
+        "窗口内自首条消息起算的最长等待秒数，超过则强制刷盘（默认 3600 秒即 1 小时）",
+        3600,
+        options=[1800, 3600, 7200],
+    ),
     "MemoryRecall": GsDivider(
         "记忆检索设置",
         "记忆检索设置",
@@ -980,19 +1009,21 @@ MEMORY_CONFIG: Dict[str, GSC] = {
     ),
     "memory_inject_max_chars": GsIntConfig(
         "记忆注入字符预算",
-        "单次注入对话上下文的记忆文本最大字符数, 调大可保留更多历史但更费 Token",
-        8000,
+        "单次注入对话上下文的记忆文本严格字符上限（无隐藏宽档特判），调大可保留更多历史但更费 Token",
+        2000,
         options=[800, 2000, 4000, 8000, 16000],
     ),
-    "memory_inject_wide_chars": GsIntConfig(
-        "记忆注入宽档预算",
-        "逐份材料覆盖 / 排序摘要长时序题的记忆整块上限, 不低于上面的常规预算。GSUID_MEMORY_INJECT_WIDE_CHARS 可覆盖",
-        48000,
-        options=[16000, 28000, 48000, 64000, 96000],
+    "memory_relevance_floor": GsFloatConfig(
+        "记忆检索相关度下限",
+        "记忆检索相关度门阈值（开启 Reranker 时作用于 rerank 分，未开启时作用于原始余弦分）；"
+        "低于该值且未命中 FTS 精确词面的条目不注入（bge-small-zh 校准默认 0.45）",
+        0.45,
+        min_value=0.0,
+        max_value=1.0,
     ),
     "evidence_mode": GsBoolConfig(
         "记忆证据优先模式",
-        "默认关闭。开启后非纯实时查数轮次跳过目录卡并按宽档预算直接注入记忆证据正文，"
+        "默认关闭。开启后非纯实时查数轮次跳过目录卡、在 memory_inject_max_chars 预算内直接注入记忆证据正文，"
         "路由未指定深度时按 point_latest 检索",
         False,
     ),
@@ -1023,8 +1054,8 @@ MEMORY_CONFIG: Dict[str, GSC] = {
     "fact_max_inject": GsIntConfig(
         "核心事实单次注入条数上限",
         "单次回复最多注入的核心事实条数; 与字符预算双限取严, 防止大量短句占满上下文",
-        12,
-        options=[6, 12, 20, 30],
+        8,
+        options=[6, 8, 12, 20, 30],
     ),
     "preference_max_per_context": GsIntConfig(
         "偏好单能力域保留上限",

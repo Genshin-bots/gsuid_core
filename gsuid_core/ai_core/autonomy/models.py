@@ -80,7 +80,6 @@ class ObservationDigest:
     mood_score: float
     care_targets: list[CareTargetSnapshot]
     group_digests: list[GroupObservation]
-    available_plugins_summary: list[str] = field(default_factory=list)
     recently_used_tools: list[str] = field(default_factory=list)
     in_flight_tasks: list[str] = field(default_factory=list)
     recent_proactive_records: list[str] = field(default_factory=list)

@@ -380,10 +380,9 @@ BEAM-10M / LongMemEval 这类"单题灌数百~上千 turn"的大语料，会撞�
 - **`write_episodes=False`**：对已摄入 Episode 的 scope 只补抽取，避免重复嵌入 6 万+ 条、规避高并发
   重嵌入丢向量。**`trigger_rebuild=true` 仍同步 `await rebuild_task(scope_key)`**（曾被误删致静默
   失效、响应谎报 `rebuild:true`，现已恢复）——rebuild 要在 episodes/实体/边都落库后才看得到最新图。
-- **注入侧配套**：注入路径一律经 `kits/base.py` 的 `inject_memory_cap(query, covered=…, n_doc_sources=…)`
-  取总帽（常规档 `memory_inject_max_chars` / 宽档 `memory_inject_wide_chars`），再传给
-  `to_prompt_text(max_chars=…)`——**该参数必填**，别在调用点手写第二个数（曾经写死的 2000
-  只够 ~2 条 Episode，是长对话事实"检索到却答不出"的暗坑）。纯 episode-RAG（无图谱）时
+- **注入侧配套**：注入路径一律经 `kits/base.py` 的 `inject_memory_cap()`
+  取总帽（严格尊重唯一配置 `memory_inject_max_chars`，无隐式宽档特判），再传给
+  `to_prompt_text(max_chars=…)`——**该参数必填**，别在调用点手写第二个数。纯 episode-RAG（无图谱）时
   `to_prompt_text` 必须带上 episodes，否则 `memory` 字段恒空。
 
 驱动脚本见 `eval/BEAM_10M/ingest_graph.py`（逐 plan 断点续跑 + 统一 rebuild 轮询）/ `quick_eval.py`
@@ -641,8 +640,8 @@ v9 评测驱动的一批防线（编码注入中和 / 假完成闸 / 防火墙�
   `_last_drift_push_count` 去重）才注入提醒——单发交 prompt 层既有条款，一次 push 滞留
   recent 窗口不会逐轮重复唠叨。
 - **C-3 寻址前置门**（`addressed_to_someone_else`）：当前消息带「@的是这位用户，不是你」标注、
-  未同时点名自己、非 is_tome 时，**装配层直接把 `tools` 清空**（含 send_message_by_ai / find_tools
-  / skills_toolset），把"不冲你来=零工具"从模型自觉变成硬约束。根治隐性指代域的 over-tooling。
+  未同时点名自己、非 is_tome 时，保留已冻结工具表以保前缀缓存，同时经 `TOOLS_EXECUTION_GATED_KEY`
+  在执行期硬拦截所有工具（含 `send_message_by_ai` / `find_tools` / `load_skill`），把"不冲你来=零工具"从模型自觉变成硬约束。根治隐性指代域的 over-tooling。
   **寻址记号唯一定义在 `control/lines.py` 的 `AT_OTHER_MARKER`**。
   `interaction_scaffold` 再导出同一对象；utils / history_format 只 import，不抄字面量。
   再抄一份，C-3 寻址门对不上，静默失效（`test_at_marker_single_source`）。

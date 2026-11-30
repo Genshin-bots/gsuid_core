@@ -1,6 +1,6 @@
 """线程视图渲染器：群聊/私聊时间线 → 单一块文本。
 
-主 Agent、TurnRouter、heartbeat、WebConsole 诊断共用本模块，禁止各自拼历史文本。
+主 Agent、heartbeat、WebConsole 诊断共用本模块，禁止各自拼历史文本。
 纯同步函数，输入 Sequence[MessageRecord]，无 LLM。
 """
 
@@ -13,12 +13,9 @@ from dataclasses import dataclass
 from gsuid_core.message_history import MessageRecord
 from gsuid_core.ai_core.control.lines import (
     THREAD_AT_MARK,
-    ROUTER_PRINCIPLE,
     THREAD_SENT_MARK,
     THREAD_REPLY_MARK,
     THREAD_RECEIPT_TAG,
-    ROUTER_PENDING_HEAD,
-    ROUTER_TIMELINE_HEAD,
     thread_view_header,
     omitted_lines_marker,
     pending_later_delivery_note,
@@ -31,20 +28,16 @@ from gsuid_core.ai_core.history_format import (
 )
 
 if TYPE_CHECKING:
-    from gsuid_core.ai_core.inbox.turn import InboxTurn
     from gsuid_core.ai_core.inbox.state import PendingEntry
 
 _PERSONA_SPEECH_LABEL = "闲聊回复"
 _MAX_ANCHOR_CHARS = 60
 _MAX_RECEIPT_CHARS = 280
 _BACKFILL_LINES = 16
-_QUOTE_HOPS = 3
-_SLICE_RECENT_WINDOW_S = 180.0
+_QUOTE_HOPS = 2
 _SLICE_MAX_AGE_S = 1800.0
-_SLICE_SELF_PRE_LIMIT = 3
-_SLICE_GROUP_RECENT_LIMIT = 6
+_SLICE_GROUP_RECENT_LIMIT = 15
 _SPAM_REPEAT_MIN = 3
-_ROUTER_RECENT_LIMIT = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,11 +119,44 @@ def _you(record: MessageRecord, persona_name: str | None) -> str:
 
 
 def _name_of(records: dict[int, MessageRecord], seq: int | None) -> str:
-    if seq is None:
+    return _plain_name(records[seq]) if seq is not None and seq in records else ""
+
+
+def _record_image_ids(record: MessageRecord) -> list[str]:
+    meta = record.metadata
+    if "image_id_list" in meta and isinstance(meta["image_id_list"], list):
+        return list(dict.fromkeys(x for x in meta["image_id_list"] if isinstance(x, str) and x))
+    if "image_id" in meta and isinstance(meta["image_id"], str) and meta["image_id"]:
+        return [meta["image_id"]]
+    return []
+
+
+def _format_image_tag(record: MessageRecord, image_id: str, *, quoted: bool = False) -> str:
+    head = "引用图" if quoted else "图片"
+    digs = record.metadata["visual_digests"] if "visual_digests" in record.metadata else None
+    if isinstance(digs, dict) and image_id in digs and isinstance(digs[image_id], str) and digs[image_id].strip():
+        return f"[{head} {image_id}: {_one_line(digs[image_id].strip(), 72)}]"
+    return f"[{head} {image_id}]"
+
+
+def _merge_inline_images(body: str, record: MessageRecord) -> str:
+    tags = [_format_image_tag(record, iid) for iid in _record_image_ids(record) if iid not in body]
+    if not tags:
+        return body
+    tag_str = " ".join(tags)
+    return tag_str if body.strip() in ("", "[图片]", "[图片/文件]") else f"{body} {tag_str}"
+
+
+def _quoted_image_suffix(record: MessageRecord, target: MessageRecord | None) -> str:
+    raw_list = record.metadata["reply_image_id_list"] if "reply_image_id_list" in record.metadata else None
+    if not isinstance(raw_list, list):
         return ""
-    if seq not in records:
-        return ""
-    return _plain_name(records[seq])
+    target_ids = set(_record_image_ids(target)) if target is not None else set()
+    src = target if target is not None else record
+    tags = [
+        _format_image_tag(src, r, quoted=True) for r in raw_list if isinstance(r, str) and r and r not in target_ids
+    ]
+    return f" {' '.join(tags)}" if tags else ""
 
 
 def _quote_marker(
@@ -141,27 +167,34 @@ def _quote_marker(
     link = record.link
     if link is None or link.reply_to_seq is None:
         meta = record.metadata
+        q_imgs = _quoted_image_suffix(record, None)
         if "reply_preview" in meta:
-            return f" {THREAD_REPLY_MARK}(引用: {_one_line(str(meta['reply_preview']), 40)})"
-        return ""
+            return f" {THREAD_REPLY_MARK}(引用: {_one_line(str(meta['reply_preview']), 40)}){q_imgs}"
+        return q_imgs
     target = seq_index[link.reply_to_seq] if link.reply_to_seq in seq_index else None
+    q_imgs = _quoted_image_suffix(record, target)
     if target is None:
         meta = record.metadata
         if "reply_preview" in meta:
-            return f" {THREAD_REPLY_MARK}(引用: {_one_line(str(meta['reply_preview']), 40)})"
-        return f" {THREAD_REPLY_MARK}(引用: #{link.reply_to_seq})"
+            return f" {THREAD_REPLY_MARK}(引用: {_one_line(str(meta['reply_preview']), 40)}){q_imgs}"
+        return f" {THREAD_REPLY_MARK}(引用: #{link.reply_to_seq}){q_imgs}"
     if target.role == "assistant":
         ago = _ago(record.timestamp - target.timestamp)
-        if _speech_channel(target) in _RECEIPT_CHANNELS:
+        ch = _speech_channel(target)
+        if ch == "plugin_broadcast":
+            src = str(target.metadata["source_label"]) if "source_label" in target.metadata else ""
+            label = f"群播报·{src}" if src else "群播报"
+            return f" {THREAD_REPLY_MARK}#{link.reply_to_seq}({label} · {ago}){q_imgs}"
+        if ch in _RECEIPT_CHANNELS:
             who = _reply_target_name(target, seq_index)
-            return f" {THREAD_REPLY_MARK}#{link.reply_to_seq}({THREAD_RECEIPT_TAG} · 由{who}触发 · {ago})"
+            return f" {THREAD_REPLY_MARK}#{link.reply_to_seq}({THREAD_RECEIPT_TAG} · 由{who}触发 · {ago}){q_imgs}"
         who = _reply_target_name(target, seq_index)
         when = datetime.fromtimestamp(target.timestamp).strftime("%H:%M")
         return (
             f" {THREAD_REPLY_MARK}#{link.reply_to_seq}"
-            f"({_you(target, persona_name)}→{who} · {when} · {ago} · {_PERSONA_SPEECH_LABEL})"
+            f"({_you(target, persona_name)}→{who} · {when} · {ago} · {_PERSONA_SPEECH_LABEL}){q_imgs}"
         )
-    return f" {THREAD_REPLY_MARK}#{link.reply_to_seq}({_plain_name(target)})"
+    return f" {THREAD_REPLY_MARK}#{link.reply_to_seq}({_plain_name(target)}){q_imgs}"
 
 
 def _name_by_uid(seq_index: dict[int, MessageRecord], uid: str) -> str:
@@ -213,14 +246,17 @@ def _user_body(record: MessageRecord) -> str:
     """命令触发的用户消息对模型遮蔽原话（旧 format_history_for_agent 同款）。"""
     if record.metadata and "command_hit" in record.metadata and record.metadata["command_hit"]:
         return "[用户调用了 bot 功能]"
-    return _one_line(_guard_body(record.content), _MAX_RECEIPT_CHARS)
+    body = _one_line(_guard_body(record.content), _MAX_RECEIPT_CHARS)
+    return _merge_inline_images(body, record)
 
 
 def _user_line(record: MessageRecord, ctx: "_RenderCtx") -> str:
     link = record.link
     seq = link.seq if link is not None else 0
+    star = "★" if seq in ctx.pending_seqs else ""
     markers = _at_markers(record, ctx.seq_index) + _quote_marker(record, ctx.seq_index, ctx.persona_name)
-    return f"#{seq} [{_format_timestamp(record.timestamp)}] {_ctx_speaker(record, ctx)}{markers}: {_user_body(record)}"
+    ts = _format_timestamp(record.timestamp)
+    return f"{star}#{seq} [{ts}] {_ctx_speaker(record, ctx)}{markers}: {_user_body(record)}"
 
 
 def _assistant_line(record: MessageRecord, ctx: "_RenderCtx") -> str | None:
@@ -228,23 +264,30 @@ def _assistant_line(record: MessageRecord, ctx: "_RenderCtx") -> str | None:
     seq = link.seq if link is not None else 0
     if is_silence_marker(record.content.strip()):
         return None
-    if _speech_channel(record) == "tool_delivery" and not _strip_resource_handles(record.content).strip():
+    ch = _speech_channel(record)
+    if ch == "tool_delivery" and not _strip_resource_handles(record.content).strip() and not _record_image_ids(record):
         return None
     you = _you(record, ctx.persona_name)
     ts = _format_timestamp(record.timestamp)
-    if _speech_channel(record) in _RECEIPT_CHANNELS:
+    if ch == "plugin_broadcast":
+        src = str(record.metadata["source_label"]).strip() if "source_label" in record.metadata else ""
+        head = f"[群播报·{src}]" if src else "[群播报]"
+        body = _merge_inline_images(_one_line(record.content, _MAX_RECEIPT_CHARS), record)
+        return f"#{seq} [{ts}] {head}: {body}"
+    if ch in _RECEIPT_CHANNELS:
         name = _reply_target_name(record, ctx.seq_index)
         arrow = f"→{name}" if name else ""
-        return f"#{seq} [{ts}] {you}[回执]{arrow}: {_one_line(record.content, _MAX_RECEIPT_CHARS)}"
+        body = _merge_inline_images(_one_line(record.content, _MAX_RECEIPT_CHARS), record)
+        return f"#{seq} [{ts}] {you}[回执]{arrow}: {body}"
     suffix = _evidence_suffix(record, ctx)
+    body = _merge_inline_images(_one_line(record.content, _MAX_ANCHOR_CHARS), record)
     if link is not None and link.in_reply_to_seqs:
         n = link.in_reply_to_seqs[0]
         name = _reply_target_name(record, ctx.seq_index)
         head = f"{you}→#{n}({name})"
     else:
-        head = f"{you}:"
-        return f"#{seq} [{ts}] {head} {_one_line(record.content, _MAX_ANCHOR_CHARS)}{THREAD_SENT_MARK}{suffix}"
-    return f"#{seq} [{ts}] {head}: {_one_line(record.content, _MAX_ANCHOR_CHARS)}{THREAD_SENT_MARK}{suffix}"
+        return f"#{seq} [{ts}] {you}: {body}{THREAD_SENT_MARK}{suffix}"
+    return f"#{seq} [{ts}] {head}: {body}{THREAD_SENT_MARK}{suffix}"
 
 
 @dataclass(slots=True)
@@ -254,6 +297,7 @@ class _RenderCtx:
     session_id: str = ""
     bot_id: str = ""
     compact: bool = False
+    pending_seqs: frozenset[int] = frozenset()
 
 
 def _evidence_suffix(record: MessageRecord, ctx: "_RenderCtx") -> str:
@@ -328,8 +372,10 @@ def _render_lines(records: Sequence[MessageRecord], ctx: _RenderCtx) -> list[_Li
     for record in sorted(records, key=lambda r: r.link.seq if r.link is not None else 0):
         if record.link is None or record.role == "system":
             continue
+        is_pending = record.link.seq in ctx.pending_seqs
         mergeable = (
             record.role == "user"
+            and not is_pending
             and not _has_structure(record)
             and group
             and str(group[-1].user_id) == str(record.user_id)
@@ -339,7 +385,7 @@ def _render_lines(records: Sequence[MessageRecord], ctx: _RenderCtx) -> list[_Li
             group.append(record)
             continue
         flush()
-        if record.role == "user" and not _has_structure(record):
+        if record.role == "user" and not is_pending and not _has_structure(record):
             group.append(record)
         else:
             text = _record_line(record, ctx)
@@ -361,10 +407,14 @@ def _is_unrelated_command_noise(record: MessageRecord, target_uids: frozenset[st
         return bool("command_hit" in record.metadata and record.metadata["command_hit"]) and (
             str(record.user_id or "") not in target_uids
         )
-    if record.role == "assistant" and _speech_channel(record) in _RECEIPT_CHANNELS:
-        meta = record.metadata
-        uid = str(meta["reply_to_user_id"]) if "reply_to_user_id" in meta and meta["reply_to_user_id"] else ""
-        return not uid or uid not in target_uids
+    if record.role == "assistant":
+        ch = _speech_channel(record)
+        if ch == "plugin_broadcast":
+            return False
+        if ch in _RECEIPT_CHANNELS or ch == "command_aside":
+            meta = record.metadata
+            uid = str(meta["reply_to_user_id"]) if "reply_to_user_id" in meta and meta["reply_to_user_id"] else ""
+            return not uid or uid not in target_uids
     return False
 
 
@@ -375,7 +425,7 @@ def _select_group_slice(
     seq_index: dict[int, MessageRecord],
     group_recent_limit: int = _SLICE_GROUP_RECENT_LIMIT,
 ) -> tuple[list[MessageRecord], int]:
-    """统一群聊切片：待回应 ∪ 引用链(≤3跳) ∪ 本人3分钟内前置(≤3) ∪ 群近3分钟(≤N)。"""
+    """群聊连续窗口切片：待回应 ∪ 引用链(≤2跳) ∪ 滞后已送达 ∪ 30分钟内最近N条非噪声消息。"""
     if not delta:
         return [], 0
     anchor_recs = [seq_index[s] for s in pending_seqs if s in seq_index]
@@ -394,53 +444,29 @@ def _select_group_slice(
                 quote_seqs.add(cur)
 
     keep_seqs: set[int] = set(pending_seqs) | quote_seqs
-    later_delivery_seqs: set[int] = set()
-    # 滞后追问之后已发给同用户的出站交付必须保留在切片内，防模型误判未送达
     if pending_seqs and target_uids:
         min_pending_seq = min(pending_seqs)
         for r in delta:
             if r.link is None or r.link.seq <= min_pending_seq or r.role != "assistant":
                 continue
             if any(_assistant_targets_uid(r, seq_index, uid) for uid in target_uids):
-                later_delivery_seqs.add(r.link.seq)
                 keep_seqs.add(r.link.seq)
-    cutoff_recent = anchor_ts - _SLICE_RECENT_WINDOW_S
-    if target_uids:
-        self_pre = [
-            r.link.seq
-            for r in delta
-            if r.role == "user"
-            and r.link is not None
-            and r.link.seq not in keep_seqs
-            and str(r.user_id or "") in target_uids
-            and r.timestamp >= cutoff_recent
-        ]
-        keep_seqs.update(self_pre[-_SLICE_SELF_PRE_LIMIT:])
-    ambient = [
+
+    recent_candidates = [
         r.link.seq
         for r in delta
         if r.link is not None
         and r.link.seq not in keep_seqs
-        and r.timestamp >= cutoff_recent
+        and anchor_ts - r.timestamp <= _SLICE_MAX_AGE_S
         and not _is_unrelated_command_noise(r, target_uids)
     ]
-    keep_seqs.update(ambient[-group_recent_limit:])
+    keep_seqs.update(recent_candidates[-group_recent_limit:])
 
     by_seq = {r.link.seq: r for r in delta if r.link is not None}
     for seq in quote_seqs:
         if seq in seq_index and seq not in by_seq:
             by_seq[seq] = seq_index[seq]
-    selected = [
-        r
-        for seq, r in sorted(by_seq.items())
-        if seq in keep_seqs
-        and (
-            seq in pending_seqs
-            or seq in quote_seqs
-            or seq in later_delivery_seqs
-            or anchor_ts - r.timestamp <= _SLICE_MAX_AGE_S
-        )
-    ]
+    selected = [r for seq, r in sorted(by_seq.items()) if seq in keep_seqs]
     return selected, sum(1 for r in delta if r.link is not None and r.link.seq not in keep_seqs)
 
 
@@ -529,6 +555,7 @@ def render_delta(
         persona_name=persona_name,
         session_id=session_id or _first_meta_str(linked, "session_id"),
         bot_id=bot_id or _first_meta_str(linked, "bot_id"),
+        pending_seqs=pending,
     )
     lines = _collapse_consecutive_repeats(delta, _render_lines(delta, ctx), pending, ctx)
     if len(lines) > _INBOX_DELTA_MAX_LINES:
@@ -591,18 +618,6 @@ def _assistant_targets_uid(rec: MessageRecord, seq_index: dict[int, MessageRecor
         if ref_seq in seq_index and str(seq_index[ref_seq].user_id) == uid:
             return True
     return False
-
-
-def _last_reply_to(seq_index: dict[int, MessageRecord], uid: str) -> int | None:
-    """最后一次回给 uid 的出站 seq。"""
-    best: int | None = None
-    for rec in seq_index.values():
-        link = rec.link
-        if link is None or not _assistant_targets_uid(rec, seq_index, uid):
-            continue
-        if best is None or link.seq > best:
-            best = link.seq
-    return best
 
 
 def _replies_around(seq_index: dict[int, MessageRecord], uid: str, entry_seq: int) -> tuple[int | None, int | None]:
@@ -670,18 +685,15 @@ def format_pending_entry_line(
     entry: PendingEntry,
     seq_index: dict[int, MessageRecord],
     ctx: _RenderCtx,
-    *,
-    include_kind: bool = False,
 ) -> str:
-    """渲染单条待回应项行（主 Agent 待回应块与 TurnRouter 共享）。"""
+    """渲染主 Agent 待回应块中的单条待回应项。"""
     item = entry.item
     if entry.receipt is not None:
         plugin = entry.receipt.plugin_label or "插件"
         body = _one_line(entry.receipt.receipt_text or "[图片]", 100)
         who = _name_by_uid(seq_index, item.user_id)
-        prefix = f"★#{item.seq} receipt · " if include_kind else f"★#{item.seq} [命令回执] "
-        return f"{prefix}插件={plugin} · 触发者={who}「{body}」"
-    prefix = f"★#{item.seq} {item.kind} · " if include_kind else f"★#{item.seq} "
+        return f"★#{item.seq} [命令回执] 插件={plugin} · 触发者={who}「{body}」"
+    prefix = f"★#{item.seq} "
     rec = seq_index[item.seq] if item.seq in seq_index else None
     if rec is not None:
         markers = _at_markers(rec, seq_index) + _quote_marker(rec, seq_index, ctx.persona_name)
@@ -690,60 +702,3 @@ def format_pending_entry_line(
     else:
         head = f"{prefix}用户ID:{item.user_id}"
     return f"{head} · {_pending_fact(item.user_id, item.seq, seq_index)}"
-
-
-def render_router_view(
-    turn: InboxTurn,
-    records: Sequence[MessageRecord],
-    *,
-    relation_label: str = "",
-    group_rate_1m: int = 0,
-) -> str:
-    """精简线程视图 + 待判断列表 + 场景元信息，给 TurnRouter 读。"""
-    linked = [r for r in records if r.link is not None]
-    linked.sort(key=lambda r: r.link.seq if r.link is not None else 0)
-    seq_index = {r.link.seq: r for r in linked if r.link is not None}
-    pending = frozenset(e.item.seq for e in turn.entries)
-    ctx = _RenderCtx(
-        seq_index=seq_index,
-        persona_name=turn.persona_name,
-        session_id=turn.session_id or _first_meta_str(linked, "session_id"),
-        bot_id=str(turn.primary.event.bot_id or "") or _first_meta_str(linked, "bot_id"),
-        compact=True,
-    )
-    tail, _ = _select_group_slice(
-        linked,
-        pending_seqs=pending,
-        seq_index=seq_index,
-        group_recent_limit=_ROUTER_RECENT_LIMIT,
-    )
-    # 补入你上次回该说话人的最后一条（30 分钟内），便于判定 follow_self 续聊关系
-    last_reply_seq = _last_reply_to(seq_index, turn.primary.item.user_id)
-    if last_reply_seq is not None and last_reply_seq in seq_index:
-        tail_seqs = {r.link.seq for r in tail if r.link is not None}
-        if last_reply_seq not in tail_seqs:
-            anchor_ts = max(
-                (seq_index[s].timestamp for s in pending if s in seq_index),
-                default=(linked[-1].timestamp if linked else 0.0),
-            )
-            last_rec = seq_index[last_reply_seq]
-            if anchor_ts <= 0.0 or anchor_ts - last_rec.timestamp <= _SLICE_MAX_AGE_S:
-                tail = sorted([*tail, last_rec], key=lambda r: r.link.seq if r.link is not None else 0)
-
-    lines = _collapse_consecutive_repeats(tail, _render_lines(tail, ctx), pending, ctx)
-    out = [
-        ROUTER_TIMELINE_HEAD,
-        *(line.text for line in lines),
-        ROUTER_PENDING_HEAD,
-        *(format_pending_entry_line(e, seq_index, ctx, include_kind=True) for e in turn.entries),
-    ]
-    if relation_label or group_rate_1m > 0:
-        scene_parts: list[str] = []
-        if relation_label:
-            scene_parts.append(f"关系={relation_label}")
-        if group_rate_1m > 0:
-            scene_parts.append(f"近1分钟群消息={group_rate_1m}条")
-        scene_parts.append(f"触发={turn.primary.item.kind}")
-        out.append("[场景] " + " · ".join(scene_parts))
-    out.append(ROUTER_PRINCIPLE)
-    return "\n".join(out)

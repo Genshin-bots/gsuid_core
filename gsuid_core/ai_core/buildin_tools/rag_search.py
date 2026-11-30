@@ -28,10 +28,11 @@ from gsuid_core.ai_core.buildin_tools.visibility import (
     visible_to_capability_only,
 )
 
-# 每次工具调用给足 6 条片段；其它记忆/落盘再留两条。知识走目录，不占这两条。
-EPISODE_PAGE = 12
-OTHER_PAGE = 2
-KNOWLEDGE_CATALOG = 8
+# 每页结构化事实/偏好在前（≤6），对话片段在后（≤6），整页受字符硬帽约束。
+EPISODE_PAGE = 6
+OTHER_PAGE = 6
+KNOWLEDGE_CATALOG = 5
+_COGNITION_PAGE_MAX_CHARS = 2000
 PREVIEW_LINES = 3
 PREVIEW_LINE_CHARS = 80
 POOL_LIMIT = 96
@@ -118,24 +119,24 @@ def knowledge_catalog(hits: list[CognitiveHit]) -> list[_CatalogRow]:
 
 
 def format_knowledge_catalog(rows: list[_CatalogRow], offsets: dict[tuple[str, int], int]) -> str:
-    """目录在栅栏外，预览在栅栏内。read_handle 的 offset 已经是命中片的起点。"""
+    """整块目录合入单层 untrusted 栅栏，避免逐条套栅栏浪费 token。"""
     if not rows:
         return ""
     from gsuid_core.ai_core.content_guard import wrap_untrusted
 
-    lines = ["【知识目录】选一节再读全文。预览只用来确认章节，不要凭预览作答。"]
+    body_lines = ["【知识目录】选一节再读全文。预览只用来确认章节，不要凭预览作答。"]
     for index, row in enumerate(rows, start=1):
-        lines.append(f"{index}. {row.title}")
+        body_lines.append(f"{index}. {row.title}")
         if row.preview:
-            lines.append(wrap_untrusted("knowledge", "\n".join(row.preview)))
+            body_lines.extend(row.preview)
         if not row.handle:
             continue
         if row.handle.startswith("kb_kbdoc:") and row.chunk_index > 0:
             off = offsets[(row.handle, row.chunk_index)] if (row.handle, row.chunk_index) in offsets else 0
-            lines.append(f"read_handle(handle_id={row.handle!r}, offset={off})")
+            body_lines.append(f"read_handle(handle_id={row.handle!r}, offset={off})")
         else:
-            lines.append(f"read_handle(handle_id={row.handle!r})")
-    return "\n".join(lines)
+            body_lines.append(f"read_handle(handle_id={row.handle!r})")
+    return wrap_untrusted("knowledge", "\n".join(body_lines))
 
 
 def _line_source(hits: list[CognitiveHit]) -> list[CognitiveHit]:
@@ -148,20 +149,39 @@ def _line_source(hits: list[CognitiveHit]) -> list[CognitiveHit]:
 
 
 def line_pages(hits: list[CognitiveHit]) -> list[list[CognitiveHit]]:
-    """每页最多两条片段，再加最多两条其它非知识命中。"""
+    """结构化事实/偏好在前（≤6），片段在后（≤6），并按单页字符上限整条分页。"""
     source = _line_source(hits)
-    episodes = [hit for hit in source if hit.kind is CogKind.EPISODE]
     others = [hit for hit in source if hit.kind is not CogKind.EPISODE]
+    episodes = [hit for hit in source if hit.kind is CogKind.EPISODE]
     pages: list[list[CognitiveHit]] = []
-    episode_at = 0
     other_at = 0
-    while episode_at < len(episodes) or other_at < len(others):
-        page = episodes[episode_at : episode_at + EPISODE_PAGE]
-        episode_at += EPISODE_PAGE
-        page.extend(others[other_at : other_at + OTHER_PAGE])
-        other_at += OTHER_PAGE
-        if page:
-            pages.append(page)
+    episode_at = 0
+    while other_at < len(others) or episode_at < len(episodes):
+        page: list[CognitiveHit] = []
+        used_chars = 0
+        other_taken = 0
+        ep_taken = 0
+        while other_at < len(others) and other_taken < OTHER_PAGE:
+            cand = others[other_at]
+            cost = len(cand.render_line(len(page) + 1)) + 1
+            if page and used_chars + cost > _COGNITION_PAGE_MAX_CHARS:
+                break
+            page.append(cand)
+            used_chars += cost
+            other_at += 1
+            other_taken += 1
+        while episode_at < len(episodes) and ep_taken < EPISODE_PAGE:
+            cand = episodes[episode_at]
+            cost = len(cand.render_line(len(page) + 1)) + 1
+            if page and used_chars + cost > _COGNITION_PAGE_MAX_CHARS:
+                break
+            page.append(cand)
+            used_chars += cost
+            episode_at += 1
+            ep_taken += 1
+        if not page:
+            break
+        pages.append(page)
     return pages
 
 
@@ -362,9 +382,9 @@ def _scope_from_ctx(ctx: RunContext[ToolContext], include_skill_doc: bool = Fals
         group_id=str(ev.group_id) if ev is not None and ev.group_id else None,
         persona_name=persona_name,
         include_skill_doc=include_skill_doc,
-        # 语义性开关在唯一的配置层给默认值，不在函数签名里给
         enable_system2=memory_config.enable_system2,
-        enable_user_global=memory_config.enable_user_global_memory,
+        enable_user_global=memory_config.enable_user_global_memory
+        and not ("multi_speaker_unscoped" in extra and bool(extra["multi_speaker_unscoped"])),
         clock_at=clock,
     )
 
@@ -377,28 +397,40 @@ def _scope_from_ctx(ctx: RunContext[ToolContext], include_skill_doc: bool = Fals
 async def search_cognition(
     ctx: RunContext[ToolContext],
     query: str,
-    kinds: Optional[str] = None,
+    kinds: Optional[str | list[str]] = None,
     limit: int = 64,
     offset: int = 0,
     intent: Optional[str] = None,
+    source_seq: int = 0,
 ) -> str:
-    """回想已有信息：长期记忆、用户偏好、知识库、历史落盘与任务产物（不查外部实时网页）。
-
-    知识库仅返目录与句柄，需结合资料作答时再用 read_handle 读全文；更多片段调 offset。
-    为当前说话人填槽时 query 写「说话人ID + 槽位词」；自然转述勿报账念原句。
+    """回想记忆、偏好、知识库与落盘产物（不查外网；知识库全文用 read_handle；填槽查「用户ID+槽位」）。
 
     Args:
-        ctx: 工具执行上下文
-        query: 查询关键词（保留原文专名/数字/原语言）
-        kinds: 可选逗号分隔类型过滤；留空=记忆+知识+落盘+笔记
-        limit: 候选池深度（上限 48）
-        offset: 翻页偏移，填上一页回执给出的值
-        intent: 可选 point_latest / version_diff / timeline_order / broad_summary
+        ctx: 上下文
+        query: 关键词（保留专名/数字）
+        kinds: 类型过滤（逗号分隔串或列表），留空查全部
+        limit: 候选深度(≤48)
+        offset: 翻页偏移
+        intent: point_latest/version_diff/timeline_order/broad_summary
+        source_seq: 合批轮按说话人查时填消息序号
     """
+    from gsuid_core.ai_core.buildin_tools.call_tool import bind_run_context_caller
+
+    bound_ctx, bind_err = bind_run_context_caller(ctx, source_seq, neutral_group_fallback=True)
+    if bound_ctx is None:
+        return bind_err
+    ctx = bound_ctx
     scope = _scope_from_ctx(ctx)
     if not scope.user_id:
         return "⚠️ 无用户上下文，拒绝检索（防跨用户泄漏）。"
-    selected = kinds_from_names(set(kinds.split(","))) if kinds else frozenset()
+    raw_kind_names: set[str] = set()
+    if isinstance(kinds, str):
+        raw_kind_names = {part.strip() for part in kinds.split(",") if part.strip()}
+    elif isinstance(kinds, list):
+        for item in kinds:
+            if isinstance(item, str):
+                raw_kind_names.update(part.strip() for part in item.split(",") if part.strip())
+    selected = kinds_from_names(raw_kind_names) if raw_kind_names else frozenset()
     selected = resolve_recall_kinds(selected, query=query, user_id=scope.user_id)
 
     # 同一页重搜必然同结果。不挡的话主会话会把同一页连打到熔断。
@@ -415,7 +447,14 @@ async def search_cognition(
             "或者直接据已有信息作答。）"
         )
 
-    search_q = strip_speaker_from_query(query, scope.user_id)
+    speaker_names: list[str] = []
+    if ctx.deps.ev is not None and isinstance(ctx.deps.ev.sender, dict):
+        for field_key in ("card", "nickname", "name"):
+            raw_name = ctx.deps.ev.sender[field_key] if field_key in ctx.deps.ev.sender else None
+            if isinstance(raw_name, str) and len(raw_name.strip()) >= 2 and raw_name.strip() not in speaker_names:
+                speaker_names.append(raw_name.strip())
+
+    search_q = strip_speaker_from_query(query, scope.user_id, speaker_names=speaker_names)
     from gsuid_core.ai_core.memory.retrieval.lexical_query import strip_clock_lines
 
     search_q = strip_clock_lines(search_q) or search_q
@@ -436,6 +475,8 @@ async def search_cognition(
             scope=scope,
             limit=lim,
             memory_intent=page_intent,
+            speaker_names=speaker_names,
+            member_query=strip_clock_lines(query) or query,
         )
         _store_pool(ctx.deps.extra, pool_key, hits)
     page, next_offset = page_at(line_pages(hits), start)

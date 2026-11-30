@@ -1,5 +1,6 @@
 """Reranker模块 - 支持本地 fastembed 与远程兼容 API 重排序"""
 
+import math
 import asyncio
 from typing import Any, List, Optional, Protocol
 
@@ -13,11 +14,19 @@ from gsuid_core.ai_core.configs.ai_config import rerank_model_config
 from .base import RERANK_MODELS_CACHE, is_enable_ai, is_enable_rerank
 
 
+def _sigmoid(x: float) -> float:
+    """数值稳定 sigmoid，将本地 cross-encoder 原始 logits 归一到 [0, 1] 与远程 Reranker 对齐。"""
+    if x >= 0.0:
+        return 1.0 / (1.0 + math.exp(-x))
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
 class RerankerProvider(Protocol):
     """Reranker 提供方统一接口。"""
 
     def rerank(self, query: str, documents: list[str]) -> list[float]:
-        """返回与 documents 顺序一致的相关性分数。"""
+        """返回与 documents 顺序一致的 [0, 1] 相关性分数。"""
         ...
 
 
@@ -37,7 +46,7 @@ class LocalRerankerProvider:
         logger.info(t("log.rag.reranker_local"))
 
     def rerank(self, query: str, documents: list[str]) -> list[float]:
-        return [float(score) for score in self._model.rerank(query, documents)]
+        return [_sigmoid(float(score)) for score in self._model.rerank(query, documents)]
 
 
 class RemoteRerankerProvider:

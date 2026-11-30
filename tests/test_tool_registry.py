@@ -1673,7 +1673,6 @@ def test_frozen_session_wire_tools_stable_across_turns(
     import gsuid_core.ai_core.hooks.dispatch as hook_dispatch
     import gsuid_core.ai_core.agent_run.tools as tools_mod
     import gsuid_core.ai_core.planning.tool_output_tools  # noqa: F401
-    from gsuid_core.ai_core.skills import skills_toolset
     from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
     from gsuid_core.ai_core.register import find_tool_base
     from gsuid_core.ai_core.rag.tools import ToolList
@@ -1764,9 +1763,7 @@ def test_frozen_session_wire_tools_stable_across_turns(
             )
             return ModelResponse(parts=[TextPart(content="ok")])
 
-        await Agent(FunctionModel(_capture), deps_type=ToolContext, tools=st.tools, toolsets=[skills_toolset]).run(
-            "hi", deps=ctx
-        )
+        await Agent(FunctionModel(_capture), deps_type=ToolContext, tools=st.tools).run("hi", deps=ctx)
         return captured[0]
 
     from gsuid_core.ai_core.hooks import AgentHookPoint, AgentHookContext, on_agent_hook
@@ -1774,12 +1771,19 @@ def test_frozen_session_wire_tools_stable_across_turns(
     @on_agent_hook(AgentHookPoint.AFTER_ASSEMBLE_TOOLS)
     def _test_mutate_hook(ctx: AgentHookContext) -> None:
         ctx.ensure_tools("list_scheduled_tasks")
-        ctx.drop_tools("record_meme")
+        ctx.drop_tools("read_life_journal")
 
     async def _scenario() -> None:
+        from gsuid_core.ai_core.buildin_tools.web_search import _format_results_for_model
+        from gsuid_core.ai_core.planning.tool_output_store import PersistedHandleCard, looks_like_handle_card
+        from gsuid_core.ai_core.planning.tool_output_helper import fold_card_for_main_prompt
+
         baseline = await _wire("你好呀")
         names = [n for n, _, _ in baseline]
-        assert "find_tools" in names and "call_tool" in names
+        assert len(names) == 12
+        assert "find_tools" in names and "call_tool" in names and "search_cognition" in names
+        assert "load_skill" in names and "run_code" in names and "read_life_journal" in names
+        assert "dispute_directive" not in names and "record_meme" not in names
         recalled[0] = long_tail
         assert await _wire("帮我看看这张图", intent="工具", images=["img_00000001"]) == baseline
         assert await _wire("帮我抓一下 https://example.com 的内容", intent="工具", tome=True) == baseline
@@ -1787,6 +1791,41 @@ def test_frozen_session_wire_tools_stable_across_turns(
         assert await _wire("看看插件源码", aside=(True, (aside_tool,))) == baseline
         assert await _wire("@别人 你说呢", addr_gated=True) == baseline
         assert await _wire("再查一下", intent="工具") == baseline
+
+        # web_search_tool 返回单层 <untrusted source="web_search"> 紧凑句柄卡且不被二次折叠
+        search_card = _format_results_for_model(
+            [
+                {
+                    "title": "广州天气预报",
+                    "url": "https://www.weather.example.com/gz",
+                    "published_date": "2026-11-28",
+                    "content": "今日晴转多云，气温22度。" * 10,
+                }
+            ],
+            query="广州天气",
+            handle_id="to_abc123456789",
+        )
+        assert search_card.startswith('<untrusted source="web_search">')
+        assert "[persisted id=to_abc123456789]" in search_card
+        assert "https://www.weather.example.com/gz" in search_card
+        assert looks_like_handle_card(search_card) is True
+
+        # 句柄卡统一格式（无群/私聊分叉）：非长结构带紧凑 inline_head，长结构留空交 render_agent
+        raw_card = PersistedHandleCard(
+            id="to_111", kind="tool_output", mime="text/plain", summary="摘要", size_bytes=1200, long_structured=False
+        )
+        grp_folded = fold_card_for_main_prompt(
+            raw_card, content="https://example.com/raw\n核心事实内容：今日降雨概率20%。", is_group=True
+        )
+        dm_folded = fold_card_for_main_prompt(
+            raw_card, content="https://example.com/raw\n核心事实内容：今日降雨概率20%。", is_group=False
+        )
+        assert grp_folded.inline_head == dm_folded.inline_head and "核心事实内容" in grp_folded.inline_head
+        assert "https://example.com/raw" not in grp_folded.inline_head
+        long_card = PersistedHandleCard(
+            id="to_222", kind="tool_output", mime="text/markdown", summary="长表", size_bytes=4000, long_structured=True
+        )
+        assert fold_card_for_main_prompt(long_card, content="|a|b|\n|---|---|\n|1|2|", is_group=False).inline_head == ""
 
     try:
         asyncio.run(_scenario())
@@ -3457,3 +3496,180 @@ def test_background_tool_grace_detach_wake_and_guards(
                 await bg_mod.shutdown_background_tools()
 
     asyncio.run(_scenario())
+
+
+def test_chinese_skills_and_compact_roster_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """自研中文技能加载/索引/安全边界 + 精简花名册/插件1行摘要/tool_packs反查/当轮动态代理提示。"""
+    monkeypatch.setattr("gsuid_core.ai_core.tool_risk.operator_is_master", lambda uid: uid == "100000001")
+
+    import gsuid_core.ai_core.buildin_tools  # noqa: F401
+    from gsuid_core.ai_core.skills import (
+        Skill,
+        skills,
+        format_skills_index,
+        load_skills_from_directories,
+    )
+    from gsuid_core.ai_core.register import ai_tools, unregister_tool
+    from gsuid_core.ai_core.agent_node import (
+        AgentNode,
+        register_agent_node,
+        unregister_agent_node,
+        format_capability_roster,
+    )
+    from gsuid_core.ai_core.agent_run.tools import (
+        complete_kernel_family_names,
+        _collect_off_roster_agent_hints,
+    )
+    from gsuid_core.ai_core.agent_node.registry import owning_nodes_of_tools
+    from gsuid_core.ai_core.agent_node.tool_packs import register_tool_pack
+    from gsuid_core.ai_core.buildin_tools.call_tool import call_tool
+    from gsuid_core.ai_core.buildin_tools.skill_tools import (
+        load_skill,
+        read_skill_resource,
+    )
+    from gsuid_core.ai_core.capability_agents.profiles import register_builtin_profiles
+
+    # 1) 自研 SKILL.md 加载（含点号祖先目录、多行引号、末目录覆盖）、索引上限与资源/脚本安全校验
+    plug_dir = tmp_path / ".dot_parent" / "plugin_skills"
+    data_dir = tmp_path / "data_skills"
+    s1_dir = plug_dir / "demo-flow"
+    (s1_dir / "references").mkdir(parents=True)
+    (s1_dir / "assets").mkdir(parents=True)
+    (s1_dir / "scripts" / "a").mkdir(parents=True)
+    (s1_dir / "scripts" / "b").mkdir(parents=True)
+    (s1_dir / "SKILL.md").write_text(
+        '---\nname: demo-flow\ndescription: "演示流程第一行\n  继续说明第二行"\n---\n步骤一：先核对数据。\n',
+        encoding="utf-8",
+    )
+    (s1_dir / "references" / "guide.md").write_text("参考文档正文", encoding="utf-8")
+    (s1_dir / "assets" / "raw.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    (s1_dir / ".env").write_text("SECRET=1", encoding="utf-8")
+    (s1_dir / "scripts" / "a" / "run.py").write_text("print('a')", encoding="utf-8")
+    (s1_dir / "scripts" / "b" / "run.py").write_text("print('b')", encoding="utf-8")
+    (s1_dir / "scripts" / "bad.js").write_text("console.log(1)", encoding="utf-8")
+    s1_override = data_dir / "demo-flow"
+    s1_override.mkdir(parents=True)
+    (s1_override / "SKILL.md").write_text(
+        "---\nname: demo-flow\ndescription: 覆盖版演示流程\n---\n覆盖后正文。\n",
+        encoding="utf-8",
+    )
+    loaded = load_skills_from_directories([plug_dir, data_dir])
+    assert "demo-flow" in loaded and loaded["demo-flow"].description == "覆盖版演示流程"
+    loaded_single = load_skills_from_directories([plug_dir])
+    assert loaded_single["demo-flow"].description == "演示流程第一行 继续说明第二行"
+    assert len(loaded_single["demo-flow"].resources) == 2 and len(loaded_single["demo-flow"].scripts) == 2
+
+    many_skills = {f"sk_{i:02d}": Skill(name=f"sk_{i:02d}", description="简介", content="x") for i in range(14)}
+    idx_txt = format_skills_index(many_skills)
+    assert "另有 2 个技能" in idx_txt and 'call_tool("list_skills"' in idx_txt and "快照" in idx_txt
+    assert format_skills_index({}) == ""
+
+    old_skills = dict(skills)
+    skills.clear()
+    skills.update(loaded_single)
+    try:
+        from gsuid_core.ai_core.capability_agents.runner import task_system_prompt
+        from gsuid_core.ai_core.control.outbound_detectors import EXPOSED_TOOLS_EXTRA_KEY
+
+        ev_user = Event(bot_id="b1", user_id="100000009", group_id="group_1", user_type="group", user_pm=6)
+        ctx_user = make_run_ctx(ev=ev_user)
+        body = asyncio.run(load_skill(ctx_user, "demo-flow"))
+        assert "步骤一：先核对数据" in body and "read_skill_resource" in body and "run_skill_script" in body
+        assert "参考文档正文" in asyncio.run(read_skill_resource(ctx_user, "demo-flow", "references/guide.md"))
+        raw_res = next(r for r in skills["demo-flow"].resources if r.name == "assets/raw.bin")
+        assert raw_res.description == ""
+        assert "二进制文件" in asyncio.run(read_skill_resource(ctx_user, "demo-flow", "assets/raw.bin"))
+        assert "拒绝越界" in asyncio.run(read_skill_resource(ctx_user, "demo-flow", "../secret.txt"))
+        assert "拒绝访问隐藏" in asyncio.run(read_skill_resource(ctx_user, "demo-flow", ".env"))
+        # 同名脚本歧义报错 & .js 拒绝（主人权限下触发路径校验）；非主人执行脚本被高危闸拦截
+        from gsuid_core.ai_core.buildin_tools.skill_tools import run_skill_script
+
+        ev_master = Event(bot_id="b1", user_id="100000001", group_id="group_1", user_type="group", user_pm=0)
+        ctx_master = make_run_ctx(ev=ev_master)
+        assert "多个同名脚本" in asyncio.run(run_skill_script(ctx_master, "demo-flow", "run.py"))
+        assert "未找到可执行脚本" in asyncio.run(run_skill_script(ctx_master, "demo-flow", "scripts/bad.js"))
+        deny = asyncio.run(
+            call_tool(
+                ctx_user,
+                tool_name="run_skill_script",
+                arguments_json='{"skill_name":"demo-flow","script_name":"scripts/a/run.py"}',
+            )
+        )
+        assert isinstance(deny, str) and "仅主人" in deny
+        # 子代理（ScheduledTask_Exec 等）拥有 load_skill 时，经 call_tool 可调用 read_skill_resource
+        ctx_sched = make_run_ctx(ev=ev_user, allow_user_outbound=False, create_by="ScheduledTask_Exec")
+        ctx_sched.deps.extra[EXPOSED_TOOLS_EXTRA_KEY] = ["load_skill", "call_tool"]
+        sched_res = asyncio.run(
+            call_tool(
+                ctx_sched,
+                tool_name="read_skill_resource",
+                arguments_json='{"skill_name":"demo-flow","resource_name":"references/guide.md"}',
+            )
+        )
+        assert isinstance(sched_res, str) and "参考文档正文" in sched_res
+        # CapabilityAgent 的 task_system_prompt 注入技能索引
+        cap_prompt = asyncio.run(
+            task_system_prompt(AgentNode(node_id="_demo_cap", display_name="测试能力", prompt="执行"), ev_user)
+        )
+        assert "## 可用技能" in cap_prompt and "demo-flow" in cap_prompt
+    finally:
+        skills.clear()
+        skills.update(old_skills)
+
+    # 2) 花名册只常驻 5 核心内置 + 1 行插件聚合摘要 + tool_packs 反查 + 当轮动态代理补提示
+    register_builtin_profiles()
+
+    @ai_tools(category="common", capability_domain="演示专属域")
+    async def _demo_pack_only_tool() -> str:
+        """演示专用能力族工具。"""
+        return "ok"
+
+    register_tool_pack("_test_demo_pack", ["_demo_pack_only_tool"])
+    register_agent_node(
+        AgentNode(
+            node_id="_test_plugin_specialist",
+            display_name="演示专职代理",
+            prompt="demo",
+            when_to_use="执行演示专职任务",
+            match_keywords=["演示专职口令"],
+            tool_packs=["_test_demo_pack"],
+            source="plugin",
+            plugin="DemoPlugin",
+        )
+    )
+    try:
+        roster = format_capability_roster(None)
+        assert "`research_agent`" in roster and "`render_agent`" in roster
+        assert "`_test_plugin_specialist`" not in roster
+        assert "DemoPlugin[演示]" in roster
+        owners = owning_nodes_of_tools(["_demo_pack_only_tool"])
+        assert "_demo_pack_only_tool" in owners and "_test_plugin_specialist" in owners["_demo_pack_only_tool"]
+        # 即使问句同时含常驻核心代理的关键词，也不得遮蔽非花名册插件代理的动态提示
+        hints = _collect_off_roster_agent_hints([], query="帮我调研分析一下演示专职口令任务", persona_name=None)
+        assert any("_test_plugin_specialist" in h for h in hints)
+        # 仅主人代理不得提示给普通用户；技能域在非永冻核内不得整族展开脚本工具
+        non_master_hints = _collect_off_roster_agent_hints(
+            [], query="帮我写一个插件", persona_name=None, caller_is_master=False
+        )
+        assert not any("plugin_developer_agent" in h for h in non_master_hints)
+        master_hints = _collect_off_roster_agent_hints(
+            [], query="帮我写一个插件", persona_name=None, caller_is_master=True
+        )
+        assert any("plugin_developer_agent" in h for h in master_hints)
+        expanded = complete_kernel_family_names(["load_skill"], exclusive=set())
+        assert "load_skill" in expanded and "run_skill_script" not in expanded
+
+        # 退出常驻核的工具（run_code / read_life_journal）可经 find_tools 钉住并由 call_tool 放行
+        from gsuid_core.ai_core.rag.tools import trigger_keyword_hits
+        from gsuid_core.ai_core.buildin_tools.call_tool import _FORBIDDEN_DIRECT_NAMES
+        from gsuid_core.ai_core.planning.tool_output_helper import _SKIP_SHORT_FACT_TOOLS
+
+        assert "run_code" not in _FORBIDDEN_DIRECT_NAMES
+        assert {"search_cognition", "find_tools", "read_handle", "send_message_by_ai"} <= _SKIP_SHORT_FACT_TOOLS
+        hit_journal = {tb.name for tb in trigger_keyword_hits("查看生活手账最近在干嘛", include_builtin=True)}
+        assert "read_life_journal" in hit_journal
+        hit_code = {tb.name for tb in trigger_keyword_hits("运行代码 汇总计算", include_builtin=True)}
+        assert "run_code" in hit_code
+    finally:
+        unregister_agent_node("_test_plugin_specialist")
+        unregister_tool("_demo_pack_only_tool")

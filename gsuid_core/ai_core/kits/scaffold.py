@@ -18,50 +18,7 @@ class ScaffoldKit(AgentKit):
         on_agent_hook(AgentHookPoint.COMPOSE_CONTEXT, priority=170, kit_id=self.kit_id)(self.inject_style)
 
     async def inject_style(self, ctx: AgentHookContext) -> None:
-        """闲聊风格 / 事务优先级 / 上一轮资料图标题。
-
-        intent 不可靠：上轮用过工具或有活跃任务时**不压短**，否则会把正在办事的轮次
-        压成寒暄短句。
-        """
-        tg = ctx.turn_graph
-        is_group = tg is not None and tg.is_group
-        # 私聊建议不是寒暄。群聊闲聊才压短，长度跟发言形态档。
-        if is_group and ctx.intent == "闲聊" and not ctx.prev_turn_used_tools and not ctx.has_actionable:
-            last_had_tick = False
-            history = ctx.gate_history
-            if not history and ctx.ev is not None:
-                from gsuid_core.message_history import get_history_manager
-
-                history = get_history_manager().get_history(ctx.ev, limit=8)
-            from gsuid_core.ai_core.persona.resource import get_tone_markers, reply_ends_with_tone_marker
-            from gsuid_core.ai_core.persona.chat_style import resolve_chat_style
-
-            markers = get_tone_markers(ctx.persona_name)
-            for rec in reversed(history):
-                if rec.role == "assistant":
-                    last_had_tick = reply_ends_with_tone_marker(rec.content or "", markers)
-                    break
-            quota = "（口癖配额：每3–5条至多1条带角色专属口癖词；日常口语助词如啦/呀/呢/吧/嘛自然使用。）"
-            if last_had_tick:
-                quota += "上一条已带口癖，本条禁带。"
-            style = resolve_chat_style(ctx.persona_name)
-            ctx.set_context_block(
-                "chitchat_style",
-                f"（若纯寒暄：建议不超过 {style.soft} 字/条，至多 {style.bubbles} 条；若需查数/办事仍调工具。）{quota}",
-            )
-        # 私聊 FULL 一律催工具；群聊看路由结论（工具/问答或明确委托事务）。
-        need_tools = (
-            (not is_group)
-            or ctx.intent in ("工具", "问答")
-            or bool(ctx.route_decision is not None and ctx.route_decision.needs_committed_work)
-        )
-        if need_tools:
-            from gsuid_core.ai_core.prompt_group.store import render_prompt
-
-            ctx.set_context_block(
-                "transaction_priority",
-                render_prompt(ctx.persona_name, "transaction_priority"),
-            )
+        """注入上一轮资料图标题（口癖配额与字数规则已在人格卡 system_prompt 声明，不每轮复读）。"""
         if ctx.recent_report_titles:
             titles = "、".join(ctx.recent_report_titles[-3:])
             ctx.set_context_block("report_titles", f"（上一轮资料图：{titles}）")

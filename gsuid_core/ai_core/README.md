@@ -306,12 +306,13 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 
 `models.py`：`UserFavorability`、`AIUsage`、`AIUserPreference` 等。**所有方法用 `@with_session`**。
 
-### `skills/` — pydantic_ai toolset
+### `skills/` — 自研轻量 SKILL.md 加载与管理
 
 | 文件 | 用途 |
 |---|---|
-| `resource.py` | `skills_toolset` 单例，挂在 `Agent(toolsets=[skills_toolset])`。 |
-| `operations.py` | 技能 CRUD（让 LLM 自己持久化"我学会了什么"）。 |
+| `loader.py` | 零第三方依赖 `SKILL.md` 解析、目录扫描与紧凑中文索引 `format_skills_index`（随稳定 system_prompt 缓存）。 |
+| `resource.py` | 全局 `skills` 字典与插件技能目录登记；配套中文工具在 `buildin_tools/skill_tools.py`（`load_skill` 常驻，其余按需调用）。 |
+| `operations.py` | 技能安装/更新/删除与 `_rebuild_skills` 就地刷新。 |
 
 ### `statistics/` — 统计 / 监控
 

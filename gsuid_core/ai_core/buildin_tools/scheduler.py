@@ -119,21 +119,27 @@ async def schedule_task(
     interval_value: int = 0,
     interval_type: str = "minutes",
     max_executions: int = 10,
+    source_seq: int = 0,
 ) -> str:
-    """新建一次性或循环定时提醒（只新建；查/改/取消已有提醒先 find_tools 调同族管理工具）。
-
-    多步分析/复盘/记账走 register_kanban_task，不塞进本工具。
+    """新建一次性或循环定时提醒（查/改/停先 find_tools；多步周期/复盘/调研走 register_kanban_task，勿塞本工具）。
 
     Args:
-        ctx: 工具执行上下文
-        mode: "once"（一次性，必填 run_time）或 "interval"（循环，必填 start_time 与 interval_value）
-        task_prompt: 到点要执行的清晰提醒内容
-        run_time: mode="once" 时的触发时间 "YYYY-MM-DD HH:MM:SS"
-        start_time: mode="interval" 时的首次触发时间 "YYYY-MM-DD HH:MM:SS"
-        interval_value: mode="interval" 时的间隔数值（最小等价 5 分钟）
-        interval_type: "minutes" / "hours" / "days"，默认 "minutes"
-        max_executions: 循环最大次数，默认 10（上限 150）
+        ctx: 上下文
+        mode: "once"(填 run_time) 或 "interval"(填 start_time、interval_value)
+        task_prompt: 提醒内容
+        run_time: once 触发时间 YYYY-MM-DD HH:MM:SS
+        start_time: interval 首次时间 YYYY-MM-DD HH:MM:SS
+        interval_value: interval 间隔值(≥5分钟)
+        interval_type: minutes/hours/days
+        max_executions: 最大次数(上限150)
+        source_seq: 合批轮必填：触发消息序号
     """
+    from gsuid_core.ai_core.buildin_tools.call_tool import bind_run_context_caller
+
+    bound_ctx, bind_err = bind_run_context_caller(ctx, source_seq)
+    if bound_ctx is None:
+        return bind_err
+    ctx = bound_ctx
     kind = (mode or "").strip().lower()
     if kind == "once":
         return await _add_once_task_impl(ctx, run_time=run_time or start_time, task_prompt=task_prompt)
@@ -216,9 +222,9 @@ async def _add_once_task_impl(
             bot_id=ev.bot_id,
             user_id=ev.user_id,
             group_id=ev.group_id,
-            bot_self_id=getattr(ev, "bot_self_id", "") or "",
+            bot_self_id=ev.bot_self_id or "",
             user_type=ev.user_type or "direct",
-            WS_BOT_ID=getattr(ev, "WS_BOT_ID", None),
+            WS_BOT_ID=ev.WS_BOT_ID,
             persona_name=persona_name,
             session_id=session_id,
             task_type="once",
@@ -339,9 +345,9 @@ async def _add_interval_task_impl(
             bot_id=ev.bot_id,
             user_id=ev.user_id,
             group_id=ev.group_id,
-            bot_self_id=getattr(ev, "bot_self_id", "") or "",
+            bot_self_id=ev.bot_self_id or "",
             user_type=ev.user_type or "direct",
-            WS_BOT_ID=getattr(ev, "WS_BOT_ID", None),
+            WS_BOT_ID=ev.WS_BOT_ID,
             persona_name=persona_name,
             session_id=session_id,
             task_type="interval",
@@ -828,7 +834,7 @@ async def pause_scheduled_task(
     task_id: str,
 ) -> str:
     """
-    暂停一个循环任务（之后可恢复）
+    暂停一个循环任务（之后可恢复；勿用 cancel_scheduled_task 代替暂停）
 
     当用户想暂时停止、但不彻底删除某个循环任务时调用此工具，触发场景如
     "先暂停那个任务""这阵子别执行了""暂停循环提醒"。

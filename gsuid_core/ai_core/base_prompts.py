@@ -29,33 +29,25 @@ def framework_constraints(persona_name: str | None) -> str:
 
 
 def join_framework_constraints(persona_name: str | None, body: str) -> str:
-    """正文里还没有框架底线时，附在末尾。底线为空则原样返回。"""
+    """正文里还没有框架底线或外部栅栏图例时，附在末尾。"""
+    from gsuid_core.ai_core.content_guard import append_untrusted_legend
+
     block = framework_constraints(persona_name)
-    if not block or block in body:
-        return body
-    stripped = body.rstrip()
-    if not stripped:
-        return block
-    return f"{stripped}\n\n{block}"
+    out = body
+    if block and block not in out:
+        stripped = out.rstrip()
+        out = block if not stripped else f"{stripped}\n\n{block}"
+    return append_untrusted_legend(out)
 
 
 INBOX_READING_PROTOCOL = (
     "## 群聊阅读与回复协议\n"
-    "你读到的聊天是一条按时间排序的时间线：\n"
-    "- 每行开头 #编号；「↩#n(某人)」表示这句引用了 #n 那条、作者是某人；「→@某人」表示 @ 了谁，"
-    "「→@你」表示 @ 了你。\n"
-    "- 「你→#n(某人)」是你发过的话；〔已发〕表示正文已在你的历史回复里；「你[回执]」是命令或工具"
-    "替你发出的结果；〔依据: …〕说明那句话依据了替谁、何时查到的结果。\n"
-    "- 「（待你回应）」列出本轮向你发言的消息。你可以回应，或在无需开口时静默。\n"
-    "回复格式：\n"
-    "- 回复前可单独一行写 <reply #编号> 指明回复哪条；没写就默认回待回应里的第一条。\n"
-    "- 不需要说话时只输出 <SILENCE>。\n"
-    "判断原则：\n"
-    "- 被引用不等于被叫。看引用的人是在向你追问、让你评价、反驳你，"
-    "还是拿你的旧发言当指代物回答群友提问、跟别人起哄或围观。前者回应，后者输出 <SILENCE>。\n"
-    "- 若待回应消息只是复读（+1）或起哄紧邻上文你刚刚已公开答复过的同一件事，且无新的独立诉求，"
-    "直接输出 <SILENCE>，不要换套措辞再答一遍。\n"
-    "- 别人替自己查到的结果，不等于替现在这位查过。看「（证据）」里写的是替谁查、多久之前。\n"
-    "- 命令回执一般不用接话；失败、用法错误、对方第一次用、或结果少见时，才值得说一句，"
-    "一句就停，不要复读回执里已有的数字。"
+    "聊天按时间线排列：#编号（★#编号=本轮待回应）、↩#n(某人)=引用、→@某人/→@你=@目标、"
+    "[图片 img_…]=可按需查看或转发句柄、你→#n=你的发言、〔已发〕=历史已回、你[回执]=命令/工具结果、"
+    "[群播报·…]=群订阅推送、〔依据: …〕=查询归属与时效。\n"
+    "- 回复前可单行写 `<reply #编号>` 指定对象（缺省回首条待回应）；无需说话只输出 `<SILENCE>`。\n"
+    "- 被引用≠被叫：仅在向你追问/评价/反驳时回应，借你旧话答别人或围观起哄→`<SILENCE>`。\n"
+    "- 简短提醒/谐音/调侃先对照紧邻前文、[群播报·…]与图摘要（未标时可调 read_image）领会言外之意。\n"
+    "- 复读(+1)或起哄你刚公开答过的同一事且无新诉求→`<SILENCE>`；他人依据不算替当前人查过。\n"
+    "- 命令回执一般不接话；仅失败、用法错、首用或结果少见时短评一句，不复读数字。"
 )

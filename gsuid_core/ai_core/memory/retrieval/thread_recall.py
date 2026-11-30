@@ -6,6 +6,7 @@ import math
 
 from gsuid_core.ai_core.memory.retrieval.types import Episode, MemoryEventCue
 from gsuid_core.ai_core.memory.retrieval.event_time import (
+    effective_event_at,
     query_only_item_cap,
     temporal_search_query,
 )
@@ -50,8 +51,8 @@ def chrono_diverse_episodes(episodes: list[Episode], cap: int) -> list[Episode]:
     """按 session 轮询取词面不重复的 turn，避免第一段套话占满 N 栏。"""
     if cap <= 0 or not episodes:
         return []
+    from gsuid_core.ai_core.memory.privacy import is_assistant_episode
     from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import (
-        _assistant_turn,
         _skip_order_noise,
         _speaker_stripped,
     )
@@ -59,7 +60,7 @@ def chrono_diverse_episodes(episodes: list[Episode], cap: int) -> list[Episode]:
     clean: list[Episode] = []
     seen: set[str] = set()
     for ep in sorted(episodes, key=lambda e: str(e["valid_at"] if "valid_at" in e else "")):
-        if _assistant_turn(ep["content"] or ""):
+        if is_assistant_episode(ep["content"] or ""):
             continue
         raw = _speaker_stripped(ep["content"] or "")
         if _skip_order_noise(raw):
@@ -243,13 +244,13 @@ async def recall_thread_candidates(
             if sid not in keep:
                 keep.append(sid)
     per_sess = max(8, cap_n * 2)
-    from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import _assistant_turn
+    from gsuid_core.ai_core.memory.privacy import is_assistant_episode
 
     rows = await AIMemEpisode.list_by_sessions(keep, limit=8000)
     by_sid: dict[str, list[Episode]] = {}
     for row in rows:
         ep = _episode_typed(row)
-        if _assistant_turn(ep["content"] or ""):
+        if is_assistant_episode(ep["content"] or ""):
             continue
         sid = ep["session_id"] if "session_id" in ep else ""
         if not sid:
@@ -264,7 +265,7 @@ async def recall_thread_candidates(
             eid = ep["id"] if "id" in ep else ""
             if eid and eid in have:
                 continue
-            if _assistant_turn(ep["content"] or ""):
+            if is_assistant_episode(ep["content"] or ""):
                 continue
             if eid:
                 have.add(eid)
@@ -296,21 +297,29 @@ async def recall_span_threads(
     if not query or not scope_keys:
         return [], []
     from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemThread, AIMemEpisode
+    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens
 
     threads: list[AIMemThread] = []
     for sk in scope_keys:
-        threads.extend(await AIMemThread.list_by_scope(sk, limit=80))
+        found = await AIMemThread.list_by_scope(sk, limit=80)
+        threads.extend(found)
     episodes: list[Episode] = []
     cues: list[MemoryEventCue] = []
     if threads:
-        terms = {tok.lower() for tok in _topic_query(query).split() if tok.strip()}
+        raw_terms = query_tokens(_topic_query(query))
+        terms = {tok.lower() for tok in raw_terms if tok.strip()}
         matched = [
             th
             for th in threads
-            if not terms or any(term in f"{th.title} {' '.join(th.aliases)}".lower() for term in terms)
+            if not terms or any(term in f"{th.title} {' '.join(th.aliases)} {th.summary}".lower() for term in terms)
         ]
-        if not matched:
-            matched = threads[:4]
+        if matched:
+            from gsuid_core.ai_core.memory.privacy import utc_timestamp
+
+            matched.sort(key=lambda th: (th.status != "archived", utc_timestamp(th.last_at) or 0.0), reverse=True)
+        else:
+            live = [th for th in threads if th.status != "archived"]
+            matched = live[:4] if live else threads[:4]
         for th in matched[:6]:
             milestones = await AIMemEdge.list_thread_milestones(th.scope_key, th.id, limit=120, ascending=True)
             for edge in milestones:
@@ -359,5 +368,5 @@ async def recall_span_threads(
 
         episodes = await user_episodes_chrono_sample(user_id=user_id, group_id=group_id)
     if episodes:
-        episodes.sort(key=lambda e: e["valid_at"])
+        episodes.sort(key=effective_event_at)
     return episodes, cues

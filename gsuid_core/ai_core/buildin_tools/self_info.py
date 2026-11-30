@@ -248,6 +248,14 @@ async def update_self_note(
     from gsuid_core.ai_core.self_cognition import add_self_note
     from gsuid_core.ai_core.persona.settings import persona_name_from_event
 
+    caller_kind = (ctx.deps.create_by or "").strip()
+    sid = (ctx.deps.parent_session_id or "").strip()
+    if caller_kind in ("ScheduledTask_Exec", "Autonomy") or sid.startswith(("sched_task_", "autonomy:")):
+        return (
+            "🚫 定时任务与自主行动禁止写入自我认知（self_model）。"
+            "任务状态请改用 state_set，探索笔记请改用 artifact_put。"
+        )
+
     field_map = {
         "preference": "preferences_learned",
         "commitment": "commitments",

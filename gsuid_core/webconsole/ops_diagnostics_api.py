@@ -136,7 +136,7 @@ async def ops_sessions(_user: Dict = Depends(require_auth)) -> Dict[str, Any]:
         "data": {
             "count": len(items),
             "idle_threshold": registry.IDLE_THRESHOLD,
-            "max_ai_history": int(_cfg_get("agent_max_history", 50) or 50),
+            "max_ai_history": int(_cfg_get("agent_max_history", 15) or 15),
             "items": items,
             "ts": now,
         },
@@ -217,14 +217,14 @@ class IntentRequest(BaseModel):
 @app.post("/api/ops/intent", summary="意图分类试跑", tags=_OPS)
 async def ops_intent(body: IntentRequest, _user: Dict = Depends(require_auth)) -> Dict[str, Any]:
     try:
-        from gsuid_core.ai_core.classifier.turn_router import route_turn
+        from gsuid_core.ai_core.classifier.turn_router import structural_route
 
         text = body.text.strip()
-        decision = await route_turn(text)
+        decision = structural_route(text)
         result = {
             "text": text,
             "intent": decision.intent,
-            "conf": 0.9 if decision.source == "llm" else 0.6,
+            "conf": 0.6,
             "reason": decision.source,
             "memory_intent": decision.memory_intent,
             "soft_speak": decision.soft_speak,
@@ -379,14 +379,14 @@ async def ops_trigger_replay(
     intent = None
     if should_respond and body.text.strip():
         try:
-            from gsuid_core.ai_core.classifier.turn_router import route_turn
+            from gsuid_core.ai_core.classifier.turn_router import structural_route
 
             text = body.text.strip()
-            decision = await route_turn(text, soft_triggered=soft_triggered)
+            decision = structural_route(text, soft_triggered=soft_triggered)
             intent = {
                 "text": text,
                 "intent": decision.intent,
-                "conf": 0.9 if decision.source == "llm" else 0.6,
+                "conf": 0.6,
                 "reason": decision.source,
                 "memory_intent": decision.memory_intent,
                 "soft_speak": decision.soft_speak,

@@ -22,11 +22,8 @@ from pydantic_ai.settings import ModelSettings
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core import wall_clock, output_gate
-from gsuid_core.ai_core.const import (
-    _STICKY_FAMILY_TURNS,
-    _PROGRESSIVE_TOOLS_SKIP_INTENTS,
-)
-from gsuid_core.ai_core.delivery import send_chat_result
+from gsuid_core.ai_core.const import _STICKY_FAMILY_TURNS
+from gsuid_core.ai_core.delivery import send_chat_result, extract_pure_meme_query
 from gsuid_core.ai_core.register import find_tool_base
 from gsuid_core.ai_core.agent_errors import (
     NO_RESULT_TEXT,
@@ -43,9 +40,11 @@ from gsuid_core.ai_core.agent_run.state import (
 from gsuid_core.ai_core.history_compact import _relean_user_turn
 from gsuid_core.ai_core.agent_run.support import (
     _THRASH_FUSE_NUDGE,
+    _MAIN_PERSONA_CREATE_BY,
     record_output_block,
     turn_reply_metadata,
     collect_run_thinking,
+    prune_stale_chat_images,
     _correction_nudge_markers,
     absorb_run_image_delivered,
     usage_limit_return_payload,
@@ -61,6 +60,7 @@ from gsuid_core.ai_core.control.policy_ring import (
     turn_user_text,
     corrected_or_original,
     run_settle_policy_ring,
+    pure_meme_no_match_directive,
 )
 from gsuid_core.ai_core.agent_run.budget_ctx import reset_user_turn_id, _current_budget_scope
 from gsuid_core.ai_core.control.outbound_detectors import (
@@ -352,20 +352,6 @@ class _SettleRingBridge:
     def sent_texts(self) -> set[str]:
         return self.host._run_sent_texts
 
-    @property
-    def dispute_count(self) -> int:
-        return len(self.host._run_disputes)
-
-    def latest_dispute_preview(self) -> str:
-        return self.host._run_disputes[-1][:120] if self.host._run_disputes else ""
-
-    @property
-    def attempt_tool_calls(self) -> Sequence[str]:
-        return self.host._last_attempt_tool_calls
-
-    def model_declares_video(self) -> bool:
-        return self.host._model_declares_video()
-
     async def try_correction_pass(
         self,
         st: RunOnceState,
@@ -458,25 +444,49 @@ def _record_prefix_break_probe_for(host: RunOnceHost, st: RunOnceState, new_msgs
     )
 
 
+def _is_silent_no_tool_turn(host: RunOnceHost, st: RunOnceState, raw_output: object) -> bool:
+    """零工具、零出站且直接输出 <SILENCE> 的旁白轮，不写入持久会话历史。"""
+    if host.is_subagent or host.create_by not in _MAIN_PERSONA_CREATE_BY:
+        return False
+    if st.fw_msg or st.output_type is not None:
+        return False
+    if (
+        st.tool_call_list
+        or st.main_channel_sends > 0
+        or st.image_sent_this_run
+        or host._run_sent_texts
+        or st.ooc_blocked
+        or st.ab_abort
+        or st.presentation_withheld
+    ):
+        return False
+    return isinstance(raw_output, str) and is_silence_marker(raw_output.strip())
+
+
 async def _settle_history_and_output_gate(host: RunOnceHost, st: RunOnceState, result: Any) -> None:
     """写入前缀快照、精简历史并收尾输出闸门。"""
     new_msgs = result.new_messages()
-    _record_prefix_break_probe_for(host, st, new_msgs)
-    _relean_user_turn(
-        new_msgs,
-        st.lean_user_message,
-        strip_hint_texts=(
-            _THRASH_FUSE_NUDGE,
-            *output_gate.GATE_NUDGE_MARKERS,
-            *_correction_nudge_markers(),
-        ),
-    )
-    new_msgs = [m for m in new_msgs if not (isinstance(m, ModelRequest) and len(m.parts) == 0)]
-    new_msgs = _dedupe_delivery_cards(new_msgs)
-    new_msgs = _drop_unsent_text_from_tail(new_msgs, st.unsent_texts)
+    skip_history = _is_silent_no_tool_turn(host, st, result.output)
+    _record_prefix_break_probe_for(host, st, [] if skip_history else new_msgs)
+    if not skip_history:
+        _relean_user_turn(
+            new_msgs,
+            st.lean_user_message,
+            strip_hint_texts=(
+                _THRASH_FUSE_NUDGE,
+                *output_gate.GATE_NUDGE_MARKERS,
+                *_correction_nudge_markers(),
+            ),
+        )
+        new_msgs = [m for m in new_msgs if not (isinstance(m, ModelRequest) and len(m.parts) == 0)]
+        new_msgs = _dedupe_delivery_cards(new_msgs)
+        new_msgs = _drop_unsent_text_from_tail(new_msgs, st.unsent_texts)
 
-    # 前缀缓存红线（§1.7）：主会话禁止事后改写已入缓存的 ToolReturnPart
-    host.history.extend(new_msgs)
+        # 前缀缓存红线（§1.7）：主会话禁止事后改写已入缓存的 ToolReturnPart；
+        # 内联视觉二进制仅在超 4 张高水位时成批剥离，低水位保持前缀零断链。
+        host.history.extend(new_msgs)
+        if host.create_by in _MAIN_PERSONA_CREATE_BY:
+            prune_stale_chat_images(host.history)
     ctx_dyn = st.context
     if ctx_dyn is not None:
         host._last_run_find_tools_names = sorted(ctx_dyn.dynamic_tool_names)
@@ -500,7 +510,7 @@ def _update_post_run_tool_signals(host: RunOnceHost, st: RunOnceState) -> None:
             if dom:
                 host._recent_tool_families[dom] = _STICKY_FAMILY_TURNS
 
-    if host.create_by in ["Chat", "Agent"] and st.intent not in _PROGRESSIVE_TOOLS_SKIP_INTENTS:
+    if host.create_by in ["Chat", "Agent"]:
         if st.tool_call_list:
             host._consecutive_no_tool_rounds = 0
             host._unmet_tool_promise = False
@@ -549,6 +559,7 @@ async def _record_settle_usage_and_latency(
                 output_tokens=output_tokens,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
+                request_count=max(1, int(usage_obj.requests)),
             )
         statistics_manager.record_agent_run(
             owns_user_turn=bool(st.owns_user_turn),
@@ -637,9 +648,7 @@ def _record_settle_journal_for(host: RunOnceHost, st: RunOnceState, final_msg: s
     if is_direct and not req_uid:
         return
 
-    meta_tools = frozenset(
-        {"find_tools", "call_tool", "search_cognition", "read_handle", "read_life_journal", "dispute_directive"}
-    )
+    meta_tools = frozenset({"find_tools", "call_tool", "search_cognition", "read_handle", "read_life_journal"})
     substantive_tools = [tn for tn in (st.tool_call_list or []) if tn not in meta_tools]
     ordered_bubbles: list[str] = [t_s.strip() for t_s in host._run_sent_order if t_s.strip() and "<SILENCE>" not in t_s]
     for extra_txt in sorted(host._run_sent_texts):
@@ -773,6 +782,117 @@ def _remember_outbound_on_silence_for(host: RunOnceHost, st: RunOnceState, resul
     remember_silence_handles(ev, noted_thread_handles(st.context))
 
 
+def _pure_meme_reply_expected(st: RunOnceState) -> bool:
+    """被寻址/私聊轮才要求纯表情未命中时改口短台词；群聊旁观轮允许静默。"""
+    if st.blocks_user_speech or st.ev is None:
+        return False
+    if not st.ev.group_id:
+        return True
+    if st.tg is not None:
+        return bool(
+            st.tg.ellipsis_followup or (st.tg.call_to_self and not st.tg.quoted_tome and not st.tg.address_gated)
+        )
+    return bool(st.ev.is_tome)
+
+
+async def _resolve_pure_meme_settle_for(
+    ring_host: SettleRingHost,
+    st: RunOnceState,
+    result_msg: str,
+    *,
+    is_subagent: bool = False,
+    sent_order: list[str] | None = None,
+) -> str:
+    """统一收口延迟到 settle 的纯表情回复：命中则预选发出，未命中则按寻址规则重说或静默。"""
+    if st.ab_abort or is_subagent or ring_host.create_by not in _MAIN_PERSONA_CREATE_BY:
+        return result_msg
+    if st.bot is None or st.ev is None or st.return_mode not in ("always", "by_bot"):
+        return result_msg
+
+    prior = result_msg.strip()
+    if not prior or prior in ring_host.sent_texts:
+        return result_msg
+    pure_query = extract_pure_meme_query(prior)
+    if pure_query is None:
+        return result_msg
+
+    from gsuid_core.ai_core.meme.selector import pick
+    from gsuid_core.ai_core.persona.config import persona_allows_meme_reply
+    from gsuid_core.ai_core.buildin_tools.meme_tools import _get_persona_for_event
+
+    persona = _get_persona_for_event(st.ev)
+    if not persona_allows_meme_reply(persona):
+        pre_record, reason = None, "persona_disabled"
+    else:
+        try:
+            pre_record, reason = await pick(
+                query=pure_query,
+                persona=persona,
+                session_id=st.ev.session_id,
+                ignore_cooldown=True,
+                commit=False,
+                is_pure_meme=True,
+            )
+        except Exception as e:
+            # 检索链路（Qdrant/SQL/嵌入）抖动不能拖垮整轮回复，按未命中走改口或静默
+            logger.warning(i18n_t("log.ai.meme_pick_fail", e=e))
+            pre_record, reason = None, "pick_error"
+
+    if pre_record is not None:
+        from gsuid_core.ai_core.meme.library import get_memes_base_path
+
+        if not (get_memes_base_path() / pre_record.file_path).is_file():
+            pre_record = None
+            reason = "file_missing"
+
+    if pre_record is not None:
+        raw_at = st.run_extra["at_user_id"] if "at_user_id" in st.run_extra else None
+        at_uid = str(raw_at) if isinstance(raw_at, str) and raw_at else None
+        await send_chat_result(
+            st.bot,
+            prior,
+            ev=st.ev,
+            at_user_id=at_uid,
+            extra_metadata=turn_reply_metadata(st.ev),
+            preselected_meme=pre_record,
+        )
+        absorb_run_image_delivered(st)
+        ring_host.sent_texts.add(prior)
+        if sent_order is not None and prior not in sent_order:
+            sent_order.append(prior)
+        st.main_channel_sends += 1
+        return result_msg
+
+    scrub_targets = {prior}
+    if (
+        st.main_channel_sends == 0
+        and not st.image_sent_this_run
+        and not st.fake_done_retry
+        and _pure_meme_reply_expected(st)
+    ):
+        corrected = await ring_host.try_correction_pass(
+            st,
+            (pure_meme_no_match_directive(pure_query),),
+            suppress_intermediate_text=True,
+            return_mode="return",
+        )
+        next_msg = corrected_or_original(corrected, original=result_msg, user_text=turn_user_text(st))
+        next_stripped = next_msg.strip()
+        if next_stripped != prior and not is_silence_marker(next_msg) and extract_pure_meme_query(next_msg) is None:
+            await ring_host.emit_unsent_reply(st, next_msg)
+            ring_host.scrub_fake_done_history({prior})
+            return next_msg
+        if next_stripped:
+            scrub_targets.add(next_stripped)
+
+    ring_host.scrub_fake_done_history(scrub_targets)
+    block_reason = f"pure_meme_{reason}"
+    if st.main_channel_sends == 0 and not st.image_sent_this_run:
+        st.silence_reason = block_reason
+    ring_host.note_output_block(st, block_reason, prior)
+    return "<SILENCE>"
+
+
 async def _finalize_settle_text(
     host: RunOnceHost,
     st: RunOnceState,
@@ -787,12 +907,6 @@ async def _finalize_settle_text(
         logger.debug(i18n_t("log.agent.current_tool_call_event", p0=", ".join(st.tool_call_list)))
 
     host._session_logger.log_run_end()
-
-    from gsuid_core.ai_core.agent_node.registry import persona_allows_capability_agent
-
-    allow_render = (
-        not ("delivery_failed" in st.run_extra and st.run_extra["delivery_failed"] is True)
-    ) and persona_allows_capability_agent(host.persona_name, "render_agent")
 
     async def _resend_fab_blocked() -> None:
         for bt in st.fab_blocked:
@@ -817,7 +931,6 @@ async def _finalize_settle_text(
             st=st,
             result_msg=result_msg,
             match_msg=match_msg,
-            allow_render=allow_render,
             resend_fab_blocked=_resend_fab_blocked,
         ),
     )
@@ -829,6 +942,14 @@ async def _finalize_settle_text(
         replacement_visible=ring_out.replacement_visible,
     ):
         await _deliver_withheld(st, host._run_sent_texts, host._run_sent_order)
+
+    result_msg = await _resolve_pure_meme_settle_for(
+        ring_host,
+        st,
+        result_msg,
+        is_subagent=host.is_subagent,
+        sent_order=host._run_sent_order,
+    )
 
     if st.return_mode in ["by_bot"] and st.bot and st.ev:
         if st.main_channel_sends > 0 or st.image_sent_this_run:
@@ -900,6 +1021,7 @@ async def _note_truncated_usage_for(
     output_tokens: int,
     cache_read_tokens: int,
     cache_write_tokens: int,
+    request_count: int = 1,
     count_run: bool,
     close_chat: bool,
 ) -> None:
@@ -925,6 +1047,7 @@ async def _note_truncated_usage_for(
             output_tokens=output_tokens,
             cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens,
+            request_count=max(1, request_count),
         )
         if st.budget_scope is not None:
             try:
@@ -1038,6 +1161,7 @@ async def _salvage_capability_delivery_for(host: RunOnceHost, st: RunOnceState) 
     result = await _run_toolless_fallback_agent(host, prompt)
     if isinstance(result, AgentRunResult):
         usage = result.usage
+        st.usage_requests += max(1, int(usage.requests))
         st.usage_input_tokens += usage.input_tokens
         st.usage_output_tokens += usage.output_tokens
         st.usage_cache_read_tokens += usage.cache_read_tokens
@@ -1145,6 +1269,7 @@ class SettlePhase:
             output_tokens=st.usage_output_tokens,
             cache_read_tokens=st.usage_cache_read_tokens,
             cache_write_tokens=st.usage_cache_write_tokens,
+            request_count=max(1, st.usage_requests),
             count_run=True,
             close_chat=True,
         )

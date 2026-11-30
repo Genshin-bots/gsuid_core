@@ -52,15 +52,10 @@ async def get_group_context(
 
     parts: list[str] = []
 
-    # 从数据库获取群聊名称
+    # 仅保留群名；群故事线与旧流水不写进 system_prompt，黑话/成员称呼由 group_profile 稳定块负责。
     group_name = await _get_group_name(group_id)
     if group_name:
         parts.append(f"群名: {group_name}")
-
-    # 从记忆系统获取群聊画像摘要
-    group_summary = await _get_group_summary_from_memory(group_id)
-    if group_summary:
-        parts.append(f"群聊画像: {group_summary}")
 
     context_text = "；".join(parts) if parts else ""
 
@@ -87,31 +82,5 @@ async def _get_group_name(group_id: str) -> Optional[str]:
             return str(group.group_name)
     except Exception as e:
         logger.debug(t("log.persona.groupcontext_get_group_name_fail", e=e))
-
-    return None
-
-
-async def _get_group_summary_from_memory(group_id: str) -> Optional[str]:
-    """从记忆系统的活跃线程与里程碑事实获取群聊画像摘要
-
-    scope_key 格式为 "group:{group_id}"。
-
-    Args:
-        group_id: 群聊 ID
-
-    Returns:
-        群聊画像摘要文本，如果不存在则返回 None
-    """
-    try:
-        from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
-        from gsuid_core.ai_core.memory.group_profile import get_scope_summary
-
-        scope_key = make_scope_key(ScopeType.GROUP, group_id)
-        summary = await get_scope_summary(scope_key)
-        if summary:
-            return summary
-
-    except (OSError, RuntimeError, ValueError) as e:
-        logger.debug(t("log.persona.groupcontext_get_group_profile_fail", e=e))
 
     return None

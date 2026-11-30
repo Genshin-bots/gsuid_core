@@ -312,7 +312,7 @@ async def _upsert_tool_points(points: list[PointStruct], batch_size: int | None 
     async def _do_upsert(batch):
         c = client
         if c is None:
-            raise RuntimeError(i18n_t("Qdrant client 不可用"))
+            raise RuntimeError(i18n_t("log.rag.qdrant_client"))
         await c.upsert(collection_name=TOOLS_COLLECTION_NAME, points=batch)
 
     try:
@@ -330,7 +330,7 @@ async def _upsert_tool_points(points: list[PointStruct], batch_size: int | None 
         from gsuid_core.ai_core.rag.base import client as refreshed_client
 
         if refreshed_client is None:
-            raise RuntimeError(i18n_t("Qdrant client 重建后不可用"))
+            raise RuntimeError(i18n_t("log.meme.qdrant_client"))
 
         async def _do_upsert_after_recreate(batch):
             await refreshed_client.upsert(collection_name=TOOLS_COLLECTION_NAME, points=batch)
@@ -625,53 +625,29 @@ def _longest_cover_in_text(covers: Sequence[str], text: str) -> int:
 
 
 _PIN_CATEGORIES = frozenset({"by_trigger", "common"})
+_FIND_PIN_CATEGORIES = frozenset({"by_trigger", "common", "self", "buildin"})
 
 
-def trigger_keyword_hits(text: str, *, limit: int = 4) -> list[ToolBase]:
-    """by_trigger / common 的 covers 整段出现在原话里则钉住。更长的命令词排前面。"""
+def trigger_keyword_hits(text: str, *, limit: int = 4, include_builtin: bool = False) -> list[ToolBase]:
+    """covers 整段出现在原话里则钉住（find_tools 含非核心 self/buildin）；更长词排前面。"""
     utterance = text.strip()
     if not utterance or limit < 1:
         return []
+    allowed_cats = _FIND_PIN_CATEGORIES if include_builtin else _PIN_CATEGORIES
     registered = get_registered_tools()
     scored: list[tuple[int, str, ToolBase]] = []
     for category, bucket in registered.items():
-        if category not in _PIN_CATEGORIES:
+        if category not in allowed_cats:
             continue
         for name, tb in bucket.items():
             if tb.hide_from_main:
                 continue
-            hit = _longest_cover_in_text(tb.covers, utterance)
+            hit = _longest_cover_in_text((*tb.covers, *tb.aliases), utterance)
             if hit <= 0:
                 continue
             scored.append((hit, name, tb))
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [tb for _, _, tb in scored[:limit]]
-
-
-_COVER_NOISE = frozenset(" \t\r\n，。！？、,.!?;；:：~～…（）()【】\"“”‘’'吧啊呀呢嘛哦哈")
-
-
-def cover_dominates_utterance(text: str) -> bool:
-    """去掉命中的 cover 和标点后几乎没剩内容，才算本轮就是这条命令。"""
-    utterance = text.strip()
-    if not utterance:
-        return False
-    hits = trigger_keyword_hits(utterance, limit=4)
-    if not hits:
-        return False
-    leftover = utterance
-    for tb in hits:
-        best = ""
-        for raw in tb.covers:
-            cover = raw.strip()
-            if len(cover) < _COVER_HIT_MIN or cover not in leftover:
-                continue
-            if len(cover) > len(best):
-                best = cover
-        if best:
-            leftover = leftover.replace(best, "", 1)
-    compact = "".join(ch for ch in leftover if ch not in _COVER_NOISE)
-    return len(compact) <= 6
 
 
 def pin_trigger_keyword_hits(
@@ -734,7 +710,7 @@ def collect_domain_tools(
         skip |= {name for name, tb in get_all_tools().items() if not scope.tool_enabled(name)}
     out: list[_NamedTool] = []
     seen: set[str] = set()
-    for tb in trigger_keyword_hits(query, limit=per_domain_limit):
+    for tb in trigger_keyword_hits(query, limit=per_domain_limit, include_builtin=True):
         if tb.name in skip or tb.name in seen:
             continue
         seen.add(tb.name)

@@ -13,9 +13,6 @@ from pydantic_ai.messages import TextPart, ModelMessage, ModelResponse
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core import wall_clock, interaction_scaffold
-from gsuid_core.ai_core.const import (
-    _PROGRESSIVE_TOOLS_SKIP_INTENTS,
-)
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.agent_errors import notify_master_of_budget_block
 from gsuid_core.ai_core.control.lines import UNMET_TOOL_REMINDER
@@ -35,7 +32,7 @@ from gsuid_core.ai_core.agent_run.support import (
     _ensure_session_anchor_on_first_user,
 )
 from gsuid_core.ai_core.configs.ai_config import ai_config
-from gsuid_core.ai_core.control.directive import DISPUTE_EXTRA_KEY, is_control_envelope
+from gsuid_core.ai_core.control.directive import is_control_envelope
 from gsuid_core.ai_core.agent_run.budget_ctx import (
     get_user_turn_id,
     set_user_turn_id,
@@ -202,9 +199,6 @@ class PreparePhase:
             "run_sent_order": self._run_sent_order,
             "read_image_ids": self.read_image_ids,
             "disable_direct_image_injection": self._disable_direct_image_in_run,
-            # 同引用透传：纠正轮里 dispute_directive 的申辩要能被外层 settle 读到
-            DISPUTE_EXTRA_KEY: self._run_disputes,
-            "dispute_has_prior_reply": bool(st.fake_done_retry or st.is_framework_injection or self._run_sent_texts),
             "speech_policy": "free",
             "has_status_tool": False,
             "parent_create_by": self.create_by,
@@ -217,15 +211,6 @@ class PreparePhase:
             st.last_user_question = st.user_message.strip()
         elif isinstance(st.user_message, Sequence):
             st.last_user_question = "\n".join(item for item in st.user_message if isinstance(item, str)).strip()
-        if st.ev is not None and not (st.ev.image_id_list or st.ev.image_id):
-            if "待读图片ID:" in st.last_user_question:
-                st.run_extra["pending_unread_images"] = True
-            else:
-                from gsuid_core.ai_core.turn_pipeline import extract_pending_unread_images
-
-                _pending = extract_pending_unread_images(st.ev, self.read_image_ids)
-                if _pending:
-                    st.run_extra["pending_unread_images"] = _pending
         if self.persona_name:
             st.run_extra["persona_name"] = self.persona_name
         if st.user_turn_id:
@@ -270,8 +255,9 @@ class PreparePhase:
             ):
                 st.run_extra["delivery_has_image"] = True
         st.in_flight_short = (not st.fw_msg) and st.has_active_task and spoken_user_body_len(_probe_for_policy) <= 48
-        if self.route_decision is not None:
-            st.run_extra["memory_intent"] = self.route_decision.memory_intent
+        from gsuid_core.ai_core.inbox.turn import current_turn
+
+        _active_turn = current_turn()
         st.context = ToolContext(
             bot=st.bot,
             ev=st.ev,
@@ -281,6 +267,8 @@ class PreparePhase:
             parent_session_id=self.session_id,
             blocked_tool_names=st.blocked_exclusive,
             allow_user_outbound=st.allow_outbound,
+            events_by_seq=_active_turn.events_by_seq if _active_turn is not None else {},
+            create_by=self.create_by,
         )
 
     async def _run_once_prepare_user_message(self: RunOnceHost, st: RunOnceState) -> None:
@@ -394,7 +382,6 @@ class PreparePhase:
                 speaker_recall=self.dynamic_tools is not False,
                 intent=str(st.intent or ""),
                 persona_name=self.persona_name,
-                route_decision=self.route_decision,
             )
             # C-2：≥2 且比上轮增加才保留漂移提醒（hints 里可能已有，按计数裁）
             _pushes = st.tg.style_push_count
@@ -411,12 +398,7 @@ class PreparePhase:
             for _h in _hints:
                 st.final_user_message = _append_user_text(st.final_user_message, _h)
             _skip_nudge = bool(st.tg.is_group) and (not st.tg.call_to_self or st.tg.quoted_tome or st.addr_gated)
-            if (
-                not _skip_nudge
-                and self.create_by in ["Chat", "Agent"]
-                and self._unmet_tool_promise
-                and st.intent not in _PROGRESSIVE_TOOLS_SKIP_INTENTS
-            ):
+            if not _skip_nudge and self.create_by in ["Chat", "Agent"] and self._unmet_tool_promise:
                 st.final_user_message = _append_user_text(st.final_user_message, UNMET_TOOL_REMINDER)
                 logger.debug(i18n_t("log.agent.forced_nudge_consecutive_turns"))
 
@@ -452,40 +434,39 @@ class PreparePhase:
         persona_name = self.persona_name or ""
         group_id = st.ev.group_id if (st.ev is not None and st.ev.user_type != "direct") else None
         user_id = st.ev.user_id if st.ev is not None else None
-        st.final_user_message, st.lean_user_message, where, latest_ts = _ensure_session_anchor_on_first_user(
+        st.final_user_message, st.lean_user_message, where, _ = _ensure_session_anchor_on_first_user(
             self.history,
             st.final_user_message,
             st.lean_user_message,
-            persona_name=persona_name,
-            group_id=group_id,
-            user_id=user_id,
             marker=marker,
             is_framework=st.fw_msg,
             force_reanchor=self._session_anchor_due,
         )
         if not st.fw_msg and self._session_anchor_due:
             self._session_anchor_due = False
-        if where in ("history", "current"):
-            if latest_ts > 0.0:
-                self._anchor_journal_ts = latest_ts
-            if marker:
-                logger.info(i18n_t("log.agent.ds_inject"))
-        elif where == "already" and persona_name and not st.fw_msg:
-            from gsuid_core.ai_core.journal.manager import read_journal_for_context
+        if where in ("history", "current") and marker:
+            logger.info(i18n_t("log.agent.ds_inject"))
 
-            since_ts = self._anchor_journal_ts if self._anchor_journal_ts > 0.0 else 0.01
-            from gsuid_core.ai_core.inbox.turn import current_turn
+        if not persona_name or st.fw_msg:
+            return
+        # 生活手账基线已在建会话时固化进 system_prompt；仅在中途分片有新写入时补 1 行增量。
+        if self._anchor_journal_ts <= 0.0:
+            self._anchor_journal_ts = time.time()
+            return
+        from gsuid_core.ai_core.inbox.turn import current_turn
+        from gsuid_core.ai_core.journal.manager import read_journal_for_context
 
-            _turn = current_turn()
-            _targets = [e.item.user_id for e in _turn.entries] if _turn is not None else None
-            delta_text, latest_ts = read_journal_for_context(
-                persona_name,
-                current_group_id=group_id,
-                current_user_id=user_id,
-                since_ts=since_ts,
-                turn_target_uids=_targets,
-            )
-            if latest_ts > since_ts:
-                self._anchor_journal_ts = latest_ts
-            if delta_text and not _journal_delta_in_recent_history(delta_text, self.history):
-                st.final_user_message = _append_user_text(st.final_user_message, f"\n{delta_text}")
+        since_ts = self._anchor_journal_ts
+        _turn = current_turn()
+        _targets = [e.item.user_id for e in _turn.entries] if _turn is not None else None
+        delta_text, latest_ts = read_journal_for_context(
+            persona_name,
+            current_group_id=group_id,
+            current_user_id=user_id,
+            since_ts=since_ts,
+            turn_target_uids=_targets,
+        )
+        if latest_ts > since_ts:
+            self._anchor_journal_ts = latest_ts
+        if delta_text and not _journal_delta_in_recent_history(delta_text, self.history):
+            st.final_user_message = _append_user_text(st.final_user_message, f"\n{delta_text}")

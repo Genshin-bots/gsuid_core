@@ -1,11 +1,9 @@
 from pathlib import Path
 
-from pydantic_ai_skills import Skill, SkillsToolset
-
+from .loader import Skill, load_skills_from_directories
 from ..resource import SKILLS_PATH
 
-skills_toolset = SkillsToolset(directories=[SKILLS_PATH])
-skills: dict[str, Skill] = skills_toolset._skills
+skills: dict[str, Skill] = load_skills_from_directories([SKILLS_PATH])
 
 # 插件经 ai_skill() 注册的 skill 目录（plugin repo 内，非 data 目录）。
 # 元素为 (绝对路径, 来源插件名)，供 _rebuild_skills 重扫与来源判定复用。

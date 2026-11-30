@@ -8,26 +8,12 @@
 from typing import Tuple
 
 from gsuid_core.ai_core.hooks import AgentHookPoint, AgentHookContext, fire_hooks
-from gsuid_core.ai_core.kits.base import (
-    inject_memory_cap,
-    join_named_blocks,
-    count_document_sources,
-)
+from gsuid_core.ai_core.kits.base import join_named_blocks
 
 
 def join_blocks(ctx: AgentHookContext) -> str:
     """按 ``CONTEXT_BLOCK_ORDER`` 拼装。空块丢弃，未知块名进不来（写入侧已白名单校验）。"""
-    memory_text = ctx.blocks["memory"] if "memory" in ctx.blocks else ""
-    return join_named_blocks(
-        ctx.blocks,
-        query=ctx.query,
-        memory_budget=inject_memory_cap(
-            ctx.query,
-            covered=ctx.memory_covered,
-            n_doc_sources=count_document_sources(memory_text),
-            memory_intent=ctx.route_decision.memory_intent if ctx.route_decision is not None else "point_latest",
-        ),
-    )
+    return join_named_blocks(ctx.blocks)
 
 
 async def compose_dynamic_context(ctx: AgentHookContext, *, join: bool = True) -> Tuple[str, bool]:

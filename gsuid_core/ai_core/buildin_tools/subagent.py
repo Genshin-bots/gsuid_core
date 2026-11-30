@@ -169,23 +169,28 @@ async def create_subagent(
     ctx: RunContext[ToolContext],
     task: str,
     agent_profile: str = "",
+    source_seq: int = 0,
 ) -> str:
-    """委派专职能力代理执行多步任务（agent_profile 填 system 能力清单中的准确 node_id）。
-
-    常见节点：research_agent（检索交事实包）、render_agent（已有事实包出信息图，须写明禁再检索）、
-    code_agent（写代码/脚本真文件，限主人）。多个独立对象可并列派发；周期/多代理接力走 register_kanban_task。
+    """委派能力代理执行多步任务（agent_profile 填清单 node_id，多目标可并列；周期/多代理接力走 register_kanban_task）。
 
     Args:
-        ctx: 工具执行上下文
-        task: 完整任务要求（非渲染节点只写调研/计算，勿要求出图；出图时附事实包或 res_ 句柄）
-        agent_profile: 目标能力代理 node_id，禁止留空或自造名
+        ctx: 上下文
+        task: 任务要求（出图附事实包或 res_，非渲染节点勿要求出图）
+        agent_profile: 能力代理 node_id（必填，禁自造）
+        source_seq: 合批轮必填：触发消息序号
     """
     from gsuid_core.ai_core.outbound import write_decision_memo, remember_outbound_topic
     from gsuid_core.ai_core.history_format import note_thread_handles_in_text
+    from gsuid_core.ai_core.buildin_tools.call_tool import bind_run_context_caller
     from gsuid_core.ai_core.capability_agents.delegation_contracts import (
         PENDING_DELEGATION_HOLD,
         delegation_is_inflight,
     )
+
+    bound_ctx, bind_err = bind_run_context_caller(ctx, source_seq)
+    if bound_ctx is None:
+        return bind_err
+    ctx = bound_ctx
 
     # 回执之后再补派只会串行。并列窗口在第一次 deferred ack 之前。
     if delegation_is_inflight(ctx.deps.extra):

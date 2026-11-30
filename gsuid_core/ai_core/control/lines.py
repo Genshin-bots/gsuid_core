@@ -12,6 +12,7 @@ from typing import Final, Literal, Sequence
 MSG_SECTION_MARK = "--- 消息 ---"
 MSG_SECTION_HEAD = MSG_SECTION_MARK + "\n"
 AT_OTHER_MARKER = "（@的是这位用户，不是你）"
+FRAMEWORK_NOTICE_PREFIX = "[框架"
 
 # 入史时用来认出闸门打回。开头必须和下面全文一致。
 ANGLE_NUDGE_MARKER = "（系统校验：发送内容含非法尖括号标签"
@@ -31,6 +32,11 @@ HANDLE_IMAGE_LEAK_NUDGE = (
     "正文只用角色口吻简短回应，直接输出重写后的内容。）"
 )
 INNER_OS_NUDGE = INNER_OS_PREFIX + "…）段落，只保留角色台词）"
+
+PURE_MEME_NO_MATCH_OBSERVATION = (
+    "你刚才打算仅用一张表情包回复，但表情库里当前没有匹配的图（没有发出去）。"
+    "现在请直接用当前角色口吻回一句简短台词回应对方，不要再写 `<meme:...>`，也不要只输出 `<SILENCE>`。"
+)
 
 GATE_NUDGE_MARKERS: tuple[str, ...] = (
     ANGLE_NUDGE_MARKER,
@@ -133,8 +139,6 @@ POST_TOOL_OUTPUT_CONTRACT = (
     "委派出图时不必对用户说话；不要把整表当台词念。）"
 )
 
-POST_DISPUTE_SILENCE_CONTRACT = "（系统：申辩已记录，本轮控制面结束。只输出 <SILENCE>。禁止再调工具，禁止对用户说话。）"
-
 POST_TOOL_OUTPUT_CONTRACT_CAPABILITY = (
     "（系统：本轮已有工具返回。你是能力代理——必须把结果整理成 **Markdown 或 JSON 事实包** "
     "交付主人格（条目/日期/数字/来源/时点/依据），或 artifact_put 持久化。"
@@ -194,7 +198,7 @@ POST_TOOL_FAIL_CONTRACT = (
     "向用户提及失败时禁止使用开发者词汇（工具/配置/服务/接口/报错），"
     "用角色卡里的世界观转述办不了，不要示范或套用任何固定口癖。"
     "配置缺失类失败不要解释原因，只说办不了。"
-    "若本轮用网页查清了一个梗，请用 record_meme 固化。）"
+    "若本轮用网页查清了一个梗，可经 find_tools 调 record_meme 固化。）"
 )
 
 POST_TOOL_FAIL_CONTRACT_CAPABILITY = (
@@ -460,14 +464,23 @@ MEMORY_TIMELINE_ORDER_NOTE = (
     "（以下记忆片段已按真实发生时间从早到晚严格升序排列；回答事件先后顺序时直接依据序号与时间戳，不要按重要性重排。）"
 )
 MEMORY_CONFLICT_NOTE = (
-    "（标记 [存在未消解矛盾] 的两条记录来自不同时间或不同发言者，尚未确认哪一条仍成立，请结合时间如实说明。）"
+    "（标记 [存在未消解矛盾/已被否认] 的成对记录来自不同时间或不同发言者，"
+    "尚未确认哪一条仍成立，请结合双方说法如实说明。）"
 )
-MEMORY_STAGING_NOTE = "（标记 [待证实传闻] 的边仅作线索参考，不可当作既成事实断言。）"
+MEMORY_STAGING_NOTE = "（标记 [群友传闻·本人未证实] 的边仅作转述线索参考，不可当作既成事实断言。）"
 MEMORY_SPEAKER_ISOLATION_NOTE = (
     "（注意主体隔离：未绑定到具体群成员的自我/全局记录仅代表你自己的过往认知或发言，"
     "严禁将其归为群内任何当前说话人的特征或昵称；涉及他人事实必须核对明确的用户账号。）"
 )
+ANCHOR_LORE_HEADER = "[人物档案锚点]"
+MEMORY_RUMOR_UNCONFIRMED_TAG = "[群友传闻·本人未证实] "
+MEMORY_RUMOR_DENIED_TAG = "⚠️[存在未消解矛盾/已被否认] "
+MEMORY_RETRACTED_EDGE_TAG = "[已撤回/取消] "
+MEMORY_SUPERSEDED_EDGE_TAG = "[已于后续更新] "
+MEMORY_RETRACTED_EPISODE_PREFIX = "[注：此条所述后续已撤回/变更] "
+MEMORY_UPDATED_EPISODE_PREFIX = "[注：此条所述后续已更新] "
 SYSTEM_ECHO_PREFIXES: tuple[str, ...] = ("⛔", "（系统：", "（系统提示：", "（系统校验：")
+CONTROL_ENVELOPE_PREFIX: Final[str] = "<control"
 
 
 def autonomy_merge_line(fact_summary: str) -> str:
@@ -494,6 +507,16 @@ def turn_seed_hint_line(items: str, *, direct_call: bool = False) -> str:
     )
 
 
+def turn_capability_agent_hint_line(items: str) -> str:
+    """当轮命中的非花名册专职能力代理提示（单行，入史前按前缀剥掉）。"""
+    return (
+        "\n\n（系统提示：本轮可能相关的专职能力代理："
+        + items
+        + '。确属该领域任务时直接 create_subagent(agent_profile="<node_id>", task=...) 委派；'
+        + "不相关则忽略，禁止对用户念代理名。）"
+    )
+
+
 # ── 动态平衡 / 存在感（§多人格 Phase 3）──
 HOMEO_TIRED_LINE = "（你刚连着说了不少话，或者快到休息的点了，现在有点倦，回应简短随性些。）"
 HOMEO_EAGER_LINE = "（你歇了好一阵，正想找人搭话，兴致不错。）"
@@ -501,7 +524,7 @@ OFFSCREEN_CARE_GENERIC = "顺手帮熟人翻了点资料"
 
 
 def presence_offscreen_line(ago: str, doing: str) -> str:
-    return f"（{ago}你闲着时{doing}。）"
+    return f"（{ago}你独自闲待时心里琢磨过：{doing}；群友并不知道，无关时勿提。）"
 
 
 def presence_echo_line(ago: str, summary: str, answered: bool | None) -> str:
@@ -529,14 +552,6 @@ def quote_other_line(speaker_name: str, time_str: str) -> str:
 def quote_command_card_line(time_str: str) -> str:
     """说话人引用了群内刚生成的命令回执卡片。"""
     return f"（被引用内容是群内于 {time_str} 执行命令生成的输出结果/卡片，非你口头发言）"
-
-
-def pending_unread_image_guide_line(img_id: str) -> str:
-    """当前说话人刚发出的挂起未读图片中性提示。"""
-    return (
-        f'（以上是当前说话人刚发出的未读图片；仅当本句确在追问或讨论该图时调用 read_image("{img_id}")，'
-        "日常表情包或无关话题请忽略）"
-    )
 
 
 def quote_bystander_line(time_str: str, target_desc: str) -> str:
@@ -597,17 +612,9 @@ def pending_later_delivery_note(entry_seq: int, delivered_seq: int) -> str:
 # 当轮动态块头（入史前剥除；正文组装在 inbox/blocks.py）
 PENDING_BLOCK_HEAD = "（待你回应）"
 RECEIPT_CONTEXT_HEAD = "（回执上下文）"
-ROUTER_TIMELINE_HEAD = "[近期时间线]"
-ROUTER_PENDING_HEAD = "[待判断]"
-ROUTER_PRINCIPLE = (
-    "原则：被引用或含你名字不等于在叫你（叫别人、群友互聊提及、紧接他人提问后引用你旧消息当指代物回答对方、其他Bot播报均无关）；"
-    "复读或起哄紧邻上文你刚公开答复过的同一件事（无替他人查的〔依据〕）无需再回。"
-)
 
-# 证据块与工具结果前缀（§4.6；B 轨 obs 行 / 出站〔依据〕标签 / 实时状态行）
+# 证据块与工具结果前缀（§4.6；出站〔依据〕标签与 MCP 凭据状态）
 EVIDENCE_BLOCK_HEAD = "（证据）"
-EVIDENCE_FOR_TARGETS_HEAD = "替本轮待回应者查的："
-EVIDENCE_FOR_OTHERS_HEAD = "替别人查的："
 EVIDENCE_LIVE_HEAD = "实时状态（刚查询）："
 EVIDENCE_STALE_AUTH = "已失效（凭据已变更）"
 EVIDENCE_OUTCOME_LABELS: Final[dict[str, str]] = {
@@ -639,11 +646,6 @@ CAPABILITY_OR_DEV_LEAK_RE: Final[re.Pattern[str]] = re.compile(
     r"|没有.{0,6}对应工具"
     rf"|(?:{TOOL_OR_API_TERM}|配置|服务).{{0,12}}(?:没配|没好|失败|报错|不可用|还没|未配置|配好)"
 )
-PROCESS_META_CORE_PATTERN: Final[str] = (
-    r"时效存疑|自己再验|数据没刷|没刷出来|没法.{0,8}编数字|"
-    r"回炉了?你再|回炉|系统校验|框架[·・.]任务|产物句柄|"
-    r"交给主人格|主人格发|（系统提示|\[框架[·・.]|禁止再检索|禁止把句柄|禁止念"
-)
 INTERNAL_HANDLE_HINTS: Final[tuple[str, ...]] = (
     "res_",
     "img_",
@@ -672,13 +674,9 @@ INTERNAL_ARTIFACT_TOKEN_PATTERN: Final[str] = (
     r"\blist_persisted_outputs\b|\bgrep_persisted_outputs\b|\bweb_search_tool\b|"
     r"\bweb_search\b|\bfind_tools\b|\bcall_tool\b|\bschedule_task\b|\bread_life_journal\b|"
     r"\brender_html_to_image\b|\brender_agent\b|"
-    r"\bresearch_agent\b|\bcheck_delegation\b|\bdispute_directive\b|"
+    r"\bresearch_agent\b|\bcheck_delegation\b|"
     r"\bagent_profile\s*=|\bimage_ids?\s*=|"
     + INTERNAL_HANDLE_PATTERN
     + r"|persisted\s+id|\btool_return\b|\blong_structured\b|\binline_head\b|"
     r"\bhow_to_read\b|\bKanban\b|artifact\s*:|资源ID\s*:|产物句柄"
-)
-INTERNAL_LEAK_RE: Final[re.Pattern[str]] = re.compile(
-    rf"(?:{PROCESS_META_CORE_PATTERN}|{INTERNAL_ARTIFACT_TOKEN_PATTERN})",
-    re.IGNORECASE,
 )

@@ -109,7 +109,7 @@ async def eval_retrieve(
         bot_self_id="ai",
         include_self=True,
     )
-    cap = inject_memory_cap(req.query, covered=ctx.covered, memory_intent=ctx.memory_intent)
+    cap = inject_memory_cap()
     prompt = ctx.to_prompt_text(max_chars=cap, query=req.query, memory_intent=ctx.memory_intent)
     return EvalRetrieveOut(
         pool_ids=list(ctx.pool_ids),
@@ -131,15 +131,16 @@ async def eval_list_user_episodes(
     req: EvalEpisodesRequest,
     _gate: None = Depends(require_local_test),
 ) -> EvalEpisodesOut:
+    from gsuid_core.ai_core.memory.privacy import is_assistant_episode
     from gsuid_core.ai_core.memory.database.models import AIMemEpisode
-    from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import _assistant_turn, _speaker_stripped
+    from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import _speaker_stripped
 
     scope_key = make_scope_key(ScopeType.USER_GLOBAL, req.user_id)
     rows = await AIMemEpisode.list_by_scope(scope_key, limit=req.limit)
     out: list[EvalEpisodeRow] = []
     for row in rows:
         raw = row.content or ""
-        if _assistant_turn(raw):
+        if is_assistant_episode(raw):
             continue
         body = _speaker_stripped(raw).replace("\n", " ").strip()
         if len(body) < 8:

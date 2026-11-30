@@ -19,9 +19,8 @@ from gsuid_core.logger import logger
 # 群组画像 state_store 内部保留 scope，避免与业务 scope 冲突。
 _PROFILE_SCOPE = "__gscore_group_profile__"
 
-# 词汇映射表与标签的容量上限，防止无限膨胀
+# 词汇映射表的容量上限，防止无限膨胀
 _MAX_TERM_MAPPINGS = 60
-_MAX_TAGS = 40
 # A-4：群成员称呼表容量上限
 _MAX_MEMBER_ALIASES = 60
 # A-4：单个称呼最多绑定的用户数（同名多人时保留多个候选，超限丢弃最早绑定的）
@@ -197,36 +196,6 @@ async def record_term_mappings(scope_key: str, mappings: Dict[str, str], batch_i
     logger.debug(i18n_t("log.memory.groupprofile_scope_key_vocabulary_update", scope_key=scope_key, mappings=mappings))
 
 
-async def record_entity_tags(scope_key: str, tags: List[str]) -> None:
-    """累计实体标签的出现频次，用于推断群组主要语境标签。
-
-    与 record_term_mappings 一样走 state_mutate 乐观锁——频次累加属于
-    典型的"读-改-写"，并发下若用简单 get→改→set 会丢失计数。
-    """
-    if not tags:
-        return
-    # 过滤掉对语境无意义的结构性标签（含 C3-b 的 Master 标记，它不是话题语境）
-    ignore = {"Speaker", "Nickname", "Entity", "Concept", "Master"}
-    meaningful = [t for t in tags if t and t not in ignore]
-    if not meaningful:
-        return
-
-    from gsuid_core.ai_core.state_store import state_mutate
-
-    def _mutate(current: object) -> GroupProfileData:
-        profile = _as_profile(current, scope_key)
-        tag_counts: Dict[str, int] = dict(profile["tag_counts"])
-        for t in meaningful:
-            tag_counts[t] = (tag_counts[t] if t in tag_counts else 0) + 1
-        # 容量控制：只保留频次最高的 N 个标签
-        if len(tag_counts) > _MAX_TAGS:
-            tag_counts = dict(sorted(tag_counts.items(), key=lambda kv: kv[1], reverse=True)[:_MAX_TAGS])
-        profile["tag_counts"] = tag_counts
-        return profile
-
-    await state_mutate(_PROFILE_SCOPE, scope_key, _mutate)
-
-
 async def get_term_mappings(scope_key: str) -> Dict[str, str]:
     """获取群组的词汇映射表。"""
     profile = await get_group_profile(scope_key)
@@ -234,19 +203,46 @@ async def get_term_mappings(scope_key: str) -> Dict[str, str]:
 
 
 async def get_scope_summary(scope_key: str, limit: int = 8) -> str:
-    """零 LLM 群摘要：活跃故事线标题 + 最近里程碑事实。"""
+    """零 LLM 群摘要：优先读活跃故事线滚动 summary，回退读里程碑/最近有效边。"""
+    from sqlmodel import col, select
+
+    from gsuid_core.utils.database.base_models import async_maker
     from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemThread
 
     if not scope_key:
         return ""
     threads = await AIMemThread.list_active(scope_key, limit=limit)
     if not threads:
+        threads = await AIMemThread.list_active_or_dormant(scope_key, limit=min(limit, 5))
+    if not threads:
         return ""
     lines: list[str] = []
     for th in threads:
-        lines.append(f"- {th.title or '未命名故事线'}")
+        title = (th.title or "").strip() or "未命名故事线"
+        rolling = (th.summary or "").strip()
+        if rolling:
+            lines.append(f"- {title}：{rolling[:120]}")
+            continue
+        lines.append(f"- {title}")
         milestones = await AIMemEdge.list_thread_milestones(scope_key, th.id, limit=3, ascending=False)
-        for edge in milestones:
+        if milestones:
+            for edge in milestones:
+                lines.append(f"  · {edge.fact[:80]}")
+            continue
+        async with async_maker() as session:
+            stmt = (
+                select(AIMemEdge)
+                .where(
+                    col(AIMemEdge.scope_key) == scope_key,
+                    col(AIMemEdge.thread_id) == th.id,
+                    col(AIMemEdge.invalid_at).is_(None),
+                    col(AIMemEdge.resolution_state).in_(["active", "contradicted"]),
+                )
+                .order_by(col(AIMemEdge.valid_at).desc())
+                .limit(3)
+            )
+            recent_edges = list((await session.execute(stmt)).scalars().all())
+        for edge in recent_edges:
             lines.append(f"  · {edge.fact[:80]}")
     return "\n".join(lines)
 
@@ -310,7 +306,8 @@ async def record_member_alias(scope_key: str, alias: str, user_id: str) -> List[
         return profile
 
     new_profile: GroupProfileData = await state_mutate(_PROFILE_SCOPE, scope_key, _mutate)
-    result = new_profile["member_alias_ids"].get(alias, [user_id])
+    alias_map = new_profile["member_alias_ids"]
+    result = alias_map[alias] if alias in alias_map else [user_id]
     logger.debug(
         i18n_t(
             "log.memory.groupprofile_scope_key_group_create",
@@ -441,21 +438,20 @@ async def format_context_injection(
 ) -> str:
     """生成可注入对话的【当前群聊语境】文本。
 
-    默认只留成员称呼（system 稳定块）。词汇映射走 ``format_group_term_mappings``。
+    仅输出确定性成员称呼映射（与按需开启的群黑话词表），不把故事线或流水标签写入 system_prompt。
     """
     profile = await get_group_profile(scope_key)
-    tags = _rank_tags(profile["tag_counts"], top_n=6)
     term_mappings = (
         _redact_persona_colliding_terms(profile["term_mappings"], persona_surfaces) if include_term_mappings else {}
     )
     alias_ids = profile["member_alias_ids"]
     certain, conflicting, colliding = _partition_member_aliases(alias_ids, persona_surfaces)
 
-    if not tags and not term_mappings and not certain and not conflicting and not colliding:
+    if not term_mappings and not certain and not conflicting and not colliding:
         return ""
 
     lines: List[str] = ["【当前群聊语境】"]
-    alias_budget = max(80, max_chars // 2)
+    alias_budget = max(80, max_chars // 2) if term_mappings else max_chars
     if certain:
         lines.append(
             "群成员称呼（仅供认人，确定称呼对应哪个用户ID；与长期记忆中的身份冲突时信这个。"
@@ -479,10 +475,6 @@ async def format_context_injection(
             if sum(len(line) for line in lines) + len(entry) > alias_budget:
                 break
             lines.append(entry)
-    if tags:
-        tag_line = f"主要话题: {'、'.join(tags)}"
-        if sum(len(line) for line in lines) + len(tag_line) <= max_chars:
-            lines.append(tag_line)
     if term_mappings:
         lines.append("语境说明（群内特有词汇）:")
         for alias, formal in list(term_mappings.items())[:12]:

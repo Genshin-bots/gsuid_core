@@ -31,17 +31,6 @@ from gsuid_core.ai_core.session_logger import AISessionLogger
 from gsuid_core.ai_core.agent_run.state import RunOnceState
 from gsuid_core.ai_core.history_compact import _is_framework_prompt_content
 from gsuid_core.ai_core.control.directive import CONTROL_ENVELOPE_TAG
-
-# re-export：settle / prepare / gs_agent 与测试共用
-from gsuid_core.ai_core.agent_run.speech_policy import (  # noqa: F401
-    _REPORT_SPEECH_NUDGE,
-    _RENDER_DELEGATE_NUDGE,
-    _STATUS_ZERO_TOOL_NUDGE,
-)
-from gsuid_core.ai_core.control.outbound_detectors import (  # noqa: F401
-    looks_like_report_speech as _looks_like_report_speech,
-    looks_like_capability_absence,
-)
 from gsuid_core.ai_core.capability_agents.delegation_contracts import (
     tool_call_targets_render_agent as _tool_call_targets_render_agent_core,
 )
@@ -188,9 +177,6 @@ def _first_real_user_prompt_part(history: Sequence[ModelMessage]) -> Optional[Us
     return None
 
 
-_SESSION_ANCHOR_NEEDLE = "【生活手账】"
-
-
 def _ensure_session_anchor_on_first_user(
     history: Sequence[ModelMessage],
     current: UserTurnText,
@@ -203,43 +189,21 @@ def _ensure_session_anchor_on_first_user(
     is_framework: bool = False,
     force_reanchor: bool = False,
 ) -> Tuple[UserTurnText, UserTurnText, InnerOsInjectWhere, float]:
-    """会话首轮锚点（生活手账 + INNER_OS），只往当前 request 追加，持久后进入 history[0]。"""
-    if is_framework:
+    """会话首轮角色沉浸锚点（仅在 enable_deepseek_rp 时挂 INNER_OS_MARKER）；生活手账已迁入 system_prompt。"""
+    del persona_name, group_id, user_id
+    if is_framework or not marker:
         return current, lean, "skipped", 0.0
 
     first = _first_real_user_prompt_part(history)
     if first is not None and not force_reanchor:
         return current, lean, "already", 0.0
 
-    if _user_content_contains(current, _SESSION_ANCHOR_NEEDLE) or (
-        marker and _user_content_contains(current, _INNER_OS_NEEDLE)
-    ):
+    if _user_content_contains(current, _INNER_OS_NEEDLE):
         return current, lean, "already", 0.0
 
-    anchor_parts: List[str] = []
-    latest_ts = 0.0
-    if persona_name:
-        from gsuid_core.ai_core.journal.manager import read_journal_for_context
-
-        journal_text, latest_ts = read_journal_for_context(
-            persona_name,
-            current_group_id=group_id,
-            current_user_id=user_id,
-            since_ts=0.0,
-        )
-        if journal_text:
-            anchor_parts.append(f"\n\n【生活手账】\n{journal_text}")
-
-    if marker:
-        anchor_parts.append(marker)
-
-    if not anchor_parts:
-        return current, lean, "skipped", 0.0
-
-    combined = "".join(anchor_parts)
-    new_current = _append_user_text(current, combined)
-    new_lean = _append_user_text(lean, combined) if lean else lean
-    return new_current, new_lean, "current", latest_ts
+    new_current = _append_user_text(current, marker)
+    new_lean = _append_user_text(lean, marker) if lean else lean
+    return new_current, new_lean, "current", 0.0
 
 
 # 交互式主 Agent 的 create_by 集合（交互脚手架/墙钟软预算适用范围；TEST=本地评测端点）
@@ -252,34 +216,11 @@ _MAIN_PERSONA_CREATE_BY = frozenset({"Chat", "Agent", "Plan"})
 # on_trace 轨迹事件类型：模型推理段 / 工具调用（见 GsCoreAIAgent._emit_trace）
 TraceKind = Literal["thinking", "thinking_delta", "tool", "tool_result"]
 
-_FAKE_DONE_NUDGE = (
-    "（系统校验：你上一条回复声称已完成某个操作，但本轮没有任何工具调用记录，该声明是编造的。"
-    "现在立即调用对应工具真正执行（改/取消既有安排先用列表类工具定位目标）；若确实做不到，"
-    "就如实向用户说明「刚才说错了，还没有做」。绝不允许再输出不带工具调用支撑的完成话术。"
-    "本校验轮禁止抱怨式闲聊；做不到就角色短句或 <SILENCE>。）"
-)
-
-_SCHED_MUTATE_TOOLS: frozenset[str] = frozenset(
-    {
-        "list_scheduled_tasks",
-        "cancel_scheduled_task",
-        "modify_scheduled_task",
-        "pause_scheduled_task",
-        "resume_scheduled_task",
-    }
-)
 _INFLIGHT_PROMISE_RE = re.compile(
     r"(?:落好|搭好|挂好|建好|弄好|办好|做好|查好|画好|渲好|跑完|算完|写完)之后.{0,10}(?:跟你说|叫你|喊你|唤你|告诉你|发你|给你)"
     r"|我还在(?:跑|查|搭|挂|算|画|弄|改).{0,12}(?:弄好|跑完|算完|画完|查完|好了|完了|完成)再(?:跟你说|告诉你|发你|给你)"
     r"|(?:一会儿|回头|稍后|等下).{0,10}(?:弄好|跑完|做好|查完).{0,6}再?(?:发你|给你|告诉你|跟你说)"
 )
-
-
-def _claims_missing_offered_tool(text: str, offered: Sequence[str]) -> bool:
-    """声称缺少工具或把任务推给另一套指令/机器人，但本轮已提供非空工具集。"""
-    if not offered:
-        return False
-    return looks_like_capability_absence(text or "")
 
 
 def _claims_inflight_without_backend(text: str) -> bool:
@@ -290,33 +231,9 @@ def _claims_inflight_without_backend(text: str) -> bool:
     return bool(_INFLIGHT_PROMISE_RE.search(body))
 
 
-# 结构假完成：被呼叫 + 池内有工具 + 零调用 + 非沉默/非极短寒暄（不解析用户话题词）
-_STRUCTURAL_ZERO_TOOL_NUDGE = (
-    "（系统校验：本轮你被直接呼叫（或同人省略续聊），且工具池非空，但你没有调用任何工具就结束了。"
-    "先判断你刚才的回答是否已经**完整**解决用户：若是纯概念/常识解释且你有把握、"
-    "或纯寒暄——只输出 <SILENCE>，不要重复或补充。"
-    "若用户在让你办事/查询/看图/出图/设安排而尚未办到——现在立即调对应工具；"
-    "缺具体参数时也先用上文实体或记忆/查询/搜索工具尝试一次，禁止只用澄清收束；"
-    "禁止假装已经查过或记过。）"
-)
-
-
 def _correction_nudge_markers() -> tuple[str, ...]:
-    """纠正指令在 history 里的识别锚点。
-
-    纠正轮结束后统一从持久 history 剥掉这些 user turn：它们是框架内部指令，
-    累积会污染上下文并破坏 provider 前缀缓存（方案四/五）。
-    现役纠正统一走 ``<control>`` 信封；其余常量保留仅为兼容尚未迁移的历史条目。
-    """
-
-    return (
-        f"<{CONTROL_ENVELOPE_TAG}",
-        _FAKE_DONE_NUDGE,
-        _STRUCTURAL_ZERO_TOOL_NUDGE,
-        _RENDER_DELEGATE_NUDGE,
-        _REPORT_SPEECH_NUDGE,
-        _STATUS_ZERO_TOOL_NUDGE,
-    )
+    """纠正指令在 history 里的识别锚点，持久落盘前剥除（防污染前缀缓存）。"""
+    return (f"<{CONTROL_ENVELOPE_TAG}",)
 
 
 _RENDER_TOOL_NAMES = frozenset({"render_html_to_image", "render_card", "render_markdown_to_image"})
@@ -658,12 +575,108 @@ def wall_clock_budget_action(
 
 _STALE_TOOL_FOLD_MARK = "…[前轮长输出已折叠"
 _STALE_IMAGE_PRUNE_MARK = "[前轮图片已省略]"
+_STALE_CHAT_IMAGE_PRUNE_MARK = "[前轮图片已省略，如需复查请调 read_image]"
 
 
 def _is_inline_image_item(item: object) -> bool:
     if isinstance(item, ImageUrl):
         return True
     return isinstance(item, BinaryContent) and str(item.media_type or "").startswith("image/")
+
+
+def _prune_inline_images_in_parts(
+    parts: Sequence[UserPromptPart],
+    *,
+    marker: str,
+) -> int:
+    pruned = 0
+    for part in parts:
+        if isinstance(part.content, str):
+            continue
+        if not any(_is_inline_image_item(item) for item in part.content):
+            continue
+        new_items: list[UserContent] = []
+        marked = False
+        for item in part.content:
+            if _is_inline_image_item(item):
+                if not marked:
+                    new_items.append(marker)
+                    marked = True
+                pruned += 1
+            else:
+                new_items.append(item)
+        part.content = new_items
+    return pruned
+
+
+def _split_history_turns(messages: Sequence[ModelMessage]) -> list[list[ModelMessage]]:
+    """按新用户轮次（不含 ToolReturnPart 的 ModelRequest）把历史切分为轮次列表。"""
+    turns: list[list[ModelMessage]] = []
+    for msg in messages:
+        starts_turn = isinstance(msg, ModelRequest) and not any(isinstance(p, ToolReturnPart) for p in msg.parts)
+        if starts_turn or not turns:
+            turns.append([msg])
+        else:
+            turns[-1].append(msg)
+    return turns
+
+
+def _is_framework_notice_turn(turn_msgs: Sequence[ModelMessage]) -> bool:
+    """后台任务完成等框架注入轮不计入人类追问轮次，避免提前剪掉用户刚发的图。"""
+    from gsuid_core.ai_core.control.lines import FRAMEWORK_NOTICE_PREFIX
+
+    if not turn_msgs or not isinstance(turn_msgs[0], ModelRequest):
+        return False
+    texts = [
+        p.content.strip()
+        for p in turn_msgs[0].parts
+        if isinstance(p, UserPromptPart) and isinstance(p.content, str) and p.content.strip()
+    ]
+    return bool(texts) and all(t.startswith(FRAMEWORK_NOTICE_PREFIX) for t in texts)
+
+
+def prune_stale_chat_images(
+    messages: Sequence[ModelMessage],
+    *,
+    keep_recent_turns: int = 1,
+    max_inline_images: int = 4,
+    immediate_prune_image_threshold: int = 4,
+) -> int:
+    """Chat 主会话视觉高水位剪枝（§1.7 显式豁免）：内联图超水位才成批剥离。
+
+    历史内联图总数未超 ``max_inline_images`` 时不改写任何历史消息，保全 KV 前缀缓存；
+    超水位（多图刷屏/多段动图）或单轮超 ``immediate_prune_image_threshold`` 时成批剥离旧轮。
+    """
+    turns = _split_history_turns(messages)
+    if not turns:
+        return 0
+    turn_imgs: list[tuple[int, list[UserPromptPart], int]] = []
+    total_images = 0
+    for idx, turn_msgs in enumerate(turns):
+        img_parts: list[UserPromptPart] = []
+        img_count = 0
+        for msg in turn_msgs:
+            if not isinstance(msg, ModelRequest):
+                continue
+            for part in msg.parts:
+                if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+                    cnt = sum(1 for item in part.content if _is_inline_image_item(item))
+                    if cnt > 0:
+                        img_parts.append(part)
+                        img_count += cnt
+        if img_parts:
+            turn_imgs.append((idx, img_parts, img_count))
+            total_images += img_count
+    if total_images <= max(0, max_inline_images):
+        return 0
+    keep_n = max(0, keep_recent_turns)
+    human_idxs = [i for i, t in enumerate(turns) if not _is_framework_notice_turn(t)]
+    protected = set(human_idxs[-keep_n:]) if keep_n > 0 else set()
+    pruned = 0
+    for idx, img_parts, img_count in turn_imgs:
+        if idx not in protected or img_count > immediate_prune_image_threshold:
+            pruned += _prune_inline_images_in_parts(img_parts, marker=_STALE_CHAT_IMAGE_PRUNE_MARK)
+    return pruned
 
 
 def prune_stale_capability_images(
@@ -673,13 +686,7 @@ def prune_stale_capability_images(
     keep_first: int = 1,
     keep_recent: int = 1,
 ) -> int:
-    """能力代理视觉长跑护栏：历史内联图按注入分组超 ``max_groups`` 组时成批剪枝。
-
-    同一 ``UserPromptPart`` 的图片属同一组（read_image 动图合帧/大图切片一次注入多张），
-    整组保留或整组剪除；保最初 ``keep_first`` 组（初始任务参考图）与最近 ``keep_recent``
-    组，中间组图片移除并在首图位置留单条省略标记。与 ``fold_stale_capability_tool_returns``
-    同采用高水位成批剪枝，避免每轮改写前缀破坏 KV 缓存。
-    """
+    """能力代理视觉长跑护栏：历史内联图按注入分组超 ``max_groups`` 组时成批剪枝。"""
     keep_first = max(0, keep_first)
     keep_recent = max(0, keep_recent)
     max_groups = max(keep_first + keep_recent, max_groups)
@@ -688,30 +695,15 @@ def prune_stale_capability_images(
         if not isinstance(msg, ModelRequest):
             continue
         for part in msg.parts:
-            if not isinstance(part, UserPromptPart) or isinstance(part.content, str):
-                continue
-            if any(_is_inline_image_item(item) for item in part.content):
-                image_parts.append(part)
+            if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+                if any(_is_inline_image_item(item) for item in part.content):
+                    image_parts.append(part)
     if len(image_parts) <= max_groups:
         return 0
     tail_parts = image_parts[-keep_recent:] if keep_recent > 0 else []
     protected_ids = {id(p) for p in image_parts[:keep_first] + tail_parts}
-    pruned = 0
-    for part in image_parts:
-        if id(part) in protected_ids or isinstance(part.content, str):
-            continue
-        new_items: list[UserContent] = []
-        marked = False
-        for item in part.content:
-            if _is_inline_image_item(item):
-                if not marked:
-                    new_items.append(_STALE_IMAGE_PRUNE_MARK)
-                    marked = True
-                pruned += 1
-            else:
-                new_items.append(item)
-        part.content = new_items
-    return pruned
+    victims = [p for p in image_parts if id(p) not in protected_ids]
+    return _prune_inline_images_in_parts(victims, marker=_STALE_IMAGE_PRUNE_MARK)
 
 
 def fold_stale_capability_tool_returns(
@@ -778,6 +770,7 @@ def add_response_usage(
     response_model: str | None,
 ) -> None:
     """按单次模型响应累加。超轮数没有 result.usage，会话日志靠这份合计。"""
+    st.usage_requests += 1
     st.usage_input_tokens += input_tokens
     st.usage_output_tokens += output_tokens
     st.usage_cache_read_tokens += cache_read_tokens

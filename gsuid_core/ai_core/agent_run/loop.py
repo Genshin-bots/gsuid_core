@@ -241,6 +241,17 @@ class LoopPhase:
         async def _try_send(txt: str, at_uid: str | None) -> bool:
             return await _try_send_gated(self, st, txt, at_user_id=at_uid)
 
+        single_text_part = (
+            sum(1 for p in node.model_response.parts if isinstance(p, TextPart) and p.content.strip()) == 1
+        )
+        has_tool_call = any(isinstance(p, ToolCallPart) for p in node.model_response.parts)
+        allow_defer_pure_meme = (
+            self.create_by in _MAIN_PERSONA_CREATE_BY
+            and not self.is_subagent
+            and single_text_part
+            and not has_tool_call
+        )
+
         for part in node.model_response.parts:
             if isinstance(part, ToolCallPart):
                 saw_tool_call_this_turn = True
@@ -307,6 +318,7 @@ class LoopPhase:
                     resp_unsent=resp_unsent,
                     discard_preview=_discard,
                     try_send_gated=_try_send,
+                    defer_pure_meme=allow_defer_pure_meme,
                 )
             elif isinstance(part, ThinkingPart):
                 thinking = part.content.strip()
@@ -654,17 +666,12 @@ def _dispatch_tool_call_part(
 
 
 def _build_speech_context(host: RunOnceHost, st: RunOnceState, *, hard: int) -> SpeechContext:
-    from gsuid_core.ai_core.agent_node.registry import persona_allows_capability_agent
-
     fact_pending = bool(st.saw_structured_return and not st.delegated_render and not st.image_sent_this_run)
     gate_extra = _require_context(st).extra
     at_raw = gate_extra["at_user_id"] if "at_user_id" in gate_extra else None
     addr = str(at_raw) if isinstance(at_raw, str) and at_raw else ""
     if not addr and st.ev is not None and st.ev.user_id:
         addr = str(st.ev.user_id)
-    allow_render = (
-        not ("delivery_failed" in st.run_extra and st.run_extra["delivery_failed"] is True)
-    ) and persona_allows_capability_agent(host.persona_name, "render_agent")
     user_q = (
         st.ev.raw_text
         if st.ev is not None and st.ev.raw_text
@@ -683,9 +690,7 @@ def _build_speech_context(host: RunOnceHost, st: RunOnceState, *, hard: int) -> 
         speech_len_hard=hard,
         user_asked_detail=False,
         forbid_title=non_master_title(addr, host.persona_name),
-        entity_routed=st.entity_routed,
         user_text=user_q,
-        allow_render=allow_render,
     )
 
 

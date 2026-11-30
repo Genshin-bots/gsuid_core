@@ -198,19 +198,17 @@ async def send_message_by_ai(
     image_id: Optional[Union[List[str], str]] = None,
     file_ids: Optional[Union[List[str], str]] = None,
 ) -> str:
-    """主动发送图文/音视频/文件消息给用户（普通纯文字直接作为回复正文输出，勿滥用本工具）。
-
-    其他工具已返回 `[图片消息]`/`[视频消息]` 时勿重复发；所有资源 ID 须来自上下文，禁臆造。
+    """发送图文/音视频/文件消息（纯文字直接回复正文，勿重复发已回执媒体，句柄禁臆造）。
 
     Args:
-        ctx: 工具执行上下文
-        text: 可选文本内容
-        image_ids: 图片资源 ID（img_/res_/URL）或列表，最多 9 张
-        video_id: 视频资源 ID
-        audio_id: 音频资源 ID（aud_）
-        user_id: 可选目标用户 ID
-        image_id: 兼容旧参，等同 image_ids
-        file_ids: 文件句柄列表（fil_/res_），最多 3 个
+        ctx: 上下文
+        text: 文本
+        image_ids: 图片句柄(img_/res_/URL)或列表(≤9)
+        video_id: 视频句柄
+        audio_id: 音频句柄(aud_)
+        user_id: 目标用户ID
+        image_id: 同 image_ids
+        file_ids: 文件句柄(fil_/res_，≤3)
     """
     tool_ctx: ToolContext = ctx.deps
     bot: Optional[Bot] = tool_ctx.bot
@@ -272,7 +270,6 @@ async def send_message_by_ai(
         from gsuid_core.ai_core.output_gate import pre_send_gate
         from gsuid_core.ai_core.persona.settings import persona_name_from_event
         from gsuid_core.ai_core.control.directive import GateDecision
-        from gsuid_core.ai_core.agent_node.registry import persona_allows_capability_agent
         from gsuid_core.ai_core.agent_run.speech_policy import (
             SpeechContext,
             non_master_title,
@@ -292,7 +289,6 @@ async def send_message_by_ai(
         if text:
             _persona = persona_name_from_event(ev)
             _ban = non_master_title(target_id, _persona)
-            _allow_render = persona_allows_capability_agent(_persona, "render_agent")
             _is_group = bool(ev is not None and ev.group_id)
             _gr = pre_send_gate(
                 text,
@@ -308,7 +304,6 @@ async def send_message_by_ai(
                     tool_calls_so_far=("send_message_by_ai",),
                     forbid_title=_ban,
                     user_text=_ev_text,
-                    allow_render=_allow_render,
                 ),
             )
             if _gr.decision is not GateDecision.ALLOW:
@@ -320,8 +315,14 @@ async def send_message_by_ai(
                     return _refuse_outbound(_why)
                 _note_send_block(tool_ctx, "output_gate_tool", text, tool_call_id=call_id)
                 if _gr.decision is GateDecision.FALLBACK:
-                    return _gr.feedback or _gr.send_text
-                return _gr.feedback or ""
+                    if not _gr.send_text and not _gr.feedback:
+                        text = ""
+                        if not has_media:
+                            return "⚠️ 文本仅含内部控制标签已被清空且无附带媒体，本次未发送；请改用自然口语重写后再发。"
+                    else:
+                        return _gr.feedback or _gr.send_text
+                else:
+                    return _gr.feedback or ""
             if _gr.send_text:
                 text = _gr.send_text
 
@@ -424,7 +425,8 @@ async def send_message_by_ai(
                         )
                     )
                     try:
-                        img_data = await RM.get(img_id)
+                        _gid = str(ev.group_id or "") if ev is not None else ""
+                        img_data = await RM.get(img_id, group_id=_gid)
                         media_parts.append(MessageSegment.image(img_data))
                         success_img_ids.append(img_id)
                     except ValueError as e:
@@ -471,7 +473,8 @@ async def send_message_by_ai(
             else:
                 try:
                     logger.debug(t("log.ai.buildintools_calling_rm_get_2", image_id=img_id))
-                    img_data = await RM.get(img_id)
+                    _gid = str(ev.group_id or "") if ev is not None else ""
+                    img_data = await RM.get(img_id, group_id=_gid)
                     logger.debug(t("log.ai.buildintools_rm_get_succeeded_ok_2", p0=type(img_data)))
                     media_parts.append(MessageSegment.image(img_data))
                     success_img_ids.append(img_id)

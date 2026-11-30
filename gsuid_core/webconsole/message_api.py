@@ -294,6 +294,18 @@ async def _collect_batch_push_bot_self_ids() -> List[_BotSelfIdItem]:
     return out
 
 
+def _push_clean_text(value: Optional[str]) -> str:
+    """CoreUser/CoreGroup 以 '1' 作为空值占位；清洗为可读文本或空串。"""
+    text = str(value or "").strip()
+    return "" if not text or text == "1" else text
+
+
+def _push_clean_avatar(value: Optional[str]) -> str:
+    """仅保留可访问的头像地址（http(s) / /api/ 前缀）。"""
+    text = _push_clean_text(value)
+    return text if text.startswith(("http://", "https://", "/api/")) else ""
+
+
 @app.get(
     "/api/BatchPush/targets",
     summary="拉取批量推送可选目标（分页+筛选）",
@@ -360,7 +372,13 @@ async def batch_push_targets(
                 continue
             label = f"{g.bot_id} · {g.group_id}"
             value = f"g:{g.group_id}|{g.bot_id}"
-            if q_lower and q_lower not in label.lower() and q_lower not in value.lower():
+            name = _push_clean_text(g.group_name)
+            if (
+                q_lower
+                and q_lower not in label.lower()
+                and q_lower not in value.lower()
+                and q_lower not in name.lower()
+            ):
                 continue
             seen.add(key)
             group_items.append(
@@ -370,6 +388,8 @@ async def batch_push_targets(
                     "bot_self_id": "",
                     "label": label,
                     "value": value,
+                    "name": name,
+                    "avatar_url": _push_clean_avatar(g.group_icon),
                 }
             )
     # 稳定排序：(bot_id, value)；后端无 created_at 字段，按 value 升序足够稳定
@@ -387,7 +407,13 @@ async def batch_push_targets(
                 continue
             label = f"{u.bot_id} · {u.user_id}"
             value = f"u:{u.user_id}|{u.bot_id}"
-            if q_lower and q_lower not in label.lower() and q_lower not in value.lower():
+            name = _push_clean_text(u.user_name)
+            if (
+                q_lower
+                and q_lower not in label.lower()
+                and q_lower not in value.lower()
+                and q_lower not in name.lower()
+            ):
                 continue
             seen.add(key)
             user_items.append(
@@ -397,6 +423,8 @@ async def batch_push_targets(
                     "bot_self_id": "",
                     "label": label,
                     "value": value,
+                    "name": name,
+                    "avatar_url": _push_clean_avatar(u.user_icon),
                 }
             )
     user_items.sort(key=lambda x: (x["bot_id"], x["value"]))

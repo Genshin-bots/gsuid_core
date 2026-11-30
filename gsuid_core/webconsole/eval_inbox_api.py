@@ -133,6 +133,8 @@ async def evalInboxTurn(
             ev.image_id = m_imgs[0]
             all_img_ids.extend(m_imgs)
         meta: dict[str, object] = {"msg_id": ev.msg_id, "at_bot": addressed}
+        if m_imgs:
+            meta["image_id_list"] = list(m_imgs)
         if item.reply_to_msg_id:
             meta["reply_id"] = item.reply_to_msg_id
         if item.at_targets:

@@ -11,7 +11,7 @@ from gsuid_core.ai_core.register import ai_tools
 @ai_tools(
     category="self",
     capability_domain="生活手账",
-    covers=["查看生活手账、最近在干嘛、自主探索、昨日回顾、今日行动流水、近期动态"],
+    covers=["生活手账", "看手账", "翻手账", "最近在干嘛", "自主探索", "昨日回顾", "今日行动流水", "近期动态"],
     aliases=["生活手账", "最近活动", "自主记录", "看看手账"],
     code_callable=False,
 )
@@ -19,13 +19,11 @@ async def read_life_journal(
     ctx: RunContext[ToolContext],
     recent_limit: int = 12,
 ) -> str:
-    """读取我当前会话可见的生活手账（自我探索、昨日回顾与今日行动流水）。
-
-    群聊仅返回个人手账与本群分片；私聊返回个人手账与跨群替当前用户办过的事。
+    """读取当前会话可见的生活手账（自我探索、昨日回顾与近期流水）。
 
     Args:
-        ctx: 工具执行上下文
-        recent_limit: 最多返回多少条近期流水，默认 12（范围 4~24）
+        ctx: 上下文
+        recent_limit: 流水条数(4~24)
     """
     from gsuid_core.pool import to_thread
     from gsuid_core.ai_core.persona.config import persona_config_manager

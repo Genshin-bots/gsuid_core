@@ -8,8 +8,6 @@ from enum import Enum
 from typing import Dict, Tuple, FrozenSet
 from dataclasses import dataclass
 
-from gsuid_core.ai_core.classifier.turn_router import ROUTER_TIMEOUT_S
-
 
 class AgentHookPoint(str, Enum):
     """11 个已接线点位：入站 1 + 外环 7 + 工具装配 2 + 建 session 1。"""
@@ -85,11 +83,10 @@ HOOK_POINT_SPECS: Dict[AgentHookPoint, HookPointSpec] = {
         _spec(AgentHookPoint.ON_INBOUND, "handler.handle_event", 200),
         _spec(AgentHookPoint.BEFORE_AI_CHAT, "handle_ai.handle_inbox_turn:budget_passed", 500, _C.ABORT, _C.SILENCE),
         _spec(AgentHookPoint.AFTER_SESSION, "handle_ai.handle_inbox_turn:get_ai_session", 500),
-        # 预算必须盖过 TurnRouter 自身超时，否则软批被整批静默。
         _spec(
             AgentHookPoint.CLASSIFY,
             "handle_ai.handle_inbox_turn:intent",
-            int(ROUTER_TIMEOUT_S * 1000) + 1000,
+            500,
             _C.SET_INTENT,
             _C.SET_ACTIONABLE,
             _C.ABORT,

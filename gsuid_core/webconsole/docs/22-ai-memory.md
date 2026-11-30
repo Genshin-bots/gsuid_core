@@ -160,6 +160,13 @@ GET /api/ai/memory/episodes
                 "scope_key": "group:789012",
                 "content": "聚合后的对话文本",
                 "speaker_ids": ["user001", "user002"],
+                "speakers": [
+                    {
+                        "user_id": "user001",
+                        "name": "用户一",
+                        "avatar_url": "https://example.com/avatar/user001.png"
+                    }
+                ],
                 "valid_at": "2026-11-08 10:30:00",
                 "created_at": "2026-11-08 10:30:00",
                 "qdrant_id": "uuid-string"
@@ -406,6 +413,10 @@ GET /api/ai/memory/edges
                 "fact": "实体A喜欢实体B",
                 "source_entity_id": "uuid-string",
                 "target_entity_id": "uuid-string",
+                "source_entity_name": "实体A",
+                "source_avatar_url": "https://example.com/avatar/a.png",
+                "target_entity_name": "实体B",
+                "target_avatar_url": "https://example.com/avatar/b.png",
                 "valid_at": "2026-11-08 10:30:00",
                 "invalid_at": null,
                 "created_at": "2026-11-08 10:30:00",
@@ -674,6 +685,10 @@ GET /api/ai/memory/preferences
                 "id": "uuid-string",
                 "scope_key": "user_global:12345",
                 "user_id": "12345",
+                "user_name": "用户一",
+                "user_avatar_url": "https://example.com/avatar/user001.png",
+                "scope_display_name": "用户一",
+                "scope_avatar_url": "https://example.com/avatar/user001.png",
                 "target_context": "general",
                 "preference_rule": "调用生成图片类工具时默认用竖图",
                 "polarity": "do",
@@ -965,11 +980,10 @@ GET /api/ai/memory/config
         "enable_retrieval": true,
         "enable_user_global_memory": true,
         "enable_heartbeat_memory": true,
-        "retrieval_top_k": 10,
-        "memory_inject_max_chars": 3200,
-        "memory_inject_wide_chars": 48000,
+        "retrieval_top_k": 15,
+        "memory_inject_max_chars": 2000,
         "session_gap_seconds": 1800,
-        "fact_max_inject": 18,
+        "fact_max_inject": 8,
         "dedup_similarity_threshold": 0.92,
         "enable_preference_memory": true,
         "preference_max_inject": 12,
@@ -1022,6 +1036,15 @@ GET /api/ai/memory/scopes
             "scope_key": "group:789012",
             "scope_type": "group",
             "scope_id": "789012",
+            "display_name": "示例群聊",
+            "avatar_url": "https://example.com/group-icon.png",
+            "speaker_previews": [
+                {
+                    "user_id": "12345",
+                    "name": "示例用户",
+                    "avatar_url": "https://example.com/user-avatar.png"
+                }
+            ],
             "episode_count": 50,
             "entity_count": 30,
             "edge_count": 40,
@@ -1033,6 +1056,9 @@ GET /api/ai/memory/scopes
             "scope_key": "user_global:12345",
             "scope_type": "user_global",
             "scope_id": "12345",
+            "display_name": "示例用户",
+            "avatar_url": "https://example.com/user-avatar.png",
+            "speaker_previews": [],
             "episode_count": 20,
             "entity_count": 15,
             "edge_count": 10,
@@ -1043,6 +1069,8 @@ GET /api/ai/memory/scopes
     ]
 }
 ```
+
+`display_name`、`avatar_url` 来自 CoreUser / CoreGroup 或人格头像，缺失时为空字符串；`speaker_previews` 最多返回 3 个近期说话人，供群范围头像兜底展示。
 
 ---
 

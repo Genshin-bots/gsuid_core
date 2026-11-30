@@ -342,10 +342,17 @@ def is_raster_image_mime(mime: str) -> bool:
     return m.startswith("image/") and not m.startswith("image/svg")
 
 
+_BARE_URL_LINE_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
+_INLINE_META_LINE_RE = re.compile(r"^(?:published|url|link|source|image_url)\s*:", re.IGNORECASE)
+
+
 def looks_like_handle_card(text: str) -> bool:
-    """已是句柄卡正文 → 禁止再落盘/折叠。"""
+    """已是句柄卡正文（含带 [persisted id=...] 头的紧凑搜索卡）→ 禁止再落盘/折叠。"""
     body = (text or "").lstrip()
-    return body.startswith("[persisted id=") or body.startswith("handle ")
+    if body.startswith("[persisted id=") or body.startswith("handle "):
+        return True
+    head_lines = body.splitlines()[:3]
+    return any("[persisted id=" in ln for ln in head_lines)
 
 
 def _is_boilerplate_line(line: str) -> bool:
@@ -445,6 +452,8 @@ def extract_inline_head(content: str, max_chars: int = 1200) -> str:
                 size += 1
             continue
         if _is_boilerplate_line(stripped):
+            continue
+        if _BARE_URL_LINE_RE.match(stripped) or _INLINE_META_LINE_RE.match(stripped):
             continue
         if not started and stripped.startswith("<") and not _RESULT_START_RE.match(stripped):
             continue

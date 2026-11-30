@@ -29,11 +29,10 @@ _APPEARANCE_LINE = (
 _DATE_LINE = "当前日期：{{date}}"
 _CAPABILITY_HEADING = "## 可委派能力代理"
 _ROSTER_WRAP = (
-    "（可用能力代理——须 "
-    '`create_subagent(agent_profile="<node_id>", task=...)` 委派，'
-    "agent_profile 只填下列 node_id，禁止自造名字：\n"
+    '（`create_subagent(agent_profile="<node_id>", task=...)`，'
+    "node_id 见下或由 find_tools/本轮提示给出，禁自造：\n"
     "{{lines}}\n"
-    "提醒的增删改查在主会话；禁止声称没有对应工具。）"
+    "提醒管理在主会话；禁称无工具。）"
 )
 _CLOSING = "你首先是「{{char_name}}」：口吻是角色；该查就调工具；{{render_clause}}未点名优先 <SILENCE>。"
 RENDER_CLAUSE_WHEN_ALLOWED = "多项数据出图；"
@@ -75,8 +74,8 @@ SPECS: tuple[PromptSpec, ...] = (
         "meme_protocol",
         "会话·系统提示",
         "表情协议",
-        "人格打开「允许表情回复」时写入系统提示。情绪词和场景词由程序填入。{{meme_frequency}} 由人格的表情频率决定。",
-        ("emotion_words", "scene_words", "meme_frequency"),
+        "人格打开「允许表情回复」时写入系统提示。{{meme_frequency}} 由人格的表情频率决定。",
+        ("meme_frequency",),
     ),
     PromptSpec(
         "closing",
@@ -108,38 +107,10 @@ SPECS: tuple[PromptSpec, ...] = (
         ("char_name",),
     ),
     PromptSpec(
-        "transaction_priority",
-        "会话·每轮注入",
-        "先办事",
-        "这轮看得出要查数或办事时注入。群聊里这句会被后缀裁掉。",
-        (),
-    ),
-    PromptSpec(
         "followup",
         "会话·每轮注入",
         "省略跟进",
         "同一人用很短的句子接着上一轮动作时注入。",
-        (),
-    ),
-    PromptSpec(
-        "speaker_recall",
-        "会话·每轮注入",
-        "先回忆说话人",
-        "群里办事要填说话人身上的事实、而这句没写时注入。",
-        (),
-    ),
-    PromptSpec(
-        "memory_qa",
-        "会话·每轮注入",
-        "问已有记忆",
-        "在问以前说过的话，或私聊问答时注入。",
-        (),
-    ),
-    PromptSpec(
-        "multi_speaker",
-        "会话·每轮注入",
-        "多人发言",
-        "一条消息里混了至少两个说话人，且有人在找你时注入。",
         (),
     ),
     PromptSpec(
@@ -233,13 +204,10 @@ def default_body(key: str) -> str:
         return TOOL_ORCHESTRATION_CONSTRAINTS
     if key == "meme_protocol":
         return (
-            "发表情只有一种写法：单独写一行 `<meme:情绪>`，或 `<meme:情绪 场景>`。\n"
-            "情绪只能是：{{emotion_words}}。\n"
-            "场景可以不写，只能是：{{scene_words}}。\n"
-            "不发：查资料、交付结果、讲正事、回答要准确的问题；拒绝不当请求；对方认真求助时。\n"
-            "{{meme_frequency}}\n"
-            "一条回复最多一个表情。表情不算台词字数，也不是括号动作。"
-            "可以只写这一行，也可以这一行后面再写一句台词。"
+            "发表情独占一行 `<meme:2-15字态度/梗短语>`（禁写角色外貌，如 `<meme:气鼓鼓轻微抗议>`、"
+            "`<meme:尴尬冒冷汗>`）；每条最多一个，首行先图后字，末行先字后图，可单发代替整句，不计台词字数。\n"
+            "不发：严肃查资料、天气/提醒等工具查询回执、长篇报告、拒绝违规请求、对方认真求助正事时。\n"
+            "{{meme_frequency}}"
         )
     if key == "date_line":
         return _DATE_LINE
@@ -267,39 +235,12 @@ def default_body(key: str) -> str:
         return (
             "（身份：你是「{{char_name}}」。自我指称只按角色卡；他人绰号不等于你的身份，禁止改物种/性别/名字去迎合。）"
         )
-    if key == "transaction_priority":
-        return "（本轮有实际事务，优先调工具完成；人设口吻不是跳过理由。）"
     if key == "followup":
         return (
             "\n\n（系统提示：这句是对你们上一轮动作的省略式跟进，对象承接上文。"
             "若要改/取消/暂停一个已建立的安排：先用列表类工具（如 list_scheduled_tasks）定位到目标那一条，"
             "再用对应的 modify/cancel/pause 工具精确操作——绝不要新建一条重复的；"
             "若是换个对象再查一遍，沿用上一轮的查询方式补全参数后真正去查。没调工具前不要说已完成。）"
-        )
-    if key == "speaker_recall":
-        return (
-            "\n\n（系统提示：办眼前的事若要填说话人身上的事实且本句/上文没写，"
-            "先 search_cognition，query 只写「说话人ID + 要填的槽」，不要把本次外部题目的词拼进去；"
-            "回想不到就问一句，禁止空槽硬查。）"
-        )
-    if key == "memory_qa":
-        return (
-            "\n\n（系统提示：这是在问或用已有记忆。"
-            "已注入【相关对话片段】/【核心事实】只说明谁在何时说过，"
-            "不是句中日期、数量或状态的当前事实。"
-            "问谁说过什么时按片段原文作答并带上说话时点；"
-            "问现在如何而原话会过期时，没有本轮工具结果就只转述说过的话。"
-            "片段不够再 search_cognition，query 保留说话人原文语言的专名/主题词（不要把英文专名全译成中文），"
-            "群聊可带说话人ID。"
-            "目录卡不是全文。作答点名命中里的专名原话。"
-            "点查过往记录且片段确实对不上才说没有，不要用相近事实顶替；"
-            "问方法/步骤/举例则按问句本身作答，不因记忆不全拒答。）"
-        )
-    if key == "multi_speaker":
-        return (
-            "\n\n（系统提示：本条混入了多人发言。"
-            "只处理明确找你的那一位的请求；旁白/对别人说的话不抢答、不串请求、不把甲的槽位继承给乙。"
-            "若没人找你，输出 <SILENCE>。）"
         )
     if key == "address_gate":
         return (

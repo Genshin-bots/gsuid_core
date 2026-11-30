@@ -22,7 +22,6 @@ from gsuid_core.ai_core.control.outbound_detectors import FirewallHit
 
 if TYPE_CHECKING:
     from gsuid_core.ai_core.prefix_probe import PrefixSnapshot
-    from gsuid_core.ai_core.classifier.turn_router import TurnRouteDecision
 
 ReturnMode = Literal["always", "return", "by_bot"]
 
@@ -49,13 +48,11 @@ class RunOnceHost(Protocol):
     capability_node_id: str
     thinking: ThinkingLevel | None
     turn_clock: datetime | None
-    route_decision: "TurnRouteDecision | None"
     _session_logger: AISessionLogger
     _prefix_snapshot: Optional["PrefixSnapshot"]
     _run_sent_texts: set[str]
     _run_sent_order: list[str]
     read_image_ids: set[str]
-    _run_disputes: list[str]
     _last_attempt_tool_calls: list[str]
     _last_attempt_delegated_render: bool
     _last_attempt_image_sent: bool

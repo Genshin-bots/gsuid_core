@@ -87,15 +87,17 @@ class AgentNode:
     # 注册来源插件目录名：builtin→"core"；plugin→plugins/<Name>；user/persona/mcp→""
     plugin: str = ""
     version: int = 2
-    # 是否进人格花名册文案。MCP 节点恒为 False：只走语义路由 / 直调，不占花名册名额。
-    in_roster: bool = True
+    # 是否进人格花名册文案。仅高频核心内置节点显式置 True，插件/MCP/低频节点走动态发现。
+    in_roster: bool = False
 
 
 def compose_task_prompt(node: AgentNode) -> str:
-    """task-mode 系统提示词 = 身份核 + 交付边界叠加层（节点可覆写）。"""
+    """task-mode 系统提示词 = 身份核 + 交付边界叠加层 + 外部资料栅栏图例。"""
+    from gsuid_core.ai_core.content_guard import append_untrusted_legend
+
     boundary = node.boundary_override or DELIVERY_BOUNDARY
     body = node.prompt_builder() if node.prompt_builder is not None else node.prompt
-    return f"{body.rstrip()}\n\n{boundary}"
+    return append_untrusted_legend(f"{body.rstrip()}\n\n{boundary}")
 
 
 def compose_plain_session_prompt(node: AgentNode, persona_name: str | None = None) -> str:

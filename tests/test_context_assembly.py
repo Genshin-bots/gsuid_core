@@ -190,7 +190,7 @@ def test_ai_entries_consume_shared_assembly() -> None:
     assert {"run_interactive_turn", "build_session_system_prompt"} <= endpoint_calls
     assert endpoint_calls.isdisjoint({"dual_route_retrieve", "settle_turn"})
     assert endpoint_imports.isdisjoint({"dual_route_retrieve", "settle_turn", "classifier_service"})
-    assert "build_session_system_prompt" in _ast_calls_and_imports("gsuid_core/ai_core/ai_router.py")[0]
+    assert "build_session_system_prompt_with_meta" in _ast_calls_and_imports("gsuid_core/ai_core/ai_router.py")[0]
     assert "assemble_dynamic_context" in _ast_calls_and_imports("gsuid_core/ai_core/handle_ai.py")[0]
 
 
@@ -346,13 +346,65 @@ def test_alias_filtering_and_session_history_relean() -> None:
     assert isinstance(mm_req.parts[0], UserPromptPart) and isinstance(mm_req.parts[0].content, list)
     assert mm_req.parts[0].content[0] == "[用户发言]\n看图" and isinstance(mm_req.parts[0].content[1], ImageUrl)
 
+    # prefix_probe：仅剥除末尾当轮系统提醒判 user_lean；改动 ToolReturnPart 或内联图仍判 tool_return
+    from gsuid_core.ai_core.prefix_probe import (
+        PrefixSnapshot,
+        history_payloads,
+        hash_history_messages,
+        classify_prefix_break_with_pos,
+    )
+
+    tr_with_nudge = ModelRequest(
+        parts=[
+            ToolReturnPart(tool_name="read_image", content="图片已呈现", tool_call_id="c_img"),
+            UserPromptPart(content=[ImageUrl(url="https://x.invalid/b.png")]),
+            UserPromptPart(content="（系统：本轮已有工具返回，请直接回答。）"),
+        ]
+    )
+    tr_peeled = ModelRequest(
+        parts=[
+            ToolReturnPart(tool_name="read_image", content="图片已呈现", tool_call_id="c_img"),
+            UserPromptPart(content=[ImageUrl(url="https://x.invalid/b.png")]),
+        ]
+    )
+    tr_mutated = ModelRequest(
+        parts=[
+            ToolReturnPart(tool_name="read_image", content="已篡改回执", tool_call_id="c_img"),
+            UserPromptPart(content=[ImageUrl(url="https://x.invalid/b.png")]),
+        ]
+    )
+    snap = PrefixSnapshot(
+        history_hashes=hash_history_messages([tr_with_nudge]),
+        tools_hash="t1",
+        system_hash="s1",
+        payloads=history_payloads([tr_with_nudge]),
+    )
+    r_peel, _, _ = classify_prefix_break_with_pos(
+        snap,
+        history_hashes=hash_history_messages([tr_peeled]),
+        tools_hash="t1",
+        system_hash="s1",
+        prev_payloads=snap.payloads,
+        curr_payloads=history_payloads([tr_peeled]),
+    )
+    assert r_peel == "user_lean"
+    r_mut, _, _ = classify_prefix_break_with_pos(
+        snap,
+        history_hashes=hash_history_messages([tr_mutated]),
+        tools_hash="t1",
+        system_hash="s1",
+        prev_payloads=snap.payloads,
+        curr_payloads=history_payloads([tr_mutated]),
+    )
+    assert r_mut == "tool_return"
+
 
 def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> None:
     """线程视图：引用边、连发合并、依据透传、静默/命令遮蔽、切片折叠、隐形昵称与滞后追问。"""
     import gsuid_core.ai_core.outbound as _outbound_mod
     from gsuid_core.ai_core.utils import sanitize_display_name, _build_relationship_description
     from gsuid_core.ai_core.outbound import QuoteResolve
-    from gsuid_core.ai_core.thread_view import render_delta, render_window, render_router_view
+    from gsuid_core.ai_core.thread_view import render_delta, render_window
     from gsuid_core.ai_core.inbox.blocks import quote_fact_lines, render_pending_block
     from gsuid_core.ai_core.evidence.store import Observation, get_evidence_store
     from gsuid_core.ai_core.history_format import is_persona_speech, remember_silence_handles
@@ -394,7 +446,7 @@ def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> Non
     assert quote_idx < sent_idx and "↩#2(测试用户C" in lines[quote_idx]
 
     quoted = next(ln for ln in lines if "谁叫汉堡" in ln)
-    assert quoted.startswith("#6 ") and "↩#5(你→测试用户B" in quoted and "前 · 闲聊回复" in quoted
+    assert quoted.startswith("★#6 ") and "↩#5(你→测试用户B" in quoted and "前 · 闲聊回复" in quoted
     for w in ("要回", "应该", "请回", "必须", "不要"):
         assert w not in quoted
     assert "x2 / x3" in next(ln for ln in lines if ln.startswith("#7–#8"))
@@ -444,18 +496,7 @@ def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> Non
             private=False,
             session_id=sess_id,
         )
-        turn_ev = _make_turn(
-            6,
-            "100000004",
-            "name",
-            "hard",
-            base + 48,
-            session_id=sess_id,
-            group_id="70001",
-            raw_text="测试人格，帮我签到",
-        )
         assert "〔依据: 替测试用户B查" in delta_ev
-        assert "〔依据: 替测试用户B查" in render_router_view(turn_ev, ev_records)
         assert "〔依据: 替测试用户B查" in render_window(ev_records, persona_name="测试人格", session_id=sess_id)
     finally:
         store.observations.clear()
@@ -559,10 +600,6 @@ def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> Non
     turn_qself = _make_turn(
         17, "100000001", "quote_self", "soft", t_now, msg_id="q17", raw_text="测试一下这个", user_pm=0, reply_id="bot12"
     )
-    rview_q = render_router_view(turn_qself, slice_records, relation_label="主人", group_rate_1m=5)
-    assert "引用对象=你→本人" in rview_q and "[场景] 关系=主人 · 近1分钟群消息=5条 · 触发=quote_self" in rview_q
-    assert "(用户ID:" not in rview_q
-
     turn_rcpt = _make_turn(
         11,
         "100000099",
@@ -573,8 +610,6 @@ def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> Non
         raw_text="旧指令触发",
         receipt=ReceiptContext(None, "测试插件", "entry.py", "错误码 -400016"),
     )
-    rview_rcpt = render_router_view(turn_rcpt, slice_records)
-    assert "★#11 receipt · 插件=测试插件" in rview_rcpt and "你上次回他是" not in rview_rcpt
     pblock_rcpt = render_pending_block(turn_rcpt, slice_records)
     assert "★#11 [命令回执] 插件=测试插件" in pblock_rcpt and "AI(" not in pblock_rcpt
 
@@ -652,8 +687,10 @@ def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> Non
         head_seq=12,
     )
     pending_txt = render_pending_block(turn_lag, recs)
-    assert "群友_0001(用户ID:100000001)" in pending_txt
-    assert "在该条(#11)之后你已于 #12 向其发过回复/交付" in pending_txt and "你上次回他是 #12" not in pending_txt
+    assert "在该条(#11)之后你已于 #12 向其发过回复/交付" in pending_txt
+    # 普通无回执/无滞后送达轮不重复输出（待你回应）块，统一认时间线行首 ★#seq
+    turn_plain = _make_turn(10, "100000001", "mention", "hard", t0, group_id="group_1", raw_text="查一下测试数据")
+    assert render_pending_block(turn_plain, recs[:1]) == ""
     delta_txt = render_delta(
         recs,
         from_seq=9,
@@ -663,7 +700,45 @@ def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> Non
         persona_name="测试人格",
         private=False,
     )
-    assert "群友_0001(用户ID:100000001)" in delta_txt and "#12 " in delta_txt
+    assert "★#11 " in delta_txt and "群友_0001(用户ID:100000001)" in delta_txt and "#12 " in delta_txt
+
+    # 群播报来源标签保留 + 行内图片句柄与单事实源视觉摘要回写
+    bcast_ev = Event("OneBot", "900000001", "bcast_0", "group", "group_bcast_1", "100000001", {}, 6)
+    with isolated_history(bcast_ev) as hm_b:
+        hm_b.add_message(
+            bcast_ev,
+            role="assistant",
+            content="[图片]",
+            metadata={
+                "msg_id": "bcast_m1",
+                "speech_channel": "plugin_broadcast",
+                "source_label": "订阅测试公告",
+                "image_id_list": ["img_bcast0001"],
+            },
+        )
+        hm_b.add_message(bcast_ev, role="user", content="测试人格，注意防潮", user_name="测试用户A")
+        b_recs = hm_b.get_history(bcast_ev)
+        b_delta_1 = render_delta(
+            b_recs,
+            from_seq=0,
+            head_seq=2,
+            backfill=False,
+            pending_seqs=frozenset({2}),
+            persona_name="测试人格",
+            private=False,
+        )
+        assert "[群播报·订阅测试公告]: [图片 img_bcast0001]" in b_delta_1
+        assert hm_b.attach_visual_digest(bcast_ev.session_id, "img_bcast0001", "测试游戏周边立牌长图") is True
+        b_delta_2 = render_delta(
+            hm_b.get_history(bcast_ev),
+            from_seq=0,
+            head_seq=2,
+            backfill=False,
+            pending_seqs=frozenset({2}),
+            persona_name="测试人格",
+            private=False,
+        )
+        assert "[图片 img_bcast0001: 测试游戏周边立牌长图]" in b_delta_2
     late_rec = _user_rec(13, "100000002", "测试用户B", "一小时后的新追问", t0 + 3600)
     delta_late = render_delta(
         [*recs, late_rec],
@@ -842,3 +917,194 @@ def test_compact_session_history_and_anchor_recovery(monkeypatch: pytest.MonkeyP
     re_cur, re_lean = _inject_marker("新回合消息")
     assert "【角色沉浸要求】" in re_cur and "【角色沉浸要求】" in re_lean
     assert _inject_marker("再下一轮") == ("再下一轮", "再下一轮")
+
+
+def test_prompt_dedup_self_model_guard_and_proactive_slimming(monkeypatch: pytest.MonkeyPatch) -> None:
+    """分支4+5B契约：私聊跳群协议、默认底线去重、self_model写隔离与600字顶、定时状态键、Autonomy底片过滤与上限。"""
+    import gsuid_core.ai_core.self_cognition as sc_mod
+    from tests._support import make_run_ctx
+    from gsuid_core.ai_core.base_prompts import INBOX_READING_PROTOCOL, FRAMEWORK_CORE_CONSTRAINTS
+    from gsuid_core.ai_core.autonomy.models import GroupObservation, ObservationDigest
+    from gsuid_core.ai_core.autonomy.select import AUTONOMY_DIGEST_MAX_CHARS, render_digest
+    from gsuid_core.ai_core.context_assembly import build_session_system_prompt
+    from gsuid_core.ai_core.buildin_tools.self_info import update_self_note
+    from gsuid_core.ai_core.scheduled_task.executor import _SCHED_EXEC_TOOL_NAMES, scheduled_task_state_key
+
+    # 1) 私聊 system_prompt 跳过 INBOX_READING_PROTOCOL，且默认组不重复拼 FRAMEWORK_CORE_CONSTRAINTS
+    dm_ev = Event("OneBot", "900000001", "m_dm", "direct", None, "100000001", {}, 6)
+    grp_ev = Event("OneBot", "900000001", "m_grp", "group", "group_1", "100000001", {}, 6)
+
+    async def _no_stable(_ev: Event, _persona: str) -> str:
+        return ""
+
+    async def _no_grp_ctx(*, group_id: str) -> str:
+        del group_id
+        return ""
+
+    monkeypatch.setattr("gsuid_core.ai_core.context_assembly.fire_stable_context_hooks", _no_stable)
+    monkeypatch.setattr("gsuid_core.ai_core.context_assembly.build_stable_context", _no_stable)
+    monkeypatch.setattr("gsuid_core.ai_core.persona.group_context.get_group_context", _no_grp_ctx)
+    dm_prompt = asyncio.run(build_session_system_prompt(dm_ev, "早柚"))
+    grp_prompt = asyncio.run(build_session_system_prompt(grp_ev, "早柚"))
+    assert INBOX_READING_PROTOCOL not in dm_prompt and INBOX_READING_PROTOCOL in grp_prompt
+    assert FRAMEWORK_CORE_CONSTRAINTS not in dm_prompt and "隐私边界" in dm_prompt and "[CQ:at]" in dm_prompt
+
+    # 自定义 system_constraints 时，默认 framework_core 仍必须完整附带
+    monkeypatch.setattr(
+        "gsuid_core.ai_core.prompt_group.store.effective_text",
+        lambda _p, key: "自定义极简约束" if key == "system_constraints" else FRAMEWORK_CORE_CONSTRAINTS,
+    )
+    custom_prompt = asyncio.run(build_session_system_prompt(dm_ev, "早柚"))
+    assert FRAMEWORK_CORE_CONSTRAINTS in custom_prompt
+    monkeypatch.undo()
+    monkeypatch.setattr("gsuid_core.ai_core.context_assembly.fire_stable_context_hooks", _no_stable)
+    monkeypatch.setattr("gsuid_core.ai_core.context_assembly.build_stable_context", _no_stable)
+    monkeypatch.setattr("gsuid_core.ai_core.persona.group_context.get_group_context", _no_grp_ctx)
+
+    # 2) update_self_note 拒绝定时任务与自主行动写入；build_self_cognition_context 去重并硬顶 ≤600 字
+    for bad_creator in ("ScheduledTask_Exec", "Autonomy"):
+        bad_ctx = make_run_ctx(ev=grp_ev, create_by=bad_creator)
+        deny_msg = asyncio.run(update_self_note(bad_ctx, "后台任务日志", "commitment"))
+        assert "禁止写入" in deny_msg
+
+    async def _bloated_model(_bot: str, _persona: str) -> dict[str, list[str]]:
+        return {
+            "commitments": [f"定时巡检基线记录第{i}次 " + ("细节" * 40) for i in range(8)],
+            "preferences_learned": [],
+            "recurring_topics": ["测试话题"],
+            "self_notes": [f"复盘记录第{i}条 " + ("内容" * 40) for i in range(8)],
+        }
+
+    async def _short_onto(_bot: str, _persona: str) -> str:
+        return "- 本体说明"
+
+    monkeypatch.setattr(sc_mod, "get_self_model", _bloated_model)
+    monkeypatch.setattr(sc_mod, "ensure_self_ontology", _short_onto)
+    sc_txt = asyncio.run(sc_mod.build_self_cognition_context("b1", "测试人格", include_relationship=False))
+    assert len(sc_txt) <= 600 and "本体说明" in sc_txt
+    from gsuid_core.ai_core.relationship import RelationshipView
+    from gsuid_core.ai_core.relationship.zones import Zone
+
+    long_rel = RelationshipView(
+        score=50,
+        zone=Zone.FAMILIAR,
+        is_master=False,
+        line="关系描述" * 200,
+    )
+    sc_long_rel = asyncio.run(sc_mod.build_self_cognition_context("b1", "测试人格", rel=long_rel))
+    assert len(sc_long_rel) <= 600
+
+    # 3) 定时任务固定状态键与装配隔离（保留显式专用核，不混入 Chat 社交核）
+    from gsuid_core.ai_core.gs_agent import create_agent
+    from gsuid_core.ai_core.agent_run.tools import tools_by_names, _build_core_tools_for
+
+    assert scheduled_task_state_key("task_abc") == "sched:task_abc"
+    sched_tools = tools_by_names(_SCHED_EXEC_TOOL_NAMES, [])
+    sched_host = create_agent(create_by="ScheduledTask_Exec", is_subagent=True, dynamic_tools=True)
+    built_tools, built_names = asyncio.run(_build_core_tools_for(sched_host, sched_tools))
+    assert built_tools and "web_fetch_tool" in built_names and "state_set" in built_names
+    assert "record_meme" not in built_names and "read_life_journal" not in built_names
+
+    # 4) Autonomy 底片过滤广播/纯图行并遵守 2800 字硬顶
+    digest = ObservationDigest(
+        persona_name="测试人格",
+        bot_id="b1",
+        bot_self_id="900000001",
+        ws_bot_id="ws1",
+        mood_score=0.5,
+        care_targets=[],
+        group_digests=[
+            GroupObservation(
+                group_id="group_1",
+                summary="群摘要" * 120,
+                recent_lines=[
+                    "【7x24快讯】某条很长的自动播报消息" * 5,
+                    "[图片 img_00000001]",
+                    *[f"测试用户A: 正常群聊消息 {i} " + ("内容" * 30) for i in range(10)],
+                ],
+                last_human_ts=1_760_000_000.0,
+                bot_id="b1",
+                bot_self_id="900000001",
+                ws_bot_id="ws1",
+                session_key="group:group_1",
+                last_assistant_ts=0.0,
+            )
+        ],
+        recently_used_tools=["web_search_tool"],
+        in_flight_tasks=[],
+        recent_proactive_records=[],
+        self_journal_summary="手账内容" * 300,
+        capability_roster=["research_agent: 调研助手"],
+    )
+    rendered_digest = render_digest(digest, now=1_760_000_120.0)
+    assert "7x24快讯" not in rendered_digest and "[图片 img_00000001]" not in rendered_digest
+    assert "在线插件：" not in rendered_digest
+    assert len(rendered_digest) <= AUTONOMY_DIGEST_MAX_CHARS
+
+    # 5) P3 契约：UNTRUSTED_LEGEND 全覆盖、prefix_probe 与 EvidenceKit 过滤
+    import time as _time
+
+    from gsuid_core.ai_core.base_prompts import join_framework_constraints
+    from gsuid_core.ai_core.prefix_probe import PrefixSnapshot, classify_prefix_break_with_pos
+    from gsuid_core.ai_core.content_guard import UNTRUSTED_LEGEND, wrap_untrusted
+    from gsuid_core.ai_core.kits.evidence import render_evidence_block
+    from gsuid_core.ai_core.evidence.store import Observation, get_evidence_store
+    from gsuid_core.ai_core.agent_node.models import AgentNode, compose_task_prompt
+
+    assert UNTRUSTED_LEGEND in dm_prompt and UNTRUSTED_LEGEND in grp_prompt
+    assert UNTRUSTED_LEGEND in join_framework_constraints(None, "任务指引")
+    cap_node = AgentNode(node_id="demo_cap", display_name="演示能力", prompt="你是能力代理", source="builtin")
+    assert UNTRUSTED_LEGEND in compose_task_prompt(cap_node)
+    assert wrap_untrusted("web_search", "正文") == '<untrusted source="web_search">\n正文\n</untrusted>'
+
+    # prefix_probe：正常追加对话历史不得误报 history_mid
+    snap_prev = PrefixSnapshot(
+        system_hash="s1",
+        tools_hash="t1",
+        tool_names=["find_tools"],
+        history_hashes=["h0", "h1"],
+        payloads=["u0", "a0"],
+    )
+    assert classify_prefix_break_with_pos(
+        snap_prev,
+        history_hashes=["h0", "h1", "h2"],
+        tools_hash="t1",
+        system_hash="s1",
+    ) == ("none", None, None)
+
+    # EvidenceKit：service="core" 的普通工具观测（即便 credential_owner 非空）不得触发凭据块注入
+    ev_sid = "test_ev_core_only_session"
+    store = get_evidence_store(ev_sid)
+    store.observations.clear()
+    store.append(
+        Observation(
+            obs_id="ob_core1",
+            session_id=ev_sid,
+            tool_name="web_search_tool",
+            service="core",
+            requested_by="100000001",
+            requested_by_seq=1,
+            credential_owner="100000001",
+            outcome="data",
+            observed_at=_time.time(),
+            summary="天气晴",
+            handle="",
+        )
+    )
+    assert asyncio.run(render_evidence_block(ev_sid, "OneBot", ["100000001"], ())) == ""
+
+    # _inject_master_title_hint 与既有 relationship 文本间必须带换行分隔符
+    from gsuid_core.ai_core.hooks.models import AgentHookContext
+    from gsuid_core.ai_core.hooks.points import AgentHookPoint
+    from gsuid_core.ai_core.context_assembly import _inject_master_title_hint
+
+    mt_ctx = AgentHookContext(
+        point=AgentHookPoint.COMPOSE_CONTEXT,
+        ev=grp_ev,
+        persona_name="测试人格",
+        relationship=long_rel,
+    )
+    mt_ctx.blocks["relationship"] = "与测试用户A 关系熟悉。"
+    monkeypatch.setattr("gsuid_core.ai_core.persona.settings.get_master_title", lambda _p: "主人")
+    _inject_master_title_hint(mt_ctx)
+    assert mt_ctx.blocks["relationship"].startswith("与测试用户A 关系熟悉。\n（系统：")

@@ -20,7 +20,7 @@ MAX_RETRIES = 3
 # 协议标签，检测前剥掉。<br> / <report> 不在此列。尖括号与冒号旁的空格也认。
 MEME_TAG_PATTERN = re.compile(
     r"`*(?:<|&lt;|&#60;|&#x3c;|＜|\\<)\s*"
-    r"meme\s*[：:]\s*([^>＞]+?)\s*"
+    r"meme\s*[：:]\s*([^<>＜＞]+?)\s*"
     r"(?:>|&gt;|&#62;|&#x3e;|＞|\\>)`*",
     re.IGNORECASE,
 )
@@ -34,10 +34,60 @@ _SILENCE_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 跨语种同形字母折叠（如模型偶发写出 <มeme:害怕> / 西里尔同形头）
+_TAG_HOMOGLYPH_MAP = str.maketrans(
+    {
+        "\u0e21": "m",
+        "\u043c": "m",
+        "\u041c": "M",
+        "\u0435": "e",
+        "\u0415": "E",
+        "\u0440": "r",
+        "\u0420": "R",
+        "\u0443": "y",
+        "\u0423": "Y",
+        "\u0456": "i",
+        "\u0406": "I",
+        "\u0441": "c",
+        "\u0421": "C",
+    }
+)
+_TAG_HEAD_HOMOGLYPH_RE = re.compile(
+    r"((?:<|&lt;|&#60;|&#x3c;|＜|\\<)\s*/?\s*)([^\s<>:：/]{2,12})(?=\s*(?:[：:]|\s+#|/?>|&gt;|&#62;|＞|\\>))"
+)
+# 模型偶发把 <meme:短语> 写成 XML 闭合式（<meme:短语</meme> 或 <meme:短语></meme>）
+_MALFORMED_MEME_CLOSE_RE = re.compile(
+    r"`*(?:<|&lt;|&#60;|&#x3c;|＜|\\<)\s*meme\s*[：:]\s*([^<>＜＞]+?)\s*"
+    r"(?:>|&gt;|&#62;|&#x3e;|＞|\\>)?\s*"
+    r"(?:<|&lt;|&#60;|&#x3c;|＜|\\<)\s*/\s*meme\s*(?:>|&gt;|&#62;|&#x3e;|＞|\\>)`*",
+    re.IGNORECASE,
+)
+
+
+def fold_protocol_tag_homoglyphs(text: str) -> str:
+    """折叠协议标签名同形字符并修复 XML 闭合式 ``<meme:短语</meme>``，不触碰正文。"""
+    if not text or ("<" not in text and "＜" not in text and "&lt;" not in text and "&#" not in text):
+        return text
+
+    def _fix_head(m: re.Match[str]) -> str:
+        folded = m.group(2).translate(_TAG_HOMOGLYPH_MAP)
+        if folded.lower() in ("meme", "reply", "silence"):
+            return f"{m.group(1)}{folded}"
+        return m.group(0)
+
+    out = _TAG_HEAD_HOMOGLYPH_RE.sub(_fix_head, text)
+    return _MALFORMED_MEME_CLOSE_RE.sub(lambda m: f"<meme:{m.group(1).strip()}>", out)
+
+
 # 形如标签：以字母开头的名 + 可选属性/自闭合（不含「< 数字」比较）
 _ANGLE_TAG_RE = re.compile(r"</?[A-Za-z][\w:.-]*(?:\s[^<>]*?)?/?>")
-# 模型自造中文控制标签：`<要求用其他语言…>`。比较符 `1 < 2` 不含 CJK 名。
-_CJK_ANGLE_TAG_RE = re.compile(r"</?[\u4e00-\u9fff][^<>]{0,80}>")
+# 模型自造非 ASCII 控制标签（含中文/泰文/西里尔等）：比较符 `1 < 2` 不命中。
+_NON_ASCII_ANGLE_TAG_RE = re.compile(r"</?[^\W\d_A-Za-z][^<>]{0,80}>")
+# 内嵌思考块：出站前连同内部思考正文一并本地剥除，防思考文本泄露到群聊。
+_EMBEDDED_THINK_BLOCK_RE = re.compile(
+    r"<\s*(?:think|thinking)\s*>.*?<\s*/\s*(?:think|thinking)\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
 
 # 常见 HTML / 模型自造控制标签：永不按「泛型类型参数」豁免
 _HTML_OR_CONTROL_TAG_NAMES: frozenset[str] = frozenset(
@@ -173,7 +223,8 @@ def strip_protocol_tags(text: str) -> str:
     """剥掉框架协议标签，便于检测「非法残留」。不含 ``<br>`` / ``<report>``。"""
     if not text:
         return text
-    out = _MEME_TAG_RE.sub("", text)
+    out = fold_protocol_tag_homoglyphs(text)
+    out = _MEME_TAG_RE.sub("", out)
     out = _SILENCE_TAG_RE.sub("", out)
     out = _REPLY_TAG_RE.sub("", out)
     return out
@@ -263,21 +314,14 @@ def find_illegal_angle_tags(text: str, *, pre_masked: str | None = None) -> List
         if raw not in seen:
             seen.add(raw)
             out.append(raw)
-    for m in _CJK_ANGLE_TAG_RE.finditer(residual):
+    for m in _NON_ASCII_ANGLE_TAG_RE.finditer(residual):
         raw = m.group(0)
+        if "@" in raw:
+            continue
         if raw not in seen:
             seen.add(raw)
             out.append(raw)
     return out
-
-
-def looks_like_dated_or_ordered_answer(text: str) -> bool:
-    """带明确日期的清单：非法标签剥掉后放行。裸编号列表仍走改写。"""
-    if not text:
-        return False
-    if _MONTH_NAME_RE.search(text) and re.search(r"\d", text):
-        return True
-    return len(re.findall(r"\d{4}-\d{2}-\d{2}", text)) >= 2
 
 
 def has_illegal_angle_tags(text: str) -> bool:
@@ -286,13 +330,16 @@ def has_illegal_angle_tags(text: str) -> bool:
 
 def _is_protocol_tag_raw(raw: str) -> bool:
     low = raw.lower().replace(" ", "")
-    return low.startswith(("<meme", "</meme", "<reply")) or "silence" in low
+    return low.startswith(("<meme:", "<meme：", "<reply")) or "silence" in low
 
 
 def _sanitize_region(text: str) -> str:
-    """对单段非代码正文做非法标签剥离 / br→换行。"""
-    if not text or "<" not in text:
+    """对单段非代码正文做内嵌思考块与非法标签剥离 / br→换行。"""
+    if not text or ("<" not in text and "＜" not in text):
         return text
+    text = fold_protocol_tag_homoglyphs(text)
+    if "think" in text.lower():
+        text = _EMBEDDED_THINK_BLOCK_RE.sub("", text)
 
     def _sub(m: re.Match[str]) -> str:
         raw = m.group(0)
@@ -307,6 +354,10 @@ def _sanitize_region(text: str) -> str:
         return "\n" if low in ("<br>", "<br/>", "</br>") else ""
 
     cleaned = _ANGLE_TAG_RE.sub(_sub, text)
+    cleaned = _NON_ASCII_ANGLE_TAG_RE.sub(
+        lambda m: m.group(0) if ("@" in m.group(0) or _is_protocol_tag_raw(m.group(0))) else "",
+        cleaned,
+    )
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     return re.sub(r" *\n *", "\n", cleaned)
 
@@ -335,7 +386,7 @@ def build_rewrite_warning(tags: Sequence[str], original: str) -> str:
         f"{NUDGE_MARKER}【{shown}】）\n"
         "原因：用户端 IM **不会**解析你自造的 XML/HTML 控制标记；"
         "字面量会原样显示（例如 ``<bubble/>`` / ``<br>`` / ``<report>``），破坏角色对白。\n"
-        "框架只认这些协议标签：``<SILENCE>``（整段沉默）、``<meme:情绪>``（表情）。\n"
+        "框架只认这些协议标签：``<SILENCE>``（整段沉默）、``<meme:微表情或回应意图>``（表情）。\n"
         '多项数据/报告出图请 ``create_subagent(agent_profile="render_agent")``，'
         "**禁止** ``<report>`` 文本块。\n"
         "连发多条短消息请用**空行**分隔，禁止 ``<bubble/>`` / ``<br>`` / 其它自造标签。\n"

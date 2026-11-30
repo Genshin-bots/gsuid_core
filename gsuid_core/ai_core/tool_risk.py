@@ -114,13 +114,6 @@ def _event_from_deps(deps: object) -> Optional[Event]:
     return None
 
 
-def skill_tool_visible(ctx: RunContext[object], tool_def: ToolDefinition) -> bool:
-    """技能工具集过滤器：非主人看不见 ``run_skill_script``，其余技能工具保留。"""
-    if tool_def.name not in HIGH_RISK_TOOL_NAMES:
-        return True
-    return event_is_master(_event_from_deps(ctx.deps))
-
-
 async def block_high_risk_execute(
     ctx: RunContext[object],
     *,

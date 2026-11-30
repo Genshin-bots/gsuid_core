@@ -369,7 +369,9 @@ RAG 的 `sync_tools` 在 MCP 注册之前跑完。启动时 `register_all_mcp_to
 ## 7.10 运行时 Skill 系统与统一安装链路（`ai_core/skills/`，2026-07）
 
 Markdown Skill（`SKILL.md`，agentskills.io 约定）与 `@ai_tools` 工具是两套体系（见
-`skills/__init__.py` 模块 docstring）。`resource.py` 持 `skills_toolset` 单例与 `skills` 字典；
+`skills/__init__.py` 模块 docstring）。`loader.py` 负责解析 `SKILL.md` 与生成紧凑中文索引
+`format_skills_index`，`resource.py` 持全局 `skills` 字典，`buildin_tools/skill_tools.py` 提供
+全中文工具（`load_skill` 常驻核，`list_skills` / `read_skill_resource` / `run_skill_script` 按需调用）；
 `operations.py` 是全部管理操作（增删改 + `_rebuild_skills` 热重载）的唯一入口。
 
 **统一安装函数 `operations.install_skill(source_url, skill_name, update)`**——git 克隆 / 下载
@@ -381,7 +383,7 @@ Markdown Skill（`SKILL.md`，agentskills.io 约定）与 `@ai_tools` 工具是�
 2. **先落临时目录再进 data**：找出全部含 `SKILL.md` 的技能根（支持嵌套、一包多技能），
    找不到 `SKILL.md` 直接拒装——这是防「Agent 照第三方 setup 文档把技能装到
    `~/.workbuddy` 等错误路径」的关键闸门。
-3. **目录名 = frontmatter `name`**：`pydantic_ai_skills` 以 frontmatter `name` 为 skills 字典键，
+3. **目录名 = frontmatter `name`**：自研 `loader.py` 以 frontmatter `name` 为 skills 字典键，
    安装目录名必须跟随它，否则 `delete_skill` 的 `SKILLS_PATH/<name>` 定位会失效。
    无 name 时依次退到入参 / 目录名 / URL 推导（含 `?slug=`），技能名一律过路径穿越校验。
 4. **安装/更新一体**：同名已存在默认报错，`update=True` 先整体解析命名与冲突再整批拷贝
@@ -392,7 +394,7 @@ Markdown Skill（`SKILL.md`，agentskills.io 约定）与 `@ai_tools` 工具是�
 （`category="common"` 向量检索按需召回，`check_pm` + `visible_to_admin` 双层限主人）。
 
 > ⚠️ `_rebuild_skills` 必须**就地** `skills.clear()+update()` ——`skills` dict 被 webconsole 与
-> toolset 按引用共享，用 `skills_toolset.reload()` 重绑引用会让旧引用者读到过期数据。
+> `skill_tools` 按引用共享，重新绑定新 dict 会让旧引用者读到过期数据。
 
 
 ## 7.11 AgentNode 统一与工具能力族（2026-07-07）
