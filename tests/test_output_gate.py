@@ -186,33 +186,20 @@ def test_report_speech_and_allow_render_gate() -> None:
     from gsuid_core.ai_core.control.policy_ring import master_title_directive
     from gsuid_core.ai_core.agent_run.speech_policy import SpeechContext, evaluate_speech_policy
 
-    ctx_free = SpeechContext(
-        policy="free",
-        pending_async=False,
-        image_sent=False,
-        has_status_tool=False,
-        tool_calls_so_far=("search",),
-        fact_pack_pending=True,
-    )
+    ctx_free = SpeechContext(policy="free")
     assert pre_send_gate(_BULLET_REPORT, {}, channel="main", speech_ctx=ctx_free).decision is GateDecision.ALLOW
+    assert evaluate_speech_policy(ctx_free, _BULLET_REPORT) == (False, "ok")
 
     ctx_non_master = replace(ctx_free, forbid_title="主人")
     gate_title = pre_send_gate("主人，帮你查好啦。", {}, channel="main", speech_ctx=ctx_non_master)
     assert gate_title.decision is GateDecision.REWRITE
     assert gate_title.policy == "speech_policy" and gate_title.detail == "master_title"
 
-    ctx_wait = SpeechContext(
-        policy="silence_only",
-        pending_async=True,
-        image_sent=False,
-        has_status_tool=False,
-        tool_calls_so_far=(),
-        wait_comfort_sent=False,
-    )
-    assert evaluate_speech_policy(ctx_wait, "稍等，正在查。") == (False, "wait_ack_once")
-    assert evaluate_speech_policy(replace(ctx_wait, wait_comfort_sent=True), "还在查。") == (
+    ctx_nudge = SpeechContext(policy="framework_nudge")
+    assert evaluate_speech_policy(ctx_nudge, "<SILENCE>") == (False, "silence")
+    assert evaluate_speech_policy(ctx_nudge, "收到，稍等我查一下。") == (
         True,
-        "silence_only_or_async",
+        "framework_nudge_no_speech",
     )
 
     rw_title = master_title_directive("主人")
@@ -395,22 +382,35 @@ def test_agent_run_guards_state_machine(tmp_path: Path, monkeypatch: pytest.Monk
         register_agent_node(AgentNode(node_id="render_agent", display_name="渲染", prompt="", source="builtin"))
     try:
         st = make_run_state()
-        # 非出图子代理不得抢先静默；目标为 render_agent 才切至 silence_only
-        DeliveryGuard.prescan_render_delegation(
-            st,
-            [ToolCallPart(tool_name="create_subagent", args={"agent_profile": "other_agent"})],
-        )
-        assert st.delegated_render is False and st.speech_policy == "free"
-        DeliveryGuard.prescan_render_delegation(
-            st,
-            [ToolCallPart(tool_name="create_subagent", args={"agent_profile": "render_agent"})],
-        )
-        assert st.delegated_render is True and st.pending_async_delivery is True and st.speech_policy == "silence_only"
-
         assert st.context is not None
+        # 派发前软拒绝且无在途任务时，回滚抢先置位的 delegated_render / pending_async_delivery
+        st.delegated_render = True
+        st.pending_async_delivery = True
+        refused_part = ToolReturnPart(tool_name="create_subagent", content="⚠️ 未匹配到能力代理", tool_call_id="s0")
+        DeliveryGuard.apply_create_subagent_return(st, refused_part, str(refused_part.content))
+        assert st.delegated_render is False and st.pending_async_delivery is False
+
+        # 内联出图完成回执：保留 delegated_render 并解除 pending_async_delivery
+        inline_img = ToolReturnPart(
+            tool_name="create_subagent",
+            content="产物句柄 res_12345678 (kind=image)",
+            tool_call_id="s1",
+        )
+        DeliveryGuard.apply_create_subagent_return(st, inline_img, str(inline_img.content))
+        assert st.delegated_render is True and st.pending_async_delivery is False
+
         st.context.extra["image_sent_this_run"] = True
         DeliveryGuard.apply_send_message_return(st)
-        assert st.image_sent_this_run is True and st.pending_async_delivery is False and st.speech_policy == "free"
+        assert st.image_sent_this_run is True and st.pending_async_delivery is False
+
+        # 异步 Kanban 回执：置位 pending_async_delivery 与 delegation_inflight
+        async_part = ToolReturnPart(
+            tool_name="create_subagent",
+            content="⏳ 子任务后台执行中（将自动回灌）。task#1 / research_agent / 句柄 dlg_12345678",
+            tool_call_id="s2",
+        )
+        DeliveryGuard.apply_create_subagent_return(st, async_part, str(async_part.content))
+        assert st.pending_async_delivery is True and st.context.extra["delegation_inflight"] is True
 
         st.ab_abort = True
         req_fuse = ModelRequest(parts=[])

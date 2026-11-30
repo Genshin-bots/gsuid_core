@@ -313,22 +313,9 @@ async def execute_guarded_tool(
 
         from gsuid_core.ai_core.approval import tool_call_gate
         from gsuid_core.ai_core.async_delivery import resolve_live_bot
-        from gsuid_core.ai_core.agent_run.opening_line import (
-            OPENING_LOCK_KEY,
-            OPENING_SLOT_KEY,
-            OPENING_TIMER_KEY,
-            OPENING_RESULT_KEY,
-        )
 
         _stale_keys = frozenset(
-            {
-                OPENING_SLOT_KEY,
-                OPENING_RESULT_KEY,
-                OPENING_TIMER_KEY,
-                OPENING_LOCK_KEY,
-                "run_sent_texts",
-                "run_sent_order",
-            }
+            {"run_sent_texts", "run_sent_order", "direct_user_sent", "sent_user_ids", "async_dispatch_uids"}
         )
 
         async def _run_approved_body() -> Union[str, bytes, ToolReturn]:

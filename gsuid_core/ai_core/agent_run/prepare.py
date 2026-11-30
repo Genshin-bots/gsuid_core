@@ -153,9 +153,7 @@ class PreparePhase:
         st.has_status_tool_call = False
         st.presentation_withheld = []
         st.presentation_withheld_reasons = []
-        st.wait_comfort_sent = False
         st.in_flight_short = False
-        st.render_ack_seen = False
 
         # 思考轮按 create_by 分档；传入正整数 max_iterations 时仅收紧上限（不放宽）。
         st.limits = UsageLimits(request_limit=request_limit_for(self.create_by, self.max_iterations))
@@ -197,6 +195,7 @@ class PreparePhase:
             "agent_run_id": st.turn_id,
             "run_sent_texts": self._run_sent_texts,
             "run_sent_order": self._run_sent_order,
+            "sent_user_ids": set(),
             "read_image_ids": self.read_image_ids,
             "disable_direct_image_injection": self._disable_direct_image_in_run,
             "speech_policy": "free",
@@ -232,6 +231,7 @@ class PreparePhase:
             _probe_for_policy,
             has_active_task=st.has_active_task,
         )
+        st.run_extra["is_framework"] = st.fw_msg
         st.speech_policy = resolve_speech_policy(
             is_framework=st.fw_msg,
             fake_done_retry=st.fake_done_retry,
@@ -344,39 +344,6 @@ class PreparePhase:
             st.addr_gated = bool(st.tg.address_gated)
             st.followup_detected = bool(st.tg.needs_task_tools)
             st.run_extra["turn_followup"] = st.followup_detected
-            from gsuid_core.ai_core.buildin_tools.visibility import (
-                SCHED_CREATE_OK_KEY,
-                SCHED_MUTATE_OK_KEY,
-                sched_tool_visibility,
-            )
-
-            _has_sched = False
-            if st.ev is not None and st.ev.user_id:
-                from gsuid_core.ai_core.tool_health import user_has_active_schedules
-
-                _has_sched = await user_has_active_schedules(st.ev.user_id)
-            _manage_form = interaction_scaffold.is_manage_ellipsis_form(st.tg.message_text)
-            _create_ok, _mutate_ok = sched_tool_visibility(
-                is_group=bool(st.tg.is_group),
-                address_gated=st.addr_gated,
-                call_to_self=bool(st.tg.call_to_self),
-                followup_detected=st.followup_detected,
-                has_active_schedules=_has_sched,
-                manage_form=_manage_form,
-                quoted_tome=bool(st.tg.quoted_tome),
-            )
-            st.run_extra[SCHED_CREATE_OK_KEY] = _create_ok
-            st.run_extra[SCHED_MUTATE_OK_KEY] = _mutate_ok
-            from gsuid_core.ai_core.buildin_tools.visibility import visibility_user_hint
-
-            _vh = visibility_user_hint(
-                is_group=bool(st.tg.is_group),
-                call_to_self=bool(st.tg.call_to_self),
-                followup_detected=st.followup_detected,
-                create_ok=_create_ok,
-            )
-            if _vh:
-                st.final_user_message = _append_user_text(st.final_user_message, f"\n{_vh}")
             _hints = interaction_scaffold.scaffold_hints_from_graph(
                 st.tg,
                 speaker_recall=self.dynamic_tools is not False,

@@ -17,11 +17,7 @@ from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 from gsuid_core.ai_core.rag.tools import search_tools, search_tools_by_domain
 from gsuid_core.ai_core.control.lines import FIND_TOOLS_GAP_NOTE
-from gsuid_core.ai_core.buildin_tools.visibility import (
-    check_sched_create,
-    check_sched_mutate,
-    mark_find_tools_recalled,
-)
+from gsuid_core.ai_core.buildin_tools.visibility import mark_find_tools_recalled
 from gsuid_core.ai_core.buildin_tools.find_tools_rank import (
     RankedHit,
     tool_brief,
@@ -358,7 +354,6 @@ def _offered_dedicated_hits(
 async def visible_offered_names(ctx: RunContext[ToolContext], names: Sequence[str]) -> list[str]:
     """已加载名单去掉本步 visible_when 隐藏的（否则会诱导调用 Unknown tool）。"""
     from gsuid_core.ai_core.register import find_tool_base
-    from gsuid_core.ai_core.agent_run.tools import _SCHED_CREATE_NAMES, _SCHED_MUTATE_NAMES
 
     out: list[str] = []
     for name in names:
@@ -375,10 +370,6 @@ async def visible_offered_names(ctx: RunContext[ToolContext], names: Sequence[st
             logger.debug(t("log.ai.find_tools_prepare_treated_unavailable_fail", p0=name, e=e))
             tool_def = tb.tool
         if not tool_def:
-            continue
-        if name in _SCHED_CREATE_NAMES and not check_sched_create(ctx.deps)[0]:
-            continue
-        if name in _SCHED_MUTATE_NAMES and not check_sched_mutate(ctx.deps)[0]:
             continue
         out.append(name)
     return out

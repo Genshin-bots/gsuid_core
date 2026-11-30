@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
-from typing import Literal, Sequence
+from typing import Literal
 from dataclasses import dataclass
+from collections.abc import Mapping, MutableMapping
 
 from gsuid_core.ai_core.content_guard import is_observation_untrusted
 from gsuid_core.ai_core.control.lines import RES_HANDLE_RE
@@ -19,7 +20,6 @@ from gsuid_core.ai_core.capability_agents.delegation_contracts import (
 
 SpeechPolicy = Literal[
     "free",
-    "silence_only",
     "status_ok",
     "framework_nudge",
     "framework_deliver",
@@ -72,33 +72,69 @@ def non_master_title(user_id: str, persona_name: str | None) -> str:
     return get_master_title(persona_name).strip()
 
 
+SENT_USER_IDS_KEY = "sent_user_ids"
+ASYNC_DISPATCH_UIDS_KEY = "async_dispatch_uids"
+_DEFAULT_UID_BUCKET = "_default_"
+
+
+def _norm_uid(user_id: str | None) -> str:
+    s = str(user_id or "").strip()
+    return s if s else _DEFAULT_UID_BUCKET
+
+
+def _ensure_uid_set(extra: MutableMapping[str, object], key: str) -> set[str]:
+    raw = extra[key] if key in extra else None
+    if isinstance(raw, set):
+        cleaned = {x for x in raw if isinstance(x, str) and x}
+        extra[key] = cleaned
+        return cleaned
+    fresh: set[str] = set()
+    extra[key] = fresh
+    return fresh
+
+
+def note_user_replied(extra: MutableMapping[str, object], user_id: str | None) -> set[str]:
+    """登记本轮已收到可见文本回复的用户 ID，供并发与合批后台派发判重。"""
+    bucket = _ensure_uid_set(extra, SENT_USER_IDS_KEY)
+    bucket.add(_norm_uid(user_id))
+    return bucket
+
+
+def note_async_dispatch_user(extra: MutableMapping[str, object], user_id: str | None) -> None:
+    """登记本轮触发后台任务的用户 ID。"""
+    _ensure_uid_set(extra, ASYNC_DISPATCH_UIDS_KEY).add(_norm_uid(user_id))
+
+
+def turn_needs_async_ack(extra: Mapping[str, object], *, fallback_user_id: str | None = None) -> bool:
+    """判断本轮后台任务发起人是否尚未收到回复（支持并发工具屏障与多人合批隔离）。"""
+    if "parent_create_by" in extra and extra["parent_create_by"] not in ("Chat", "Agent", "TEST"):
+        return False
+    if "is_framework" in extra and extra["is_framework"] is True:
+        return False
+    raw_sent = extra[SENT_USER_IDS_KEY] if SENT_USER_IDS_KEY in extra else None
+    sent_uids = {x for x in raw_sent if isinstance(x, str)} if isinstance(raw_sent, set) else set()
+    raw_async = extra[ASYNC_DISPATCH_UIDS_KEY] if ASYNC_DISPATCH_UIDS_KEY in extra else None
+    async_uids = {x for x in raw_async if isinstance(x, str)} if isinstance(raw_async, set) else set()
+    if async_uids:
+        if SENT_USER_IDS_KEY in extra or sent_uids:
+            return bool(async_uids - sent_uids)
+    elif _norm_uid(fallback_user_id) in sent_uids:
+        return False
+    if "direct_user_sent" in extra and extra["direct_user_sent"] is True:
+        return False
+    sent_order = extra["run_sent_order"] if "run_sent_order" in extra else None
+    return not (isinstance(sent_order, list) and len(sent_order) > 0)
+
+
 @dataclass(frozen=True, slots=True)
 class SpeechContext:
-    """话术策略判定上下文：供轮中门闩、工具发信与 settle 出口共用。"""
+    """话术策略判定上下文：供轮中门闩与工具发信共用。"""
 
-    policy: SpeechPolicy
-    pending_async: bool
-    image_sent: bool
-    has_status_tool: bool
-    tool_calls_so_far: Sequence[str]
-    wait_comfort_sent: bool = False
-    fact_pack_pending: bool = False
-    has_active_task: bool = False
-    render_inflight: bool = False
-    speech_len_hard: int = 0
-    user_asked_detail: bool = False
+    policy: SpeechPolicy = "free"
     forbid_title: str = ""
-    user_text: str = ""
-    is_delivery_wake: bool = False
-
-    @property
-    def inflight(self) -> bool:
-        return bool(self.pending_async or self.render_inflight)
 
 
 def normalize_speech_policy(policy: str) -> SpeechPolicy:
-    if policy == "silence_only":
-        return "silence_only"
     if policy == "status_ok":
         return "status_ok"
     if policy == "framework_nudge":

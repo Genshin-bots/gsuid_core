@@ -298,12 +298,7 @@ async def send_message_by_ai(
                 is_group=_is_group,
                 speech_ctx=SpeechContext(
                     policy=normalize_speech_policy(pol or "free"),
-                    pending_async=False,
-                    image_sent=has_media,
-                    has_status_tool=has_st,
-                    tool_calls_so_far=("send_message_by_ai",),
                     forbid_title=_ban,
-                    user_text=_ev_text,
                 ),
             )
             if _gr.decision is not GateDecision.ALLOW:
@@ -592,9 +587,15 @@ async def send_message_by_ai(
                 _sent_order = tool_ctx.extra["run_sent_order"] if "run_sent_order" in tool_ctx.extra else None
                 if isinstance(_sent_order, list) and text.strip() not in _sent_order:
                     _sent_order.append(text.strip())
-                # 发给当前对话者之后，主通道不再复述同一轮。
+                from gsuid_core.ai_core.agent_run.speech_policy import note_user_replied
+
+                _replied_uid = target_id or (str(ev.user_id) if ev is not None and ev.user_id else "")
+                _sent_uids = note_user_replied(tool_ctx.extra, _replied_uid)
+                _distinct_uids = {str(e.user_id) for e in tool_ctx.events_by_seq.values() if e.user_id}
+                # 单说话人或合批全员均已收到工具直发后，主通道不再复述同一轮。
                 if ev is not None and ev.user_id and target_id == str(ev.user_id):
-                    tool_ctx.extra["direct_user_sent"] = True
+                    if len(_distinct_uids) <= 1 or _distinct_uids.issubset(_sent_uids):
+                        tool_ctx.extra["direct_user_sent"] = True
                 _at_uid = None
 
         if media_parts:

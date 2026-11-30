@@ -77,7 +77,7 @@
 | `tools.py` | 工具五层装配 + exclusive 剥离 + `create_subagent`/`find_tools` 注入 + 构建 pydantic-ai Agent |
 | `loop.py` | `Agent.iter`：墙钟 / thrash / FileOS 折叠 / **可出图候选** / TextPart **话术门闩** / `pre_send_gate` |
 | `settle.py` | history / 输出闸收尾 / 假完成 / **render nudge（双分支含 SILENCE）** / 进度零工具 nudge / UsageLimit |
-| `speech_policy.py` | **单表面出站策略**：`free` / `silence_only` / `status_ok` / `framework_nudge` / `framework_deliver` |
+| `speech_policy.py` | **单表面出站策略与后台接话记账**：`free` / `status_ok` / `framework_nudge` / `framework_deliver` + 用户维度出站账 |
 | `support.py` | 假完成 / thrash / 委派纯函数与常量（无循环依赖） |
 | `state.py` | `RunOnceState` 可变状态袋（含 `speech_policy` / `pending_async_delivery` / `image_sent_this_run`） |
 | `host.py` / `__init__.py` | 宿主协议 + 惰性阶段 mixin 组合到 `GsCoreAIAgent` |
@@ -87,11 +87,10 @@
 
 | 策略 | 何时 | 对用户 |
 |---|---|---|
-| `silence_only` | 异步 subagent ack / 强制沉默 | 只允许 `<SILENCE>` |
-| `framework_nudge` | 假完成 / 出图纠正注入 | 只工具或 `<SILENCE>`，禁止抱怨对白 |
-| `framework_deliver` | Kanban 任务完成回灌 | 先发图，再至多一句角色短句 |
+| `framework_nudge` | 假完成 / 纠正注入 | 只工具或 `<SILENCE>`，禁止抱怨对白 |
+| `framework_deliver` | Kanban / 后台任务完成回灌 | 先发图，再至多一句角色短句 |
 | `status_ok` | 有活跃任务且用户追问进度 | **必须先查** list/artifact，再以「我」的口吻说人话 |
-| `free` | 普通用户轮 | 正常；拦截编排元话语（「让 render 出图」）与未交付完成腔 |
+| `free` | 普通用户轮（含后台派发后接话） | 正常角色表达；仅保留非主人误喊主人称呼硬拦截 |
 
 改环行为后请同步生命周期 §10 与 `docs/AI_AGENT_RUN_REFACTOR_20260808.md`。
 

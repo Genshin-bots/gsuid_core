@@ -1465,34 +1465,23 @@ agent.iter(message_history=self.history + 本轮 user)   # loop.py
             发送工具交付之后仍注入 POST_TOOL，模型可以自己决定要不要再说话
     CallToolsNode → _run_once_on_call_tools
       清洗：embedded thinking / tool_call 伪影 / 参数规范化 / thrash 剥重复 call
-      **先扫**本响应是否有 create_subagent(render_agent)：有则立刻
-        delegated_render + pending_async + silence_only
-        （TextPart 可能排在 ToolCall 前，不能等遍历到 call 才静默）
       parts:
         ToolCall  → log_tool_call / on_trace
                     create_subagent 仅当 agent_profile 解析到 render_agent
-                    才抢先静默（看 profile 字段，不扫 task 正文）
-                    send_message_by_ai → image_sent，解除异步静默
-                    （工具本体由 pydantic-ai 执行；send_message_by_ai 入口
-                     pre_send_gate(channel="tool")；
-                     带台词成功交付 → extra["delivered_with_speech"]）
-        ToolReturn create_subagent → inflight_after_create_subagent_return：
-                    异步 ack / 完成回执确认在途；失败且未 ack 则回滚抢先静默
+                    才置位 delegated_render + pending_async_delivery（只看 profile 字段）
+                    send_message_by_ai → 入口 pre_send_gate(channel="tool")；
+                    发图成功置 image_sent_this_run，带台词成功交付置 direct_user_sent
+        ToolReturn create_subagent → DeliveryGuard.apply_create_subagent_return：
+                    异步 ack 确认在途并置 delegation_inflight；失败/拒派且无在途时回滚标记
         TextPart  → log_text_output；return_mode=by_bot 时按序：
                     0) 本响应含函数 ToolCall → TextPart 全记 unsent，主循环不发；
                        无函数 ToolCall → 终局开口。hosted 搜索不当函数工具。
-                       真人发起的交互主人格轮、本轮还没开口时，第一段 unsent 暂存为
-                       开场句（opening_line.arm_opening_line）；只有派发成功的
-                       create_subagent 会取走、过闸后代发（release_opening_line）。
                     1) SILENCE / 本轮去重
-                    2) **speech_policy.should_block**（delivered/silence_only/…
-                       话术态；DELIVERED 终局只许 SILENCE；发图后拦交付状态汇报；
-                       长结构/念数仍拦。开场句走同一闸，不再用过程词表）
-                    3) **pre_send_gate(channel=main)**  ← 统一合规闸（见 §10.5）
-                    4) 假完成预检：声称办完且 **无 effectual_mutate**
+                    2) **pre_send_gate(channel=main)**（含极简话术环：非主人禁主人称呼、纠正轮禁台词只许工具或沉默）
+                    3) 假完成预检：声称办完且 **无 effectual_mutate**
                        （PIN 拒绝 / 失败 / 只 list 不算写成功）→ 暂扣 fab_blocked
-                    5) 主通道单轮出站配额（`MAIN_CHANNEL_VISIBLE_LIMIT=2`）
-                    6) ALLOW → send_chat_result（呈现层，见 §10.6）
+                    4) 主通道单轮出站配额（`MAIN_CHANNEL_VISIBLE_LIMIT=2`）
+                    5) ALLOW → send_chat_result（呈现层，见 §10.6）
                     unsent 从本轮 new_messages 尾部剥掉（不进 B 轨）
         Thinking  → log_thinking
     End → log_node_transition
@@ -1540,22 +1529,19 @@ agent.iter(message_history=self.history + 本轮 user)   # loop.py
 （`list_for_root`：多节点树的产物挂在 child 上）。执行体完成后按 root 合批入
 `_rt.delivery_pending`，经短窗 flush 精确唤醒对应会话回灌，避免跨 root 串扰。
 
-**出图在途静默（2026-08-16）**：群聊里「先念完整事实包、再 `create_subagent(render_agent)`」
-会把图上的信息误解成气泡正文。修复是**结构通道**，不是业务词表：
+**后台派发应答与出图在途契约（2026-11-30）**：后台任务（`create_subagent` 异步看板、
+`@ai_tools(background=True)` 宽限剥离、`register_kanban_task` 即时派出）采用三层职责分离，
+移除 Python 开场槽与在途静默拦截：
 
-1. `create_subagent` 的 `agent_profile` 解析到 `render_agent` 时（只看 profile 字段，
+1. `ToolReturnPart` 只写静态事实（避免污染持久 `history` 或被 FileOS 折叠吞掉指令），并按触发消息记录 `async_dispatch_uids`。
+2. `create_subagent` 的 `agent_profile` 解析到 `render_agent` 时（只看 profile 字段，
    **不**扫 `task` 正文里的节点名），在 **ToolCall 当下**置 `delegated_render` +
-   `pending_async_delivery` + `speech_policy=silence_only`。同响应先扫 call 再处理 TextPart。
-2. ToolReturn：异步 ack / 完成回执确认在途（`render_ack_seen`）；失败且未 ack 则回滚静默，
-   避免整轮哑火。`pending_async` 期间不注入 POST_TOOL（那会提醒模型「再说一句」）。
-3. `should_block_user_visible_text(..., render_inflight=, has_active_task=)`：
-   在途默认 `<SILENCE>`。开场句一句（不按 12 字，对齐人格 `speech_len_hard`；
-   编排词/过程动词/长结构仍拦）由 `create_subagent` 派发成功后代发；其后静默。
-   清单/多点读数/第二执行者不占额度。
-   活跃任务下「多点读数密度」拦为 `numeric_recitation`，**不进** `presentation_withheld`。
-   `status_ok` 且已查状态工具时放行进度句。发图后另有一句短收尾额度（与在途额度分开）。
-   带函数 ToolCall 的响应里文字一律不发，无 ToolCall 终局开口；一轮对用户只说一句，
-   委派开场句是唯一例外。内容仍走 `pre_send_gate` / `should_block`，不另写过程词表。
+   `pending_async_delivery`；若派发前软拒绝且无在途任务，在 ToolReturn 回滚标记。
+3. 整批并发工具与 FileOS 折叠全部结束后，由 `ToolCircuitBreaker.inject_post_return_nudges`
+   跳过 `POST_TOOL_OUTPUT_CONTRACT`，并比较 `async_dispatch_uids - sent_user_ids`：
+   真人主会话且后台任务发起人本轮尚未收到回复时，向当轮 `UserPromptPart` 注入 `ASYNC_DISPATCH_ACK_NUDGE`；
+   框架回灌轮或发起人已收到回复（含同批并发 `send_message_by_ai`）时，注入 `ASYNC_DISPATCH_SILENCE_NUDGE`。
+   两条控制句均以 `（系统：` 开头，落盘前由 `_relean_user_turn` 自动剥除。
 4. 主人格折叠卡：群聊 **不内嵌 inline_head**（summary + 句柄）；长 `create_subagent` 回执同样折成卡。
    反问时按需 `read_handle`，默认不当事实总线。交付回灌卡 `speech_expand=False`。
 5. `in_flight_short`：`has_active_task` 且剥壳后真人句 ≤48 字 → 跳过语境标签池与向量检索，

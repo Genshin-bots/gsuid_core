@@ -90,8 +90,6 @@ def visible_to_capability_only(ctx: RunContext[ToolContext]) -> bool:
     return capability_only_from_deps(ctx.deps)
 
 
-SCHED_CREATE_OK_KEY = "sched_create_ok"
-SCHED_MUTATE_OK_KEY = "sched_mutate_ok"
 MODEL_DECLARES_VIDEO_KEY = "model_declares_video"
 FIND_TOOLS_RECALLED_KEY = "find_tools_recalled"
 
@@ -129,92 +127,6 @@ def find_tools_recalled(deps: ToolContext, name: str) -> bool:
     extra = deps.extra
     raw = extra[FIND_TOOLS_RECALLED_KEY] if FIND_TOOLS_RECALLED_KEY in extra else None
     return isinstance(raw, list) and name in raw
-
-
-def sched_tool_visibility(
-    *,
-    is_group: bool,
-    address_gated: bool,
-    call_to_self: bool,
-    followup_detected: bool,
-    has_active_schedules: bool,
-    manage_form: bool = False,
-    quoted_tome: bool = False,
-) -> tuple[bool, bool]:
-    """返回 (新建可见, 变更可见)。管理形藏新建，不要求 history 里有 ToolCall。"""
-    addressed = (not is_group) or ((not address_gated) and (call_to_self or followup_detected))
-    managing = followup_detected or manage_form
-    create_ok = addressed and not managing
-    quoted_manage = (not address_gated) and quoted_tome and (has_active_schedules or managing)
-    mutate_ok = (not is_group) or (addressed and (has_active_schedules or managing)) or quoted_manage
-    return create_ok, mutate_ok
-
-
-def visible_when_sched_create(ctx: RunContext[ToolContext]) -> bool:
-    """调度新建恒可见。管理形由 check_func 拒执行，不拆 schema。"""
-    _ = ctx
-    return True
-
-
-def visible_when_sched_mutate(ctx: RunContext[ToolContext]) -> bool:
-    """调度变更恒可见。未点名由 check_func 拒执行，不拆 schema。"""
-    _ = ctx
-    return True
-
-
-_GATE_REJECT_MARKERS: tuple[str, ...] = (
-    "本轮是管理已有条目",
-    "本轮未点名：不要",
-    "当前轮次为未点名跟话或旁白点评",
-)
-
-
-def tool_return_is_gate_reject(content: str) -> bool:
-    """PIN check_func 拒绝回执。outcome 仍可能是 success，世界没改。"""
-    return any(m in content for m in _GATE_REJECT_MARKERS)
-
-
-def check_sched_create(deps: ToolContext) -> tuple[bool, str]:
-    """create_ok=False 时拒 add_*，提示改用查询/修改/取消。后台/能力代理不拦。"""
-    if not deps.allow_user_outbound:
-        return True, ""
-    extra = deps.extra
-    if SCHED_CREATE_OK_KEY not in extra:
-        return True, ""
-    if bool(extra[SCHED_CREATE_OK_KEY]):
-        return True, ""
-    return False, "本轮是管理已有条目：请用查询/修改/取消，不要新建。"
-
-
-def check_sched_mutate(deps: ToolContext) -> tuple[bool, str]:
-    """mutate_ok=False 时拒 list/modify/cancel/pause/resume。后台/能力代理不拦。"""
-    if not deps.allow_user_outbound:
-        return True, ""
-    extra = deps.extra
-    if SCHED_MUTATE_OK_KEY not in extra:
-        return True, ""
-    if bool(extra[SCHED_MUTATE_OK_KEY]):
-        return True, ""
-    return False, "本轮未点名：不要查询/修改/取消定时任务。"
-
-
-def visibility_user_hint(
-    *,
-    is_group: bool,
-    call_to_self: bool,
-    followup_detected: bool,
-    create_ok: bool,
-) -> str:
-    """进当前 user 的结构 hint；用（系统：）包裹以便入史可识别。"""
-    # 发现/委派/回想是否调用交给模型；未点名不得伪装成「管理已有条目」。
-    addressed = (not is_group) or call_to_self or followup_detected
-    if not addressed:
-        return ""
-    if not create_ok:
-        from gsuid_core.ai_core.control.lines import VISIBILITY_MANAGE_EXISTING
-
-        return VISIBILITY_MANAGE_EXISTING
-    return ""
 
 
 _TIMELINE_CUE_RE = re.compile(

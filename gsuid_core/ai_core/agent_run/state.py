@@ -88,21 +88,11 @@ class RunOnceState:
     # 工具返回以 APPROVAL_HALT_MARK 开头：不再向模型要下一轮。
     approval_halted: bool = False
     cancel_ev: Any | None = None
-    # 出站话术：free / silence_only / status_ok / framework_nudge / framework_deliver
+    # 出站话术：free / status_ok / framework_nudge / framework_deliver
     speech_policy: str = "free"
     status_inquiry: bool = False
     pending_async_delivery: bool = False
-    pending_background_tool: bool = False
-    pending_background_with_sibling: bool = False
     image_sent_this_run: bool = False
-
-    @property
-    def blocks_user_speech(self) -> bool:
-        """在途异步任务是否压制本轮主通道回答（混合批兄弟普通工具放行）。"""
-        return self.pending_async_delivery and not (
-            self.pending_background_with_sibling and self.speech_policy != "silence_only"
-        )
-
     has_status_tool_call: bool = False
     last_block_reason: str = ""
     silence_reason: str = ""
@@ -115,14 +105,8 @@ class RunOnceState:
     presentation_withheld_reasons: list[str] = field(default_factory=list)
     # 本轮已暴露给模型的工具名（装配池 ∪ find_tools），供台词标识符泄漏检测。
     exposed_tool_names: list[str] = field(default_factory=list)
-    # 本轮已发过一句等待安慰（出图前）
-    wait_comfort_sent: bool = False
-    # 委派已派出，开场句却没说出去（没写或被闸拦）：回执后允许人格补一句
-    opening_missed: bool = False
     # 有活跃任务且本轮真人句很短：瘦检索、跳过群画像标签，保住委派查询工具。
     in_flight_short: bool = False
-    # 出图委派已收到异步 ack / 完成回执；失败回执在未 ack 时回滚抢先静默。
-    render_ack_seen: bool = False
     # 主通道已成功发送的台词段数（单轮出站配额兜底，见 4.10）
     main_channel_sends: int = 0
     # 本 run 因出站槽丢掉、须从 new_messages 剥掉的 TextPart 正文

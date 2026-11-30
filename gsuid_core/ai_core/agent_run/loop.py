@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-import asyncio
 from typing import Any, Sequence
 
 from pydantic_graph import End
@@ -35,7 +34,6 @@ from gsuid_core.ai_core.control.lines import (
     WALL_CLOCK_WRAP_NUDGE,
     TOKEN_BUDGET_WRAP_NUDGE,
 )
-from gsuid_core.ai_core.protocol_text import is_silence_marker
 from gsuid_core.ai_core.agent_run.host import RunOnceHost
 from gsuid_core.ai_core.request_effort import EffortCapture, effort_capture, take_request_effort
 from gsuid_core.ai_core.agent_run.state import (
@@ -59,15 +57,6 @@ from gsuid_core.ai_core.agent_run.support import (
     prune_stale_capability_images,
     fold_stale_capability_tool_returns,
 )
-from gsuid_core.ai_core.agent_run.opening_line import (
-    arm_opening_line,
-    disarm_opening_line,
-    arm_soft_latency_ack,
-    cancel_opening_timer,
-    turn_expects_opening,
-    has_armed_opening_text,
-    wait_inflight_opening_line,
-)
 from gsuid_core.ai_core.agent_run.speech_policy import (
     SpeechContext,
     non_master_title,
@@ -84,18 +73,6 @@ from gsuid_core.ai_core.configs.provider_router import (
 def _response_has_function_tool_call(parts: Sequence[object]) -> bool:
     """同响应是否含函数工具（不含 hosted NativeToolCall）。"""
     return any(isinstance(p, ToolCallPart) and not isinstance(p, NativeToolCallPart) for p in parts)
-
-
-def send_message_call_has_visible_text(parts: Sequence[object]) -> bool:
-    """同一次回复里已有带台词的 send_message_by_ai：那句就是开口，不再代发开场句。"""
-    for p in parts:
-        if not isinstance(p, ToolCallPart) or p.tool_name != "send_message_by_ai":
-            continue
-        args = p.args_as_dict()
-        raw = args["text"] if "text" in args else ""
-        if isinstance(raw, str) and raw.strip() and not is_silence_marker(raw.strip()):
-            return True
-    return False
 
 
 class LoopPhase:
@@ -138,13 +115,6 @@ class LoopPhase:
             persona_name=self.persona_name,
             session_logger=self._session_logger,
             emit_trace=self._emit_trace,
-        )
-        opening_extra = _require_context(st).extra
-        await wait_inflight_opening_line(opening_extra)
-        DeliveryGuard.absorb_opening_line(
-            st,
-            session_logger=self._session_logger,
-            run_history=agent_run.ctx.state.message_history,
         )
         ToolCircuitBreaker.inject_post_return_nudges(
             st,
@@ -213,13 +183,7 @@ class LoopPhase:
         self._session_logger.log_node_transition("CallToolsNode")
 
         ToolCircuitBreaker.sanitize_and_cap_response(st, node.model_response, create_by=self.create_by)
-        DeliveryGuard.prescan_render_delegation(st, node.model_response.parts)
-        opening_extra = _require_context(st).extra
         saw_tool_call_this_turn = _response_has_function_tool_call(node.model_response.parts)
-        if not saw_tool_call_this_turn:
-            disarm_opening_line(opening_extra)
-        await wait_inflight_opening_line(opening_extra)
-        ack_to_restore = DeliveryGuard.absorb_opening_line(st, session_logger=self._session_logger)
         resp_unsent: list[str] = []
         output_gate.begin_response_batch(_require_context(st).extra)
         ab_attempt_counted = False
@@ -287,15 +251,10 @@ class LoopPhase:
                     _discard(text)
                     continue
 
-                hard = 0
-                if self.create_by in _MAIN_PERSONA_CREATE_BY and self.persona_name:
-                    from gsuid_core.ai_core.persona.chat_style import resolve_chat_style
-
-                    hard = resolve_chat_style(self.persona_name).hard
                 st.saw_final_response = True
                 speech_ctx: SpeechContext | None = None
                 if self.create_by in _MAIN_PERSONA_CREATE_BY and st.return_mode != "return":
-                    speech_ctx = _build_speech_context(self, st, hard=hard)
+                    speech_ctx = _build_speech_context(self, st)
                     if not st.bot:
                         blk, why = evaluate_speech_policy(speech_ctx, text)
                         if blk:
@@ -329,33 +288,6 @@ class LoopPhase:
                 if thinking and not st.thinking_streamed:
                     self._emit_trace("thinking", thinking)
 
-        if (
-            saw_tool_call_this_turn
-            and st.main_channel_sends == 0
-            and not st.wait_comfort_sent
-            and not send_message_call_has_visible_text(node.model_response.parts)
-            and turn_expects_opening(
-                create_by=self.create_by,
-                is_subagent=self.is_subagent,
-                is_framework=st.fw_msg,
-                is_status_inquiry=st.status_inquiry,
-            )
-        ):
-            deliver_flag = st.bot is not None and st.return_mode in ("always", "by_bot")
-            if resp_unsent:
-                disarm_opening_line(opening_extra)
-                arm_opening_line(opening_extra, text=resp_unsent[0], deliver=deliver_flag)
-                if deliver_flag:
-                    arm_soft_latency_ack(
-                        _require_context(st),
-                        cancel_ev=st.cancel_ev if isinstance(st.cancel_ev, asyncio.Event) else None,
-                    )
-            elif not has_armed_opening_text(opening_extra):
-                disarm_opening_line(opening_extra)
-                arm_opening_line(opening_extra, text="", deliver=deliver_flag)
-        else:
-            disarm_opening_line(opening_extra)
-
         if resp_unsent:
             st.unsent_texts.extend(resp_unsent)
             unsent_left = list(resp_unsent)
@@ -366,10 +298,6 @@ class LoopPhase:
                     continue
                 kept_parts.append(p)
             node.model_response.parts = kept_parts
-        if ack_to_restore and not any(
-            isinstance(p, TextPart) and p.content.strip() == ack_to_restore.strip() for p in node.model_response.parts
-        ):
-            node.model_response.parts = [TextPart(content=ack_to_restore), *node.model_response.parts]
 
         ToolCircuitBreaker.record_response_thrash(st, resp_tool_calls)
         _record_call_tools_metrics(self, st, node, statistics_manager)
@@ -411,14 +339,6 @@ class LoopPhase:
                     elif isinstance(node, CallToolsNode):
                         await self._run_once_on_call_tools(st, node, statistics_manager)
                     elif isinstance(node, End):
-                        if st.context is not None:
-                            disarm_opening_line(st.context.extra)
-                            await wait_inflight_opening_line(st.context.extra)
-                            DeliveryGuard.absorb_opening_line(
-                                st,
-                                session_logger=self._session_logger,
-                                run_history=agent_run.ctx.state.message_history,
-                            )
                         logger.debug(i18n_t("log.agent.node_trigger_end"))
                         logger.debug(i18n_t("log.agent.run_ended_final_result_generated"))
                         self._session_logger.log_node_transition("End")
@@ -433,8 +353,6 @@ class LoopPhase:
 
             return await self._run_once_settle_result(st, agent_run, statistics_manager)
         finally:
-            if st.context is not None:
-                disarm_opening_line(st.context.extra)
             from gsuid_core.ai_core.planning.kanban_executor import release_inline_claimed_roots
 
             release_inline_claimed_roots(st.run_extra)
@@ -455,14 +373,12 @@ async def _push_stream_text_delta(
         if thought:
             st.thinking_streamed = True
             host._emit_trace("thinking_delta", thought)
-    if not visible or st.speech_policy == "silence_only":
+    if not visible:
         return
     if st.suppress_intermediate_text and st.stream_saw_fn_tool:
         return
     bot = st.bot if st.outbound_stream else None
     if bot is not None:
-        if st.context is not None and visible.strip():
-            cancel_opening_timer(st.context.extra)
         bot.enqueue_text_delta(visible)
 
 
@@ -647,7 +563,6 @@ def _dispatch_tool_call_part(
         if _tool_call_targets_render_agent(part):
             st.delegated_render = True
             st.pending_async_delivery = True
-            st.speech_policy = "silence_only"
     if is_status_tool_name(call_eff_name):
         st.has_status_tool_call = True
         _require_context(st).extra["has_status_tool"] = True
@@ -665,32 +580,15 @@ def _dispatch_tool_call_part(
         pass
 
 
-def _build_speech_context(host: RunOnceHost, st: RunOnceState, *, hard: int) -> SpeechContext:
-    fact_pending = bool(st.saw_structured_return and not st.delegated_render and not st.image_sent_this_run)
+def _build_speech_context(host: RunOnceHost, st: RunOnceState) -> SpeechContext:
     gate_extra = _require_context(st).extra
     at_raw = gate_extra["at_user_id"] if "at_user_id" in gate_extra else None
     addr = str(at_raw) if isinstance(at_raw, str) and at_raw else ""
     if not addr and st.ev is not None and st.ev.user_id:
         addr = str(st.ev.user_id)
-    user_q = (
-        st.ev.raw_text
-        if st.ev is not None and st.ev.raw_text
-        else (st.last_user_question or (st.user_message if isinstance(st.user_message, str) else ""))
-    )
     return SpeechContext(
         policy=normalize_speech_policy(st.speech_policy),
-        pending_async=st.blocks_user_speech,
-        image_sent=st.image_sent_this_run,
-        has_status_tool=st.has_status_tool_call,
-        tool_calls_so_far=st.tool_call_list,
-        wait_comfort_sent=st.wait_comfort_sent,
-        fact_pack_pending=fact_pending,
-        has_active_task=st.has_active_task,
-        render_inflight=bool(st.delegated_render and not st.image_sent_this_run),
-        speech_len_hard=hard,
-        user_asked_detail=False,
         forbid_title=non_master_title(addr, host.persona_name),
-        user_text=user_q,
     )
 
 

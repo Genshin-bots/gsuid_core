@@ -138,7 +138,7 @@ def _should_deliver_withheld(
         return False
     if st.return_mode not in ("always", "by_bot"):
         return False
-    if st.image_sent_this_run or st.delegated_render or st.blocks_user_speech:
+    if st.image_sent_this_run or st.delegated_render or st.pending_async_delivery:
         return False
     if skip_report_exit:
         return True
@@ -784,7 +784,7 @@ def _remember_outbound_on_silence_for(host: RunOnceHost, st: RunOnceState, resul
 
 def _pure_meme_reply_expected(st: RunOnceState) -> bool:
     """被寻址/私聊轮才要求纯表情未命中时改口短台词；群聊旁观轮允许静默。"""
-    if st.blocks_user_speech or st.ev is None:
+    if st.fw_msg or st.ev is None:
         return False
     if not st.ev.group_id:
         return True

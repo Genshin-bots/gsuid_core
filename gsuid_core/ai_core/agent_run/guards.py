@@ -6,8 +6,6 @@ from typing import Callable, Sequence, Awaitable
 from dataclasses import dataclass
 
 from pydantic_ai.messages import (
-    TextPart,
-    ModelMessage,
     ModelRequest,
     ToolCallPart,
     ModelResponse,
@@ -23,10 +21,9 @@ from gsuid_core.ai_core.delivery import send_chat_result, extract_pure_meme_quer
 from gsuid_core.ai_core.thinking import _split_embedded_thinking
 from gsuid_core.ai_core.control.lines import (
     TOOL_FAIL_FUSE_NUDGE,
-    PENDING_BACKGROUND_TOOL_HOLD,
+    ASYNC_DISPATCH_ACK_NUDGE,
+    ASYNC_DISPATCH_SILENCE_NUDGE,
     BACKGROUND_TOOL_PENDING_PREFIX,
-    PENDING_BACKGROUND_TOOL_OPENING,
-    PENDING_BACKGROUND_TOOL_MIXED_NOTE,
 )
 from gsuid_core.ai_core.protocol_text import is_silence_marker, remainder_after_protocol_tags
 from gsuid_core.ai_core.session_logger import AISessionLogger
@@ -52,24 +49,22 @@ from gsuid_core.ai_core.agent_run.support import (
     tool_return_is_hard_error,
     absorb_run_image_delivered,
     _tool_return_is_async_pending,
-    _tool_call_targets_render_agent,
     _tool_return_is_effectual_write,
     _update_thrash_streak_for_response,
 )
 from gsuid_core.ai_core.control.directive import GateDecision
-from gsuid_core.ai_core.agent_run.opening_line import take_opening_result
 from gsuid_core.ai_core.agent_run.speech_policy import (
     MAIN_CHANNEL_VISIBLE_LIMIT,
     SpeechContext,
+    note_user_replied,
+    turn_needs_async_ack,
     content_is_render_candidate,
 )
 from gsuid_core.ai_core.control.outbound_detectors import TECH_DUMP_TOOL_SHIELD, is_tech_dump
 from gsuid_core.ai_core.capability_agents.delegation_contracts import (
     DELEGATION_INFLIGHT_KEY as _DELEGATION_INFLIGHT_KEY,
-    PENDING_DELEGATION_HOLD as _PENDING_DELEGATION_HOLD,
     POST_TOOL_FAIL_CONTRACT as _POST_TOOL_FAIL_CONTRACT,
     POST_TOOL_OUTPUT_CONTRACT as _POST_TOOL_OUTPUT_CONTRACT,
-    PENDING_DELEGATION_OPENING as _PENDING_DELEGATION_OPENING,
     POST_TOOL_FAIL_CONTRACT_RENDER as _POST_TOOL_FAIL_CONTRACT_RENDER,
     POST_TOOL_OUTPUT_CONTRACT_RENDER as _POST_TOOL_OUTPUT_CONTRACT_RENDER,
     POST_TOOL_FAIL_CONTRACT_CAPABILITY as _POST_TOOL_FAIL_CONTRACT_CAPABILITY,
@@ -79,8 +74,9 @@ from gsuid_core.ai_core.capability_agents.delegation_contracts import (
     web_search_delegate_line as _web_search_delegate_line,
     receipt_has_rendered_image as _receipt_has_rendered_image,
     tool_return_is_delegation_refusal as _tool_return_is_delegation_refusal,
-    inflight_after_create_subagent_return as _inflight_after_create_subagent_return,
 )
+
+_BACKGROUND_INFLIGHT_KEY = "background_inflight"
 
 _MAX_TOOL_CALLS_PER_RESPONSE = 30
 # 能力代理交付/落盘通道永不被单工具失败熔断封杀，避免收集完数据却无法 artifact_put。
@@ -149,104 +145,38 @@ class DeliveryGuard:
         if "image_sent_this_run" not in extra or extra["image_sent_this_run"] is not True:
             return
         st.image_sent_this_run = True
-        # 发图仅清偿出图委派；同轮仍有后台工具在跑时必须保持在途状态
-        if not st.pending_background_tool:
+        has_inflight = (_DELEGATION_INFLIGHT_KEY in extra and extra[_DELEGATION_INFLIGHT_KEY] is True) or (
+            _BACKGROUND_INFLIGHT_KEY in extra and extra[_BACKGROUND_INFLIGHT_KEY] is True
+        )
+        if not has_inflight:
             st.pending_async_delivery = False
-            if st.speech_policy == "silence_only":
-                st.speech_policy = "framework_deliver" if st.fw_msg else "free"
 
     @staticmethod
     def apply_create_subagent_return(st: RunOnceState, part: ToolReturnPart, body: str) -> None:
-        """create_subagent 回执状态转移：ack 确认在途，失败且未 ack 回滚抢先静默。"""
+        """create_subagent 回执状态转移：确认后台在途或回滚失败前抢先标记。"""
+        extra = _require_context(st).extra
+        has_inflight = (_DELEGATION_INFLIGHT_KEY in extra and extra[_DELEGATION_INFLIGHT_KEY] is True) or (
+            _BACKGROUND_INFLIGHT_KEY in extra and extra[_BACKGROUND_INFLIGHT_KEY] is True
+        )
         async_ack = bool(_tool_return_is_async_pending(part) or ("后台执行" in body) or ("自动回灌" in body))
+        failed = _tool_return_looks_failed(part)
         refused = _tool_return_is_delegation_refusal(body)
         render_done = _receipt_has_rendered_image(body)
-        pending, delegated, policy, ack = _inflight_after_create_subagent_return(
-            failed=_tool_return_looks_failed(part),
-            refused=refused,
-            async_ack=async_ack,
-            render_done=render_done,
-            ack_seen=st.render_ack_seen,
-            pending_async=st.pending_async_delivery,
-            delegated_render=st.delegated_render,
-            speech_policy=st.speech_policy,
-            is_framework=st.fw_msg,
-        )
-        st.pending_async_delivery = pending
-        st.delegated_render = delegated
-        st.speech_policy = policy
-        st.render_ack_seen = ack
-        if async_ack:
-            st.pending_background_with_sibling = False
-            _require_context(st).extra[_DELEGATION_INFLIGHT_KEY] = True
-        if (
-            not _tool_return_looks_failed(part)
-            and not refused
-            and not async_ack
-            and not render_done
-            and content_is_render_candidate(tool_name="create_subagent", content=body, fileos_folded=False)
-        ):
-            st.saw_structured_return = True
-
-    @staticmethod
-    def apply_background_tool_return(st: RunOnceState, *, has_actionable_sibling: bool = False) -> None:
-        """长耗时工具转后台后的状态转移：记录在途标记；无同轮可交付工具时锁静默策略。"""
-        st.pending_background_tool = True
-        st.pending_async_delivery = True
-        if has_actionable_sibling and st.speech_policy != "silence_only":
-            st.pending_background_with_sibling = True
-        else:
-            st.pending_background_with_sibling = False
-            st.speech_policy = "silence_only"
-
-    @staticmethod
-    def absorb_opening_line(
-        st: RunOnceState,
-        *,
-        session_logger: AISessionLogger,
-        run_history: Sequence[ModelMessage] | None = None,
-    ) -> str:
-        """工具代发的开场句记进本轮出站账；未发出则标 opening_missed 供后续补一句。"""
-        result = take_opening_result(_require_context(st).extra)
-        if result is None:
-            return ""
-        if not result.text:
-            if result.source in ("create_subagent", "background_tool"):
-                st.opening_missed = True
-            return ""
-        restored = ""
-        if result.delivered:
-            st.main_channel_sends += 1
-            delivered_text = result.text.strip()
-            for idx, item in enumerate(st.unsent_texts):
-                if item.strip() == delivered_text:
-                    st.unsent_texts.pop(idx)
-                    break
-            # soft_latency_ack 发出时仅往尚未送出过的尾响应补回 TextPart，既保 §1.7 又不丢历史上下文
-            if result.source == "soft_latency_ack":
-                if run_history:
-                    tail = run_history[-1]
-                    if isinstance(tail, ModelResponse) and not any(
-                        isinstance(p, TextPart) and p.content.strip() == delivered_text for p in tail.parts
-                    ):
-                        tail.parts = [TextPart(content=result.text), *tail.parts]
-                else:
-                    restored = result.text
-        st.wait_comfort_sent = True
-        st.ooc_blocked.clear()
-        session_logger.log_task_ack(result.text, source=result.source)
-        return restored
-
-    @staticmethod
-    def prescan_render_delegation(st: RunOnceState, parts: Sequence[object]) -> None:
-        """同响应 TextPart 可能排在 ToolCall 前：先扫出图委派，避免念包抢跑。"""
-        for part in parts:
-            if isinstance(part, ToolCallPart) and part.tool_name == "create_subagent":
-                if _tool_call_targets_render_agent(part):
-                    st.delegated_render = True
-                    st.pending_async_delivery = True
-                    st.speech_policy = "silence_only"
-                    break
+        if (failed or refused) and not has_inflight:
+            st.pending_async_delivery = False
+            st.delegated_render = False
+        elif async_ack:
+            st.pending_async_delivery = True
+            extra[_DELEGATION_INFLIGHT_KEY] = True
+        elif render_done:
+            st.delegated_render = True
+            if not has_inflight:
+                st.pending_async_delivery = False
+        elif not failed and not refused:
+            if not has_inflight:
+                st.pending_async_delivery = False
+            if content_is_render_candidate(tool_name="create_subagent", content=body, fileos_folded=False):
+                st.saw_structured_return = True
 
     @staticmethod
     def record_speech_block(
@@ -352,7 +282,6 @@ class DeliveryGuard:
                     record_output_block(st, session_logger, "output_gate_fallback", text)
                 discard_preview(text)
                 fb = gr.send_text
-                fb_sent = False
                 if fb:
                     try:
                         await send_chat_result(
@@ -366,12 +295,13 @@ class DeliveryGuard:
                         run_sent_texts.add(fb)
                         if fb not in run_sent_order:
                             run_sent_order.append(fb)
+                        note_user_replied(
+                            _require_context(st).extra,
+                            str(st.ev.user_id) if st.ev is not None and st.ev.user_id else "",
+                        )
                         st.main_channel_sends += 1
-                        fb_sent = True
                     except Exception as me:
                         logger.debug(i18n_t("log.agent.text_send_fail_failed", _e=me))
-                if fb_sent:
-                    st.wait_comfort_sent = True
                 return ab_attempt_counted
             if gr.decision is GateDecision.ALLOW and gr.send_text:
                 text = gr.send_text
@@ -412,11 +342,15 @@ class DeliveryGuard:
             at = str(at_uid) if isinstance(at_uid, str) and at_uid else None
             if await try_send_gated(text, at):
                 st.ooc_blocked.clear()
-                st.wait_comfort_sent = True
+                note_user_replied(extra, at or (str(st.ev.user_id) if st.ev is not None and st.ev.user_id else ""))
         elif text and st.return_mode == "return" and not st.fake_done_retry:
             run_sent_texts.add(text)
             if text not in run_sent_order:
                 run_sent_order.append(text)
+            note_user_replied(
+                _require_context(st).extra,
+                str(st.ev.user_id) if st.ev is not None and st.ev.user_id else "",
+            )
         return ab_attempt_counted
 
     @staticmethod
@@ -541,12 +475,6 @@ class ToolCircuitBreaker:
         tripped_fail_streak = 0
         tripped_tools: list[str] = []
         batch_failed_tools: set[str] = set()
-        has_non_pending_return = any(
-            isinstance(p, ToolReturnPart)
-            and not _tool_return_is_async_pending(p)
-            and not _is_background_tool_pending(p.content)
-            for p in request.parts
-        )
 
         for part in request.parts:
             if not isinstance(part, ToolReturnPart):
@@ -557,9 +485,10 @@ class ToolCircuitBreaker:
                 if part.tool_call_id and part.tool_call_id in st.effective_tool_names
                 else (part.tool_name or "")
             )
-            if (eff_name == "create_subagent" and _tool_return_is_async_pending(part)) or _is_background_tool_pending(
-                part.content
-            ):
+            if _is_background_tool_pending(part.content):
+                st.pending_async_delivery = True
+                _require_context(st).extra[_BACKGROUND_INFLIGHT_KEY] = True
+            elif eff_name in ("create_subagent", "register_kanban_task") and _tool_return_is_async_pending(part):
                 st.pending_async_delivery = True
             elif not _tool_return_is_async_pending(part):
                 if tool_return_is_hard_error(part):
@@ -695,11 +624,8 @@ class ToolCircuitBreaker:
                         part.content = _summarize_structured_data(part.content) + fold_suffix
                     elif content_is_render_candidate(tool_name=eff_name, content=part.content, fileos_folded=False):
                         st.saw_structured_return = True
-                    raw_bg_body = raw_tr if raw_tr is not None else part.content
                     if eff_name == "create_subagent":
                         DeliveryGuard.apply_create_subagent_return(st, part, part.content)
-                    elif _is_background_tool_pending(raw_bg_body):
-                        DeliveryGuard.apply_background_tool_return(st, has_actionable_sibling=has_non_pending_return)
                     if eff_name == "send_message_by_ai":
                         DeliveryGuard.apply_send_message_return(st)
             elif type(part) is ToolReturnPart and eff_name == "create_subagent":
@@ -707,10 +633,6 @@ class ToolCircuitBreaker:
                     raw_tr if isinstance(raw_tr, str) else (part.content if isinstance(part.content, str) else "")
                 )
                 DeliveryGuard.apply_create_subagent_return(st, part, body_raw)
-            elif type(part) is ToolReturnPart and _is_background_tool_pending(
-                raw_tr if raw_tr is not None else part.content
-            ):
-                DeliveryGuard.apply_background_tool_return(st, has_actionable_sibling=has_non_pending_return)
             elif type(part) is ToolReturnPart and eff_name == "send_message_by_ai":
                 DeliveryGuard.apply_send_message_return(st)
 
@@ -792,31 +714,20 @@ class ToolCircuitBreaker:
                 if _tool_return_looks_failed(part):
                     any_fail = True
             if st.pending_async_delivery:
+                any_actionable = False
                 extra = _require_context(st).extra
-                has_delegation_pending = st.delegated_render or (
-                    _DELEGATION_INFLIGHT_KEY in extra and extra[_DELEGATION_INFLIGHT_KEY] is True
+                fb_uid = str(st.ev.user_id) if st.ev is not None and st.ev.user_id else ""
+                nudge = (
+                    ASYNC_DISPATCH_ACK_NUDGE
+                    if turn_needs_async_ack(extra, fallback_user_id=fb_uid)
+                    else ASYNC_DISPATCH_SILENCE_NUDGE
                 )
-                if st.pending_background_tool and not has_delegation_pending and any_actionable:
-                    if not any(
-                        isinstance(p, UserPromptPart) and p.content == PENDING_BACKGROUND_TOOL_MIXED_NOTE
-                        for p in request.parts
-                    ):
-                        request.parts = [*request.parts, UserPromptPart(content=PENDING_BACKGROUND_TOOL_MIXED_NOTE)]
-                else:
-                    any_actionable = False
-                    use_bg_hold = st.pending_background_tool and not has_delegation_pending
-                    if st.opening_missed and st.main_channel_sends == 0 and not st.wait_comfort_sent:
-                        hold = PENDING_BACKGROUND_TOOL_OPENING if use_bg_hold else _PENDING_DELEGATION_OPENING
-                    else:
-                        hold = PENDING_BACKGROUND_TOOL_HOLD if use_bg_hold else _PENDING_DELEGATION_HOLD
-                    hold_markers = (
-                        _PENDING_DELEGATION_HOLD,
-                        _PENDING_DELEGATION_OPENING,
-                        PENDING_BACKGROUND_TOOL_HOLD,
-                        PENDING_BACKGROUND_TOOL_OPENING,
-                    )
-                    if not any(isinstance(p, UserPromptPart) and p.content in hold_markers for p in request.parts):
-                        request.parts = [*request.parts, UserPromptPart(content=hold)]
+                if not any(
+                    isinstance(p, UserPromptPart)
+                    and p.content in (ASYNC_DISPATCH_ACK_NUDGE, ASYNC_DISPATCH_SILENCE_NUDGE)
+                    for p in request.parts
+                ):
+                    request.parts = [*request.parts, UserPromptPart(content=nudge)]
             if any_actionable:
                 ok_c, fail_c = _post_tool_contracts_for(
                     create_by,

@@ -122,7 +122,7 @@ def master_title_directive(title: str) -> Directive:
     )
 
 
-# ── A. 极简话术策略环（仅保留非主人误喊主人称呼与异步静默硬底线）──────────────
+# ── A. 极简话术策略环（仅保留非主人误喊主人称呼与纠正轮禁言两条硬底线）──────────────
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,18 +138,6 @@ _SPEECH_RING: tuple[SpeechPolicyRule, ...] = (
     SpeechPolicyRule(
         "master_title",
         lambda ctx, body: title_mentioned(ctx.forbid_title, body),
-    ),
-    SpeechPolicyRule("post_image_ok", lambda ctx, _body: ctx.image_sent, block=False),
-    SpeechPolicyRule(
-        "wait_ack_once",
-        lambda ctx, body: (
-            (ctx.inflight or ctx.policy == "silence_only") and not ctx.wait_comfort_sent and len(body) <= 80
-        ),
-        block=False,
-    ),
-    SpeechPolicyRule(
-        "silence_only_or_async",
-        lambda ctx, _body: ctx.inflight or ctx.policy == "silence_only",
     ),
     SpeechPolicyRule(
         "framework_nudge_no_speech",

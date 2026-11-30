@@ -418,39 +418,34 @@ async def _dispatch_via_kanban(
     mark_deferred_main_delivery(root.id)
     asyncio.create_task(kick_root(root.id))
 
-    from gsuid_core.ai_core.agent_run.opening_line import release_opening_line
+    from gsuid_core.ai_core.agent_run.speech_policy import note_async_dispatch_user
     from gsuid_core.ai_core.capability_agents.delegation_contracts import (
         format_deferred_subagent_ack,
     )
 
-    opening = await release_opening_line(ctx.deps)
-    spoken = opening.text if opening is not None else ""
-    opening_missed = opening is not None and not opening.text
-
     extra = ctx.deps.extra
+    caller_uid = str(ctx.deps.ev.user_id) if ctx.deps.ev is not None and ctx.deps.ev.user_id else ""
     _raw_cb = extra["parent_create_by"] if "parent_create_by" in extra else ""
     parent_cb = _raw_cb if isinstance(_raw_cb, str) else ""
     wait_sec = _kanban_wait_sec(parent_cb)
     handle = delegation_handle(root.id)
     if wait_sec <= 0:
+        note_async_dispatch_user(extra, caller_uid)
         return format_deferred_subagent_ack(
             ordinal=root.ordinal,
             pid=pid,
             handle=handle,
-            spoken=spoken,
-            opening_missed=opening_missed,
         )
     deleg = await await_delegation(handle, wait_sec=wait_sec)
     if deleg is None:
         return f"⚠️ Kanban 任务记录消失（task_id={root.id}）；可能被并发删除，请到 webconsole 看任务列表。"
     final = await AIAgentTask.get_by_id(root.id)
     if final is None or final.status not in ("completed", "failed", "cancelled", "waiting_approval"):
+        note_async_dispatch_user(extra, caller_uid)
         return format_deferred_subagent_ack(
             ordinal=root.ordinal,
             pid=pid,
             handle=handle,
-            spoken=spoken,
-            opening_missed=opening_missed,
         )
 
     is_completed = final.status == "completed"

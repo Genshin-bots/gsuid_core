@@ -75,10 +75,10 @@ worker 子进程，脚本在那些 worker 里跑，不在 Core 的 Python 解释
 `check_func → tool_health 熔断门 → approval 审批闸 → _execute_post_approval（后台宽限 / 同步超时 → 健康度 → 归一化）`。
 
 - **准入闸（`should_detach_background`）**：仅当 `allow_user_outbound=True`、非 `TEST`/`mcp_server`、`return_mode != "return"`、`ev.task_event is None` 且具备存活 WS 推送通道（`WS_BOT_ID in gss.active_bot` 或 `bot.bot.bot is not None`）时允许转后台；HTTP 接口、评测端点与子代理一律同步等待至 `timeout`。
-- **短宽限同步 → 超限转后台**：先等 `background_grace` 秒（默认 `5.0`），宽限内完成直返（内部 `asyncio.TimeoutError` 与同步路径一致记失败不炸环）；超限后保留任务在后台继续跑、释放主会话锁，返回以 `BACKGROUND_TOOL_PENDING_PREFIX` 开头的非终态回执，并联动开场句（含 `soft_latency_ack` 已发场景）。
+- **短宽限同步 → 超限转后台**：先等 `background_grace` 秒（默认 `5.0`），宽限内完成直返（内部 `asyncio.TimeoutError` 与同步路径一致记失败不炸环）；超限后保留任务在后台继续跑、释放主会话锁，返回以 `BACKGROUND_TOOL_PENDING_PREFIX` 开头的静态事实回执，并登记 `note_async_dispatch_user`。
 - **去重与生命周期**：按 `(tool_name, session/scope, user_id, sha256(args_key)[:12])` 去重防连点（异参/跨群不误吞）；`unregister_tools_of_plugin` 热重载卸载插件时取消在途任务，`cancel_background_tools_on_shutdown`（`priority=-10`）早于会话落盘取消在途任务。
 - **共享回灌内核（`async_delivery.py`）**：与 `kanban_executor` 共用 `build_delivery_event`（清空旧 `msg_id`/附件/`raw_text`/`task_event`）、`resolve_live_bot/session`、`build_delivery_hints`、`sanitize_fallback_spoken`（无 session 降级剥离资源 ID 与内部提示词）与 `note_delivery_followup_if_sent`。后台纯归一化只登记 RM 资源 ID、绝不提前 `bot.send()` 防重复发图。
-- **DeliveryGuard 隔离**：`RunOnceState.pending_background_tool` 与 `create_subagent` 委派分离——不写 `_DELEGATION_INFLIGHT_KEY`（不阻塞同轮委派）、使用专属 `PENDING_BACKGROUND_TOOL_*` 控制句（`control/lines.py`）、`send_message_by_ai` 发图不清后台在途态、同轮混合普通工具时不强切 `silence_only`。`lean_delivery_frame` 保留 `res_`/`img_` 句柄，`prepare.py` 同步置位 `delivery_has_image`。
+- **DeliveryGuard 与后置临时提示**：后台剥离置位 `_BACKGROUND_INFLIGHT_KEY` 与 `pending_async_delivery`（不写 `_DELEGATION_INFLIGHT_KEY`，不阻塞同轮委派；`send_message_by_ai` 发图不清后台在途态）。整批工具结束后由 `ToolCircuitBreaker.inject_post_return_nudges` 按用户维度出站账注入入史前自动剥除的 `ASYNC_DISPATCH_ACK_NUDGE` / `ASYNC_DISPATCH_SILENCE_NUDGE`。`lean_delivery_frame` 保留 `res_`/`img_` 句柄，`prepare.py` 同步置位 `delivery_has_image`。
 
 ## 7.2 工具分类（category）与加载方式
 
@@ -471,31 +471,15 @@ generated_profile 由 `mcp/profile_generator.py` 用 `task_level="high"` 异步�
 编排词、交付状态汇报、长结构报告体、完成态和在途多说仍然拦截。拦住后先让模型重说一次，重说仍不合格才沉默。已经说过一句等待的在途句，以及纠正轮里再次被拦的话，不再重说。`text=` 与 TextPart 共用 `should_block`。
 配图发送不再把多段说明判成 `report_speech`。`send_message_by_ai` 话术不合格时整次不发，把原因退回给模型改写。不是第二条说话人。
 
-**出图在途（2026-08-16）**：`create_subagent` 的 `agent_profile` 解析到 `render_agent` 时
-（只看 profile 字段），ToolCall 当下即 `silence_only`。失败且未 ack 则回滚。在途默认
-`<SILENCE>`。开场句一句（**不按 12 字**，对齐人格 `speech_len_hard`；编排词/过程动词/
-长结构仍拦）由 `create_subagent` 代发，见下文「委派开场句」；之后默认静默。
-清单/念白/第二执行者不占额度。
-群聊折叠卡无 `inline_head`，长委派回执同样折成卡。
-**一轮只说一句（2026-10-15）**：带**函数** ToolCall 的回复里，文字一律不由主循环发送，
-记 unsent，从 `new_messages` 尾部剥掉。工具结果回来后，无 ToolCall 的回复才开口。
-hosted 搜索不当函数工具。闲聊可以先 `search_cognition` 再答，用户只看到结果后的那一句。
-**委派开场句**：重任务例外，开工前先应一声。loop 在 CallToolsNode 用
-`agent_run/opening_line.arm_opening_line` 暂存同一次回复里的第一段文字（只在真人发起的
-交互主人格轮、本轮还没开口时）。`create_subagent` 派发成功、`kick_root` 之后调
-`release_opening_line`：过 `should_block`（silence_only 首句额度）与 `pre_send_gate(channel="tool")`，
-通过才经 `send_chat_result` 发出，记进 `run_sent_texts`。槽被第一个调用取走，并列的第二个
-`create_subagent` 拿不到；校验被拒的派发不开口。回执 `format_deferred_subagent_ack` 写明
-「开场句已发：……，只输出 <SILENCE>」；没写或被闸拦时改为允许当前人格补一句，
-`PENDING_DELEGATION_HOLD` 换成 `PENDING_DELEGATION_OPENING`。下一次 ModelRequestNode 由
-`_absorb_opening_line` 记账（`main_channel_sends` / `wait_comfort_sent`）。
-框架不代写开场句：`persona.json` 的 `task_ack` 与 `ModelRetry` 打回重写都已删除。
-return 模式（网页对话 / 评测）只记账不经 bot 发送。轻工具（回想 / 网页检索）不开口。
-内部轻量节点（`memory_curator` / `scheduler_assistant` / `internal_reporter`）同步直跑不发开场句，其余节点一律走看板后台。
+**一轮只说一句与后台派发后置接话（2026-11-30）**：带**函数** ToolCall 的回复里，文字一律不由主循环发送，
+记 unsent，从 `new_messages` 尾部剥掉；工具结果回来后，无 ToolCall 的回复才开口（hosted 搜索不当函数工具）。
+- **三层解耦**：`create_subagent`、`@ai_tools(background=True)` 与即时 `register_kanban_task` 的 `ToolReturnPart` 只写永久为真的静态事实（避免污染持久 `history` 或被 FileOS 长卡折叠吞掉规则），并调用 `note_async_dispatch_user` 记录触发用户 ID；
+- **并发屏障与多人合批隔离**：`send_message_by_ai` 与主通道发送按用户维度登记 `sent_user_ids`。等整批并发工具全部执行完、FileOS 折叠完成后，由 `ToolCircuitBreaker.inject_post_return_nudges` 比较 `async_dispatch_uids - sent_user_ids`：若发起人尚未收到本轮回复且非框架回灌轮，向当轮 `UserPromptPart` 注入 `ASYNC_DISPATCH_ACK_NUDGE`（提示角色简短应一声），否则注入 `ASYNC_DISPATCH_SILENCE_NUDGE`（提示 `<SILENCE>`），落盘前由 `_relean_user_turn` 自动剥除；
+- **出图在途标记**：`create_subagent` 目标为 `render_agent` 时置位 `delegated_render + pending_async_delivery`（派发前拒派且无在途时回滚）；内部轻量节点（`memory_curator` / `scheduler_assistant` / `internal_reporter`）同步直跑，其余节点走看板后台。
 **委派并列（2026-09-25）**：同一次模型回复里的多个 `create_subagent` 由运行时一起开工。
 框架不会把一条任务自动拆成多次调用；模型没在这一次里并列发出的，deferred 回执之后
 同 run 再补会被挡住，等回灌再决定自己答还是 `render_agent`。
-HTTP SSE 的 `: ping` 不是开场句。只有图、模型没写字时直接出 attachment，不补固定台词。
+HTTP SSE 的 `: ping` 不是可见台词。只有图、模型没写字时直接出 attachment，不补固定台词。
 
 **状态**：仅 `ToolContext.extra["output_gate"]` → 类型化 `GateBag`（会话重启即丢，无旧键）。
 

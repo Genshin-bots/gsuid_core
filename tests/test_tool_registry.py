@@ -15,7 +15,7 @@ from collections.abc import Callable, Awaitable
 import pytest
 from PIL import Image
 from pydantic import BaseModel
-from pydantic_ai import ToolReturn
+from pydantic_ai import RunContext, ToolReturn
 from pydantic_ai.tools import Tool
 from pydantic_ai.messages import (
     ImageUrl,
@@ -532,35 +532,22 @@ def test_subagent_kanban_lifecycle_and_seed_integrity(
         pause_my_kanban_tree,
         resume_my_kanban_tree,
     )
-    from gsuid_core.ai_core.buildin_tools.visibility import (
-        SCHED_MUTATE_OK_KEY,
-        check_sched_mutate,
-        sched_tool_visibility,
-    )
     from gsuid_core.ai_core.capability_agents.runner import _node_primary_tools_all_failed
     from gsuid_core.ai_core.buildin_tools.control_tools import check_delegation
     from gsuid_core.ai_core.buildin_tools.message_sender import send_message_by_ai
     from gsuid_core.ai_core.capability_agents.delegation_contracts import receipt_has_rendered_image
 
-    # 1) 种子工具名完整性与定时任务管理可见性
+    # 1) 种子工具名完整性：定时任务全族不挂正则意图 check_func，靠入站群聊门 + 模型判断 + user_id 归属隔离
     for tool_name in (
         *tools_mod._PINNED_SESSION_TOOLS,
         tools_mod._PROGRESS_TOOL,
-        *tools_mod._SCHED_CREATE_NAMES,
-        *tools_mod._SCHED_MUTATE_NAMES,
+        "schedule_task",
+        "query_scheduled_task",
+        "resume_scheduled_task",
+        *tools_mod._SCHED_MANAGE_SEED_NAMES,
     ):
-        assert find_tool_base(tool_name) is not None, tool_name
-
-    _, mutate_quoted = sched_tool_visibility(
-        is_group=True,
-        address_gated=False,
-        call_to_self=False,
-        followup_detected=False,
-        has_active_schedules=True,
-        quoted_tome=True,
-    )
-    assert mutate_quoted is True
-    assert check_sched_mutate(ToolContext(allow_user_outbound=False, extra={SCHED_MUTATE_OK_KEY: False})) == (True, "")
+        tb_sched = find_tool_base(tool_name)
+        assert tb_sched is not None and tb_sched.check_func is None, tool_name
 
     # 删单产物路径前缀隔离：兄弟目录 artifacts_other 拥有同字符串前缀，必须被拦截
     artifact_root = tmp_path / "artifacts"
@@ -608,6 +595,18 @@ def test_subagent_kanban_lifecycle_and_seed_integrity(
         monkeypatch.setattr(kanban_executor, "_get_bot", lambda _t, e: Bot(_Bot("ws1"), e))
 
         ctx = make_run_ctx(ev=ev)
+        from gsuid_core.ai_core.tool_risk import TOOLS_EXECUTION_GATED_KEY
+        from gsuid_core.ai_core.control.lines import TOOLS_EXECUTION_GATED_DENY
+        from gsuid_core.ai_core.agent_run.support import _tool_return_is_effectual_write
+        from gsuid_core.ai_core.buildin_tools.call_tool import call_tool
+
+        ctx_sched = make_run_ctx(ev=ev, allow_user_outbound=True)
+        ctx_sched.deps.events_by_seq = {1: ev}
+        empty_list_res = await call_tool(ctx_sched, "list_scheduled_tasks", "{}", source_seq=1)
+        assert isinstance(empty_list_res, str) and "还没有任何定时任务" in empty_list_res
+        ctx_gated = make_run_ctx(ev=ev, allow_user_outbound=True, extra={TOOLS_EXECUTION_GATED_KEY: True})
+        assert await call_tool(ctx_gated, "list_scheduled_tasks", "{}") == TOOLS_EXECUTION_GATED_DENY
+        assert _tool_return_is_effectual_write("schedule_task", TOOLS_EXECUTION_GATED_DENY, failed=False) is False
 
         async def _mk_leaf(goal_text: str, *, profile: str = "research_agent") -> AIAgentTask:
             r, _ = await kanban.create_kanban_tree(
@@ -2858,158 +2857,10 @@ def test_delegation_three_state_and_delivery_receipt(monkeypatch: pytest.MonkeyP
     assert "delivery_state=completed_queued" not in approval_receipt
 
 
-def test_soft_latency_opening_line_ack(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """直调工具 Soft-Latency ACK：空台词不调度、快路径取消、慢路径吸收与多跳竞态防双发。"""
-    from pydantic_ai.models.openai import OpenAIChatModel
-    from pydantic_ai.providers.openai import OpenAIProvider
-
-    from gsuid_core.bot import Bot, _Bot
-    from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
-    from gsuid_core.ai_core.agent_run import opening_line as ol
-    from gsuid_core.ai_core.agent_run.loop import _push_stream_text_delta
-    from gsuid_core.ai_core.session_logger import AISessionLogger
-    from gsuid_core.ai_core.agent_run.guards import DeliveryGuard
-
-    monkeypatch.setattr("gsuid_core.ai_core.session_logger.AI_SESSION_LOGS_PATH", tmp_path)
-    ev = Event("OneBot", "900000001", "k2a", "group", "group_1", "100000001", {}, 6, raw_text="好了没")
-
-    async def _check_soft_ack() -> None:
-        sent: list[str] = []
-
-        async def _fake_deliver(_tc: ToolContext, text: str) -> bool:
-            sent.append(text)
-            return True
-
-        stream_host = GsCoreAIAgent(
-            openai_chat_model=OpenAIChatModel("test-offline", provider=OpenAIProvider(api_key="test")),
-            system_prompt="s",
-            create_by="Chat",
-        )
-
-        with monkeypatch.context() as mp:
-            mp.setattr(ol, "_deliver", _fake_deliver)
-
-            tc_empty = ToolContext(ev=ev)
-            ol.arm_opening_line(tc_empty.extra, text="", deliver=True)
-            assert ol.arm_soft_latency_ack(tc_empty, delay_sec=0.01) is None
-
-            tc_fast = ToolContext(ev=ev)
-            ol.arm_opening_line(tc_fast.extra, text="收到，稍等我查一下。", deliver=True)
-            t_fast = ol.arm_soft_latency_ack(tc_fast, delay_sec=0.1)
-            assert t_fast is not None
-            ol.disarm_opening_line(tc_fast.extra)
-            await asyncio.sleep(0.02)
-            assert sent == []
-
-            tc_slow = ToolContext(ev=ev)
-            sent_order: list[str] = []
-            tc_slow.extra["run_sent_texts"] = set()
-            tc_slow.extra["run_sent_order"] = sent_order
-            ol.arm_opening_line(tc_slow.extra, text="先帮你瞅瞅，稍等片刻。", deliver=True)
-            t_slow = ol.arm_soft_latency_ack(tc_slow, delay_sec=0.02)
-            assert t_slow is not None
-            await t_slow
-            assert sent == ["先帮你瞅瞅，稍等片刻。"] and sent_order == ["先帮你瞅瞅，稍等片刻。"]
-
-            st_absorb = make_run_state("测试", ev=ev, context=tc_slow)
-            st_absorb.unsent_texts = ["先帮你瞅瞅，稍等片刻。"]
-            tail_resp = ModelResponse(parts=[ToolCallPart(tool_name="demo_slow", args={}, tool_call_id="t1")])
-            ack_logger = AISessionLogger(session_id="test_ack_absorb")
-            try:
-                DeliveryGuard.absorb_opening_line(
-                    st_absorb,
-                    session_logger=ack_logger,
-                    run_history=[tail_resp],
-                )
-            finally:
-                ack_logger.close()
-            assert st_absorb.unsent_texts == [] and st_absorb.main_channel_sends == 1
-            assert any(isinstance(p, TextPart) and p.content == "先帮你瞅瞅，稍等片刻。" for p in tail_resp.parts)
-            assert await ol.release_opening_line(tc_slow) is None and len(sent) == 1
-
-            tc_nonstream = ToolContext(ev=ev)
-            ol.arm_opening_line(tc_nonstream.extra, text="稍等我查一下。", deliver=True)
-            t_nonstream = ol.arm_soft_latency_ack(tc_nonstream, delay_sec=1.0)
-            assert t_nonstream is not None
-            st_ns = make_run_state("测试", bot=Bot(_Bot("OneBot"), ev), ev=ev, context=tc_nonstream)
-            st_ns.outbound_stream = False
-            await _push_stream_text_delta(stream_host, st_ns, "嗯...", None)
-            assert ol.OPENING_TIMER_KEY in tc_nonstream.extra and not t_nonstream.cancelled()
-            st_ns.outbound_stream = True
-            await _push_stream_text_delta(stream_host, st_ns, "   \n", None)
-            assert ol.OPENING_TIMER_KEY in tc_nonstream.extra and not t_nonstream.cancelled()
-            await _push_stream_text_delta(stream_host, st_ns, "正式正文", None)
-            assert ol.OPENING_TIMER_KEY not in tc_nonstream.extra
-            await asyncio.sleep(0)
-            assert t_nonstream.cancelled()
-
-        deliver_started = asyncio.Event()
-        release_deliver = asyncio.Event()
-
-        async def _slow_deliver(_tc: ToolContext, text: str) -> bool:
-            deliver_started.set()
-            await release_deliver.wait()
-            sent.append(text)
-            return True
-
-        with monkeypatch.context() as mp:
-            mp.setattr(ol, "_deliver", _slow_deliver)
-            tc_race = ToolContext(ev=ev)
-            tc_race.extra["run_sent_texts"] = set()
-            ol.arm_opening_line(tc_race.extra, text="马上帮你看一眼。", deliver=True)
-            t_race = ol.arm_soft_latency_ack(tc_race, delay_sec=0.01)
-            assert t_race is not None
-            await deliver_started.wait()
-            ol.disarm_opening_line(tc_race.extra)
-            release_deliver.set()
-            await ol.wait_inflight_opening_line(tc_race.extra)
-            race_res = ol.take_opening_result(tc_race.extra)
-            assert race_res is not None and race_res.delivered is True and sent[-1] == "马上帮你看一眼。"
-
-            deliver_started.clear()
-            release_deliver.clear()
-
-            class _StatsStub:
-                def record_hourly_performance(self, **_kw: object) -> None:
-                    return None
-
-            class _CallNodeStub:
-                def __init__(self, resp: ModelResponse) -> None:
-                    self.model_response = resp
-
-            tc_hop2 = ToolContext(ev=ev)
-            tc_hop2.extra["run_sent_texts"] = set()
-            st_hop2 = make_run_state("测试", bot=Bot(_Bot("OneBot"), ev), ev=ev, context=tc_hop2)
-            ol.arm_opening_line(tc_hop2.extra, text="先查一下稍等。", deliver=True)
-            t_hop2 = ol.arm_soft_latency_ack(tc_hop2, delay_sec=0.01)
-            assert t_hop2 is not None
-            await deliver_started.wait()
-
-            hop2_resp = ModelResponse(
-                parts=[
-                    TextPart(content="再核对一下。"),
-                    ToolCallPart(tool_name="demo_tool", args={}, tool_call_id="c2"),
-                ]
-            )
-            call_tools_task = asyncio.create_task(
-                stream_host._run_once_on_call_tools(st_hop2, _CallNodeStub(hop2_resp), _StatsStub())
-            )
-            await asyncio.sleep(0)
-            assert not call_tools_task.done()
-            release_deliver.set()
-            await call_tools_task
-            assert st_hop2.main_channel_sends == 1 and st_hop2.wait_comfort_sent is True
-            assert ol.OPENING_SLOT_KEY not in tc_hop2.extra and ol.OPENING_TIMER_KEY not in tc_hop2.extra
-            assert sent[-1] == "先查一下稍等。"
-
-    asyncio.run(_check_soft_ack())
-
-
 def test_background_tool_grace_detach_wake_and_guards(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from pydantic_ai import RunContext
     from pydantic_ai.messages import BinaryContent
 
     from gsuid_core.bot import Bot, _Bot
@@ -3017,26 +2868,34 @@ def test_background_tool_grace_detach_wake_and_guards(
     from gsuid_core.ai_core import tool_health as th_mod, background_tools as bg_mod
     from gsuid_core.ai_core.register import (
         _TOOL_REGISTRY,
+        ai_tools,
         unregister_tool,
         execute_guarded_tool,
         unregister_tools_of_plugin,
     )
-    from gsuid_core.ai_core.agent_run import opening_line as ol
     from gsuid_core.ai_core.control.lines import (
-        PENDING_BACKGROUND_TOOL_HOLD,
+        ASYNC_DISPATCH_ACK_NUDGE,
+        POST_TOOL_OUTPUT_CONTRACT,
+        ASYNC_DISPATCH_SILENCE_NUDGE,
         BACKGROUND_TOOL_PENDING_PREFIX,
-        PENDING_BACKGROUND_TOOL_OPENING,
-        PENDING_BACKGROUND_TOOL_MIXED_NOTE,
     )
     from gsuid_core.ai_core.async_delivery import resolve_live_session, sanitize_fallback_spoken
     from gsuid_core.ai_core.session_logger import AISessionLogger
     from gsuid_core.ai_core.trigger_bridge import _register_trigger_as_ai_tool
     from gsuid_core.ai_core.approval.models import APPROVAL_HOLD_MARK
-    from gsuid_core.ai_core.history_compact import lean_delivery_frame
+    from gsuid_core.ai_core.history_compact import _relean_user_turn, lean_delivery_frame
     from gsuid_core.ai_core.agent_run.guards import DeliveryGuard, ToolCircuitBreaker
     from gsuid_core.ai_core.control.policy_ring import evaluate_speech_ring
-    from gsuid_core.ai_core.agent_run.speech_policy import SpeechContext, normalize_speech_policy
-    from gsuid_core.ai_core.buildin_tools.call_tool import call_tool
+    from gsuid_core.ai_core.agent_run.speech_policy import (
+        SpeechContext,
+        note_user_replied,
+        turn_needs_async_ack,
+        normalize_speech_policy,
+        note_async_dispatch_user,
+    )
+    from gsuid_core.ai_core.buildin_tools.call_tool import call_tool, bind_run_context_caller
+    from gsuid_core.ai_core.buildin_tools.message_sender import send_message_by_ai
+    from gsuid_core.ai_core.capability_agents.delegation_contracts import format_deferred_subagent_ack
 
     monkeypatch.setattr("gsuid_core.ai_core.session_logger.AI_SESSION_LOGS_PATH", tmp_path)
 
@@ -3087,14 +2946,10 @@ def test_background_tool_grace_detach_wake_and_guards(
         async def _resolve_stub(_sid: str, _ev: Event, _bot: Bot | None) -> _FakeSession:
             return fake_session
 
-        async def _deliver_opening(_tc: ToolContext, _text: str) -> bool:
-            return True
-
         with monkeypatch.context() as mp:
             mp.setattr(th_mod, "_HEALTH", {})
             mp.setitem(gss.active_bot, ws_id, live_raw_bot)
             mp.setattr(bg_mod, "resolve_live_session", _resolve_stub)
-            mp.setattr(ol, "_deliver", _deliver_opening)
 
             # 1) 宽限内完成与内部 TimeoutError 捕获（与同步路径一致记健康度不炸环）
             ctx_fast = make_run_ctx(bot=bot, ev=ev, parent_session_id="sess_bg_1", allow_user_outbound=True)
@@ -3127,7 +2982,7 @@ def test_background_tool_grace_detach_wake_and_guards(
             )
             assert isinstance(inner_to_res, str) and "内部超时/失败" in inner_to_res
 
-            # 2) 超宽限转后台：释放开场句、同会话同参去重、异参/跨群不误吞、回灌 Event 剥旧附件与 msg_id
+            # 2) 超宽限转后台：登记发起人出站账、同会话同参去重、异参/跨群不误吞、回灌 Event 剥旧附件与 msg_id
             release_slow = asyncio.Event()
             call_count = 0
 
@@ -3142,9 +2997,8 @@ def test_background_tool_grace_detach_wake_and_guards(
                 ev=ev,
                 parent_session_id="sess_bg_1",
                 allow_user_outbound=True,
-                extra={"run_sent_texts": set(), "run_sent_order": []},
+                extra={"parent_create_by": "Chat", "run_sent_texts": set(), "run_sent_order": []},
             )
-            ol.arm_opening_line(ctx_slow.deps.extra, text="这就帮你去跑，稍等一下。", deliver=True)
 
             ack1 = await execute_guarded_tool(
                 "bg_slow_demo",
@@ -3158,11 +3012,28 @@ def test_background_tool_grace_detach_wake_and_guards(
                 raw_passthrough=True,
             )
             assert isinstance(ack1, str) and ack1.startswith(BACKGROUND_TOOL_PENDING_PREFIX)
-            assert "这就帮你去跑，稍等一下。" in ack1 and not th_mod.is_tool_frozen("bg_slow_demo")
+            assert not th_mod.is_tool_frozen("bg_slow_demo")
+            # ToolReturnPart 只写静态事实，不含当轮动态话术，防止永久污染 history
+            assert "本轮尚未" not in ack1 and "<SILENCE>" not in ack1
+            sub_ack_static = format_deferred_subagent_ack(
+                ordinal=1,
+                pid="research_agent",
+                handle="dlg_demo_001",
+            )
+            assert "本轮尚未" not in sub_ack_static and "<SILENCE>" not in sub_ack_static
+            assert turn_needs_async_ack(ctx_slow.deps.extra) is True
+            assert (
+                turn_needs_async_ack({"parent_create_by": "Chat", "is_framework": True, "run_sent_order": []}) is False
+            )
 
-            # 同会话同参重入：去重；异参或跨群：独立执行不误吞
-            ctx_dup = make_run_ctx(bot=bot, ev=ev, parent_session_id="sess_bg_1", allow_user_outbound=True)
-            ol.arm_opening_line(ctx_dup.deps.extra, text="", deliver=True)
+            # 同会话同参重入：去重，回执仍为纯静态事实
+            ctx_dup = make_run_ctx(
+                bot=bot,
+                ev=ev,
+                parent_session_id="sess_bg_1",
+                allow_user_outbound=True,
+                extra={"parent_create_by": "Chat", "direct_user_sent": True},
+            )
             ack_dup = await execute_guarded_tool(
                 "bg_slow_demo",
                 ctx_dup,
@@ -3208,7 +3079,11 @@ def test_background_tool_grace_detach_wake_and_guards(
             )
             assert other_grp_res == "立即完成结果"
 
-            # 验证 DeliveryGuard：纯后台用后台专属 OPENING/HOLD，发图不清 pending_background_tool，混合批不压同伴结果
+            # 验证后置临时注入层：
+            # (a) 已回复场景注入 ASYNC_DISPATCH_SILENCE_NUDGE 且落盘前由 _relean_user_turn 完整剥除
+            # (b) 同批并发 send_message_by_ai 晚于后台派发完成时，无竞态重复播报
+            # (c) 多人合批已回 A 再派 B 任务时，仍为 B 注入 ASYNC_DISPATCH_ACK_NUDGE，且不误置全局 direct_user_sent
+            # (d) 超长 register_kanban_task 回执经 FileOS 折叠成句柄卡后，仍注入 ASYNC_DISPATCH_ACK_NUDGE
             st_guard = make_run_state("测试", bot=bot, ev=ev, context=ctx_dup.deps)
             req = ModelRequest(parts=[ToolReturnPart(tool_name="bg_slow_demo", content=ack_dup, tool_call_id="c_bg")])
             sess_log = AISessionLogger(session_id="test_bg_guard")
@@ -3222,7 +3097,6 @@ def test_background_tool_grace_detach_wake_and_guards(
                     session_logger=sess_log,
                     emit_trace=lambda _k, _v: None,
                 )
-                DeliveryGuard.absorb_opening_line(st_guard, session_logger=sess_log)
                 ToolCircuitBreaker.inject_post_return_nudges(
                     st_guard,
                     req,
@@ -3231,32 +3105,55 @@ def test_background_tool_grace_detach_wake_and_guards(
                     session_id="test_bg_guard",
                     capability_node_id="",
                 )
-                assert st_guard.pending_async_delivery is True and st_guard.pending_background_tool is True
-                assert st_guard.speech_policy == "silence_only" and st_guard.opening_missed is True
+                assert st_guard.pending_async_delivery is True and st_guard.speech_policy == "free"
                 assert any(
-                    isinstance(p, UserPromptPart) and p.content == PENDING_BACKGROUND_TOOL_OPENING for p in req.parts
+                    isinstance(p, UserPromptPart) and p.content == ASYNC_DISPATCH_SILENCE_NUDGE for p in req.parts
                 )
                 assert not any(
-                    isinstance(p, UserPromptPart) and p.content == PENDING_BACKGROUND_TOOL_HOLD for p in req.parts
+                    isinstance(p, UserPromptPart) and p.content == POST_TOOL_OUTPUT_CONTRACT for p in req.parts
+                )
+                _relean_user_turn([req], "")
+                assert not any(isinstance(p, UserPromptPart) for p in req.parts)
+
+                # (b) 并发竞态验证：后台派发先返回、慢速 send_message_by_ai 后完成 → 屏障后判为已回复
+                sent_concurrent: list[str] = []
+
+                async def _slow_send_chat(*_a: object, **_kw: object) -> None:
+                    await asyncio.sleep(0.03)
+                    sent_concurrent.append("sent")
+
+                mp.setattr("gsuid_core.ai_core.delivery.send_chat_result", _slow_send_chat)
+                conc_ctx = make_run_ctx(
+                    bot=bot,
+                    ev=ev,
+                    allow_user_outbound=True,
+                    extra={
+                        "parent_create_by": "Chat",
+                        "run_sent_texts": set(),
+                        "run_sent_order": [],
+                        "sent_user_ids": set(),
+                    },
                 )
 
-                # 同轮 send_message_by_ai 发图不能清除后台工具在途态
-                ctx_dup.deps.extra["image_sent_this_run"] = True
-                DeliveryGuard.apply_send_message_return(st_guard)
-                assert st_guard.image_sent_this_run is True and st_guard.pending_async_delivery is True
-                assert st_guard.speech_policy == "silence_only"
+                async def _fast_dispatch() -> str:
+                    note_async_dispatch_user(conc_ctx.deps.extra, str(ev.user_id))
+                    return format_deferred_subagent_ack(ordinal=2, pid="research_agent", handle="dlg_race_1")
 
-                # 同轮混合（普通工具 + 后台工具）：不强切 silence_only，出站话术闸放行兄弟结果回答
-                st_mix = make_run_state("混合", bot=bot, ev=ev, context=make_run_ctx(bot=bot, ev=ev).deps)
-                req_mix = ModelRequest(
+                sub_ret, _ = await asyncio.gather(
+                    _fast_dispatch(),
+                    send_message_by_ai(conc_ctx, text="我先帮你看看，稍等一下哦。"),
+                )
+                assert sent_concurrent == ["sent"]
+                st_conc = make_run_state("并发测试", bot=bot, ev=ev, context=conc_ctx.deps)
+                req_conc = ModelRequest(
                     parts=[
-                        ToolReturnPart(tool_name="fast_tool", content="天气晴 25度", tool_call_id="c1"),
-                        ToolReturnPart(tool_name="bg_slow_demo", content=ack_dup, tool_call_id="c2"),
+                        ToolReturnPart(tool_name="create_subagent", content=sub_ret, tool_call_id="c_sub"),
+                        ToolReturnPart(tool_name="send_message_by_ai", content="已发送", tool_call_id="c_msg"),
                     ]
                 )
-                mix_sum = await ToolCircuitBreaker.process_tool_returns(
-                    st_mix,
-                    req_mix,
+                sum_conc = await ToolCircuitBreaker.process_tool_returns(
+                    st_conc,
+                    req_conc,
                     create_by="Chat",
                     session_id="test_bg_guard",
                     persona_name=None,
@@ -3264,58 +3161,153 @@ def test_background_tool_grace_detach_wake_and_guards(
                     emit_trace=lambda _k, _v: None,
                 )
                 ToolCircuitBreaker.inject_post_return_nudges(
-                    st_mix,
-                    req_mix,
-                    mix_sum,
+                    st_conc,
+                    req_conc,
+                    sum_conc,
                     create_by="Chat",
                     session_id="test_bg_guard",
                     capability_node_id="",
                 )
-                assert st_mix.pending_background_tool is True and st_mix.pending_background_with_sibling is True
-                assert st_mix.speech_policy == "free"
                 assert any(
-                    isinstance(p, UserPromptPart) and p.content == PENDING_BACKGROUND_TOOL_MIXED_NOTE
-                    for p in req_mix.parts
+                    isinstance(p, UserPromptPart) and p.content == ASYNC_DISPATCH_SILENCE_NUDGE for p in req_conc.parts
                 )
-                mix_speech_ctx = SpeechContext(
-                    policy=normalize_speech_policy(st_mix.speech_policy),
-                    pending_async=st_mix.blocks_user_speech,
-                    image_sent=False,
-                    has_status_tool=False,
-                    tool_calls_so_far=("fast_tool", "bg_slow_demo"),
-                    wait_comfort_sent=True,
-                )
-                mix_blocked, mix_why = evaluate_speech_ring(mix_speech_ctx, "上海今天晴，25度。")
-                assert mix_blocked is False, f"混合批兄弟结果不应被拦: {mix_why}"
 
-                # 混合批暂扣原文在 settle 时仍允许 INV-4 补发；纯后台则禁止补发；泄漏补发图不清后台在途态
+                # (c) 多人合批隔离：先回复用户A(#1)，再为用户B(#2)派后台任务 → 仍提示回复用户B
+                ev_u1 = Event("OneBot", "900000001", "m1", "group", "group_1", "100000001", {}, 0, raw_text="几点了")
+                ev_u2 = Event("OneBot", "900000001", "m2", "group", "group_1", "100000002", {}, 6, raw_text="帮我深调")
+                multi_ctx = make_run_ctx(
+                    bot=bot,
+                    ev=ev_u1,
+                    allow_user_outbound=True,
+                    extra={
+                        "parent_create_by": "Chat",
+                        "run_sent_texts": set(),
+                        "run_sent_order": [],
+                        "sent_user_ids": set(),
+                    },
+                )
+                multi_ctx.deps.events_by_seq = {1: ev_u1, 2: ev_u2}
+                await send_message_by_ai(multi_ctx, text="现在下午四点啦。", user_id="100000001")
+                assert "direct_user_sent" not in multi_ctx.deps.extra
+                bound_u2, err_u2 = bind_run_context_caller(multi_ctx, source_seq=2)
+                assert err_u2 == "" and bound_u2 is not None and bound_u2.deps.extra is multi_ctx.deps.extra
+                note_async_dispatch_user(bound_u2.deps.extra, str(bound_u2.deps.ev.user_id if bound_u2.deps.ev else ""))
+                assert turn_needs_async_ack(multi_ctx.deps.extra) is True
+                note_user_replied(multi_ctx.deps.extra, "100000002")
+                assert turn_needs_async_ack(multi_ctx.deps.extra) is False
+
+                # (d) 超长 register_kanban_task：既豁免 FileOS 误折，即便强制折叠后也仍注入 ASYNC_DISPATCH_ACK_NUDGE
+                from gsuid_core.ai_core.planning.tool_output_helper import should_persist_tool_return
+
+                kb_ctx = make_run_ctx(
+                    bot=bot,
+                    ev=ev,
+                    allow_user_outbound=True,
+                    extra={"parent_create_by": "Chat", "sent_user_ids": set()},
+                )
+                note_async_dispatch_user(kb_ctx.deps.extra, str(ev.user_id))
+                long_kb_text = (
+                    "✅ 已创建 Kanban 任务树【任务#1｜多步测试】，共 19 个子任务：\n"
+                    + "\n".join(
+                        f"  {i}) [research_agent] 测试长任务子步骤说明填充文本条目_{i}（ready 立即派出）"
+                        for i in range(1, 20)
+                    )
+                    + "\n所有无依赖一次性子任务已立刻派出后台执行（完成后将自动回灌），预计 5-60 秒内有进展。"
+                )
+                assert len(long_kb_text) > 950
+                assert should_persist_tool_return("register_kanban_task", long_kb_text) is False
+
+                async def _force_fold(**_kw: object) -> str:
+                    return "[persisted id=to_demo12345678 kind=tool_output size=1100]\nsummary: 已创建任务树"
+
+                mp.setattr(
+                    "gsuid_core.ai_core.planning.tool_output_helper.persist_and_fold_tool_return",
+                    _force_fold,
+                )
+                st_kb = make_run_state("看板折叠", bot=bot, ev=ev, context=kb_ctx.deps)
+                st_kb.tool_names = ["read_handle"]
+                req_kb = ModelRequest(
+                    parts=[ToolReturnPart(tool_name="register_kanban_task", content=long_kb_text, tool_call_id="c_kb")]
+                )
+                sum_kb = await ToolCircuitBreaker.process_tool_returns(
+                    st_kb,
+                    req_kb,
+                    create_by="Chat",
+                    session_id="test_bg_guard",
+                    persona_name=None,
+                    session_logger=sess_log,
+                    emit_trace=lambda _k, _v: None,
+                )
+                folded_tr = req_kb.parts[0]
+                assert isinstance(folded_tr, ToolReturnPart) and "[persisted id=" in str(folded_tr.content)
+                ToolCircuitBreaker.inject_post_return_nudges(
+                    st_kb,
+                    req_kb,
+                    sum_kb,
+                    create_by="Chat",
+                    session_id="test_bg_guard",
+                    capability_node_id="",
+                )
+                assert st_kb.pending_async_delivery is True
+                assert any(
+                    isinstance(p, UserPromptPart) and p.content == ASYNC_DISPATCH_ACK_NUDGE for p in req_kb.parts
+                )
+                _relean_user_turn([req_kb], "")
+                assert not any(isinstance(p, UserPromptPart) for p in req_kb.parts)
+
+                # 同轮 send_message_by_ai 发图不能清除后台工具在途态
+                ctx_dup.deps.extra["image_sent_this_run"] = True
+                DeliveryGuard.apply_send_message_return(st_guard)
+                assert st_guard.image_sent_this_run is True and st_guard.pending_async_delivery is True
+
+                # 角色长句接话（>80 字）不再被在途话术闸误吞
                 from gsuid_core.ai_core.outbound import note_run_image_delivered
                 from gsuid_core.ai_core.agent_run.settle import _should_deliver_withheld
                 from gsuid_core.ai_core.agent_run.support import absorb_run_image_delivered
 
-                st_mix.presentation_withheld.append("长结构兄弟答案")
-                st_mix.saw_structured_return = True
-                assert _should_deliver_withheld(st_mix, skip_report_exit=True, replacement_visible=False) is True
                 st_guard.presentation_withheld.append("纯后台拦截句")
                 assert _should_deliver_withheld(st_guard, skip_report_exit=True, replacement_visible=False) is False
 
                 note_run_image_delivered("img_leak_1")
                 absorb_run_image_delivered(st_guard)
                 assert st_guard.image_sent_this_run is True and st_guard.pending_async_delivery is True
-                assert st_guard.speech_policy == "silence_only"
 
-                pure_speech_ctx = SpeechContext(
-                    policy=normalize_speech_policy(st_guard.speech_policy),
-                    pending_async=st_guard.blocks_user_speech,
-                    image_sent=False,
-                    has_status_tool=False,
-                    tool_calls_so_far=("bg_slow_demo",),
-                    wait_comfort_sent=True,
+                long_ack = (
+                    "好呀，这批测试项目的数据量比较大，而且涉及多个子模块和历史归档记录的交叉比对，"
+                    "我先去把几个分支模块逐个核对梳理一遍，整理完马上把汇总结果发到群里给你看，稍微等我一会儿哦！"
                 )
-                pure_blocked, pure_why = evaluate_speech_ring(pure_speech_ctx, "上海今天晴，25度。")
-                assert pure_blocked is True and pure_why == "silence_only_or_async"
+                assert len(long_ack) > 80
+                ack_blocked, ack_why = evaluate_speech_ring(
+                    SpeechContext(policy=normalize_speech_policy(st_guard.speech_policy)),
+                    long_ack,
+                )
+                assert ack_blocked is False, f"角色接话不应被拦: {ack_why}"
             finally:
                 sess_log.close()
+
+            # 验证 call_tool 代执行副本回写状态键（含集合键合并）
+            @ai_tools(category="common")
+            async def _demo_extra_mutator(ctx: RunContext[ToolContext]) -> str:
+                ctx.deps.extra["direct_user_sent"] = True
+                note_async_dispatch_user(ctx.deps.extra, "100000002")
+                return "ok"
+
+            try:
+                ev_master = Event(
+                    "OneBot", "900000001", "m1", "group", "group_1", "100000001", {}, 0, raw_text="代执行"
+                )
+                act_ctx = make_run_ctx(
+                    bot=Bot(live_raw_bot, ev_master),
+                    ev=ev_master,
+                    extra={"async_dispatch_uids": {"100000001"}},
+                )
+                res_mut = await call_tool(act_ctx, "_demo_extra_mutator", "{}", act_as_user_id="100000002")
+                assert res_mut == "ok"
+                assert act_ctx.deps.extra["direct_user_sent"] is True
+                assert act_ctx.deps.extra["async_dispatch_uids"] == {"100000001", "100000002"}
+                assert "act_as_user_id" not in act_ctx.deps.extra
+            finally:
+                unregister_tool("_demo_extra_mutator")
 
             # 放行后台任务：检验回灌 Event 剥离旧 msg_id/附件/raw_text、lean_delivery_frame 保留句柄与标点
             release_slow.set()
@@ -3392,19 +3384,6 @@ def test_background_tool_grace_detach_wake_and_guards(
                 title_ban="",
             )
             assert "img_deadbeef1234" in long_wake and "过长已截断" in long_wake
-
-            # soft_latency_ack 抢先占槽但被闸拦截时，后台剥离升级为 opening_missed 避免整轮静音
-            ctx_soft_miss = make_run_ctx(
-                bot=bot,
-                ev=ev,
-                parent_session_id="sess_bg_1",
-                allow_user_outbound=True,
-                extra={ol.OPENING_RESULT_KEY: ol.OpeningResult(text="", delivered=False, source="soft_latency_ack")},
-            )
-            soft_spoken, soft_missed = await bg_mod._release_or_peek_opening(ctx_soft_miss.deps)
-            assert soft_spoken == "" and soft_missed is True
-            upgraded_res = ctx_soft_miss.deps.extra[ol.OPENING_RESULT_KEY]
-            assert isinstance(upgraded_res, ol.OpeningResult) and upgraded_res.source == "background_tool"
 
             # 3) HTTP / 评测通道（return_mode="return"、task_event、无 WS 存活连接）保持同步不进黑洞
             ev_http = Event("HTTP", "900000001", "h1", "direct", None, "100000001", {}, 6)
@@ -3519,7 +3498,7 @@ def test_background_tool_grace_detach_wake_and_guards(
 
             async def _hang_with_ctx(run_ctx: RunContext[ToolContext]) -> str:
                 seen_approved_blocked.append(set(run_ctx.deps.blocked_tool_names))
-                seen_approved_stale.append(ol.OPENING_RESULT_KEY in run_ctx.deps.extra)
+                seen_approved_stale.append("run_sent_order" in run_ctx.deps.extra)
                 await asyncio.sleep(5.0)
                 return "never"
 
@@ -3528,7 +3507,7 @@ def test_background_tool_grace_detach_wake_and_guards(
                 ev=ev,
                 parent_session_id="sess_bg_1",
                 allow_user_outbound=True,
-                extra={ol.OPENING_RESULT_KEY: ol.OpeningResult(text="旧轮残留开场句", delivered=True)},
+                extra={"parent_create_by": "Chat", "run_sent_order": ["旧轮残留发言"]},
             )
             ctx_app.deps.blocked_tool_names.add("secret_blocked_tool")
             gate_ret = await execute_guarded_tool(
@@ -3545,7 +3524,7 @@ def test_background_tool_grace_detach_wake_and_guards(
             assert gate_ret == "审批已提交" and len(captured_bodies) == 1
             approved_out = await captured_bodies[0]()
             assert isinstance(approved_out, str) and approved_out.startswith(APPROVAL_HOLD_MARK)
-            assert BACKGROUND_TOOL_PENDING_PREFIX in approved_out and "旧轮残留开场句" not in approved_out
+            assert BACKGROUND_TOOL_PENDING_PREFIX in approved_out and "旧轮残留发言" not in approved_out
             assert seen_approved_blocked == [{"secret_blocked_tool"}] and seen_approved_stale == [False]
             cancelled = await bg_mod.shutdown_background_tools()
             assert cancelled == 1 and not bg_mod._INFLIGHT and not bg_mod._WATCHERS

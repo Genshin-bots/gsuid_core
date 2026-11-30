@@ -660,13 +660,26 @@ async def register_kanban_task(
         else:
             ready = "ready 立即派出"
         subtask_lines.append(f"  {i}) [{s.agent_profile}] {s.description[:40]}{dep_part}（{ready}）")
+    has_immediate_kick = any(
+        not (s.recurring_trigger or "").strip() and child.not_before is None and not s.depends_on
+        for s, child in zip(subtasks, children)
+    )
+    if has_immediate_kick:
+        from gsuid_core.ai_core.agent_run.speech_policy import note_async_dispatch_user
+
+        note_async_dispatch_user(ctx.deps.extra, owner_id)
+    kick_line = (
+        "\n所有无依赖一次性子任务已立刻派出后台执行（完成后将自动回灌），预计 5-60 秒内有进展。"
+        if has_immediate_kick
+        else "\n子任务已登记就绪，按依赖或设定时刻自动派出。"
+    )
     text = (
         f"✅ 已创建 Kanban 任务树【任务#{root.ordinal}｜{root.display_name}】，"
         f"共 {len(children)} 个子任务：\n"
         + "\n".join(subtask_lines)
-        + "\n所有无依赖一次性子任务已立刻派出运行，预计 5-60 秒内有进展。**不要立刻 fail "
-        "重建**：要等结果就用 webconsole 看进度或主动让主人追问；要改 args 用 "
-        "respawn_subtask；要彻底放弃才用 fail_task_tree。"
+        + kick_line
+        + "**不要立刻 fail 重建**：要等结果就用 webconsole 看进度或主动让主人追问；"
+        "要改 args 用 respawn_subtask；要彻底放弃才用 fail_task_tree。"
     )
     if has_any_subtask_recurring:
         text += (

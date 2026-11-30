@@ -15,7 +15,6 @@ from gsuid_core.ai_core.control.lines import (
     PENDING_DELEGATION_HOLD,
     POST_TOOL_FAIL_CONTRACT,
     POST_TOOL_OUTPUT_CONTRACT,
-    PENDING_DELEGATION_OPENING,
     POST_TOOL_FAIL_CONTRACT_RENDER,
     POST_TOOL_OUTPUT_CONTRACT_RENDER,
     POST_TOOL_FAIL_CONTRACT_CAPABILITY,
@@ -27,7 +26,6 @@ from gsuid_core.ai_core.control.lines import (
 __all__ = (
     "DELEGATION_FANOUT_RULE",
     "PENDING_DELEGATION_HOLD",
-    "PENDING_DELEGATION_OPENING",
     "POST_TOOL_FAIL_CONTRACT",
     "POST_TOOL_FAIL_CONTRACT_CAPABILITY",
     "POST_TOOL_FAIL_CONTRACT_RENDER",
@@ -46,31 +44,16 @@ def delegation_is_inflight(extra: Mapping[str, object]) -> bool:
     return flagged is True
 
 
-def _deferred_ack_speech_rule(spoken: str, opening_missed: bool) -> str:
-    if spoken:
-        return f"你的开场句已经发给用户：「{spoken}」。对用户只输出 <SILENCE>，不要再说一遍"
-    if opening_missed:
-        return "本轮你还没对用户开口：用当前人格短说一句接下了、要等一会儿"
-    return "对用户默认 <SILENCE>"
-
-
 def format_deferred_subagent_ack(
     *,
     ordinal: int,
     pid: str,
     handle: str,
-    spoken: str = "",
-    opening_missed: bool = False,
 ) -> str:
-    """生产路径立刻回灌时的回执。告诉模型不要把 ack 当成下一轮派发信号。
-
-    spoken = 工具已代发的开场句；opening_missed = 该开口但没说出去，允许补一句。
-    """
+    """生产路径转入后台执行时的非终态事实回执（发言控制由后置临时层统一注入）。"""
     return (
         f"⏳ 子任务后台执行中（将自动回灌）。task#{ordinal} / {pid} / 句柄 {handle}\n"
-        f"本 tool_return 不是终局结论。{_deferred_ack_speech_rule(spoken, opening_missed)}"
-        "（禁止过程动词、任务编号、句柄、编排词、叙述第二个执行者）。"
-        f"{DELEGATION_FANOUT_RULE}\n"
+        f"本 tool_return 不是终局结论。{DELEGATION_FANOUT_RULE}\n"
         "完成后自动回灌。用户之后追问进度时，用 find_tools 召回 check_delegation"
         "（句柄只进工具参数，绝不写进给用户看的台词）。"
     )
@@ -193,34 +176,6 @@ def tool_call_targets_render_agent(
     from gsuid_core.ai_core.agent_node import resolve_node
 
     return resolve_node(profile) == "render_agent"
-
-
-def inflight_after_create_subagent_return(
-    *,
-    failed: bool,
-    refused: bool = False,
-    async_ack: bool,
-    render_done: bool,
-    ack_seen: bool,
-    pending_async: bool,
-    delegated_render: bool,
-    speech_policy: str,
-    is_framework: bool,
-) -> tuple[bool, bool, str, bool]:
-    """ToolReturn 后的在途静默。(pending, delegated, policy, ack_seen)。
-
-    ToolCall 可能已抢先静默；失败/派发前软拒绝且尚未 ack 则回滚，避免整轮哑火。
-    """
-    if (failed or refused) and not ack_seen:
-        policy = speech_policy
-        if speech_policy == "silence_only":
-            policy = "framework_deliver" if is_framework else "free"
-        return False, False, policy, False
-    if render_done:
-        return pending_async, True, speech_policy, True
-    if async_ack:
-        return True, delegated_render, "silence_only", True
-    return pending_async, delegated_render, speech_policy, ack_seen
 
 
 def post_tool_contracts_for(

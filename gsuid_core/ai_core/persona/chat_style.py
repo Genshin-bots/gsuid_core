@@ -40,34 +40,29 @@ class ChatStyle:
     bubbles: int
     #: 建议台词长度，进 system 稳定前缀
     soft: int
-    #: 开场接任务应的长度上限。不进系统提示，控制台也不能改。
-    hard: int
     #: 分段契约句，进 system 稳定前缀；只讲结构、不讲文风
     segment_hint: str
 
 
-#: (下界, bubbles, soft, hard, 分段契约)；升序，自高档向下匹配。
+#: (下界, bubbles, soft, 分段契约)；升序，自高档向下匹配。
 #: 默认 50 必须落在「默认」档，否则升级会改掉现网「最多 2 条」。
-_TIERS: tuple[tuple[int, int, int, int, str], ...] = (
+_TIERS: tuple[tuple[int, int, int, str], ...] = (
     (
         0,
         1,
         30,
-        80,
         "一次只说一件事，说完即止。不要分段、不要罗列成多行。",
     ),
     (
         25,
         2,
         60,
-        150,
         "默认一整段说完；只有层次确实不同才用空行分成两条。",
     ),
     (
         75,
         4,
         90,
-        200,
         "可以连发多条短消息：每条之间用一个空行分隔，空行即新消息；每条都要是独立完整的一句，不要半句，最多四条。",
     ),
 )
@@ -75,8 +70,7 @@ _TIERS: tuple[tuple[int, int, int, int, str], ...] = (
 _DEFAULT_TIER = ChatStyle(
     bubbles=_TIERS[1][1],
     soft=_TIERS[1][2],
-    hard=_TIERS[1][3],
-    segment_hint=_TIERS[1][4],
+    segment_hint=_TIERS[1][3],
 )
 
 
@@ -105,7 +99,7 @@ def speech_shape_spec() -> SpeechShapeSpec:
             "soft": soft,
             "segment_hint": hint,
         }
-        for floor, bubbles, soft, _, hint in _TIERS
+        for floor, bubbles, soft, hint in _TIERS
     ]
     return {
         "chat_style_min": CHAT_STYLE_MIN,
@@ -143,7 +137,6 @@ def resolve_chat_style(persona_name: str | None) -> ChatStyle:
     """``chat_style`` → 形态档。
 
     ``speech_len_soft`` 被显式改过（≠ 模板默认）时以显式值为准；未改动则跟随本档派生。
-    ``hard`` 只给定开场接任务应的长度，不写进系统提示。
     """
     if not persona_name:
         return _DEFAULT_TIER
@@ -155,11 +148,10 @@ def resolve_chat_style(persona_name: str | None) -> ChatStyle:
 
 def _style_from(cfg: StringConfig) -> ChatStyle:
     value = _int_value(cfg, "chat_style", DEFAULT_CHAT_STYLE)
-    bubbles, soft, hard, hint = _tier_for(value)
+    bubbles, soft, hint = _tier_for(value)
     return ChatStyle(
         bubbles=bubbles,
         soft=_explicit_or(cfg, "speech_len_soft", soft),
-        hard=hard,
         segment_hint=hint,
     )
 
@@ -170,10 +162,10 @@ def _explicit_or(cfg: StringConfig, key: str, derived: int) -> int:
     return current if current != _template_default(key) else derived
 
 
-def _tier_for(value: int) -> tuple[int, int, int, str]:
+def _tier_for(value: int) -> tuple[int, int, str]:
     """取「下界 <= value」中**下界最大**的那一档，故须自最高档向下匹配。"""
-    for floor, bubbles, soft, hard, hint in reversed(_TIERS):
+    for floor, bubbles, soft, hint in reversed(_TIERS):
         if value >= floor:
-            return bubbles, soft, hard, hint
+            return bubbles, soft, hint
     first = _TIERS[0]
-    return first[1], first[2], first[3], first[4]
+    return first[1], first[2], first[3]

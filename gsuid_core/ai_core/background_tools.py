@@ -364,27 +364,6 @@ async def _watch_and_deliver(
         logger.warning(t("log.register.tool_bg_failed", p0=tool_name, e=exc))
 
 
-async def _release_or_peek_opening(deps: ToolContext) -> tuple[str, bool]:
-    """释放开场句；若 soft_latency_ack 已抢先消费，则复用结果或在被拦时标 opening_missed。"""
-    from gsuid_core.ai_core.agent_run.opening_line import (
-        OPENING_RESULT_KEY,
-        OpeningResult,
-        release_opening_line,
-    )
-
-    opening = await release_opening_line(deps, source="background_tool")
-    if opening is not None:
-        return opening.text, not opening.text
-    prev = deps.extra[OPENING_RESULT_KEY] if OPENING_RESULT_KEY in deps.extra else None
-    if isinstance(prev, OpeningResult):
-        if prev.text:
-            return prev.text, False
-        if prev.source == "soft_latency_ack":
-            deps.extra[OPENING_RESULT_KEY] = OpeningResult(text="", delivered=False, source="background_tool")
-            return "", True
-    return "", False
-
-
 async def run_with_background_grace(
     *,
     name: str,
@@ -399,16 +378,15 @@ async def run_with_background_grace(
 ) -> tuple[bool, object]:
     """短宽限同步等待，超时则转后台继续执行。返回 ``(finished_sync, result_or_ack)``。"""
     deps = ctx.deps
+    caller_uid = str(deps.ev.user_id) if deps.ev is not None and deps.ev.user_id else ""
     key = _inflight_key(name, deps, args_key)
     existing = _INFLIGHT[key] if key in _INFLIGHT else None
     if existing is not None and not existing.task.done():
+        from gsuid_core.ai_core.agent_run.speech_policy import note_async_dispatch_user
+
         elapsed = max(1, int(time.monotonic() - existing.started_at))
-        spoken, opening_missed = await _release_or_peek_opening(deps)
-        return False, background_tool_already_running_ack(
-            elapsed_sec=elapsed,
-            spoken=spoken,
-            opening_missed=opening_missed,
-        )
+        note_async_dispatch_user(deps.extra, caller_uid)
+        return False, background_tool_already_running_ack(elapsed_sec=elapsed)
 
     async def _run_call() -> object:
         return await call()
@@ -459,12 +437,11 @@ async def run_with_background_grace(
     _WATCHERS.add(watcher)
     watcher.add_done_callback(_WATCHERS.discard)
 
-    spoken, opening_missed = await _release_or_peek_opening(deps)
+    from gsuid_core.ai_core.agent_run.speech_policy import note_async_dispatch_user
+
+    note_async_dispatch_user(deps.extra, caller_uid)
     logger.info(t("log.register.tool_detached_background", p0=name, grace=round(grace, 1)))
-    return False, background_tool_detached_ack(
-        spoken=spoken,
-        opening_missed=opening_missed,
-    )
+    return False, background_tool_detached_ack()
 
 
 def cancel_background_tools_for_names(tool_names: Sequence[str]) -> int:

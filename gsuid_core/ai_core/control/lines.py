@@ -113,22 +113,26 @@ FIND_TOOLS_GAP_NOTE = (
 
 TOOLS_EXECUTION_GATED_DENY = "ℹ️ 当前轮次为未点名跟话或旁白点评，无需调用工具，请直接简短回复或输出 <SILENCE>。"
 
-VISIBILITY_MANAGE_EXISTING = "（系统：本轮是管理已有条目：不要新建，用查询/修改/取消。）"
-
 # 委派与工具返回。
 DELEGATION_FANOUT_RULE = (
     "互不依赖的调查必须在同一次回复里并列 create_subagent，不要等回执再逐个补派。"
     "下一步要看结果才能决定自己答还是 render_agent 时，等自动回灌，现在不要再派。"
 )
 
-PENDING_DELEGATION_HOLD = (
-    "（系统：已有子任务在后台，这不是终局结果。对用户只输出 <SILENCE>。" + DELEGATION_FANOUT_RULE + "）"
+
+ASYNC_DISPATCH_ACK_NUDGE = (
+    "（系统：后台任务已启动，这不是终局结果。本轮尚未向该任务发起人回复："
+    "请用当前人格简短应一声已接下、稍后给结果（勿提任务号/句柄/节点/后台等内部词），"
+    "说完即结束本轮等待自动回灌。）"
 )
 
-PENDING_DELEGATION_OPENING = (
-    "（系统：已有子任务在后台，这不是终局结果。本轮你还没对用户开口："
-    "用当前人格短说一句，让对方知道你接下了、要等一会儿，怎么说由你定。"
-    "禁止过程动词、任务编号、句柄、编排词。" + DELEGATION_FANOUT_RULE + "）"
+ASYNC_DISPATCH_SILENCE_NUDGE = (
+    "（系统：后台任务已启动，这不是终局结果。当前无需向用户重复播报，直接输出 <SILENCE> 等待自动回灌。）"
+)
+
+PENDING_DELEGATION_HOLD = (
+    "（系统：已有子任务在后台运行，这不是终局结果。"
+    "若本轮尚未向用户说明，请用角色口吻简短应一声稍等；若已说明则只输出 <SILENCE>。" + DELEGATION_FANOUT_RULE + "）"
 )
 
 POST_TOOL_OUTPUT_CONTRACT = (
@@ -136,7 +140,7 @@ POST_TOOL_OUTPUT_CONTRACT = (
     "长对照/多日清单适合委派 render_agent 出图；一两句能说清就直接答。"
     "结果不对或不够新，换更具体的词再查，或交给对口的能力节点。"
     "不要自写 HTML / 直调 render_* / 输出 <report>；"
-    "委派出图时不必对用户说话；不要把整表当台词念。）"
+    "不要把整表当台词念。）"
 )
 
 POST_TOOL_OUTPUT_CONTRACT_CAPABILITY = (
@@ -271,21 +275,6 @@ def failure_wake_line(delivery: str, at_hint: str, title_ban: str) -> str:
 
 BACKGROUND_TOOL_PENDING_PREFIX: Final[str] = "⏳ 后台操作执行中"
 
-PENDING_BACKGROUND_TOOL_HOLD = (
-    "（系统：后台操作已开始执行，这不是终局结果。对用户只输出 <SILENCE>，勿重试或改调同类工具，等待完成后自动回灌。）"
-)
-
-PENDING_BACKGROUND_TOOL_OPENING = (
-    "（系统：后台操作已开始执行，这不是终局结果。本轮你还没对用户开口："
-    "用当前人格短说一句已经开始处理、稍等片刻，完成后会告知。"
-    "禁止复述工具名/后台/回灌等内部词，勿重试或改调同类工具。）"
-)
-
-PENDING_BACKGROUND_TOOL_MIXED_NOTE = (
-    "（系统：本轮有后台操作仍在继续执行、完成后会自动回灌；请先回答同轮已完成工具的结果，"
-    "对后台操作切勿提前宣称已完成或重试。）"
-)
-
 
 def delivery_at_hint(owner: str) -> str:
     """群聊异步回灌的 @发起人 提示。"""
@@ -297,38 +286,19 @@ def delivery_title_ban_hint(title: str) -> str:
     return f"发起人不是主人，禁止称「{title}」。"
 
 
-def _bg_ack_speech_rule(spoken: str, opening_missed: bool) -> str:
-    if spoken:
-        return f"你的开场句已经发给用户：「{spoken}」。对用户只输出 <SILENCE>，不要再说一遍。"
-    if opening_missed:
-        return "本轮你还没对用户开口：用当前人格短说一句已经开始处理、稍等片刻，完成后会告知。"
-    return "对用户默认 <SILENCE>。"
-
-
-def background_tool_detached_ack(
-    *,
-    spoken: str = "",
-    opening_missed: bool = False,
-) -> str:
-    """长耗时工具超出宽限自动转后台时的非终态回执。"""
+def background_tool_detached_ack() -> str:
+    """长耗时工具超出宽限自动转后台时的非终态事实回执。"""
     return (
         f"{BACKGROUND_TOOL_PENDING_PREFIX}（完成后将自动回灌）。\n"
-        f"本 tool_return 不是终局结论。{_bg_ack_speech_rule(spoken, opening_missed)}"
-        "禁止复述工具名/后台/回灌等内部词；禁止重试或改调同类工具，等待完成后自动回灌。"
+        "本 tool_return 不是终局结论，禁止重试或改调同类工具，等待完成后自动回灌。"
     )
 
 
-def background_tool_already_running_ack(
-    *,
-    elapsed_sec: int,
-    spoken: str = "",
-    opening_missed: bool = False,
-) -> str:
-    """同主体重复触发已在途的后台工具时的防重入回执。"""
+def background_tool_already_running_ack(*, elapsed_sec: int) -> str:
+    """同主体重复触发已在途的后台工具时的防重入事实回执。"""
     return (
         f"{BACKGROUND_TOOL_PENDING_PREFIX}（已运行 {elapsed_sec} 秒，完成后将自动回灌），无需重复发起。\n"
-        f"本 tool_return 不是终局结论。{_bg_ack_speech_rule(spoken, opening_missed)}"
-        "禁止复述工具名/后台/回灌等内部词；告知对方还在处理中、完成后会自动回复即可。"
+        "本 tool_return 不是终局结论，等待完成后自动回灌。"
     )
 
 

@@ -191,7 +191,6 @@ SESSION_ENTRY_TYPES: frozenset[str] = frozenset(
         # 前缀缓存失配探针（每 run 一条，data.reason 见 PrefixBreakReason）
         "prefix_break",
         "outbound_audit",
-        "task_ack",
         # 话术闸 / 收尾拦住的台词。reason 是拦住当时的原因码，不随后续改判定而变。
         "output_block",
     }
@@ -954,10 +953,6 @@ class AISessionLogger:
             data["tool_call_id"] = tool_call_id
         _attach_reason_text(data, reason)
         self._add_entry("output_block", data)
-
-    def log_task_ack(self, content: str, *, source: str) -> None:
-        """记录 create_subagent 代发的开场句（模型自己写的台词，框架不代写）。"""
-        self._add_entry("task_ack", {"content": content, "source": source})
 
     def log_result(
         self,

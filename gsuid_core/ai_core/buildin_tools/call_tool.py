@@ -255,10 +255,13 @@ def _bind_caller_deps(
         return deps, clean_at, caller_uid, resolved_seq, ""
 
     eff_ev = deepcopy(base_ev)
-    eff_extra = {k: v for k, v in deps.extra.items() if k != "act_as_user_id"}
     if clean_act:
         eff_ev.user_id, eff_ev.sender, eff_ev.at, eff_ev.at_list = clean_act, {}, None, []
-        eff_extra["act_as_user_id"] = clean_act
+        eff_extra = {**deps.extra, "act_as_user_id": clean_act}
+    elif "act_as_user_id" in deps.extra:
+        eff_extra = {k: v for k, v in deps.extra.items() if k != "act_as_user_id"}
+    else:
+        eff_extra = deps.extra
     if clean_at and clean_at != str(eff_ev.bot_self_id):
         eff_ev.at = clean_at
         eff_ev.at_list = [clean_at, *[u for u in eff_ev.at_list if u != clean_at]]
@@ -428,3 +431,11 @@ async def call_tool(
         return f"⚠️ 调用 `{name}` 需调整参数后重试：{exc.message}"
     finally:
         reset_evidence_requester(req_tok)
+        if eff_deps.extra is not ctx.deps.extra:
+            for k, v in eff_deps.extra.items():
+                if k in ("act_as_user_id", "multi_speaker_unscoped"):
+                    continue
+                if isinstance(v, set) and k in ctx.deps.extra and isinstance(ctx.deps.extra[k], set):
+                    ctx.deps.extra[k].update(v)
+                else:
+                    ctx.deps.extra[k] = v

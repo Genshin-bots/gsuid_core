@@ -38,12 +38,6 @@ from gsuid_core.logger import logger
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 from gsuid_core.ai_core.scheduled_task.models import AIScheduledTask
-from gsuid_core.ai_core.buildin_tools.visibility import (
-    check_sched_create,
-    check_sched_mutate,
-    visible_when_sched_create,
-    visible_when_sched_mutate,
-)
 
 TZ_SHANGHAI = timezone("Asia/Shanghai")
 
@@ -104,8 +98,6 @@ def _get_execute_scheduled_task():
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    visible_when=visible_when_sched_create,
-    check_func=check_sched_create,
     covers=["定时提醒、一次性提醒、循环提醒、明天叫我、每隔N分钟/每天/每周提醒"],
     aliases=["定时任务", "设提醒", "闹钟", "循环提醒"],
     code_callable=False,
@@ -411,19 +403,17 @@ async def _add_interval_task_impl(
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    visible_when=visible_when_sched_mutate,
-    check_func=check_sched_mutate,
-    covers=["列出我设了哪些提醒、定时任务清单"],
+    covers=["列出当前说话人自己的定时提醒清单（仅本人，禁查他人；我设了哪些提醒、有哪些定时任务）"],
     aliases=["定时任务·列出", "定时任务·我设了哪些"],
 )
 async def list_scheduled_tasks(
     ctx: RunContext[ToolContext],
 ) -> str:
     """
-    列出当前用户自己的定时任务（不含他人条目）
+    列出当前说话人自己的定时任务（不含他人条目；他人打听别人设了哪些提醒时严禁调用，直接婉拒）
 
     当用户想查看、列出自己的定时任务、提醒、循环任务时调用此工具。
-    他人条目须凭任务 ID 用 query_scheduled_task 只读查询。
+    他人条目仅在已知任务 ID 时用 query_scheduled_task 只读查询。
 
     Returns:
         提问者自己的活跃任务列表（含 ID、类型、状态、下次执行时间）；已结束任务只给计数
@@ -443,7 +433,7 @@ async def list_scheduled_tasks(
             merged[task.task_id] = task
 
         if not merged:
-            return "📋 还没有任何定时任务"
+            return f"📋 说话人 @{ev.user_id} 名下还没有任何定时任务（不含他人私有提醒）"
 
         # 只详列活跃任务、加条数上限：长期活跃群的全量历史任务会把当轮上下文撑爆
         # （工具返回入史截断救不了当轮，评审修复 H5）。
@@ -508,8 +498,6 @@ async def list_scheduled_tasks(
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    visible_when=visible_when_sched_mutate,
-    check_func=check_sched_mutate,
     covers=["查看某条提醒详情、这是谁设的"],
     aliases=["定时任务·查询详情"],
 )
@@ -603,8 +591,6 @@ async def query_scheduled_task(
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    visible_when=visible_when_sched_mutate,
-    check_func=check_sched_mutate,
     covers=["改提醒时间或内容、改成后天、改到几点"],
     aliases=["定时任务·改时间", "定时任务·修改提醒"],
     code_callable=False,
@@ -756,8 +742,6 @@ def _reschedule_job_run_time(task: AIScheduledTask, new_dt: datetime) -> None:
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    visible_when=visible_when_sched_mutate,
-    check_func=check_sched_mutate,
     covers=["取消/删掉已有提醒"],
     aliases=["定时任务·取消", "定时任务·删掉提醒"],
     code_callable=False,
@@ -823,8 +807,6 @@ async def cancel_scheduled_task(
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    visible_when=visible_when_sched_mutate,
-    check_func=check_sched_mutate,
     covers=["暂停循环提醒、先别响、别删"],
     aliases=["定时任务·暂停"],
     code_callable=False,
@@ -891,8 +873,6 @@ async def pause_scheduled_task(
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    visible_when=visible_when_sched_mutate,
-    check_func=check_sched_mutate,
     covers=["恢复已暂停的循环提醒"],
     aliases=["定时任务·恢复"],
     code_callable=False,

@@ -147,8 +147,7 @@ RESOURCE_PATH/persona/{persona_name}/
 | 25–74（默认 50） | 2 | 60 | 默认一整段；层次确实不同才用空行分两条 |
 | 75–100 | 4 | 90 | 可连发多条：**每条之间用一个空行分隔**，每条独立完整 |
 
-档位另有开场接任务应的长度上限（80 / 150 / 200）。它不写进系统提示，控制台也不能改。
-终局正文没有按字数硬拦。
+终局正文与接话都没有按字数硬拦。
 
 - 契约句只讲**结构**，不含业务垂直词与角色口癖，框架层人格中性（AGENTS.md §1.9）。
 - 建 session 时经 `processor.build_persona_prompt` 进 **system 稳定前缀**，会话内不改串
@@ -156,7 +155,7 @@ RESOURCE_PATH/persona/{persona_name}/
 - 气泡数与 `speech_policy.MAIN_CHANNEL_VISIBLE_LIMIT`（固定为 2）是**两把相乘的闸**。
 - ⚠️ 边界对齐 `options=[0, 25, 50, 75, 100]`，**默认 50 必须落在「默认」档**——
   改分档时别让默认值掉进 terse，否则升级即静默把「最多 2 条」降成 1 条。
-  锁在 `tests/test_send_chat_result_bubbles.py`。
+  锁在 `tests/test_bot_and_models.py::test_chat_style_contract`。
 
 ### 工具三层来源（`enabled_tools` 只管中间一层）
 
@@ -224,8 +223,9 @@ RESOURCE_PATH/persona/{persona_name}/
 > 人格/一致性类**原样发送**、`fund_claim` / `machine_dump` 与模型主动沉默才丢弃；没有 run 的
 > 出口（主动播报 / `send_chat_result` 末端）直接丢弃正文。
 > 剩下的 `error_*` 全是**供应商侧**失败（超时 / 套餐打满 / 内容审核），那不是「角色在说话」。
-> 长任务开场句同理（2026-10）：`task_ack` 键已删除。开场句由模型在委派的同一次回复里写，
-> `create_subagent` 派发成功后代发；没写就由回执允许当前人格补一句（见 07 §「委派开场句」）。
+> 后台任务接话同理（2026-11）：`task_ack` 键与 Python 开场句代发机制已删除。后台派发后若发起人
+> 本轮尚未收到回复，由后置注入的 `ASYNC_DISPATCH_ACK_NUDGE` 提示当前人格自己简短应一声
+> （见 07 §「一轮只说一句与后台派发后置接话」）。
 
 ### Persona 配置热重载特殊处理
 

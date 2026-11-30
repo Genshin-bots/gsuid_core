@@ -1426,9 +1426,8 @@ class GsCoreAIAgent(RunOnceMixin):
             budget_gate: 本次 run 是否为预算入口。True（巡检 / proactive / 定时等自主调用）
                 时超额直接早退、绝不花费 Token；交互被动路径已在 handle_ai 提前闸门，按默认
                 False 只记账不二次拦截。无论是否拦截，可归属 scope 的 Token 都会记账。
-            suppress_intermediate_text: True 时，本轮中**只要出现过函数 ToolCallPart**，其前后
-                伴随的文字都不由主循环发送。委派时同一次回复里的开场句由 create_subagent
-                派发成功后代发一次（过同一套话术闸）。无工具的最终回复照常发送。
+            suppress_intermediate_text: True 时，本轮中**只要出现过函数 ToolCallPart**，同响应
+                伴随的文字都不由主循环发送；无工具的最终回复（含后台派发后的角色接话）照常发送。
             turn_graph: 入口构建的 TurnGraph（可选）；缺省时在装配层现场构建。
             outbound_stream: True=可见文本按 delta 出站；False=等完整 TextPart。
                 与 pydantic-ai ``node.stream()``（TTFT/TPS）正交。

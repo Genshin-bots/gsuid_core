@@ -59,16 +59,11 @@ if TYPE_CHECKING:
 
 _PROGRESS_TOOL = "check_delegation"
 _PINNED_SESSION_TOOLS: tuple[str, ...] = ("find_tools", "call_tool", "create_subagent")
-_SCHED_CREATE_NAMES: frozenset[str] = frozenset({"schedule_task"})
-_SCHED_MUTATE_NAMES: frozenset[str] = frozenset(
-    {
-        "list_scheduled_tasks",
-        "query_scheduled_task",
-        "modify_scheduled_task",
-        "cancel_scheduled_task",
-        "pause_scheduled_task",
-        "resume_scheduled_task",
-    }
+_SCHED_MANAGE_SEED_NAMES: tuple[str, ...] = (
+    "list_scheduled_tasks",
+    "modify_scheduled_task",
+    "cancel_scheduled_task",
+    "pause_scheduled_task",
 )
 
 
@@ -711,12 +706,7 @@ async def _collect_priority_seeds(
         from gsuid_core.ai_core.tool_health import user_has_active_schedules
 
         if await user_has_active_schedules(str(st.ev.user_id)) or sched_manage_turn:
-            for sc_name in (
-                "list_scheduled_tasks",
-                "modify_scheduled_task",
-                "cancel_scheduled_task",
-                "pause_scheduled_task",
-            ):
+            for sc_name in _SCHED_MANAGE_SEED_NAMES:
                 if not scope.is_open and not scope.tool_enabled(sc_name):
                     continue
                 sc_tb = find_tool_base(sc_name)

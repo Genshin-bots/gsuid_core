@@ -26,6 +26,7 @@ from gsuid_core.ai_core.control.lines import (
     THRASH_FUSE_NUDGE as _THRASH_FUSE_NUDGE,  # noqa: F401
     STATUS_INQUIRY_HINT as _STATUS_INQUIRY_HINT,  # noqa: F401
     SCHED_TASK_NOUN_BASE,
+    TOOLS_EXECUTION_GATED_DENY,
 )
 from gsuid_core.ai_core.session_logger import AISessionLogger
 from gsuid_core.ai_core.agent_run.state import RunOnceState
@@ -57,23 +58,13 @@ def absorb_run_image_delivered(st: RunOnceState) -> None:
     """泄漏句柄补发不走 send_message_by_ai，这里并回本轮出图事实。"""
     from gsuid_core.ai_core.outbound import take_run_image_delivered
 
-    if not take_run_image_delivered():
-        return
-    st.image_sent_this_run = True
-    # 发图仅清偿出图委派；同轮仍有后台工具在跑时保持在途状态
-    if not st.pending_background_tool:
-        st.pending_async_delivery = False
-        if st.speech_policy == "silence_only":
-            st.speech_policy = "framework_deliver" if st.fw_msg else "free"
+    if take_run_image_delivered():
+        st.image_sent_this_run = True
 
 
 def _tool_return_is_effectual_write(name: str, content: str, *, failed: bool) -> bool:
-    """日程写入是否真正改了世界。闸门拒绝文案不算。"""
-    if failed or name not in _EFFECTUAL_WRITE_TOOLS:
-        return False
-    from gsuid_core.ai_core.buildin_tools.visibility import tool_return_is_gate_reject
-
-    return not tool_return_is_gate_reject(content)
+    """日程写入是否真正改了世界。寻址门拒绝文案不算。"""
+    return not failed and name in _EFFECTUAL_WRITE_TOOLS and TOOLS_EXECUTION_GATED_DENY not in content
 
 
 # 须与 capability_agents.runner.CAPABILITY_AGENT_ERROR_PREFIX 同前缀，供看板认失败。
