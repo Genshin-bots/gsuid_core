@@ -395,14 +395,17 @@ async def close_monty_pool_on_shutdown() -> None:
 
 @on_core_shutdown(priority=-10)
 async def cancel_background_tools_on_shutdown() -> None:
-    """框架关闭时先于会话落盘取消在途后台长耗时工具，避免关机挂起或孤儿协程。"""
+    """框架关闭时先于会话落盘取消在途后台长耗时工具与审批续作，避免关机挂起或孤儿协程。"""
     import sys
 
-    if "gsuid_core.ai_core.background_tools" not in sys.modules:
-        return
-    from gsuid_core.ai_core.background_tools import shutdown_background_tools
+    if "gsuid_core.ai_core.background_tools" in sys.modules:
+        from gsuid_core.ai_core.background_tools import shutdown_background_tools
 
-    await shutdown_background_tools()
+        await shutdown_background_tools()
+    if "gsuid_core.ai_core.approval.center" in sys.modules:
+        from gsuid_core.ai_core.approval.center import shutdown_approval_tasks
+
+        await shutdown_approval_tasks()
 
 
 @on_core_shutdown

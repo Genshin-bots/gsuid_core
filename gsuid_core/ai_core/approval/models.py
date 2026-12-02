@@ -320,8 +320,10 @@ def text_is_approval_halt(text: str) -> bool:
 
 def action_failed(text: str) -> bool:
     """领域回调或续作正文表示这一步没有做成。"""
+    from gsuid_core.ai_core.agent_errors import is_agent_error_text
+
     body = text.strip()
-    return body.startswith(("安装失败", "❌", "🚫", "⛔", "⚠️ 能力代理执行失败"))
+    return body.startswith(("安装失败", "❌", "🚫", "⛔", "⚠️ 能力代理执行失败")) or is_agent_error_text(body)
 
 
 def halt_line(short_id: str, *, delivered: bool, reused: bool) -> str:

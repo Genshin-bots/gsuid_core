@@ -15,6 +15,7 @@ import hmac
 import json
 import time
 import uuid as _uuid
+import asyncio
 import hashlib
 import secrets
 from typing import Dict, List, Tuple, Callable, Optional, Awaitable, TypedDict
@@ -181,6 +182,24 @@ class _SubmitMeta:
 
 _SUBMIT_META: Dict[str, _SubmitMeta] = {}
 _TOOL_BODIES: Dict[str, Callable[[], Awaitable[object]]] = {}
+_BG_RESOLVE_TASKS: set[asyncio.Task[None]] = set()
+
+
+def _on_bg_resolve_done(task: asyncio.Task[None]) -> None:
+    _BG_RESOLVE_TASKS.discard(task)
+    if not task.cancelled():
+        err = task.exception()
+        if err is not None:
+            logger.error(t("log.ai.approval_resume_fail", p0="bg", e=err))
+
+
+async def shutdown_approval_tasks() -> None:
+    """框架关闭时取消并回收在途的审批后续任务。"""
+    pending = [task for task in _BG_RESOLVE_TASKS if not task.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 def submit_meta(request_id: str) -> Tuple[bool, bool]:
@@ -537,6 +556,47 @@ async def resolve(
     return await resolve_row(row, approved, resolver_user_id, note, via)
 
 
+async def _run_approved_followup(
+    row: AIApprovalRequest,
+    cat: Optional[ApprovalCategory],
+    note: str,
+) -> None:
+    """后台执行已批准动作与会话续作，避免阻塞入站 30s 预算或控制台请求。"""
+    from .delivery import notify_approver, reinject_approved
+
+    if cat is None:
+        logger.warning(t("log.ai.approval_request_domain_registered_register", p0=row.short_id, p1=row.category))
+        text = f"✅ 已批准 #{row.short_id}（该领域无后续动作）。"
+    else:
+        try:
+            text = await cat.on_resolve(row, True, note)
+        except asyncio.CancelledError:
+            await _fail_linked_task(row, "审批动作执行被取消", rejected=False)
+            raise
+        except Exception as e:
+            logger.exception(t("log.ai.approval_domain_callback_fail", p0=row.category, e=e))
+            await _fail_linked_task(row, f"{type(e).__name__}: {e}", rejected=False)
+            await notify_approver(row, f"⚠️ 已批准 #{row.short_id}，但后续动作执行失败：{e}")
+            return
+    if action_failed(text):
+        await _fail_linked_task(row, text, rejected=False)
+        await notify_approver(row, text)
+        return
+    if text.startswith(APPROVAL_HOLD_MARK):
+        return
+    await reinject_approved(row, text)
+
+
+def _spawn_approved_followup(
+    row: AIApprovalRequest,
+    cat: Optional[ApprovalCategory],
+    note: str,
+) -> None:
+    task: asyncio.Task[None] = asyncio.create_task(_run_approved_followup(row, cat, note))
+    _BG_RESOLVE_TASKS.add(task)
+    task.add_done_callback(_on_bg_resolve_done)
+
+
 async def resolve_row(
     row: AIApprovalRequest,
     approved: bool,
@@ -544,7 +604,7 @@ async def resolve_row(
     note: str = "",
     via: str = "webconsole",
 ) -> str:
-    """对已定位的行执行裁决。新票批准后回灌；拒绝和旧票不回灌。"""
+    """对已定位的行执行裁决。带确认码的批准转入后台执行并回灌；拒绝和旧票同步完成。"""
     if row.status != "pending":
         return f"ℹ️ 请求 #{row.short_id} 已是 {row.status}，无需重复裁决。"
     allowed, deny_msg = _can_resolve(row, resolver_user_id)
@@ -563,6 +623,9 @@ async def resolve_row(
     await _refresh_pending(row.operator_user_id)
     await _drop_session_if_clear(row.origin_session_id)
     cat = _CATEGORIES.get(row.category)
+    if approved and row.confirm_code_hash:
+        _spawn_approved_followup(row, cat, note)
+        return f"已确认 #{row.short_id}，后台继续执行。"
     text = ""
     if cat is None:
         logger.warning(t("log.ai.approval_request_domain_registered_register", p0=row.short_id, p1=row.category))
@@ -576,21 +639,10 @@ async def resolve_row(
             return f"⚠️ 裁决已记录（#{row.short_id} {'批准' if approved else '拒绝'}），但后续动作执行失败：{e}"
     if not approved:
         await _fail_linked_task(row, note or "拒绝")
-    if not row.confirm_code_hash:
-        return text
-    if not approved:
-        from .delivery import notify_closed
+        if row.confirm_code_hash:
+            from .delivery import notify_closed
 
-        await notify_closed(row, expired=False)
-        return text
-    if action_failed(text):
-        await _fail_linked_task(row, text, rejected=False)
-        return text
-    if text.startswith(APPROVAL_HOLD_MARK):
-        return text[len(APPROVAL_HOLD_MARK) :]
-    from .delivery import reinject_approved
-
-    await reinject_approved(row, text)
+            await notify_closed(row, expired=False)
     return text
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import json
 import time
+import asyncio
 from typing import TYPE_CHECKING, Optional
 
 from gsuid_core.bot import Bot, _Bot
@@ -161,9 +162,8 @@ async def notify_parent_group(row: AIApprovalRequest, text: str) -> None:
     )
 
 
-async def notify_closed(row: AIApprovalRequest, *, expired: bool) -> None:
-    """拒绝或超时：私聊告知裁决人，不发群。"""
-    text = f"#{row.short_id} 已超时，未执行。" if expired else f"#{row.short_id} 已拒绝，未执行。"
+async def notify_approver(row: AIApprovalRequest, text: str) -> None:
+    """按受众私聊通知裁决人（用户级发给发起人，主人级发给主人）。"""
     if row.audience == "user":
         await _dm_user(
             row.bot_id,
@@ -174,6 +174,12 @@ async def notify_closed(row: AIApprovalRequest, *, expired: bool) -> None:
         )
     else:
         await _dm_master(row, text)
+
+
+async def notify_closed(row: AIApprovalRequest, *, expired: bool) -> None:
+    """拒绝或超时：私聊告知裁决人，不发群。"""
+    text = f"#{row.short_id} 已超时，未执行。" if expired else f"#{row.short_id} 已拒绝，未执行。"
+    await notify_approver(row, text)
     logger.info(t("log.ai.approval_expired_stop", p0=row.short_id, status="expired" if expired else "rejected"))
 
 
@@ -278,6 +284,18 @@ async def reinject_approved(row: AIApprovalRequest, result_text: str) -> None:
                 is_framework_injection=True,
             )
             final_text = str(raw)
+            if return_mode == "return":
+                from gsuid_core.ai_core.capability_agents.runner import normalize_capability_error
+
+                final_text = normalize_capability_error(final_text)
+        except asyncio.CancelledError:
+            from gsuid_core.ai_core.capability_agents.runner import CAPABILITY_AGENT_ERROR_PREFIX
+
+            err_msg = "审批续作被取消"
+            final_text = f"{CAPABILITY_AGENT_ERROR_PREFIX}: {err_msg}"
+            logger.warning(t("log.ai.approval_resume_fail", p0=row.short_id, e=err_msg))
+            await _fail_task(row, err_msg, notify_delivery=(return_mode == "return"), bot=bot)
+            raise
         except Exception as e:
             # 审批行已经落成批准。这里把关联任务标失败，避免停在 running。
             logger.exception(t("log.ai.approval_resume_fail", p0=row.short_id, e=e))
@@ -285,7 +303,7 @@ async def reinject_approved(row: AIApprovalRequest, result_text: str) -> None:
 
             err_msg = f"{type(e).__name__}: {e}"
             final_text = f"{CAPABILITY_AGENT_ERROR_PREFIX}: {err_msg}"
-            await _fail_task(row, err_msg)
+            await _fail_task(row, err_msg, notify_delivery=(return_mode == "return"), bot=bot)
             return
         if return_mode == "return":
             await _settle_capability(row, final_text, bot)
@@ -462,7 +480,13 @@ async def teardown_suspended_capability(row: AIApprovalRequest, reason: str) -> 
             reset_plan_context(token)
 
 
-async def _fail_task(row: AIApprovalRequest, reason: str) -> None:
+async def _fail_task(
+    row: AIApprovalRequest,
+    reason: str,
+    *,
+    notify_delivery: bool = False,
+    bot: Optional[Bot] = None,
+) -> None:
     linked_id = _linked_task_id(row)
     if not linked_id:
         return
@@ -470,8 +494,15 @@ async def _fail_task(row: AIApprovalRequest, reason: str) -> None:
     from gsuid_core.ai_core.planning.models import AIAgentTask
 
     task = await AIAgentTask.get_by_id(linked_id)
-    if task is not None:
-        await kanban.mark_subtask_failed(task, reason[:1000])
+    if task is None:
+        return
+    await kanban.mark_subtask_failed(task, reason[:1000])
+    if not notify_delivery:
+        return
+    from gsuid_core.ai_core.planning.kanban_executor import _finish_capability_delivery
+
+    root = (await AIAgentTask.get_by_id(task.root_task_id) if task.root_task_id else task) or task
+    await _finish_capability_delivery(root=root, child=task, raw_result=reason[:1000], bot=bot, is_failure=True)
 
 
 async def _settle_capability(row: AIApprovalRequest, raw: str, bot: Optional[Bot]) -> None:

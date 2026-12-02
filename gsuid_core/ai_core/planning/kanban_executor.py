@@ -1045,9 +1045,9 @@ async def _run_one_task_node(root: AIAgentTask, child: AIAgentTask) -> None:
             return
         if latest_root is not None and latest_root.status in ("paused", "failed", "cancelled"):
             return
-        from gsuid_core.ai_core.capability_agents.runner import CAPABILITY_AGENT_ERROR_PREFIX
+        from gsuid_core.ai_core.capability_agents.runner import is_capability_error_text
 
-        if (raw_result or "").lstrip().startswith(CAPABILITY_AGENT_ERROR_PREFIX):
+        if is_capability_error_text(raw_result or ""):
             err_body = (raw_result or "").strip()[:1000]
             await kanban.mark_subtask_failed(fresh, err_body)
             await _finish_capability_delivery(

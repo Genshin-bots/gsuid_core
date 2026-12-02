@@ -1217,13 +1217,15 @@ def test_capability_agent_tool_approval_suspend_resume_and_reject(
                 assert any(lg.event_type == "approval" for lg in ok_logs)
 
                 admin_session = make_session_record("admin")
-                # 看板批准端点直接命中关联的 tool_call 票据，不额外伪造 kanban_subtask 票据
+                # 看板批准端点直接命中关联的 tool_call 票据，后台异步执行并立即返回
                 resp_ok = await approve_kanban_subtask(
                     child_ok.id,
                     SubtaskApproveRequest(approved=True, note="同意安装"),
                     _=admin_session,
                 )
                 assert resp_ok["status"] == 0
+                assert ac_mod._BG_RESOLVE_TASKS
+                await asyncio.gather(*list(ac_mod._BG_RESOLVE_TASKS))
                 assert await AIApprovalRequest.list_pending(category="kanban_subtask", ref_key=child_ok.id) == []
                 assert executed_bodies == [sid_ok]
 
@@ -1497,7 +1499,110 @@ def test_capability_agent_tool_approval_suspend_resume_and_reject(
                 monkeypatch.setattr(rag_tools_mod, "search_tools", _fail_if_backfill)
                 await run_capability_agent("test_master_only_node", "检查禁止回填", ev)
                 assert not search_called
+
+                # ── 5) 私聊确认码先发回执再后台续作 + 续作取消不留僵尸 running + 底层错误统一收口 ──
+                from gsuid_core.ai_core.approval.models import action_failed
+                from gsuid_core.ai_core.capability_agents.runner import (
+                    is_capability_error_text,
+                    normalize_capability_error,
+                )
+
+                assert action_failed("执行出错: Connection error.")
+                assert is_capability_error_text("执行出错: Connection error.")
+                assert normalize_capability_error("执行出错: Connection error.").startswith(
+                    CAPABILITY_AGENT_ERROR_PREFIX
+                )
+
+                root_c, children_c = await create_kanban_tree(
+                    goal="测试确认码异步回执与取消收尾",
+                    owner_user_id="100000001",
+                    scope_key="user:100000001",
+                    bot_id="console",
+                    persona_name=None,
+                    subtasks=[{"description": "慢速续作子任务", "agent_profile": "test_gate_coder"}],
+                )
+                child_c = children_c[0]
+                await AIAgentTask.update_data_by_data(select_data={"id": child_c.id}, update_data={"status": "running"})
+                ws_c = ws_mod.ensure_workspace(root_c.id, child_c.id, agent_profile="test_gate_coder")
+                ctx_c = PlanRunContext(
+                    task_id=child_c.id,
+                    root_task_id=root_c.id,
+                    artifact_workspace=ws_c,
+                    allowed_write_roots=[ws_c],
+                    agent_profile="test_gate_coder",
+                )
+                suffix_c = f"kanban_{root_c.id}_{child_c.id}"
+                sid_c = f"capagent_test_gate_coder_{suffix_c}"
+                dm_acks: list[str] = []
+                dm_codes: list[str] = []
+
+                async def _capture_confirm_dm(_row: AIApprovalRequest, code: str) -> bool:
+                    dm_codes.append(code)
+                    return True
+
+                async def _capture_ack_direct(_bid: str, _bsid: str, _uid: str, _ws: str, text: str) -> None:
+                    dm_acks.append(text)
+
+                monkeypatch.setattr(delivery_mod, "send_confirm_dm", _capture_confirm_dm)
+                monkeypatch.setattr(delivery_mod, "ack_direct", _capture_ack_direct)
+                monkeypatch.setattr(ac_mod, "is_master", lambda uid: uid == "100000001")
+                import gsuid_core.ai_core.configs.ai_config as ai_cfg_mod
+
+                class _FakeCfgItem:
+                    data: bool = True
+
+                orig_get_config = ai_cfg_mod.ai_config.get_config
+                monkeypatch.setattr(
+                    ai_cfg_mod.ai_config,
+                    "get_config",
+                    lambda k: _FakeCfgItem() if k == "enable" else orig_get_config(k),
+                )
+
+                resume_started = asyncio.Event()
+                resume_block = asyncio.Event()
+
+                async def _slow_cancel_run(
+                    self: gs_agent_mod.GsCoreAIAgent,
+                    user_message: object,
+                    ev: Event | None = None,
+                    is_framework_injection: bool = False,
+                    **_kw: object,
+                ) -> str:
+                    if is_framework_injection:
+                        resume_started.set()
+                        await resume_block.wait()
+                        return "unreachable"
+                    return await _fake_agent_run(self, user_message, ev=ev, is_framework_injection=False)
+
+                monkeypatch.setattr(gs_agent_mod.GsCoreAIAgent, "run", _slow_cancel_run)
+                tok_c = bind_plan_context(ctx_c)
+                try:
+                    await run_capability_agent("test_gate_coder", "触发慢续作", ev, session_id_suffix=suffix_c)
+                finally:
+                    reset_plan_context(tok_c)
+                assert len(dm_codes) == 1
+                dm_ev = Event(
+                    bot_id="console",
+                    bot_self_id="100000000",
+                    msg_id="m_dm_confirm",
+                    user_type="direct",
+                    group_id=None,
+                    user_id="100000001",
+                    user_pm=0,
+                    raw_text=dm_codes[0],
+                )
+                matched = await ac_mod.match_confirm_message(dm_ev)
+                assert matched is True
+                assert len(dm_acks) == 1 and dm_acks[0].startswith("已确认 #")
+                assert not resume_started.is_set()
+                await asyncio.wait_for(resume_started.wait(), timeout=2.0)
+                await ac_mod.shutdown_approval_tasks()
+                cancelled_task = await AIAgentTask.get_by_id(child_c.id)
+                assert cancelled_task is not None and cancelled_task.status == "failed"
+                assert after_run_events[-1][:3] == (sid_c, child_c.id, "failed")
+                assert after_run_events[-1][3].startswith(CAPABILITY_AGENT_ERROR_PREFIX)
             finally:
+                await ac_mod.shutdown_approval_tasks()
                 drop_hooks_for_kit(kit_id)
                 unregister_agent_node("test_gate_coder")
                 unregister_agent_node("test_master_only_node")

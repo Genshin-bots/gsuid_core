@@ -50,6 +50,23 @@ if TYPE_CHECKING:
 # "代理跑挂了"。任何修改都应同时检查所有引用点。
 CAPABILITY_AGENT_ERROR_PREFIX = "⚠️ 能力代理执行失败"
 
+
+def is_capability_error_text(text: str) -> bool:
+    """能力代理产出是否代表执行失败（含能力代理错误前缀或底层模型错误回执）。"""
+    from gsuid_core.ai_core.agent_errors import is_agent_error_text
+
+    stripped = (text or "").strip()
+    return stripped.startswith(CAPABILITY_AGENT_ERROR_PREFIX) or is_agent_error_text(stripped)
+
+
+def normalize_capability_error(text: str) -> str:
+    """将底层模型错误回执收口为统一能力代理错误前缀，非错误文本原样返回。"""
+    stripped = (text or "").strip()
+    if not is_capability_error_text(stripped) or stripped.startswith(CAPABILITY_AGENT_ERROR_PREFIX):
+        return text
+    return f"{CAPABILITY_AGENT_ERROR_PREFIX}: {stripped}"
+
+
 # 非 render 能力代理：task 向量回填/族展开也不得再拿到出图与嵌套委派入口。
 # 出图主权：主人格 → create_subagent(render_agent)；业务节点只交事实包。
 _NON_RENDER_CAP_DENY_TOOLS = frozenset(
@@ -496,7 +513,7 @@ async def run_capability_agent(
                 tools=tools,
                 return_mode="return",
             )
-            out_str = str(result)
+            out_str = normalize_capability_error(str(result))
             if not out_str.lstrip().startswith(CAPABILITY_AGENT_ERROR_PREFIX) and _node_primary_tools_all_failed(
                 node, agent.last_run_tool_outcomes
             ):
