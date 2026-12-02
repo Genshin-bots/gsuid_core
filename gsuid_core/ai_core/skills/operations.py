@@ -5,8 +5,10 @@ Skills 操作模块
 """
 
 import io
+import os
 import re
 import sys
+import json
 import shutil
 import tarfile
 import zipfile
@@ -22,14 +24,26 @@ from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.utils.path_safety import validate_install_source_url
 from gsuid_core.ai_core.skills.loader import (
+    Skill,
     parse_skill_markdown,
     load_skills_from_directories,
 )
 from gsuid_core.ai_core.skills.resource import (
     SKILLS_PATH,
+    CORE_SKILL_PLUGIN,
+    SKILLS_STATE_PATH,
     skills,
+    disabled_skills,
     plugin_skill_dirs,
     skill_source_plugin,
+)
+
+# 随框架复用 ai_skill() 挂载的面向用户/开发者的只读文档技能目录白名单
+_BUILTIN_CORE_SKILL_NAMES: tuple[str, ...] = (
+    "gscore-deploy",
+    "gscore-plugin-development",
+    "gscore-adapter-development",
+    "gscore-ai-core-api",
 )
 
 
@@ -69,16 +83,108 @@ def _rebuild_skills() -> None:
     _rebuild_source_map()
 
 
+class SkillToggleResult(TypedDict):
+    """set_skill_enabled 的返回结构。"""
+
+    status: int
+    msg: str
+    skill_name: NotRequired[str]
+    enabled: NotRequired[bool]
+    source: NotRequired[str]
+    plugin: NotRequired[Optional[str]]
+
+
 def is_plugin_skill(skill_name: str) -> bool:
-    """该 skill 是否由插件注册（来自插件 repo 目录，webconsole 内只读）。"""
+    """该 skill 是否为只读代码源（插件或框架内置，webconsole 内不可删改但可启停）。"""
     return skill_name in skill_source_plugin
 
 
 def get_skill_source(skill_name: str) -> Tuple[str, Optional[str]]:
-    """返回 (来源, 插件名)：插件来源为 ("plugin", 插件名)，否则 ("data", None)。"""
+    """返回 (来源, 来源名)：框架内置为 ("builtin", "GsCore")，插件为 ("plugin", 插件名)，本地为 ("data", None)。"""
     if skill_name in skill_source_plugin:
-        return "plugin", skill_source_plugin[skill_name]
+        owner = skill_source_plugin[skill_name]
+        if owner == CORE_SKILL_PLUGIN:
+            return "builtin", owner
+        return "plugin", owner
     return "data", None
+
+
+def readonly_skill_message(skill_name: str) -> str:
+    """只读技能拒绝删除/编辑时的统一说明文案。"""
+    source, plugin = get_skill_source(skill_name)
+    if source == "builtin":
+        return "该技能为框架内置技能，不可删除或改写，可在控制台关闭启用状态"
+    return f"该技能由插件 {plugin} 管理，请在其仓库内修改，可在控制台关闭启用状态"
+
+
+def is_skill_enabled(skill_name: str) -> bool:
+    """技能是否已加载且处于启用状态。"""
+    return skill_name in skills and skill_name not in disabled_skills
+
+
+def get_enabled_skills() -> dict[str, Skill]:
+    """返回当前已启用的技能子集（供系统提示索引与运行时技能工具使用）。"""
+    return {name: skill for name, skill in skills.items() if name not in disabled_skills}
+
+
+def save_disabled_skills(state_path: Path | None = None) -> None:
+    """原子持久化停用技能清单到状态文件。"""
+    target = state_path if state_path is not None else SKILLS_STATE_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"disabled": sorted(disabled_skills)}, ensure_ascii=False, indent=2) + "\n"
+    tmp_path = target.with_name(f"{target.name}.tmp")
+    tmp_path.write_text(payload, encoding="utf-8")
+    os.replace(tmp_path, target)
+
+
+def set_skill_enabled(
+    skill_name: str,
+    enabled: bool,
+    *,
+    state_path: Path | None = None,
+) -> SkillToggleResult:
+    """启用或停用指定技能（支持本地 data、插件与框架内置技能）并持久化。"""
+    if skill_name not in skills:
+        return {
+            "status": 1,
+            "msg": f"Skill '{skill_name}' not found",
+        }
+    if enabled:
+        disabled_skills.discard(skill_name)
+    else:
+        disabled_skills.add(skill_name)
+    try:
+        save_disabled_skills(state_path)
+    except OSError as exc:
+        return {
+            "status": 1,
+            "msg": f"保存技能开关状态失败: {exc}",
+        }
+    source, plugin = get_skill_source(skill_name)
+    return {
+        "status": 0,
+        "msg": f"技能 '{skill_name}' 已{'启用' if enabled else '停用'}",
+        "skill_name": skill_name,
+        "enabled": enabled,
+        "source": source,
+        "plugin": plugin,
+    }
+
+
+def register_builtin_core_skills(skills_root: Path | None = None) -> int:
+    """复用 ai_skill() 接口注册框架自带的面向用户/开发者的只读文档技能。"""
+    from gsuid_core.ai_core.register import ai_skill
+
+    base = skills_root if skills_root is not None else (Path(__file__).resolve().parents[3] / ".agents" / "skills")
+    if not base.is_dir():
+        return 0
+    registered = 0
+    for name in _BUILTIN_CORE_SKILL_NAMES:
+        target = base / name
+        if (target / "SKILL.md").is_file():
+            ai_skill(target, plugin=CORE_SKILL_PLUGIN)
+            registered += 1
+    return registered
 
 
 def register_plugin_skill_directory(path: Path, plugin: str) -> dict:
@@ -138,10 +244,9 @@ def delete_skill(skill_name: str) -> dict:
         }
 
     if is_plugin_skill(skill_name):
-        _, plugin = get_skill_source(skill_name)
         return {
             "status": 1,
-            "msg": f"该技能由插件 {plugin} 管理，请在其仓库内修改",
+            "msg": readonly_skill_message(skill_name),
         }
 
     skill_path = SKILLS_PATH / skill_name
@@ -154,6 +259,9 @@ def delete_skill(skill_name: str) -> dict:
 
     try:
         shutil.rmtree(skill_path)
+        if skill_name in disabled_skills:
+            disabled_skills.discard(skill_name)
+            save_disabled_skills()
         # 重新加载 skills 字典
         _rebuild_skills()
         return {
@@ -455,10 +563,9 @@ def update_skill_markdown(skill_name: str, content: str) -> dict:
         }
 
     if is_plugin_skill(skill_name):
-        _, plugin = get_skill_source(skill_name)
         return {
             "status": 1,
-            "msg": f"该技能由插件 {plugin} 管理，请在其仓库内修改",
+            "msg": readonly_skill_message(skill_name),
         }
 
     skill_path = SKILLS_PATH / skill_name

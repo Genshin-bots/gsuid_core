@@ -197,9 +197,10 @@ from gsuid_core.ai_core.buildin_tools.scheduler import (
     resume_scheduled_task,
 )
 
-# 自我信息工具 - 获取自身Persona信息与完整自我认知
+# 自我信息工具 - 获取自身Persona信息、完整自我认知与框架实时运行信息
 from gsuid_core.ai_core.buildin_tools.self_info import (
     get_self_info,
+    get_core_runtime_info,
     get_self_persona_info,
 )
 
@@ -349,6 +350,7 @@ __all__ = [
     # 自我信息工具
     "get_self_persona_info",
     "get_self_info",
+    "get_core_runtime_info",
     # 定时任务工具
     "schedule_task",
     "list_scheduled_tasks",

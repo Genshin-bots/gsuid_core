@@ -1,7 +1,7 @@
 ---
 name: gscore-adapter-development
 description: >
-  当用户要求"帮我写一个 GsCore 适配器"、"把 XXX 平台接入早柚核心 / gsuid-core"、
+  早柚核心平台适配器开发与 WebSocket 协议指南。当用户要求"帮我写一个 GsCore 适配器"、"把 XXX 平台接入早柚核心 / gsuid-core"、
   "怎么连接 core 的 WebSocket"、"MessageReceive / MessageSend 怎么填"、
   "上报消息怎么写"、"core 发回来的消息怎么解析"、"base64:// 和 link:// 有什么区别"、
   "按钮 / Markdown 怎么适配到我的平台"、"node 合并转发怎么处理"、"双 ID 平台 group_id 怎么拼"、

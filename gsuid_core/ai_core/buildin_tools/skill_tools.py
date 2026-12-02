@@ -10,7 +10,7 @@ from pydantic_ai import RunContext
 
 from gsuid_core.pool import to_thread
 from gsuid_core.ai_core.models import ToolContext
-from gsuid_core.ai_core.skills import Skill, skills
+from gsuid_core.ai_core.skills import Skill, skills, is_skill_enabled, get_enabled_skills
 from gsuid_core.ai_core.register import ai_tools
 from gsuid_core.ai_core.tool_risk import check_high_risk_operator, visible_to_master_operator
 from gsuid_core.ai_core.skills.loader import SCRIPT_SUFFIXES, is_hidden_or_skipped_path
@@ -91,10 +91,13 @@ def _exposed_names(ctx: RunContext[ToolContext]) -> set[str]:
 async def load_skill(ctx: RunContext[ToolContext], skill_name: str) -> str:
     """按名加载技能完整指引。"""
     name = (skill_name or "").strip()
-    if name not in skills:
-        avail = "、".join(sorted(skills)[:20]) if skills else "（当前无已安装技能）"
+    enabled_map = get_enabled_skills()
+    if name not in enabled_map:
+        if name in skills:
+            return f"⚠️ 技能 `{name}` 已停用，如需使用请在控制台重新启用。"
+        avail = "、".join(sorted(enabled_map)[:20]) if enabled_map else "（当前无已启用技能）"
         return f"⚠️ 未找到技能 `{name}`。可用技能：{avail}"
-    skill = skills[name]
+    skill = enabled_map[name]
     exposed = _exposed_names(ctx)
     parts: list[str] = [f"# 技能：{skill.name}"]
     if skill.description:
@@ -128,13 +131,14 @@ async def load_skill(ctx: RunContext[ToolContext], skill_name: str) -> str:
     code_callable=True,
 )
 async def list_skills(ctx: RunContext[ToolContext]) -> str:
-    """列出全部已注册技能名称与简介（供按需调用 load_skill）。"""
+    """列出全部已启用技能名称与简介（供按需调用 load_skill）。"""
     del ctx
-    if not skills:
-        return "当前没有已安装的技能。"
+    enabled_map = get_enabled_skills()
+    if not enabled_map:
+        return "当前没有已启用的技能。"
     lines: list[str] = []
-    for name in sorted(skills):
-        skill = skills[name]
+    for name in sorted(enabled_map):
+        skill = enabled_map[name]
         desc = " ".join((skill.description or "").split())[:80]
         extra = [
             *([f"{len(skill.resources)}资源"] if skill.resources else []),
@@ -142,7 +146,7 @@ async def list_skills(ctx: RunContext[ToolContext]) -> str:
         ]
         tag = f"（{'/'.join(extra)}）" if extra else ""
         lines.append(f"- `{name}`{tag}：{desc}" if desc else f"- `{name}`{tag}")
-    return "已注册技能：\n" + "\n".join(lines)
+    return "已启用技能：\n" + "\n".join(lines)
 
 
 @ai_tools(
@@ -161,7 +165,9 @@ async def read_skill_resource(ctx: RunContext[ToolContext], skill_name: str, res
     """
     del ctx
     name = (skill_name or "").strip()
-    if name not in skills:
+    if not is_skill_enabled(name):
+        if name in skills:
+            return f"⚠️ 技能 `{name}` 已停用，无法读取资源。"
         return f"⚠️ 未找到技能 `{name}`。"
     return await to_thread(_read_resource_sync)(skills[name], resource_name)
 
@@ -190,7 +196,9 @@ async def run_skill_script(
     """
     del ctx
     name = (skill_name or "").strip()
-    if name not in skills:
+    if not is_skill_enabled(name):
+        if name in skills:
+            return f"⚠️ 技能 `{name}` 已停用，无法执行脚本。"
         return f"⚠️ 未找到技能 `{name}`。"
     target, skill_root, err = await to_thread(_resolve_skill_file)(skills[name], script_name, kind="脚本")
     if target is None or skill_root is None:

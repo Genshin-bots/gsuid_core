@@ -241,8 +241,10 @@ async def _init_sparse_bm25_migration() -> None:
 
 
 async def _init_plugin_ai_registers() -> None:
+    from gsuid_core.ai_core.skills import register_builtin_core_skills
     from gsuid_core.ai_core.register import run_ai_register_hooks
 
+    register_builtin_core_skills()
     await run_ai_register_hooks()
 
 

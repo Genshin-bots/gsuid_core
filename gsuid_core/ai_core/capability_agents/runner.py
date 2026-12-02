@@ -196,10 +196,10 @@ def delegator_persona_name(ev: Optional[Event], explicit: str = "") -> str:
 
 async def task_system_prompt(node: AgentNode, ev: Optional[Event], persona_name: str = "") -> str:
     """任务说明 + 可用技能索引 + 委派人人格 ID。"""
-    from gsuid_core.ai_core.skills import skills, format_skills_index
+    from gsuid_core.ai_core.skills import get_enabled_skills, format_skills_index
 
     parts: list[str] = [compose_task_prompt(node).rstrip()]
-    skills_index = format_skills_index(skills)
+    skills_index = format_skills_index(get_enabled_skills())
     if skills_index:
         parts.append(skills_index)
     block = delegator_persona_ref(delegator_persona_name(ev, persona_name))

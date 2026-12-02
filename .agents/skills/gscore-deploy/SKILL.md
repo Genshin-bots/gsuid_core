@@ -1,7 +1,7 @@
 ---
 name: gscore-deploy
 description: >
-  当用户要求"部署 GsCore / gsuid_core"、"搭建早柚核心"、"把 Core 跑起来"、"Core 启动失败
+  早柚核心部署、配置、适配器连接与排障指南。当用户要求"部署 GsCore / gsuid_core"、"搭建早柚核心"、"把 Core 跑起来"、"Core 启动失败
   / 报错"、"Core 配置 WebConsole / 网页控制台"、"连接 NoneBot2 / AstrBot / Koishi 等
   Bot"、"安装 / 更新 / 卸载插件"、"切换 Git 镜像源"、"用 Docker 部署"、"挂载模式 /
   Bundle 模式"、"MySQL 切换"、"配置 WS_TOKEN / TRUSTED_IPS"、"公网部署"、"配置 AI 核心
@@ -24,9 +24,9 @@ description: >
 
 # GsCore 部署者完整指南（核心入口）
 
-> 本 SKILL 已按章节拆分为主入口 + `references/` 子文档的形式组织。Agent 在需要某
-> 专题细节时，顺着下文的相对路径按需 `ReadFile` 加载对应文件，**不要**一次性把
-> 所有内容塞进上下文。
+> 本 SKILL 已按章节拆分为主入口 + `references/` 子文档的形式组织。需要某专题细节时，
+> 按下文的相对路径按需读取对应子文档（编码环境读文件，运行时调 `read_skill_resource`），
+> **不要**一次性把所有内容塞进上下文；若需查询当前实例实时版本、已装插件或功能开关状态，请调用 `get_core_runtime_info`。
 
 ## 文档目录索引
 

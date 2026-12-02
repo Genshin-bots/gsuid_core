@@ -1,7 +1,7 @@
 ---
 name: gscore-ai-core-api
 description: >
-  当用户要求"AI Core 给插件提供了哪些 API"、"@ai_tools 装饰器怎么用"、
+  早柚核心 AI Core 插件 API 速查手册。当用户要求"AI Core 给插件提供了哪些 API"、"@ai_tools 装饰器怎么用"、
   "category='self'/'buildin'/'common'/'media'/'default' 有什么区别"、
   "怎么把已有触发器改造成 AI 工具 to_ai / MockBot / ai_return 怎么用"、
   "create_agent 怎么创建临时 Agent"、"ai_entity / ai_alias / ai_image 怎么注册"、

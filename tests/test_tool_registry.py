@@ -3831,6 +3831,94 @@ def test_chinese_skills_and_compact_roster_contracts(tmp_path: Path, monkeypatch
             task_system_prompt(AgentNode(node_id="_demo_cap", display_name="测试能力", prompt="执行"), ev_user)
         )
         assert "## 可用技能" in cap_prompt and "demo-flow" in cap_prompt
+
+        # 1b) 技能启停持久化与运行时全面拦截（含 load/list/read_resource/run_script/system_prompt）
+        from gsuid_core.ai_core.skills import (
+            CORE_SKILL_PLUGIN,
+            disabled_skills,
+            get_skill_source,
+            is_skill_enabled,
+            plugin_skill_dirs,
+            set_skill_enabled,
+            get_enabled_skills,
+            skill_source_plugin,
+            load_disabled_skills,
+            register_builtin_core_skills,
+        )
+        from gsuid_core.ai_core.skills.operations import delete_skill
+        from gsuid_core.ai_core.buildin_tools.self_info import get_self_info, get_core_runtime_info
+        from gsuid_core.ai_core.buildin_tools.skill_tools import list_skills
+
+        state_file = tmp_path / "skills_state.json"
+        old_disabled = set(disabled_skills)
+        old_dirs = list(plugin_skill_dirs)
+        old_source_map = dict(skill_source_plugin)
+        disabled_skills.clear()
+        try:
+            res_off = set_skill_enabled("demo-flow", False, state_path=state_file)
+            assert res_off["status"] == 0 and "enabled" in res_off and res_off["enabled"] is False
+            assert load_disabled_skills(state_file) == {"demo-flow"}
+            assert is_skill_enabled("demo-flow") is False
+            assert get_enabled_skills() == {}
+            assert "已停用" in asyncio.run(load_skill(ctx_user, "demo-flow"))
+            assert "已停用" in asyncio.run(read_skill_resource(ctx_user, "demo-flow", "references/guide.md"))
+            assert "已停用" in asyncio.run(run_skill_script(ctx_master, "demo-flow", "scripts/a/run.py"))
+            assert "demo-flow" not in asyncio.run(list_skills(ctx_user))
+            cap_prompt_off = asyncio.run(
+                task_system_prompt(AgentNode(node_id="_demo_cap", display_name="测试能力", prompt="执行"), ev_user)
+            )
+            assert "demo-flow" not in cap_prompt_off
+
+            res_on = set_skill_enabled("demo-flow", True, state_path=state_file)
+            assert res_on["status"] == 0 and "enabled" in res_on and res_on["enabled"] is True
+            assert load_disabled_skills(state_file) == set()
+            assert "demo-flow" in asyncio.run(list_skills(ctx_user))
+
+            # 1c) 框架文档技能复用 ai_skill 接口注册：source="builtin"，不可删改但可启停
+            from dataclasses import dataclass as _dc
+
+            @_dc(frozen=True)
+            class _EnableFlag:
+                data: bool
+
+            monkeypatch.setattr(
+                "gsuid_core.ai_core.configs.ai_config.ai_config.get_config",
+                lambda _k: _EnableFlag(True),
+            )
+            registered_core = register_builtin_core_skills()
+            assert registered_core >= 1 and "gscore-deploy" in skills
+            assert get_skill_source("gscore-deploy") == ("builtin", CORE_SKILL_PLUGIN)
+            del_res = delete_skill("gscore-deploy")
+            assert del_res["status"] == 1 and "框架内置技能" in del_res["msg"]
+            tog_core = set_skill_enabled("gscore-deploy", False, state_path=state_file)
+            assert (
+                tog_core["status"] == 0
+                and "source" in tog_core
+                and tog_core["source"] == "builtin"
+                and "enabled" in tog_core
+                and tog_core["enabled"] is False
+            )
+
+            # 1d) 动态运行信息工具：含实时版本/技能状态，停用技能不外露，且不含密钥/宿主机路径
+            from gsuid_core.version import __version__
+
+            overview = asyncio.run(get_core_runtime_info(ctx_user, section="overview"))
+            assert f"v{__version__}" in overview and "AI 技能:" in overview
+            skills_sec = asyncio.run(get_core_runtime_info(ctx_user, section="skills"))
+            assert "gscore-plugin-development" in skills_sec and "gscore-deploy" not in skills_sec
+            plugins_sec = asyncio.run(get_core_runtime_info(ctx_user, section="plugins"))
+            assert "【已加载插件】" in plugins_sec
+            subsys_sec = asyncio.run(get_core_runtime_info(ctx_user, section="subsystems"))
+            assert "【核心模块状态】" in subsys_sec and "sk-" not in subsys_sec
+            self_txt = asyncio.run(get_self_info(ctx_user))
+            assert f"GsCore v{__version__}" in self_txt and "get_core_runtime_info" in self_txt
+        finally:
+            disabled_skills.clear()
+            disabled_skills.update(old_disabled)
+            plugin_skill_dirs.clear()
+            plugin_skill_dirs.extend(old_dirs)
+            skill_source_plugin.clear()
+            skill_source_plugin.update(old_source_map)
     finally:
         skills.clear()
         skills.update(old_skills)

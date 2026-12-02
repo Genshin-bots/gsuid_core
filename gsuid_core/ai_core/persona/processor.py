@@ -141,10 +141,10 @@ async def build_persona_prompt(
         heading = render_prompt(char_name, "capability_heading")
         prompt += f"\n\n{heading}\n{roster}"
 
-    # 技能索引进稳定前缀：会话期内不变，替代原英文 SkillsToolset 隐式指令。
-    from gsuid_core.ai_core.skills import skills, format_skills_index
+    # 技能索引进稳定前缀：仅纳入已启用技能，替代原英文 SkillsToolset 隐式指令。
+    from gsuid_core.ai_core.skills import get_enabled_skills, format_skills_index
 
-    skills_index = format_skills_index(skills)
+    skills_index = format_skills_index(get_enabled_skills())
     if skills_index:
         prompt += f"\n\n{skills_index}"
 

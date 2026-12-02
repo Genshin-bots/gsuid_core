@@ -19,7 +19,10 @@ from gsuid_core.ai_core.skills.operations import (
     install_skill,
     is_plugin_skill,
     get_skill_source,
+    is_skill_enabled,
+    set_skill_enabled,
     update_skill_markdown,
+    readonly_skill_message,
     get_skill_markdown_path,
 )
 
@@ -40,9 +43,17 @@ class UpdateMarkdownRequest(BaseModel):
     content: str
 
 
+class ToggleSkillRequest(BaseModel):
+    """启停技能请求模型（enabled 省略时翻转当前状态）"""
+
+    enabled: Optional[bool] = None
+
+
 @app.get("/api/ai/skills/list", summary="获取 AI 技能列表", tags=AI_SKILLS)
 async def get_ai_skills_list(
     _: Dict[str, Any] = Depends(require_auth),
+    source: Optional[str] = Query(None, description="按来源筛选：data / plugin / builtin"),
+    enabled: Optional[bool] = Query(None, description="按启用状态筛选：true / false"),
     limit: Optional[int] = Query(None, ge=1, le=2000, description="单页条数；不传=全量"),
     offset: int = Query(0, ge=0, description="偏移量"),
 ) -> Dict[str, Any]:
@@ -55,10 +66,14 @@ async def get_ai_skills_list(
         status: 0成功，1失败
         data: 包含 skills 列表、总 count 与分页信息
     """
-    skills_list: List[Dict[str, Any]] = []
+    all_items: List[Dict[str, Any]] = []
+    enabled_total = 0
     for name, skill in skills.items():
-        source, plugin = get_skill_source(name)
-        skills_list.append(
+        item_source, plugin = get_skill_source(name)
+        item_enabled = is_skill_enabled(name)
+        if item_enabled:
+            enabled_total += 1
+        all_items.append(
             {
                 "name": skill.name,
                 "description": skill.description,
@@ -67,15 +82,22 @@ async def get_ai_skills_list(
                 "compatibility": skill.compatibility,
                 "uri": skill.uri,
                 "metadata": skill.metadata,
-                # 来源标记：plugin 来源的 skill 只读（由插件仓库维护）
-                "source": source,
+                # 来源标记：plugin/builtin 来源的 skill 不可删改，但均支持控制台启停
+                "source": item_source,
                 "plugin": plugin,
-                "editable": source == "data",
+                "editable": item_source == "data",
+                "enabled": item_enabled,
             }
         )
 
-    # 按名称排序
-    skills_list.sort(key=lambda x: x["name"])
+    all_items.sort(key=lambda x: x["name"])
+    disabled_total = len(all_items) - enabled_total
+
+    skills_list = all_items
+    if source and source != "all":
+        skills_list = [item for item in skills_list if item["source"] == source]
+    if enabled is not None:
+        skills_list = [item for item in skills_list if item["enabled"] is enabled]
 
     total_count = len(skills_list)
     page = skills_list[offset:] if limit is None else skills_list[offset : offset + limit]
@@ -87,6 +109,8 @@ async def get_ai_skills_list(
             "skills": page,
             "count": total_count,
             "total": total_count,
+            "enabled_count": enabled_total,
+            "disabled_count": disabled_total,
             "limit": limit,
             "offset": offset,
             "has_more": offset + len(page) < total_count,
@@ -151,10 +175,46 @@ async def get_ai_skill_detail(skill_name: str, _: Dict[str, Any] = Depends(requi
             "metadata": skill.metadata,
             "resources": resources_list,
             "scripts": scripts_list,
-            # 来源标记：plugin 来源的 skill 只读（由插件仓库维护）
+            # 来源标记：plugin/builtin 来源不可删改，但支持控制台启停
             "source": source,
             "plugin": plugin,
             "editable": source == "data",
+            "enabled": is_skill_enabled(skill_name),
+        },
+    }
+
+
+@app.post("/api/ai/skills/{skill_name}/toggle", summary="启用或停用 AI 技能", tags=AI_SKILLS)
+async def toggle_ai_skill(
+    skill_name: str,
+    body: Optional[ToggleSkillRequest] = None,
+    _: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    """手动启用或停用任意技能（含本地、插件与框架内置技能）并持久化。"""
+    if skill_name not in skills:
+        return {
+            "status": 1,
+            "msg": f"Skill '{skill_name}' not found",
+            "data": None,
+        }
+    target_enabled = (
+        body.enabled if (body is not None and body.enabled is not None) else (not is_skill_enabled(skill_name))
+    )
+    result = await asyncio.to_thread(set_skill_enabled, skill_name, target_enabled)
+    if result["status"] != 0:
+        return {
+            "status": 1,
+            "msg": result["msg"],
+            "data": None,
+        }
+    return {
+        "status": 0,
+        "msg": result["msg"],
+        "data": {
+            "skill_name": skill_name,
+            "enabled": result["enabled"] if "enabled" in result else target_enabled,
+            "source": result["source"] if "source" in result else get_skill_source(skill_name)[0],
+            "plugin": result["plugin"] if "plugin" in result else get_skill_source(skill_name)[1],
         },
     }
 
@@ -172,12 +232,11 @@ async def remove_ai_skill(skill_name: str, _: Dict[str, Any] = Depends(require_a
         msg: 操作结果信息
     """
     if is_plugin_skill(skill_name):
-        plugin = get_skill_source(skill_name)[1]
         return {
             "status": 1,
-            "msg": f"该技能由插件 {plugin} 管理，请在其仓库内修改",
+            "msg": readonly_skill_message(skill_name),
         }
-    result = delete_skill(skill_name)
+    result = await asyncio.to_thread(delete_skill, skill_name)
     return result
 
 
@@ -274,10 +333,9 @@ async def update_ai_skill_markdown(
         msg: 操作结果信息
     """
     if is_plugin_skill(skill_name):
-        plugin = get_skill_source(skill_name)[1]
         return {
             "status": 1,
-            "msg": f"该技能由插件 {plugin} 管理，请在其仓库内修改",
+            "msg": readonly_skill_message(skill_name),
         }
-    result = update_skill_markdown(skill_name, body.content)
+    result = await asyncio.to_thread(update_skill_markdown, skill_name, body.content)
     return result

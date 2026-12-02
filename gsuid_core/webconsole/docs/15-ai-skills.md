@@ -14,6 +14,8 @@ Authorization: Bearer <token>
 **Query 参数**：
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
+| source | string | 否 | 按来源筛选：`data` / `plugin` / `builtin` |
+| enabled | boolean | 否 | 按启用状态筛选：`true` / `false` |
 | limit | integer | 否 | 单页条数（1–2000）；**不传则返回全量** |
 | offset | integer | 否 | 偏移量，默认 0 |
 
@@ -36,11 +38,14 @@ Authorization: Bearer <token>
                 },
                 "source": "data",
                 "plugin": null,
-                "editable": true
+                "editable": true,
+                "enabled": true
             }
         ],
         "count": 1,
         "total": 1,
+        "enabled_count": 1,
+        "disabled_count": 0,
         "limit": 50,
         "offset": 0,
         "has_more": false
@@ -65,10 +70,11 @@ Authorization: Bearer <token>
 | data.skills[].compatibility | string/null | 兼容性要求 |
 | data.skills[].uri | string | 技能目录路径 |
 | data.skills[].metadata | object | 技能元数据 |
-| data.skills[].source | string | 技能来源：`data`（data/ai_core/skills 目录）或 `plugin`（插件经 `ai_skill` 注册） |
-| data.skills[].plugin | string/null | 来源插件名（`source=plugin` 时有值，否则 null） |
-| data.skills[].editable | boolean | 是否可在控制台编辑/删除（仅 `data` 来源为 true；插件来源只读） |
-| data.count | integer | 技能总数 |
+| data.skills[].source | string | 技能来源：`data`（本地目录）、`plugin`（插件经 `ai_skill` 注册）或 `builtin`（框架内置复用 `ai_skill` 注册） |
+| data.skills[].plugin | string/null | 来源名称（`plugin` / `builtin` 时有值，否则 null） |
+| data.skills[].editable | boolean | 是否可在控制台编辑/删除（仅 `data` 来源为 true；`plugin` / `builtin` 只读但可启停） |
+| data.skills[].enabled | boolean | 当前是否启用（停用后不进系统提示索引，且运行时技能工具拒绝加载） |
+| data.enabled_count / disabled_count | integer | 全量已启用 / 已停用技能数 |
 
 ---
 
@@ -147,9 +153,10 @@ Authorization: Bearer <token>
 | data.scripts[].name | string | 脚本名称 |
 | data.scripts[].description | string/null | 脚本描述 |
 | data.scripts[].uri | string/null | 脚本路径 |
-| data.source | string | 技能来源：`data` 或 `plugin` |
-| data.plugin | string/null | 来源插件名（`source=plugin` 时有值） |
-| data.editable | boolean | 是否可在控制台编辑/删除（插件来源只读） |
+| data.source | string | 技能来源：`data`、`plugin` 或 `builtin` |
+| data.plugin | string/null | 来源名称（`plugin` / `builtin` 时有值） |
+| data.editable | boolean | 是否可在控制台编辑/删除（`plugin` / `builtin` 只读） |
+| data.enabled | boolean | 当前是否启用 |
 
 ---
 
@@ -382,10 +389,43 @@ Authorization: Bearer <token>
 }
 ```
 
-> `source=plugin` 的技能由插件经 `ai_skill` 在其自身仓库内注册，控制台不可改写；请在插件仓库内修改 `SKILL.md`。
+> `source=plugin` / `source=builtin` 的技能为只读代码源，控制台不可改写，但均可通过 `POST /api/ai/skills/{skill_name}/toggle` 启停。
 
 **响应字段说明**：
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | status | integer | 状态码，0表示成功，1表示失败 |
 | msg | string | 状态信息 |
+
+---
+
+## 15.7 启用或停用 AI 技能
+
+```
+POST /api/ai/skills/{skill_name}/toggle
+```
+
+需要管理员权限（`require_admin`）。支持所有来源（`data` / `plugin` / `builtin`），停用状态持久化至 `data/ai_core/skills_state.json`。
+
+**请求体（可选）**：
+```json
+{
+    "enabled": false
+}
+```
+
+- 传 `enabled: true/false` 时设为指定状态；不传请求体或 `enabled` 为 null 时翻转当前状态。
+
+**响应（成功）**：
+```json
+{
+    "status": 0,
+    "msg": "技能 'gscore-deploy' 已停用",
+    "data": {
+        "skill_name": "gscore-deploy",
+        "enabled": false,
+        "source": "builtin",
+        "plugin": "GsCore"
+    }
+}
+```

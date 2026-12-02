@@ -4,8 +4,11 @@
 提供AI获取自身Persona信息的能力，包括配置、立绘、音频、头像等。
 """
 
+import sys
 import json
+import time
 import asyncio
+import platform
 from typing import Literal
 from pathlib import Path
 
@@ -17,6 +20,8 @@ from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 from gsuid_core.utils.resource_manager import RM
 from gsuid_core.ai_core.persona.persona import Persona
+
+_PROCESS_START_TS = time.time()
 
 
 async def read_persona_card(persona_name: str) -> str:
@@ -141,7 +146,10 @@ async def get_self_info(ctx: RunContext[ToolContext]) -> str:
     Returns:
         结构化的自我认知档案文本
     """
+    from gsuid_core.sv import SL
     from gsuid_core.config import core_config
+    from gsuid_core.version import __version__
+    from gsuid_core.ai_core.skills import get_enabled_skills
     from gsuid_core.ai_core.register import format_capability_family_overview
     from gsuid_core.ai_core.agent_node.registry import format_capability_roster
 
@@ -194,12 +202,18 @@ async def get_self_info(ctx: RunContext[ToolContext]) -> str:
     except Exception:
         pass
 
+    total_plugins = len(SL.plugins)
+    enabled_plugins = sum(1 for p in SL.plugins.values() if p.enabled)
+    enabled_skills_count = len(get_enabled_skills())
+
     lines = [
         "【自我认知档案】",
         "",
         "身份基本信息:",
         f"  Persona名称: {persona_name}",
-        "  运行框架: GsCore AI Core（PydanticAI Agent 架构）",
+        f"  运行框架: GsCore v{__version__}（已加载插件 {enabled_plugins}/{total_plugins} 个，"
+        f"已启用技能 {enabled_skills_count} 个）",
+        "  动态运行详情: 查询版本、已装插件、技能与模块开关可调用 get_core_runtime_info",
         f"  会话ID: {session_id or '未知'}",
         "",
         "能力花名册与工具族:",
@@ -317,3 +331,178 @@ async def query_self_episodes(
     if not text:
         return "（没有找到我之前的言行记录——可能是还没沉淀，或者确实没说过。）"
     return text
+
+
+def _format_uptime(seconds: float) -> str:
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, _ = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days}天")
+    if hours:
+        parts.append(f"{hours}小时")
+    parts.append(f"{minutes}分钟")
+    return "".join(parts)
+
+
+def _format_plugins_section(plugin_filter: str) -> str:
+    from gsuid_core.sv import SL
+
+    needle = plugin_filter.strip().lower()
+    all_plugins = sorted(SL.plugins.values(), key=lambda p: p.name.lower())
+    if not all_plugins:
+        return "【已加载插件】当前无已加载插件。"
+
+    if needle:
+        matched = [
+            p for p in all_plugins if needle in p.name.lower() or any(needle in str(a).lower() for a in (p.alias or []))
+        ]
+        if not matched:
+            return f"【已加载插件】未找到匹配 `{plugin_filter}` 的插件（共加载 {len(all_plugins)} 个）。"
+        lines: list[str] = [f"【插件详情（匹配 {plugin_filter}，共 {len(matched)} 个）】"]
+        for p in matched[:10]:
+            state = "已启用" if p.enabled else "已停用"
+            prefixes = [str(x) for x in [*(p.force_prefix or []), *(p.prefix or [])] if str(x)]
+            prefix_txt = f" | 前缀: {', '.join(prefixes[:6])}" if prefixes else ""
+            sv_list = SL.detail_lst[p] if p in SL.detail_lst else []
+            lines.append(f"- {p.name}（{state}，{len(sv_list)} 个服务{prefix_txt}）")
+            for sv in sv_list[:15]:
+                sv_state = "启用" if sv.enabled else "停用"
+                cmds: list[str] = []
+                for kind in ("command", "prefix", "fullmatch", "keyword"):
+                    if kind in sv.TL:
+                        cmds.extend(sv.TL[kind].keys())
+                cmd_preview = f"：{', '.join(cmds[:8])}" if cmds else ""
+                lines.append(f"  * {sv.name}（{sv_state}）{cmd_preview}")
+        return "\n".join(lines)
+
+    enabled_list = [p for p in all_plugins if p.enabled]
+    disabled_list = [p for p in all_plugins if not p.enabled]
+    lines = [f"【已加载插件】共 {len(all_plugins)} 个（启用 {len(enabled_list)} / 停用 {len(disabled_list)}）"]
+    for p in enabled_list[:40]:
+        sv_count = len(SL.detail_lst[p]) if p in SL.detail_lst else 0
+        prefixes = [str(x) for x in [*(p.force_prefix or []), *(p.prefix or [])] if str(x)]
+        extra = f"，前缀: {'/'.join(prefixes[:3])}" if prefixes else ""
+        lines.append(f"- {p.name}（{sv_count} 服务{extra}）")
+    if len(enabled_list) > 40:
+        lines.append(f"…其余 {len(enabled_list) - 40} 个已启用插件省略，可传 plugin_filter 精确查询。")
+    if disabled_list:
+        names = "、".join(p.name for p in disabled_list[:20])
+        suffix = f" 等 {len(disabled_list)} 个" if len(disabled_list) > 20 else ""
+        lines.append(f"已停用插件：{names}{suffix}")
+    return "\n".join(lines)
+
+
+def _format_skills_section() -> str:
+    from gsuid_core.ai_core.skills import skills, get_skill_source, get_enabled_skills
+
+    enabled_map = get_enabled_skills()
+    disabled_count = len(skills) - len(enabled_map)
+    if not skills:
+        return "【AI 技能】当前未加载任何技能。"
+    source_label = {"builtin": "框架内置", "plugin": "插件", "data": "本地"}
+    lines = [f"【AI 技能】共 {len(skills)} 个（启用 {len(enabled_map)} / 停用 {disabled_count}）"]
+    for name in sorted(enabled_map)[:30]:
+        src, owner = get_skill_source(name)
+        tag = source_label[src] if src in source_label else src
+        if src == "plugin" and owner:
+            tag = f"插件:{owner}"
+        lines.append(f"- `{name}`（{tag}）")
+    if len(enabled_map) > 30:
+        lines.append(f"…另有 {len(enabled_map) - 30} 个已启用技能，可调 list_skills 查看。")
+    return "\n".join(lines)
+
+
+def _format_subsystems_section() -> str:
+    from gsuid_core.gss import gss
+    from gsuid_core.ai_core.register import get_all_tools
+    from gsuid_core.ai_core.configs.ai_config import ai_config, mcp_server_config
+    from gsuid_core.ai_core.agent_node.registry import list_nodes
+
+    ai_on = bool(ai_config.get_config("enable").data)
+    mem_on = bool(ai_config.get_config("enable_memory").data)
+    rerank_on = bool(ai_config.get_config("enable_rerank").data)
+    mcp_srv_on = bool(mcp_server_config.get_config("enable_mcp_server").data)
+    tool_count = len(get_all_tools())
+    cap_nodes = [n for n in list_nodes() if n.source != "persona" and n.node_id != "capability_evaluator"]
+    # 仅汇总已连入的适配器通道数量与去重前缀，绝不泄露 bot_self_id / IP / Token
+    bot_ids = sorted(gss.active_bot.keys())
+    adapter_summary = f"{len(bot_ids)} 个在线连接" if bot_ids else "暂无在线连接"
+
+    lines = [
+        "【核心模块状态】（不含任何密钥、模型厂商或宿主机路径）",
+        f"- AI 核心: {'启用' if ai_on else '关闭'}",
+        f"- 记忆系统: {'启用' if mem_on else '关闭'}",
+        f"- RAG 重排（Rerank）: {'启用' if rerank_on else '关闭'}",
+        f"- MCP Server 导出: {'启用' if mcp_srv_on else '关闭'}",
+        f"- 已注册 AI 工具: {tool_count} 个",
+        f"- 可用能力代理: {len(cap_nodes)} 个（{', '.join(n.node_id for n in cap_nodes[:12]) or '无'}）",
+        f"- Bot 适配器连接: {adapter_summary}",
+    ]
+    return "\n".join(lines)
+
+
+@ai_tools(
+    category="common",
+    capability_domain="框架运行信息",
+    covers=[
+        "查询早柚核心版本与运行状态",
+        "查看当前已安装插件与命令前缀",
+        "查看已启用AI技能与子系统开关",
+    ],
+    code_callable=True,
+)
+async def get_core_runtime_info(
+    ctx: RunContext[ToolContext],
+    section: Literal["overview", "plugins", "skills", "subsystems"] = "overview",
+    plugin_filter: str = "",
+) -> str:
+    """查询当前早柚核心（GsCore）实例的实时只读运行信息。
+
+    返回当前版本号、运行环境、已加载插件与服务、已启用技能、Bot 连接数与功能开关状态。
+    严格脱敏：绝不返回密钥、Token、注册码、底层模型/厂商名或宿主机本地路径。
+
+    Args:
+        ctx: 工具执行上下文
+        section: 查询范围——
+            "overview"=综合概览（版本/运行时间/插件数/技能数/模块摘要），
+            "plugins"=已加载插件清单（配合 plugin_filter 可展开某插件的服务与命令），
+            "skills"=当前已启用 AI 技能清单与来源，
+            "subsystems"=AI 核心子系统开关与代理/工具统计
+        plugin_filter: 可选，section="plugins" 时按插件名或别名筛选并展开服务列表
+
+    Returns:
+        结构化的实时框架运行状态文本
+    """
+    del ctx
+    from gsuid_core.sv import SL
+    from gsuid_core.version import __version__
+    from gsuid_core.ai_core.skills import skills, get_enabled_skills
+
+    if section == "plugins":
+        return _format_plugins_section(plugin_filter)
+    if section == "skills":
+        return _format_skills_section()
+    if section == "subsystems":
+        return _format_subsystems_section()
+
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    os_name = platform.system() or "Unknown"
+    uptime = _format_uptime(time.time() - _PROCESS_START_TS)
+    total_plugins = len(SL.plugins)
+    enabled_plugins = sum(1 for p in SL.plugins.values() if p.enabled)
+    enabled_skills = get_enabled_skills()
+
+    parts = [
+        "【早柚核心（GsCore）实时运行概览】",
+        f"- 框架版本: v{__version__}",
+        f"- 运行环境: Python {py_ver} / {os_name}",
+        f"- 已运行时长: {uptime}",
+        f"- 插件状态: 启用 {enabled_plugins} / 共 {total_plugins} 个（详情调 section='plugins'）",
+        f"- AI 技能: 启用 {len(enabled_skills)} / 共 {len(skills)} 个（详情调 section='skills'）",
+        "",
+        _format_subsystems_section(),
+    ]
+    return "\n".join(parts)
