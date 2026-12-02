@@ -63,7 +63,12 @@ async def init_all():
 
     from gsuid_core.ai_core.rag.tools import init_tools_collection
     from gsuid_core.ai_core.rag.image_rag import sync_images, init_image_collection
-    from gsuid_core.ai_core.rag.knowledge import sync_knowledge, init_knowledge_collection
+    from gsuid_core.ai_core.rag.knowledge import (
+        sync_knowledge,
+        init_knowledge_collection,
+        reconcile_manual_knowledge,
+        purge_legacy_skill_doc_chunks,
+    )
 
     await _init_with_retry("init_tools_collection", init_tools_collection)
     await _init_with_retry("init_knowledge_collection", init_knowledge_collection)
@@ -76,13 +81,8 @@ async def init_all():
     await sync_knowledge()
     await sync_images()
 
+    # 清理旧版本遗留的 .agents/skills（skill_doc）历史分片；无残留时 O(1) 跳过。
+    await purge_legacy_skill_doc_chunks()
+
     # 手动知识 SQL 真值与 Qdrant 向量对账：回填缺失记录并重嵌缺失分片，数量一致快速跳过。
-    from gsuid_core.ai_core.rag.knowledge import reconcile_manual_knowledge
-
     await reconcile_manual_knowledge()
-
-    # 把 .agents/skills 下全部开发文档（references/*.md）挂载进知识库的保留来源 source="skill_doc"，
-    # 供能力代理用混合检索（dense+BM25）查阅。幂等：内容未变化时跳过，不会每次启动重复嵌入。
-    from gsuid_core.ai_core.rag.skills_kb import sync_skill_docs
-
-    await sync_skill_docs()

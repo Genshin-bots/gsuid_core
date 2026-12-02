@@ -865,6 +865,62 @@ def test_subagent_kanban_lifecycle_and_seed_integrity(
         assert to_row is not None and to_row.status == "failed"
         assert to_row.failure_reason is not None and "执行超时" in to_row.failure_reason
 
+        # 7) 周期模板启动恢复：绑定已移除内置画像的模板自动 disarm，其余正常挂回调度器
+        from gsuid_core.ai_core.planning import recurring
+        from gsuid_core.ai_core.planning.models import RecurringStatus
+
+        legacy_root, _ = await kanban.create_kanban_tree(
+            goal="旧代码周期模板",
+            subtasks=[{"description": "旧步", "agent_profile": "code_agent", "depends_on": []}],
+            owner_user_id="100000001",
+            scope_key="group:group_1",
+            bot_id="onebot",
+            persona_name="测试人格",
+            recurring_trigger="interval:3600",
+        )
+        ok_root, ok_subs = await kanban.create_kanban_tree(
+            goal="正常调研周期模板",
+            subtasks=[{"description": "调研步", "agent_profile": "research_agent", "depends_on": []}],
+            owner_user_id="100000001",
+            scope_key="group:group_1",
+            bot_id="onebot",
+            persona_name="测试人格",
+            recurring_trigger="interval:3600",
+        )
+        legacy_sub = await AIAgentTask.create_task(
+            goal="旧插件开发周期子任务",
+            owner_user_id="100000001",
+            scope_key="group:group_1",
+            bot_id="onebot",
+            node_kind="subtask",
+            parent_task_id=legacy_root.id,
+            root_task_id=legacy_root.id,
+            agent_profile="plugin_developer_agent",
+            recurring_trigger="interval:3600",
+            recurring_status=RecurringStatus.ARMED,
+        )
+        assert ok_subs
+        scheduled_roots: list[str] = []
+        scheduled_subs: list[str] = []
+        monkeypatch.setattr(
+            recurring,
+            "schedule_template",
+            lambda tid, spec, *, end_date=None: scheduled_roots.append(tid) is None,
+        )
+        monkeypatch.setattr(
+            recurring,
+            "schedule_subtask_template",
+            lambda sid, rid, spec, *, end_date=None: scheduled_subs.append(sid) is None,
+        )
+        assert await recurring.restore_armed_templates() == 1
+        assert scheduled_roots == [ok_root.id]
+        legacy_root_after = await AIAgentTask.get_by_id(legacy_root.id)
+        assert legacy_root_after is not None and legacy_root_after.recurring_status == RecurringStatus.DISARMED
+        assert await recurring.restore_armed_subtask_templates() == 0
+        assert scheduled_subs == []
+        legacy_sub_after = await AIAgentTask.get_by_id(legacy_sub.id)
+        assert legacy_sub_after is not None and legacy_sub_after.recurring_status == RecurringStatus.DISARMED
+
     async def scenario() -> None:
         async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="kanban_lifecycle.db") as (_, maker):
             monkeypatch.setattr(db_base, "_db_initialized", True)
@@ -1725,7 +1781,7 @@ def test_subagent_read_image_vision_gate_large_slice_and_render_cap(
                 root_task_id="root_other_profile_01",
                 artifact_workspace=other_ws,
                 allowed_write_roots=[other_ws],
-                agent_profile="code_agent",
+                agent_profile="research_agent",
             )
             tok_other = bind_plan_context(other_plan)
             try:
@@ -1756,15 +1812,15 @@ def test_subagent_read_image_vision_gate_large_slice_and_render_cap(
             assert "res_legacy_3" in delivery_text and "主图：`res_legacy_3`" in delivery_text
             assert "res_legacy_1" not in delivery_text and "res_legacy_2" not in delivery_text
 
-            code_task = _make_kanban_task(
-                "task_code_multi",
-                root_task_id="root_code_multi",
-                goal="测试脚本多图",
-                agent_profile="code_agent",
+            other_task = _make_kanban_task(
+                "task_other_multi",
+                root_task_id="root_other_multi",
+                goal="测试非渲染节点多图",
+                agent_profile="research_agent",
             )
-            code_selected, code_primary = select_delivery_artifacts(code_task, legacy_arts[:2])
-            assert [a.id for a in code_selected] == ["res_legacy_1", "res_legacy_2"]
-            assert code_primary is not None and code_primary.id == "res_legacy_2"
+            other_selected, other_primary = select_delivery_artifacts(other_task, legacy_arts[:2])
+            assert [a.id for a in other_selected] == ["res_legacy_1", "res_legacy_2"]
+            assert other_primary is not None and other_primary.id == "res_legacy_2"
 
             real_bot = Bot(_Bot("ws_render_cap"), ev_plain)
 
@@ -2081,11 +2137,6 @@ def test_call_tool_authorization_boundaries(
         """测试内部能力工具。"""
         return "cap_ok"
 
-    @ai_tools(category="plugin_dev", covers=["测试插件开发工具"])
-    async def _test_pdev_tool() -> str:
-        """测试插件开发工具。"""
-        return "pdev_ok"
-
     @ai_tools(category="default", covers=["第三方插件默认工具"])
     async def _test_ext_default_tool() -> str:
         """第三方插件默认工具。"""
@@ -2094,7 +2145,6 @@ def test_call_tool_authorization_boundaries(
     scratch_tools.extend(
         [
             ("common", "_test_internal_cap_tool"),
-            ("plugin_dev", "_test_pdev_tool"),
             ("default", "_test_ext_default_tool"),
         ]
     )
@@ -2128,11 +2178,10 @@ def test_call_tool_authorization_boundaries(
     eph_reply = asyncio.run(call_tool(eph_ctx, eph_tool.name, {"relative_path": "handler.py"}))
     assert isinstance(eph_reply, str) and "VALUE = 42" in eph_reply
 
-    # 2) 主人格边界：禁止 media/hide_from_main/plugin_dev；第三方 default 放行，unknown 拦截
+    # 2) 主人格边界：禁止 media/hide_from_main；第三方 default 放行，unknown 拦截
     for name, reason in (
         ("render_html_to_image", "不允许在主人格"),
         ("_test_internal_cap_tool", "委派"),
-        ("_test_pdev_tool", "不允许在主人格"),
     ):
         reply = asyncio.run(call_tool(rctx, name, "{}"))
         assert isinstance(reply, str) and reason in reply
@@ -2148,7 +2197,7 @@ def test_call_tool_authorization_boundaries(
     tb_persisted = find_tool_base("list_persisted_outputs")
     assert tb_persisted is not None and _host_allowed(rctx, "list_persisted_outputs", tb_persisted) is False
 
-    # 3) 子代理白名单与 run_code/call_tool 模式差异
+    # 3) 子代理白名单边界
     denied_sub = asyncio.run(
         call_tool(
             make_run_ctx(allow_user_outbound=False, extra={EXPOSED_TOOLS_EXTRA_KEY: ["other"]}),
@@ -2158,12 +2207,6 @@ def test_call_tool_authorization_boundaries(
     assert isinstance(denied_sub, str) and "不在当前子代理授权工具清单内" in denied_sub
     allowed_sub = make_run_ctx(allow_user_outbound=False, extra={EXPOSED_TOOLS_EXTRA_KEY: ["_test_internal_cap_tool"]})
     assert asyncio.run(call_tool(allowed_sub, "_test_internal_cap_tool", "{}")) == "cap_ok"
-
-    tb_pdev = find_tool_base("_test_pdev_tool")
-    assert tb_pdev is not None
-    sub_deps = make_run_ctx(allow_user_outbound=False, extra={EXPOSED_TOOLS_EXTRA_KEY: ["_test_pdev_tool"]}).deps
-    assert is_call_tool_allowed(tb_pdev, sub_deps, caller_mode="call_tool")[0] is False
-    assert is_call_tool_allowed(tb_pdev, sub_deps, caller_mode="run_code")[0] is True
 
     # 4) 裸工具 check_func 与 Autonomy 白名单
     denied_raw = asyncio.run(call_tool(rctx, "_test_raw_guarded"))
@@ -3813,6 +3856,18 @@ def test_chinese_skills_and_compact_roster_contracts(tmp_path: Path, monkeypatch
             plugin="DemoPlugin",
         )
     )
+    register_agent_node(
+        AgentNode(
+            node_id="_test_master_only_specialist",
+            display_name="演示主人专属代理",
+            prompt="demo",
+            when_to_use="执行仅主人可见的演示任务",
+            match_keywords=["主人专属口令"],
+            master_only=True,
+            source="plugin",
+            plugin="MasterOnlyPlugin",
+        )
+    )
     try:
         roster = format_capability_roster(None)
         assert "`research_agent`" in roster and "`render_agent`" in roster
@@ -3825,13 +3880,13 @@ def test_chinese_skills_and_compact_roster_contracts(tmp_path: Path, monkeypatch
         assert any("_test_plugin_specialist" in h for h in hints)
         # 仅主人代理不得提示给普通用户；技能域在非永冻核内不得整族展开脚本工具
         non_master_hints = _collect_off_roster_agent_hints(
-            [], query="帮我写一个插件", persona_name=None, caller_is_master=False
+            [], query="帮我执行主人专属口令任务", persona_name=None, caller_is_master=False
         )
-        assert not any("plugin_developer_agent" in h for h in non_master_hints)
+        assert not any("_test_master_only_specialist" in h for h in non_master_hints)
         master_hints = _collect_off_roster_agent_hints(
-            [], query="帮我写一个插件", persona_name=None, caller_is_master=True
+            [], query="帮我执行主人专属口令任务", persona_name=None, caller_is_master=True
         )
-        assert any("plugin_developer_agent" in h for h in master_hints)
+        assert any("_test_master_only_specialist" in h for h in master_hints)
         expanded = complete_kernel_family_names(["load_skill"], exclusive=set())
         assert "load_skill" in expanded and "run_skill_script" not in expanded
 
@@ -3848,4 +3903,5 @@ def test_chinese_skills_and_compact_roster_contracts(tmp_path: Path, monkeypatch
         assert "run_code" in hit_code
     finally:
         unregister_agent_node("_test_plugin_specialist")
+        unregister_agent_node("_test_master_only_specialist")
         unregister_tool("_demo_pack_only_tool")

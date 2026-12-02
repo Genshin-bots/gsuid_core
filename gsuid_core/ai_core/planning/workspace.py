@@ -2,14 +2,12 @@
 
 设计稿见 docs/AGENT_MESH_COLLABORATION_PROPOSAL_20260521.md §5。
 
-核心原则：**任何能力代理 / 命令工具的文件操作只允许发生在它本任务节点的
-Artifact Workspace 内**。仅靠提示词不够，必须工具层强制：
+核心原则：**任何能力代理的文件操作必须过统一敏感路径守卫并限定在
+Artifact Workspace 或显式授权根目录内**：
 
-1. ``ensure_workspace`` ：调度器在 ``_run_one_task_node`` 前创建并绑定。
-2. ``resolve_safe_path``：file_manager / command_executor 把所有相对路径解析到
-   workspace 下；绝对路径必须落在 ``allowed_write_roots`` 内。
-3. ``scan_workspace_changes``：命令执行后扫描新增 / 修改文件，登记为
-   ``workspace_file`` 类型的 artifact。
+1. ``ensure_workspace``：调度器在 ``_run_one_task_node`` 前创建并绑定。
+2. ``is_protected_host_path`` / ``validate_raw_path_syntax``：统一敏感路径与语法守卫。
+3. ``sync_workspace_file`` / ``take_filtered_workspace_snapshot``：工作区产物增量登记。
 4. ``record_violation``：越界写入直接拒绝并写 ``workspace_violation`` 日志，
    同一子任务多次越界由调度器升级为 fail。
 """
@@ -436,64 +434,6 @@ def _can_auto_import_file(src: Path, plan_ctx: PlanRunContext) -> bool:
     return False
 
 
-def resolve_safe_path(
-    requested: str,
-    fallback_root: Path,
-    plan_ctx: Optional[PlanRunContext] = None,
-) -> Tuple[Optional[Path], str]:
-    """解析一个工具请求路径，强制落在允许的可写根目录内并通过统一路径守卫。
-
-    解析顺序：
-    1. 如果当前在 Kanban 任务执行上下文（plan_ctx.artifact_workspace 非空）：
-       - 相对路径解析到 workspace 下；
-       - 绝对路径必须位于 ``allowed_write_roots`` 任一根之内（含 workspace）。
-    2. 否则（v1 旧路径 / 兼容场景）：退回 ``fallback_root`` 沙盒（与历史行为一致）。
-    3. 任何 ``..`` 跳出 / 符号链接跳出 / 越界绝对路径 / 敏感密钥或非法语法直接拒绝。
-
-    Returns:
-        (解析后的绝对路径, 错误信息)。成功时第二项为空串。
-    """
-    if not requested:
-        return None, "路径不能为空"
-    if syn_err := validate_raw_path_syntax(requested):
-        return None, syn_err
-
-    # 1) Kanban 任务上下文：以 workspace 为根
-    if plan_ctx is None:
-        plan_ctx = get_plan_context()
-    workspace = plan_ctx.artifact_workspace if plan_ctx else None
-    allowed_roots: List[Path] = list(plan_ctx.allowed_write_roots) if plan_ctx else []
-
-    try:
-        norm = os.path.normpath(requested)
-        candidate = Path(norm)
-
-        if workspace is not None:
-            # workspace 始终算允许写入根
-            roots = list(allowed_roots)
-            if workspace not in roots:
-                roots.append(workspace)
-            base = candidate if candidate.is_absolute() else workspace / candidate
-            full = base.resolve()
-            for r in roots:
-                if _is_inside(full, r):
-                    if sec_err := is_protected_host_path(full, for_write=False, artifact_root=r):
-                        return None, sec_err
-                    return full, ""
-            return None, ("越界路径：仅允许写入任务的 Artifact Workspace 或显式授权根目录")
-
-        # 2) 兼容旧路径：FILE_PATH 沙盒
-        base = candidate if candidate.is_absolute() else fallback_root / candidate
-        full = base.resolve()
-        if _is_inside(full, fallback_root):
-            if sec_err := is_protected_host_path(full, for_write=False, artifact_root=fallback_root):
-                return None, sec_err
-            return full, ""
-        return None, "越界路径：超出沙盒目录"
-    except OSError as e:
-        return None, f"路径解析失败：{e}"
-
-
 async def record_violation(
     task_id: str,
     detail: str,
@@ -532,54 +472,6 @@ async def record_violation(
     await kanban.mark_subtask_failed(task, reason)
     if task.root_task_id:
         await kanban.refresh_root_status(task.root_task_id)
-
-
-def scan_workspace_changes(
-    workspace: Path,
-    before_snapshot: dict[str, float],
-) -> List[Tuple[Path, int]]:
-    """对比命令执行前后的 workspace 快照，返回新增 / 修改文件列表。
-
-    Args:
-        workspace: 工作区根目录
-        before_snapshot: 由 ``snapshot_workspace`` 在执行前拍下的快照
-            ``{relative_path_str: mtime}``
-
-    Returns:
-        变更文件列表 ``[(absolute_path, size_bytes)]``。
-    """
-    changes: List[Tuple[Path, int]] = []
-    if not workspace.exists():
-        return changes
-    for p in workspace.rglob("*"):
-        if not p.is_file():
-            continue
-        try:
-            rel = str(p.relative_to(workspace))
-            mtime = p.stat().st_mtime
-            size = p.stat().st_size
-        except OSError:
-            continue
-        prev = before_snapshot.get(rel)
-        if prev is None or prev < mtime:
-            changes.append((p, size))
-    return changes
-
-
-def snapshot_workspace(workspace: Path) -> dict[str, float]:
-    """拍一份 workspace 内文件 mtime 快照，供 ``scan_workspace_changes`` 对比。"""
-    snap: dict[str, float] = {}
-    if not workspace.exists():
-        return snap
-    for p in workspace.rglob("*"):
-        if not p.is_file():
-            continue
-        try:
-            rel = str(p.relative_to(workspace))
-            snap[rel] = p.stat().st_mtime
-        except OSError:
-            continue
-    return snap
 
 
 async def register_workspace_artifacts(

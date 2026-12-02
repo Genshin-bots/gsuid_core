@@ -27,7 +27,6 @@ from .center import (
     set_full_access_resolver,
     list_pending_for_resolver,
     register_approval_category,
-    plugin_install_block_reason,
     register_builtin_categories,
 )
 from .models import AIApprovalRequest
@@ -55,7 +54,6 @@ __all__ = [
     "grant_tool_call",
     "consume_tool_grant",
     "match_confirm_message",
-    "plugin_install_block_reason",
     "register_approval_category",
     "register_builtin_categories",
 ]

@@ -51,6 +51,8 @@ _JOB_PREFIX = "kanban_recurring_"
 _NOT_BEFORE_JOB_PREFIX = "kanban_not_before_"
 # 子任务级周期触发的 APScheduler job id 前缀；与根任务级模板隔离
 _SUBTASK_RECURRING_JOB_PREFIX = "kanban_subrecurring_"
+# 已从框架移除的旧内置画像；启动恢复周期模板时若无同名自建画像则自动 disarm。
+_REMOVED_BUILTIN_PROFILES: frozenset[str] = frozenset({"code_agent", "plugin_developer_agent"})
 
 
 # 周期触发前置门（recurring gate）：按 agent_profile 注册的业务日历谓词，
@@ -383,14 +385,51 @@ def unschedule_template(template_root_id: str) -> bool:
         return False
 
 
+async def _find_removed_builtin_profiles(
+    template: "AIAgentTask",
+    *,
+    include_children: bool,
+) -> list[str]:
+    from gsuid_core.ai_core.agent_node import get_node
+
+    profiles: set[str] = set()
+    if template.agent_profile:
+        profiles.add(template.agent_profile)
+    if include_children:
+        from .kanban import _query_children
+
+        for child in await _query_children(template.id):
+            if child.agent_profile:
+                profiles.add(child.agent_profile)
+    return sorted(p for p in profiles if p in _REMOVED_BUILTIN_PROFILES and get_node(p) is None)
+
+
 async def restore_armed_templates() -> int:
     """启动时把所有 ``recurring_status='armed'`` 的模板重新挂回 APScheduler。"""
-    from .kanban import list_armed_templates
+    from .kanban import disarm_template, list_armed_templates
+    from .models import AIAgentTaskLog
 
     templates = await list_armed_templates()
     restored = 0
     for tpl in templates:
         if not tpl.recurring_trigger:
+            continue
+        removed = await _find_removed_builtin_profiles(tpl, include_children=True)
+        if removed:
+            removed_str = ", ".join(removed)
+            await disarm_template(tpl.id)
+            await AIAgentTaskLog.add_log(
+                tpl.id,
+                "decision",
+                f"检测到已移除的内置画像（{removed_str}），启动自动 disarm",
+            )
+            logger.warning(
+                t(
+                    "log.ai.kanban_recurring_template_removed_profile",
+                    task_id=tpl.id,
+                    profiles=removed_str,
+                )
+            )
             continue
         end_date_iso = tpl.recurring_until.isoformat() if tpl.recurring_until else None
         if schedule_template(tpl.id, tpl.recurring_trigger, end_date=end_date_iso):
@@ -641,12 +680,30 @@ def unschedule_subtask_template(subtask_id: str) -> bool:
 
 async def restore_armed_subtask_templates() -> int:
     """启动期把所有 ``recurring_status='armed'`` 的周期子任务模板重新挂回 APScheduler。"""
-    from .kanban import list_armed_subtask_templates
+    from .kanban import disarm_subtask_template, list_armed_subtask_templates
+    from .models import AIAgentTaskLog
 
     templates = await list_armed_subtask_templates()
     restored = 0
     for tpl in templates:
         if not tpl.recurring_trigger or not tpl.root_task_id:
+            continue
+        removed = await _find_removed_builtin_profiles(tpl, include_children=False)
+        if removed:
+            removed_str = ", ".join(removed)
+            await disarm_subtask_template(tpl.id)
+            await AIAgentTaskLog.add_log(
+                tpl.id,
+                "decision",
+                f"检测到已移除的内置画像（{removed_str}），启动自动 disarm",
+            )
+            logger.warning(
+                t(
+                    "log.ai.kanban_recurring_template_removed_profile",
+                    task_id=tpl.id,
+                    profiles=removed_str,
+                )
+            )
             continue
         end_date_iso = tpl.recurring_until.isoformat() if tpl.recurring_until else None
         if schedule_subtask_template(tpl.id, tpl.root_task_id, tpl.recurring_trigger, end_date=end_date_iso):

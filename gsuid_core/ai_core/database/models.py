@@ -914,6 +914,21 @@ class AIKnowledgeChunk(SQLModel, table=True):
             await session.execute(delete(cls).where(col(cls.doc_id) == doc_id))
         return qids
 
+    @classmethod
+    async def delete_by_source(cls, source: str) -> tuple[int, list[str]]:
+        """按来源批量删除分片，返回 (删除行数, 非空 qdrant_id 列表)。"""
+        await cls.ensure_table()
+        return await cls._delete_by_source(source)
+
+    @classmethod
+    @with_session
+    async def _delete_by_source(cls, session: AsyncSession, source: str) -> tuple[int, list[str]]:
+        rows = (await session.execute(select(cls).where(col(cls.source) == source))).scalars().all()
+        qids = [r.qdrant_id for r in rows if r.qdrant_id]
+        if rows:
+            await session.execute(delete(cls).where(col(cls.source) == source))
+        return len(rows), qids
+
 
 class AIAutonomyActivity(BaseIDModel, table=True):
     """自主行动审计。表名 ``aiautonomyactivity``。

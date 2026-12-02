@@ -49,7 +49,7 @@ else:
 
 
 # 敏感能力工具不通过向量检索暴露，仅允许专职代理显式按名称装配。
-NON_SEARCHABLE_TOOL_CATEGORIES: frozenset[str] = frozenset({"plugin_dev", "meta"})
+NON_SEARCHABLE_TOOL_CATEGORIES: frozenset[str] = frozenset({"meta"})
 
 # 工具检索接 Reranker 时的"召回池"大小：向量先粗召回这么多候选，再交叉编码精排，
 # 最后裁到调用方要求的 limit。召回池越大、精排上限越准，但精排耗时随之上升。

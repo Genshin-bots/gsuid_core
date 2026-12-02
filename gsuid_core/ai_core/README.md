@@ -197,7 +197,7 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 
 | 文件 | 职责 |
 |---|---|
-| `profiles.py` | 内置节点（`research_agent` / `render_agent` / `code_agent` / `internal_reporter` / `memory_curator` / `scheduler_assistant` / `plugin_developer_agent` 等）。 |
+| `profiles.py` | 内置节点（`research_agent` / `render_agent` / `internal_reporter` / `memory_curator` / `scheduler_assistant`）。 |
 | `runner.py` | **`run_capability_agent(profile_id, task, ev, bot, session_id_suffix)`**：task-mode 实例化——身份核+交付边界叠加、packs+白名单装配、全局任务档预算（`task_max_iterations/tokens`）、绑 PlanRunContext、写 capability_agent 日志。 |
 | `delegation_contracts.py` | 主人格 / 能力代理 / render 的 **POST_TOOL 契约**（工具通道 vs 聊天通道）与 `tool_call_targets_render_agent`。 |
 | `evaluator.py` | "evaluate_agent_mesh_capability" 工具的实现——告诉主人格当前任务谁能干。 |
@@ -261,8 +261,6 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 | `html_render_tools.py` | `render_html_to_image`（**buildin 保底**，自由 HTML）；`render_card` / `render_markdown_to_image`（media 按需）。 |
 | `web_search.py / web_fetch.py` | 联网。 |
 | `rag_search.py` | 知识库检索（`search_cognition`）。 |
-| `file_manager.py / file_operations.py` | 工件落盘 / 读取。 |
-| `command_executor.py` | 桥接到 GsCore 触发器（让 LLM 主动调一条命令）。 |
 | `self_info.py / get_time.py / favorability_manager.py` | 自我认知 / 时间 / 好感度。 |
 | `dynamic_tool_discovery.py` | 让 LLM 自己探查可用工具集。 |
 

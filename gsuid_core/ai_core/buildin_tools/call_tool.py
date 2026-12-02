@@ -25,7 +25,7 @@ _FORBIDDEN_DIRECT_NAMES: frozenset[str] = frozenset(
     {"call_tool", "find_tools", "create_subagent", "send_message_by_ai"}
 )
 _CORE_PLUGINS: frozenset[str] = frozenset({"", "core", "gsuid_core", "buildin", "unknown"})
-_MAIN_FORBIDDEN_CATEGORIES: frozenset[str] = frozenset({"media", "plugin_dev", "meta"})
+_MAIN_FORBIDDEN_CATEGORIES: frozenset[str] = frozenset({"media", "meta"})
 _FALLBACK_INNER_TIMEOUT_S: float = 60.0
 EPHEMERAL_TOOLS_EXTRA_KEY = "ephemeral_call_tools"
 
@@ -182,7 +182,7 @@ def is_call_tool_allowed(
 
     unlocked = deps.alias_callable_tools
     if deps.allow_user_outbound:
-        # 主人格隔离：禁调能力代理专属、hide_from_main、核心内置 default 沙箱工具及 media/plugin_dev
+        # 主人格隔离：禁调能力代理专属、hide_from_main、核心内置 default 工具及 media/meta
         is_core_default = tb.category == "default" and tb.plugin in _CORE_PLUGINS
         if (tb.category in _MAIN_FORBIDDEN_CATEGORIES or is_core_default) and name not in unlocked:
             return False, f"⚠️ 工具 `{name}` 不允许在主人格直接调用，请改用 create_subagent 委派对应代理。"
@@ -192,10 +192,8 @@ def is_call_tool_allowed(
             return False, f"⚠️ 工具 `{name}` 属于能力代理专属工具，请改用 create_subagent 委派对应代理。"
         return True, ""
 
-    # 子代理 / 能力代理边界：run_code 允许调用自身的 plugin_dev；call_tool 仅允许调用已授权集合内工具
+    # 子代理 / 能力代理边界：call_tool 仅允许调用已授权集合内工具
     if caller_mode == "call_tool":
-        if tb.category == "plugin_dev":
-            return False, f"⚠️ 工具 `{name}` 不允许经 call_tool 直接调用。"
         exposed_raw = deps.extra[EXPOSED_TOOLS_EXTRA_KEY] if EXPOSED_TOOLS_EXTRA_KEY in deps.extra else None
         if isinstance(exposed_raw, (list, set, frozenset, tuple)) and exposed_raw:
             allowed_sub = {x for x in exposed_raw if isinstance(x, str)} | deps.dynamic_tool_names | unlocked

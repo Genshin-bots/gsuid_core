@@ -131,7 +131,7 @@ GET /api/ai/kanban/tasks/{task_id}?log_limit=200
     "logs": [
       { "event_type": "plan_created", "content": "Kanban 任务树创建：1 根 + 5 子任务", "timestamp": "..." },
       { "event_type": "step_started", "content": "...", "step_id": null },
-      { "event_type": "workspace_violation", "content": "工作区越界拒绝：write_file_content 越界拒绝: C:/...", "timestamp": "..." }
+      { "event_type": "workspace_violation", "content": "工作区越界拒绝：路径超出当前任务工作区边界: C:/...", "timestamp": "..." }
     ],
     "artifacts": [
       {
@@ -192,7 +192,7 @@ POST /api/ai/kanban/tasks
     },
     {
       "description": "把周报渲染成海报",
-      "agent_profile": "code_agent",
+      "agent_profile": "render_agent",
       "depends_on": [1]
     }
   ]
@@ -346,7 +346,7 @@ DELETE /api/ai/kanban/tasks?status=completed&delete_files=true
 {
   "display_name": "新的展示名",
   "goal": "新的描述",
-  "agent_profile": "code_agent",
+  "agent_profile": "render_agent",
   "dependency_task_ids": ["task_aaa", "task_bbb"],
   "params_override": { "key": "value" }
 }
@@ -380,7 +380,7 @@ POST /api/ai/capability-agents/evaluate-mesh
   "data": {
     "covered": true,
     "missing_capabilities": [],
-    "available_profiles": ["research_agent", "code_agent", "internal_reporter", ...],
+    "available_profiles": ["research_agent", "render_agent", "internal_reporter", ...],
     "suggested_subtasks": [
       {
         "description": "...",
@@ -391,7 +391,7 @@ POST /api/ai/capability-agents/evaluate-mesh
       }
     ],
     "risk_notes": [],
-    "summary": "internal_reporter + code_agent 可以覆盖",
+    "summary": "internal_reporter + render_agent 可以覆盖",
     "owner_user_id": "user_web_01",
     "user_goal": "...",
     "created_at": 1716386400.12
@@ -423,7 +423,7 @@ GET /api/ai/capability-agents/kanban-candidates
         "tool_names": [...],
         "source": "builtin"
       },
-      { "profile_id": "code_agent", "source": "builtin", ... },
+      { "profile_id": "render_agent", "source": "builtin", ... },
       { "profile_id": "internal_reporter", "source": "builtin", ... },
       { "profile_id": "memory_curator", "source": "builtin", ... },
       { "profile_id": "scheduler_assistant", "source": "builtin", ... }

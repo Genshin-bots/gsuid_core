@@ -39,8 +39,7 @@ async def create_subagent(
 | （空） | 泛化 Plan-and-Solve 子 Agent |
 | `research_agent` | 外部检索 → 事实包（来源+时点） |
 | **`render_agent`** | **多项数据美观出图**（主路径；禁主人格自渲 HTML） |
-| `code_agent` | 写代码 / 脚本真文件图 |
-| 插件节点如 `stock_report_agent` | 业务专域（插件注册） |
+| 插件节点如 `coder_agent` / `stock_report_agent` | 代码工程或业务专域（插件注册） |
 
 `task` 须自带完整事实包或实体；出图任务写明「禁止再检索」。详见
 [gscore-plugin-development §14](../../gscore-plugin-development/references/14-ai-capability-profile.md)。
@@ -548,110 +547,14 @@ async def render_chart_spec(
 
 ## 7.5 Default 工具（`category="default"`）
 
-通过 `create_subagent` 调用，用于文件操作、代码执行等。
+框架内置仅保留时间原语（供能力代理在 `tool_names` 中显式声明）；旧内置沙盒文件、脚本与插件开发工具已移除，改由 `GsCoder` 插件提供。
 
-### `execute_shell_command` — 执行系统命令
-
-```python
-@ai_tools(category="default")
-async def execute_shell_command(
-    ctx: RunContext[ToolContext],
-    command: str,                   # 要执行的命令
-    timeout: int = 30,              # 超时时间（秒）
-) -> str
-```
-
-> ⚠️ **安全警告**：此工具执行系统命令，需要通过 `check_func` 严格控制权限，建议仅在沙箱环境中开放。
-
-### `get_current_date` — 获取当前日期时间
+### `_get_current_date` — 获取当前日期时间
 
 ```python
-@ai_tools(category="default")
-async def get_current_date(
-    ctx: RunContext[ToolContext],
-    timezone: str = "Asia/Shanghai",  # 时区
-) -> str
-```
-
-### `read_file_content` — 读取文件
-
-```python
-@ai_tools(category="default")
-async def read_file_content(
-    ctx: RunContext[ToolContext],
-    file_path: str,  # 相对于 FILE_PATH 的路径，如 "data/config.json"
-) -> str
-```
-
-> **安全**：有路径遍历攻击防护，只能读取 `FILE_PATH` 目录下的文件
-
-### `write_file_content` — 写入文件
-
-```python
-@ai_tools(category="default")
-async def write_file_content(
-    ctx: RunContext[ToolContext],
-    file_path: str,         # 相对于 FILE_PATH 的路径
-    content: str,           # 要写入的内容
-    overwrite: bool = True, # 是否覆盖已存在的文件
-) -> str
-```
-
-### `execute_file` — 执行脚本
-
-```python
-@ai_tools(category="default")
-async def execute_file(
-    ctx: RunContext[ToolContext],
-    file_path: str,     # 相对于 FILE_PATH 的脚本路径
-    timeout: int = 30,  # 超时时间（秒）
-) -> str
-```
-
-### `diff_file_content` — 文件对比
-
-```python
-@ai_tools(category="default")
-async def diff_file_content(
-    ctx: RunContext[ToolContext],
-    file_path_a: str,  # 第一个文件路径
-    file_path_b: str,  # 第二个文件路径
-) -> str
-```
-
-### `list_directory` — 列出目录
-
-```python
-@ai_tools(category="default")
-async def list_directory(
-    ctx: RunContext[ToolContext],
-    dir_path: str = "",        # 相对于 FILE_PATH 的目录路径，空字符串表示根目录
-    recursive: bool = False,   # 是否递归列出子目录
-) -> str
-```
-
----
-
-## 7.6 动态工具发现（未注册为 AI 工具）
-
-> **注意**：以下两个函数的 `@ai_tools` 装饰器已被注释掉，**不会自动注册为 AI 工具**。它们仅作为可手动调用的辅助函数存在。
-
-### `discover_tools` — 发现可能需要的新工具
-
-```python
-async def discover_tools(
-    ctx: RunContext[ToolContext],
-    task: str,               # 任务描述
-    limit: int = 5,          # 最大返回工具数量
-) -> str
-```
-
-### `list_available_tools` — 列出可用工具
-
-```python
-async def list_available_tools(
-    ctx: RunContext[ToolContext],
-    category: Optional[str] = None,  # 可选，按分类筛选
+@ai_tools(code_callable=True)
+async def _get_current_date(
+    format: Optional[str] = None,  # 可选日期格式字符串
 ) -> str
 ```
 
@@ -702,10 +605,10 @@ Persona 与能力代理**同构为一个 `AgentNode` 定义**（`gsuid_core.ai_c
 评估节点覆盖，再调 `register_kanban_task` 创建根 + 子任务；每个子任务由
 `agent_profile`（即 `node_id`）指定的节点推进，完成后回灌主人格会话统一交付。
 
-框架内置 **7** 个通用节点：`research_agent` / **`render_agent`** / `code_agent` /
-`internal_reporter` / `memory_curator` / `scheduler_assistant` / `plugin_developer_agent`。
-`capability_evaluator` 仅服务评估，插件勿覆盖。业务节点（如 `stock_agent` /
-`stock_report_agent`）由插件注册。
+框架内置 **5** 个通用节点：`research_agent` / **`render_agent`** /
+`internal_reporter` / `memory_curator` / `scheduler_assistant`。
+`capability_evaluator` 仅服务评估，插件勿覆盖。代码工程节点（如 `GsCoder` 的 `coder_agent`）
+与业务节点（如 `stock_agent` / `stock_report_agent`）均由插件注册。
 
 **`render_agent`**：`tool_packs=[]` + 渲染白名单（含 **`render_chart_spec`** / **`find_images`**）；
 runner **禁止** task 向量回填（防 web）。主人格多项数据出图委派它，勿自写 HTML。

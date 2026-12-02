@@ -286,12 +286,6 @@ async def _create_subagent_impl(
     if not persona_allows_capability_agent(persona_name, pid):
         ids = [n.node_id for n in list_persona_capability_nodes(persona_name)][:8]
         return f"⚠️ 当前人格未启用能力代理 `{pid}`。可用 node_id：{'、'.join(ids) if ids else '（无）'}"
-    if pid == "plugin_developer_agent":
-        from gsuid_core.ai_core.approval import plugin_install_block_reason
-
-        blocked_install = await plugin_install_block_reason()
-        if blocked_install:
-            return f"⚠️ {blocked_install}"
     from gsuid_core.ai_core.tool_risk import refuse_master_only_node
 
     blocked = refuse_master_only_node(ctx.deps.ev, profile)

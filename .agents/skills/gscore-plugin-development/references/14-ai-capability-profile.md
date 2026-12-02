@@ -60,17 +60,15 @@ register_agent_node(
 > 旧 `CapabilityAgentProfile` / `register_capability_agent` 仍兼容但已废弃（下个大版本移除）；新代码只用 `AgentNode`。
 > 预算不在节点上：全局 `task_max_iterations` / `task_max_tokens`。
 
-## 14.3 框架内置节点（7 通用 + 内部评估器）
+## 14.3 框架内置节点（5 通用 + 内部评估器）
 
 | node_id | 职责 | 出图？ |
 |---------|------|--------|
 | `research_agent` | 外部检索 → **事实包**（来源+时点） | 否 → 主人格再派 `render_agent` |
 | **`render_agent`** | 已给定事实包 → 美观 HTML/卡片图 | **是**（持有 `render_*`） |
-| `code_agent` | 沙盒写代码 / PIL 真文件图 | 脚本产物，非模板 HTML |
 | `internal_reporter` | 内部库报告 | 可短 md 图 |
 | `memory_curator` | 记忆维护 | 否 |
 | `scheduler_assistant` | 定时任务 | 否 |
-| `plugin_developer_agent` | 写插件（主人） | 否 |
 | `capability_evaluator` | 仅评估用 | — |
 
 **主人格出图主路径（2026-08）**：
@@ -246,9 +244,3 @@ create_subagent(agent_profile="render_agent", task=事实包)  # 通用美观出
 | `display_name` / `when_to_use` / `match_keywords` / `tool_names` / `tool_query` | 同名字段，原样保留 |
 | `max_iterations` / `max_tokens` | 删除。预算走全局 `task_max_iterations` / `task_max_tokens` |
 | （无） | 补 `tool_packs=[TASK_BASICS_PACK]`，与旧兼容层的默认装配一致 |
-
-## 十四附、`plugin_developer_agent`
-
-框架元能力：主人让 AI 写插件。工具在 `buildin_tools/plugin_developer.py`，
-流程 scaffold → 写码 → validate → 审批安装 → load → `test_plugin_command`。
-详见该模块 docstring 与本 SKILL 其它章节（目录 / 触发器 / AGENTS.md）。

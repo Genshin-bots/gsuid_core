@@ -636,9 +636,9 @@ async def _attach(
 
 
 def _skip_skill_doc(source: str) -> bool:
-    from gsuid_core.ai_core.rag.skills_kb import SKILLS_DOC_SOURCE
+    from gsuid_core.ai_core.rag.knowledge import LEGACY_SKILL_DOC_SOURCE
 
-    return source == SKILLS_DOC_SOURCE
+    return source == LEGACY_SKILL_DOC_SOURCE
 
 
 async def _mount_plugin_item(item: Mapping[str, Any], stats: MountStats) -> None:

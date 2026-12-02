@@ -1,6 +1,6 @@
 """统一审批中心数据表：AIApprovalRequest。
 
-全框架唯一的审批 / 交互请求账本——command_exec 命令审批、Kanban HITL、插件安装、
+全框架唯一的审批 / 交互请求账本——command_exec 命令审批、Kanban HITL、
 Agent 主动请求（request_user/master_approval）、工具策略门（tool_call）全部落此表。
 payload 是提交时冻结的快照，裁决后 category handler 只作用于快照。
 """
@@ -175,13 +175,6 @@ class AIApprovalRequest(BaseIDModel, table=True):
         stmt = select(cls).where(col(cls.status) == "pending", col(cls.dedupe_key) == dedupe_key)
         result = await session.execute(stmt)
         return result.scalars().first()
-
-    @classmethod
-    @with_read_session
-    async def list_pending_plugin_installs(cls, session: AsyncSession) -> List["AIApprovalRequest"]:
-        stmt = select(cls).where(col(cls.status) == "pending", col(cls.dedupe_key).like("plugin_install:%"))
-        result = await session.execute(stmt)
-        return list(result.scalars().all())
 
     @classmethod
     @with_read_session

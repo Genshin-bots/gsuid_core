@@ -137,8 +137,7 @@ def _diagnose_register_loop(owner_id: str) -> str:
     if top_code == "master_only":
         return (
             "**最近多次拒绝原因 = 能力代理仅主人可触发**：本轮说话人不是主人。"
-            "不要再派 code_agent / plugin_developer_agent，也不要派白名单里带"
-            " execute_file / execute_shell_command / run_command 的节点。"
+            "不要再派仅主人节点，也不要派白名单里带 run_command / run_skill_script 的节点。"
             "改用公开节点，或直接拒绝该请求。"
         )
     return "**停下来检查 args**：按上一次工具拒绝文本里的具体原因修正后再试。"
@@ -293,7 +292,7 @@ async def register_kanban_task(
             subtasks=[
                 {"description": "用 record_put 建本任务要维护的所有集合 "
                                 "（账户 / 打卡日历 / 进度表 / 客户名单等）",
-                 "agent_profile": "code_agent"},
+                 "agent_profile": "research_agent"},
             ],
         )
         register_kanban_task(  # ⓑ 周期模板：每个触发点克隆一棵实例执行一次
@@ -928,7 +927,7 @@ async def artifact_put(
                 return f"⚠️ 登记 artifact 失败：文件 `{file_path}` 超出允许的沙盒工作区，且不属于受信任的产物输出目录。"
             return (
                 f"⚠️ 登记 artifact 失败：找不到文件 `{file_path}`（相对路径默认相对"
-                f" workspace）。请先确认 `list_directory` 能看到这个文件再登记。"
+                f" workspace）。请先确认该文件已落盘到当前工作区再登记。"
             )
         return "⚠️ 登记 artifact 失败（payload 与 file_path 均为空？）。"
     # 同步更新当前任务的 output_artifact_id（仅当处于真实 Kanban 任务中时）

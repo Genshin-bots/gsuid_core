@@ -3,7 +3,7 @@ Buildin Tools 模块 —— 框架内置 AI 工具集中入口
 
 本模块**只负责导入并 re-export 工具函数**，让其在框架启动时被 ``@ai_tools(...)``
 装饰器执行、登记到全局 ``_TOOL_REGISTRY``。真正的工具实现散落在各子文件
-（``file_manager.py`` / ``command_executor.py`` / ``scheduler.py`` 等）。
+（``scheduler.py`` / ``rag_search.py`` / ``html_render_tools.py`` 等）。
 
 ## 一、工具分类（category）与"框架保底池"的关系
 
@@ -14,7 +14,7 @@ Buildin Tools 模块 —— 框架内置 AI 工具集中入口
                                    web_search、self 信息、命令执行不进核，由状态信号、
                                    本句检索或 ``find_tools`` 补上。
 - ``search_tools(query=...)``    → 在未暴露工具里做向量检索（含未进核的 self/buildin）；
-                                   ``meta`` / ``plugin_dev`` 永不被检索。
+                                   ``meta`` 永不被检索。
 - ``tool_health``                → 按"用户名下持久实体"把能力族精确补进工具列表。
 - ``create_subagent`` 默认子代理 → 默认装配 ``default`` 分类 + ``buildin`` 部分。
 
@@ -112,42 +112,11 @@ Buildin Tools 模块 —— 框架内置 AI 工具集中入口
 > 主人格经 exclusive 剥离后**不应**直调，应
 > ``create_subagent(agent_profile="render_agent", task=事实包)``。
 
-### 2.5 ``category="default"`` —— 沙盒 / 子 Agent 专用
-``@ai_tools()`` 不传 category 即落入 ``"default"``。这些工具不在保底池，
-但会被 ``create_subagent`` 装配 + 由能力代理（``code_agent`` 等）通过显式
-白名单引用。
+### 2.5 ``category="default"`` —— 子 Agent / 插件工具默认分类
+``@ai_tools()`` 不传 category 即落入 ``"default"``。框架内置仅保留时间原语，
+由能力代理在 ``tool_names`` 中显式引用：
 
-- ``read_file_content`` / ``write_file_content`` / ``diff_file_content`` /
-  ``list_directory`` / ``execute_file``（``file_manager.py``）：
-  Artifact Workspace 沙盒文件操作。``execute_file`` 仅主人可执行
-  （``check_high_risk_operator``，无 Event 也拒绝）
-- ``execute_shell_command``（``command_executor.py``）：沙盒 shell，
-  同样只认主人名单，不认任务行上的 ``user_pm``
 - ``_get_current_date``（``get_time.py``）：当前日期时间（注册名带下划线前缀）
-- ``move_file`` / ``copy_file`` / ``pack_to_zip``（``file_operations.py``）：
-  artifacts 路径内文件移动（不可覆盖）/ 复制 / 打包 zip
-
-> 注：``dynamic_tool_discovery.py`` 里的 ``discover_tools`` / ``list_available_tools``
-> 当前注释掉了 ``@ai_tools``，未在注册表中——通过 Python import 暴露给框架内部使用。
-
-### 2.6 ``category="plugin_dev"`` —— 插件开发代理专用（**强权限 · 不进任何保底池**）
-``plugin_developer.py`` 里让 AI「自助编写并热加载一个 GsCore 插件」的工具集。它们被
-``rag.tools.NON_SEARCHABLE_TOOL_CATEGORIES`` 登记为「永不可检索」——既不进主人格保底
-池(self/buildin)、也**永不**被任何 Agent 的向量检索召回；**只**由
-``capability_agents`` 的 ``plugin_developer_agent`` 画像在 ``tool_names`` 里显式装配
-（``runner._resolve_tools`` 按名取，无视 category）。每个工具都 ``check_func=check_pm``——
-**仅主人 (PM=0)** 可触发；插件代码全程在工作区读写（用 file_manager 工具），仅
-``copy_to_plugin_dir`` 经主人审批后才落 ``plugins/``。
-
-- ``scaffold_plugin``：在工作区生成嵌套加载骨架（含可加载的业务示例）
-- ``validate_plugin``：对工作区里插件所有 ``.py`` 做 ``py_compile`` 语法自检
-- ``copy_to_plugin_dir``：非阻塞发起安装审批，主人同意后把工作区插件装进 ``plugins/``
-- ``load_plugin_into_core``：复用 ``reload_plugin_async`` 把（全新 / 改动后的）插件热加载进框架
-- ``test_plugin_command``：**功能自测**——实跑插件某条命令（MockBot 拦截下发、只回收产出），
-  回复主人前确认命令真能跑出预期结果
-- ``search_skill_docs``：**查文档首选**——对启动时挂载进知识库的 .agents/skills 全部开发文档做混合检索
-  （dense+BM25）；可选 ``skill=`` 限定到某一份（如 ``gscore-plugin-development``）
-- ``read_plugin_dev_guide``：确定性阅读 ``gscore-plugin-development`` SKILL（目录 / 整章，亦作 RAG 关闭时的兜底）
 
 ## 三、能力代理的"任务基础族"
 
@@ -264,15 +233,6 @@ from gsuid_core.ai_core.buildin_tools.skill_tools import (
 from gsuid_core.ai_core.buildin_tools.avatar_tools import get_user_avatar
 from gsuid_core.ai_core.buildin_tools.chat_history import read_chat_history
 
-# 文件管理工具 - 读写执行文件和diff对比
-from gsuid_core.ai_core.buildin_tools.file_manager import (
-    execute_file,
-    list_directory,
-    diff_file_content,
-    read_file_content,
-    write_file_content,
-)
-
 # HTML渲染与图片检索工具 - 将HTML/Markdown/结构化卡片渲染为图片 / 搜索网络配图
 # （外链/icon/资源图在 render_html_to_image 内自动嵌 data URI，无独立嵌图工具）
 from gsuid_core.ai_core.buildin_tools.image_finder import (
@@ -315,13 +275,6 @@ from gsuid_core.ai_core.buildin_tools.message_sender import (
     send_message_by_ai,
 )
 from gsuid_core.ai_core.buildin_tools.cognition_write import attach_article
-
-# 文件操作工具 - artifacts 路径内的文件移动/复制/打包 zip
-from gsuid_core.ai_core.buildin_tools.file_operations import (
-    copy_file,
-    move_file,
-    pack_to_zip,
-)
 from gsuid_core.ai_core.buildin_tools.memory_timeline import (
     read_session,
     search_turns,
@@ -330,22 +283,6 @@ from gsuid_core.ai_core.buildin_tools.memory_timeline import (
 
 # 技能安装工具 - 从 git/zip/SKILL.md 直链安装技能到 SKILLS_PATH 并热重载（限主人）
 from gsuid_core.ai_core.buildin_tools.skill_installer import install_skill
-
-# 命令执行工具
-from gsuid_core.ai_core.buildin_tools.command_executor import execute_shell_command
-
-# 插件开发工具 - 让「插件开发代理」在工作区脚手架/自检，审批后热加载一个 GsCore 插件
-# （category="plugin_dev"，仅 plugin_developer_agent 画像显式装配；全部 check_pm 限主人）
-from gsuid_core.ai_core.buildin_tools.plugin_developer import (
-    scaffold_plugin,
-    validate_plugin,
-    search_skill_docs,
-    copy_to_plugin_dir,
-    test_plugin_command,
-    load_plugin_into_core,
-    pull_installed_plugin,
-    read_plugin_dev_guide,
-)
 from gsuid_core.ai_core.buildin_tools.html_render_tools import (
     render_card,
     render_html_to_image,
@@ -357,13 +294,8 @@ from gsuid_core.ai_core.buildin_tools.favorability_manager import (
     set_user_favorability,
 )
 
-# 动态工具发现 - 允许AI搜索和发现可能需要的新工具
-# find_tools 为已注册的 meta 工具（渐进式工具暴露），按需由 gs_agent 注入主 Agent。
-from gsuid_core.ai_core.buildin_tools.dynamic_tool_discovery import (
-    find_tools,
-    discover_tools,
-    list_available_tools,
-)
+# 动态工具发现 - find_tools 为已注册的 meta 工具（渐进式工具暴露），按需由 gs_agent 注入主 Agent。
+from gsuid_core.ai_core.buildin_tools.dynamic_tool_discovery import find_tools
 
 __all__ = [
     # 工具装饰器
@@ -389,8 +321,6 @@ __all__ = [
     "web_fetch_tool",
     # 消息发送工具
     "send_message_by_ai",
-    # 命令执行工具
-    "execute_shell_command",
     # 命令执行器（主人专属 buildin）
     "run_command",
     "check_command_available",
@@ -419,16 +349,6 @@ __all__ = [
     # 自我信息工具
     "get_self_persona_info",
     "get_self_info",
-    # 文件管理工具
-    "read_file_content",
-    "write_file_content",
-    "execute_file",
-    "diff_file_content",
-    "list_directory",
-    # 文件操作工具（artifacts 路径内移动/复制/打包 zip）
-    "move_file",
-    "copy_file",
-    "pack_to_zip",
     # 定时任务工具
     "schedule_task",
     "list_scheduled_tasks",
@@ -447,17 +367,6 @@ __all__ = [
     "find_tools",
     "call_tool",
     "read_life_journal",
-    "discover_tools",
-    "list_available_tools",
-    # 插件开发工具（plugin_developer_agent 专用）
-    "scaffold_plugin",
-    "validate_plugin",
-    "pull_installed_plugin",
-    "load_plugin_into_core",
-    "test_plugin_command",
-    "read_plugin_dev_guide",
-    "search_skill_docs",
-    "copy_to_plugin_dir",
     # 通用持久状态存储工具
     "state_get",
     "state_set",

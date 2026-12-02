@@ -247,9 +247,9 @@ _EVALUATOR_PROMPT = """你是「能力评估代理（capability_evaluator）」�
      `recurring_trigger` 写在 ② 那个 suggested_subtask 的字段里让 Kanban 自己
      克隆执行实例；任何"等到某个绝对时间再执行一次"语义请用 ③ 子任务的
      `not_before` 字段。
-     - ①初始化状态集合：`code_agent` 或对应业务画像；
+     - ①初始化状态集合：对应业务画像，无业务画像时用 `research_agent`；
        关键工具 `record_put` 建主集合；recurring_trigger 空；not_before 空。
-     - ②周期执行（每次 fire 做一次）：对应业务画像，无业务画像时用 `code_agent`；
+     - ②周期执行（每次 fire 做一次）：对应业务画像，无业务画像时用 `research_agent`；
        关键工具为业务工具 + `record_append` / `record_update`；
        recurring_trigger **必填**（cron / interval）；not_before 空。
      - ③期末汇总：`internal_reporter`；
@@ -308,12 +308,12 @@ JSON / 修正版 / "另一种拆法"等任何字符。重复输出多份 JSON �
 {
   "covered": true | false,
   "missing_capabilities": ["缺什么能力1", "缺什么能力2"],
-  "available_profiles": ["research_agent", "code_agent", ...],
+  "available_profiles": ["research_agent", "render_agent", ...],
   "suggested_subtasks": [
     {
       "description": "用一句话描述",
       "required_capability": "归属能力域 / 自然语言",
-      "agent_profile": "code_agent",
+      "agent_profile": "research_agent",
       "depends_on": [0, 1],
       "params_hint": {}
     }

@@ -51,8 +51,6 @@ _VALID_USER_TYPES = ("group", "direct", "channel", "sub_channel")
 
 _WORKSPACE_FILE_WRITE_TOOLS = frozenset(
     {
-        "write_file_content",
-        "execute_shell_command",
         "render_html_to_image",
         "render_chart_spec",
         "render_card",
@@ -137,7 +135,6 @@ def _format_subtask_prompt(
     root: AIAgentTask,
     child: AIAgentTask,
     upstream_artifacts: List[AIAgentArtifact],
-    resume_hint: str = "",
 ) -> str:
     """拼装喂给能力代理的任务文本（含上游 artifact + 工作区约束）。
 
@@ -173,10 +170,6 @@ def _format_subtask_prompt(
     hint = _persona_resource_hint(child.agent_profile, child.persona_name or root.persona_name)
     if hint:
         parts.append(hint)
-    # 断点续作提示：审批挂起→批准→重新调度后，能力代理 history 为空、会从头重做；
-    # 这段提示放在任务描述紧后面（高显著位），让它直接接着上一轮的断点往下做。
-    if resume_hint:
-        parts.append(resume_hint)
     if child.params_override:
         # JSON 而非 Python repr——避免 dict 渲染成 {'k': 'v'} 让 LLM 误以为是
         # Python 字面量；JSON 格式更接近代理实际要往 record_put / state_set 里塞
@@ -228,26 +221,6 @@ def _format_subtask_prompt(
             "禁止写入项目根目录、系统临时目录或其它任务目录。"
         )
     return "\n".join(parts)
-
-
-async def _build_resume_hint(child: AIAgentTask) -> str:
-    """重新调度时给能力代理的「断点续作」提示（目前仅插件开发的多步安装流程需要）。
-
-    审批挂起 → 批准 → 重新调度后，能力代理的对话 history 为空、会从头重做（重读指南 /
-    重新 scaffold）。这里按画像读对应的进度账本，给一段明确的续作指引，让它直接接着
-    copy/load/test，而不是把整套流程重跑一遍。非该类画像或无进行中流程时返回空串。
-    """
-    if child.agent_profile != "plugin_developer_agent":
-        return ""
-    try:
-        from gsuid_core.ai_core.buildin_tools.plugin_developer import (
-            install_resume_hint_for_task,
-        )
-
-        return await install_resume_hint_for_task(child.id)
-    except Exception as e:
-        logger.debug(t("log.ai.kanban_construct_resume_checkpoint_fail", e=e))
-        return ""
 
 
 async def _collect_upstream_artifacts(child: AIAgentTask) -> List[AIAgentArtifact]:
@@ -983,8 +956,7 @@ async def _run_one_task_node(root: AIAgentTask, child: AIAgentTask) -> None:
         ev = _build_event(fresh)
         bot = _get_bot(fresh, ev)
         upstream = await _collect_upstream_artifacts(fresh)
-        resume_hint = await _build_resume_hint(fresh)
-        prompt = _format_subtask_prompt(root, fresh, upstream, resume_hint)
+        prompt = _format_subtask_prompt(root, fresh, upstream)
 
         # 3) 让能力代理执行（登记在途协程供暂停/终结/改派即时中断）
         raw_result: str = ""

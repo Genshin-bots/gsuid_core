@@ -9,8 +9,7 @@ v2 · Agent Mesh Kanban 在此基础上扩展了 Artifact Workspace 绑定：
 - ``root_task_id`` / ``task_id``：当前正在执行的任务节点位置；
 - ``artifact_workspace``：本任务节点的唯一可写目录，由调度器在 ``_run_one_task_node``
   之前创建并绑定；
-- ``allowed_write_roots``：允许写入的根目录列表（用于 file_manager / command_executor
-  的路径守卫）；
+- ``allowed_write_roots``：允许写入的根目录列表（用于工作区路径守卫与产物自动导入）；
 - ``agent_profile``：当前执行体的画像，登记 artifact 时回填 ``from_profile``。
 
 绑定生命周期仅限单次 ``session.run`` / ``_run_one_task_node``——纯进程内存，

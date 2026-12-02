@@ -47,13 +47,7 @@ _TOOL_REGISTRY: Dict[str, Dict[str, ToolBase]] = {
         "render_markdown_to_image": ToolBase(...),  # 次选；HTML 主路径在 buildin
     },
     "default": {
-        "execute_shell_command": ToolBase(...),
-        "get_current_date": ToolBase(...),
-        "read_file_content": ToolBase(...),
-        "write_file_content": ToolBase(...),
-        "execute_file": ToolBase(...),
-        "diff_file_content": ToolBase(...),
-        "list_directory": ToolBase(...),
+        "_get_current_date": ToolBase(...),
     },
     "my_plugin": {
         "my_custom_tool": ToolBase(...),
@@ -103,13 +97,11 @@ _TOOL_REGISTRY: Dict[str, Dict[str, ToolBase]] = {
                           │ create_subagent()
                           ▼
 ┌─────────────────────────────────────────────────────┐
-│              子Agent (Sub Agent)                    │
-│          使用 category="default" 的工具              │
+│              子Agent / 能力代理                      │
+│          使用 category="default" / 节点声明工具      │
 │                                                     │
-│  - execute_shell_command  - get_current_date         │
-│  - read_file_content     - write_file_content        │
-│  - execute_file          - diff_file_content         │
-│  - list_directory                                    │
+│  - _get_current_date                                 │
+│  - 插件注册的专属工具（如 GsCoder 的 coder_*）       │
 └─────────────────────────────────────────────────────┘
 ```
 

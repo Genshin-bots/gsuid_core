@@ -8,7 +8,7 @@
 判定一律**偏可见**（拿不准就显示）：``visible_when`` 误隐藏会让模型够不到真正需要的工具，
 代价远大于多显示一个，故只在"确实没有任何线索"时才隐藏。
 
-另含 ``visible_to_admin``：管理员专属工具（execute_shell_command / install_skill 等）
+另含 ``visible_to_admin``：管理员专属工具（如 install_skill）
 共用的"仅主人可见"谓词，与各自的 ``check_func=check_pm`` 执行期拦截互补。
 """
 

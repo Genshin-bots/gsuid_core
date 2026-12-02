@@ -20,7 +20,7 @@ GENERIC_CAPABILITY_NODE_IDS: frozenset[str] = frozenset(
 )
 
 _CORE_PLUGINS: frozenset[str] = frozenset({"", "core", "gsuid_core", "buildin", "unknown"})
-_ALWAYS_FOLD_CATEGORIES: frozenset[str] = frozenset({"media", "plugin_dev", "meta"})
+_ALWAYS_FOLD_CATEGORIES: frozenset[str] = frozenset({"media", "meta"})
 _CJK_MIN_WINDOW = 4
 _COVER_IN_NEED_MIN = 3
 _MAX_DEDICATED_AGENTS = 3

@@ -746,12 +746,9 @@ def test_workspace_protection_sync_and_plugin_lifecycle(
             for_write=True,
             extra_write_blocked_prefixes=(("gsuid_core", "plugins", "demoself"),),
         )
-        # resolve_safe_path 与 _can_auto_import_file 均已接入统一守卫（沙箱内允许 config.json）
+        # _can_auto_import_file 已接入统一敏感路径守卫
         from gsuid_core.ai_core.planning.runtime import PlanRunContext
 
-        assert ws_mod.resolve_safe_path("data/config.json", ws_root)[0] == (ws_root / "data" / "config.json").resolve()
-        assert ws_mod.resolve_safe_path(".env.local", ws_root)[0] is None
-        assert ws_mod.resolve_safe_path("note.txt::$DATA", ws_root)[0] is None
         monkeypatch.setattr(ws_mod, "gs_data_path", ceiling / "data")
         monkeypatch.setattr(ws_mod, "core_path", ceiling / "gsuid_core")
         pctx_guard = PlanRunContext(task_id="t1", step_id=None, root_task_id="r1", artifact_workspace=ws_root)

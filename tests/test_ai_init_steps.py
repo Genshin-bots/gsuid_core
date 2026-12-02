@@ -316,16 +316,3 @@ def test_state_machine_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
         assert get_followup_window_state(fw_sid, fw_uid, 60, 120) == FollowupWindowState.ACTIVE
     finally:
         _clear_window()
-
-    from gsuid_core.ai_core.buildin_tools.plugin_developer import PluginInstallPhase, _install_state
-
-    @dataclass
-    class _FakeLog:
-        event_type: str
-        content: str
-
-    logs = [
-        _FakeLog("decision", "🧩dev|DemoPlugin|req-install"),
-        _FakeLog("approval", "主人拒绝：需要修改"),
-    ]
-    assert _install_state(logs, "DemoPlugin") == (PluginInstallPhase.NONE.value, None)

@@ -176,18 +176,8 @@ from gsuid_core.ai_core.buildin_tools import (
     render_chart_spec,          # 声明式图表 → 内联 SVG（line/bar/hbar/pie；series+图例+signed）
 
     # --- Default 工具 (category="default") ---
-    # 通过 create_subagent 调用，用于文件操作、代码执行等
-    execute_shell_command,      # 执行系统命令
     get_current_date,           # 获取当前日期时间
-    read_file_content,          # 读取文件
-    write_file_content,         # 写入文件
-    execute_file,               # 执行脚本
-    diff_file_content,          # 文件对比
-    list_directory,             # 列出目录
-
-    # --- 动态工具发现（未注册为AI工具，仅可手动调用） ---
-    discover_tools,             # 发现可能需要的新工具
-    list_available_tools,       # 列出可用工具
+    _get_current_date,          # 能力代理用当前日期时间
 )
 ```
 

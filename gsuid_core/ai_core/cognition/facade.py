@@ -996,14 +996,15 @@ def _plugin_knowledge_parent(origin: str, payload_id: str, doc_id: str) -> str:
 async def _search_knowledge_backend(query: str, *, scope: CogScope, limit: int) -> _BackendResult:
     from gsuid_core.ai_core.rag import query_knowledge
     from gsuid_core.ai_core.rag.reranker import get_reranker
-    from gsuid_core.ai_core.rag.skills_kb import SKILLS_DOC_SOURCE
+    from gsuid_core.ai_core.rag.knowledge import LEGACY_SKILL_DOC_SOURCE
     from gsuid_core.ai_core.memory.retrieval.relevance import extract_query_content_tokens
     from gsuid_core.ai_core.memory.retrieval.lexical_query import token_in_text
 
-    # 过滤下推：skill_doc 整类在服务端排除，不是先搜全球再内存筛
-    exclude = None if scope.include_skill_doc else [SKILLS_DOC_SOURCE]
+    # 兼容历史向量库中可能残留的 skill_doc 分片，在服务端整类排除
     search_q = await _knowledge_query_for_scope(query, scope)
-    points = await query_knowledge(query=search_q, limit=limit * 2 if limit > 0 else limit, exclude_sources=exclude)
+    points = await query_knowledge(
+        query=search_q, limit=limit * 2 if limit > 0 else limit, exclude_sources=[LEGACY_SKILL_DOC_SOURCE]
+    )
     reranker_on = get_reranker() is not None
     q_tokens = extract_query_content_tokens(search_q) if not reranker_on else []
     bag = _HitBag()

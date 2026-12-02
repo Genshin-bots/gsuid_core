@@ -771,7 +771,7 @@ def _family_bucket(domain: str) -> str:
     return d
 
 
-_MAIN_ROSTER_SKIP_CATEGORIES: frozenset[str] = frozenset({"media", "plugin_dev", "default", "meta"})
+_MAIN_ROSTER_SKIP_CATEGORIES: frozenset[str] = frozenset({"media", "default", "meta"})
 
 
 def main_persona_roster_ok(tb: ToolBase) -> bool:

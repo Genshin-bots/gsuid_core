@@ -481,7 +481,7 @@ class AIAgentTaskLog(_PlanCRUD, SQLModel, table=True):
         return int(row.scalar_one() or 0)
 
 
-# Artifact 类型；workspace_file 由命令执行后扫描 workspace 变更登记；draft 为重渲作废草稿
+# Artifact 类型；workspace_file 由工作区写入/上传登记；draft 为重渲作废草稿
 ARTIFACT_KINDS = ("output", "workspace_file", "log", "report", "patch", "draft")
 
 

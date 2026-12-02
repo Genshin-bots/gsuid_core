@@ -346,7 +346,7 @@ def _store_pool(extra: object, pool_key: str, hits: list[CognitiveHit]) -> None:
     extra[_POOL_KEY] = bucket
 
 
-def _scope_from_ctx(ctx: RunContext[ToolContext], include_skill_doc: bool = False) -> CogScope:
+def _scope_from_ctx(ctx: RunContext[ToolContext]) -> CogScope:
     """从工具上下文构造检索 scope。
 
     **私聊 group_id 必须是 None**：回退成 user_id 只会去查一个空的幻影
@@ -381,7 +381,6 @@ def _scope_from_ctx(ctx: RunContext[ToolContext], include_skill_doc: bool = Fals
         bot_self_id=self_id,
         group_id=str(ev.group_id) if ev is not None and ev.group_id else None,
         persona_name=persona_name,
-        include_skill_doc=include_skill_doc,
         enable_system2=memory_config.enable_system2,
         enable_user_global=memory_config.enable_user_global_memory
         and not ("multi_speaker_unscoped" in extra and bool(extra["multi_speaker_unscoped"])),

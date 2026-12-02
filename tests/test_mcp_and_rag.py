@@ -926,6 +926,31 @@ def test_cognition_rendering_and_hub_selection(tmp_path: Path, monkeypatch: pyte
 
         clear_entity_index()
         try:
+            import gsuid_core.ai_core.rag.base as rag_base
+            import gsuid_core.ai_core.database.models as ai_db_models
+            from gsuid_core.ai_core.rag.knowledge import (
+                LEGACY_SKILL_DOC_SOURCE,
+                purge_legacy_skill_doc_chunks,
+            )
+
+            @dataclass
+            class _FakeCount:
+                count: int
+
+            class _FakePurgeClient:
+                def __init__(self, remaining: int) -> None:
+                    self.remaining = remaining
+                    self.delete_calls = 0
+
+                async def count(self, *, collection_name: str, count_filter: object = None) -> _FakeCount:
+                    _ = (collection_name, count_filter)
+                    return _FakeCount(self.remaining)
+
+                async def delete(self, *, collection_name: str, points_selector: object = None) -> None:
+                    _ = (collection_name, points_selector)
+                    self.delete_calls += 1
+                    self.remaining = 0
+
             async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="cog-hub.db"):
                 id1 = await AICogNode.upsert(kind=CogKind.ENTITY, ref="world:demo:h1", title="测试专名实体")
                 id2 = await AICogNode.upsert(kind=CogKind.ENTITY, ref="world:demo:h2", title="测试词条二")
@@ -942,6 +967,40 @@ def test_cognition_rendering_and_hub_selection(tmp_path: Path, monkeypatch: pyte
                 )
                 assert [n.title for n in shown] == ["测试专名实体"]
                 assert extra_titles == []
+
+                # 历史 skill_doc 分片启动清理：同步清 SQL 与向量库，保留 manual，二次调用 O(1) 跳过
+                monkeypatch.setattr(ai_db_models, "_knowledge_table_ensured", False)
+                await ai_db_models.AIKnowledgeChunk.upsert_many(
+                    [
+                        ai_db_models.AIKnowledgeChunk(
+                            id="legacy_skill#0",
+                            doc_id="legacy_skill",
+                            title="旧技能文档",
+                            content="旧版开发文档分片",
+                            source=LEGACY_SKILL_DOC_SOURCE,
+                            plugin="skills",
+                            qdrant_id="qid-legacy-1",
+                        ),
+                        ai_db_models.AIKnowledgeChunk(
+                            id="manual_keep#0",
+                            doc_id="manual_keep",
+                            title="手动知识",
+                            content="需要保留的手动知识",
+                            source="manual",
+                            plugin="manual",
+                            qdrant_id="qid-manual-1",
+                        ),
+                    ]
+                )
+                fake_client = _FakePurgeClient(remaining=2)
+                monkeypatch.setattr(rag_base, "client", fake_client)
+                sql_del, q_del = await purge_legacy_skill_doc_chunks()
+                assert (sql_del, q_del) == (1, 2)
+                assert fake_client.delete_calls == 1
+                assert await ai_db_models.AIKnowledgeChunk.id_set(LEGACY_SKILL_DOC_SOURCE) == set()
+                assert await ai_db_models.AIKnowledgeChunk.id_set("manual") == {"manual_keep#0"}
+                assert await purge_legacy_skill_doc_chunks() == (0, 0)
+                assert fake_client.delete_calls == 1
         finally:
             clear_entity_index()
 

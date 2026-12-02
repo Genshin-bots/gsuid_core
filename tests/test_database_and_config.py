@@ -307,7 +307,7 @@ def test_task_model_override_routing(monkeypatch: pytest.MonkeyPatch) -> None:
             "meme_tagger": ["openai++Deleted", ""],
             "capability_agent": ["@low", ""],
             "capability_agent:render_agent": ["openai++Vision", ""],
-            "capability_agent:code_agent": ["openai++Deleted", ""],
+            "capability_agent:internal_reporter": ["openai++Deleted", ""],
             "broken": "not-a-list",
         },
     )
@@ -320,7 +320,7 @@ def test_task_model_override_routing(monkeypatch: pytest.MonkeyPatch) -> None:
         # 层级回退：独立覆盖优先；未覆盖或覆盖失效时回退父级 capability_agent
         ("high", "capability_agent:render_agent", ("openai++Vision", "", "config", None, None)),
         ("high", "capability_agent:research_agent", ("openai++Low", "", "level", "low", "capability_agent")),
-        ("high", "capability_agent:code_agent", ("openai++Low", "", "level", "low", "capability_agent")),
+        ("high", "capability_agent:internal_reporter", ("openai++Low", "", "level", "low", "capability_agent")),
     ]
     for level, kind, expected in route_cases:
         route = models.resolve_task_route(level, kind)
@@ -1383,7 +1383,7 @@ def test_session_logs_task_kind_filter_and_categories(
     _write_legacy(
         sub_dir,
         "legacy_cap_dev",
-        session_id="capagent_plugin_developer_agent_kanban_a1b2c3_d4e5f6",
+        session_id="capagent_custom_worker_agent_kanban_a1b2c3_d4e5f6",
         create_by="CapabilityAgent",
         is_subagent=True,
         created_at=1700000010.0,
@@ -1444,7 +1444,7 @@ def test_session_logs_task_kind_filter_and_categories(
         tk_stats = data["task_kinds"]
         assert tk_stats["chat"]["count"] == 2
         assert tk_stats["capability_agent:render_agent"]["count"] == 1
-        assert tk_stats["capability_agent:plugin_developer_agent"]["count"] == 1
+        assert tk_stats["capability_agent:custom_worker_agent"]["count"] == 1
         assert tk_stats["capability_agent:my_present_agent"]["count"] == 1
         assert tk_stats["memory_algebra"]["count"] == 1
 
@@ -1470,16 +1470,16 @@ def test_session_logs_task_kind_filter_and_categories(
         all_caps = await logs_api.list_session_logs(task_kind="capability_agent", _={})
         assert {i["task_kind"] for i in all_caps["data"]["items"]} == {
             "capability_agent:render_agent",
-            "capability_agent:plugin_developer_agent",
+            "capability_agent:custom_worker_agent",
             "capability_agent:my_present_agent",
         }
 
         only_render = await logs_api.list_session_logs(task_kind="capability_agent:render_agent", _={})
         assert [i["session_id"] for i in only_render["data"]["items"]] == ["capagent_render_agent_present_ab12cd"]
 
-        only_dev = await logs_api.list_session_logs(task_kind="capability_agent:plugin_developer_agent", _={})
+        only_dev = await logs_api.list_session_logs(task_kind="capability_agent:custom_worker_agent", _={})
         assert [i["session_id"] for i in only_dev["data"]["items"]] == [
-            "capagent_plugin_developer_agent_kanban_a1b2c3_d4e5f6"
+            "capagent_custom_worker_agent_kanban_a1b2c3_d4e5f6"
         ]
 
         only_present = await logs_api.list_session_logs(task_kind="capability_agent:my_present_agent", _={})

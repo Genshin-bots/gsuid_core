@@ -112,8 +112,6 @@ class ApprovalPayload(TypedDict, total=False):
     adhoc_task_id: str
     adhoc_root_task_id: str
     agent_profile: str
-    plugin_name: str
-    plugin_action: str
     # 领域扩展字段（如画布业务审批）
     canvas_id: str
     node_ids: list[str]
@@ -804,16 +802,6 @@ async def tool_call_gate(
         remember_tool_body(row.request_id, run_body)
     delivered, reused = submit_meta(row.request_id)
     return halt_line(row.short_id, delivered=delivered, reused=reused)
-
-
-async def plugin_install_block_reason() -> str:
-    """有未完成的插件安装审批时，create_subagent 用这段拒绝再派。"""
-    rows = await AIApprovalRequest.list_pending_plugin_installs()
-    if not rows:
-        return ""
-    row = rows[0]
-    name = row.dedupe_key.split(":", 1)[1] if ":" in row.dedupe_key else row.title[:40]
-    return f"已有插件安装在等主人确认（#{row.short_id} {name}）。不要再派开发任务。"
 
 
 def register_builtin_categories() -> None:

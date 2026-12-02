@@ -90,7 +90,7 @@ worker 子进程，脚本在那些 worker 里跑，不在 Core 的 Python 解释
 | `media` | 向量检索按需；**主人格 exclusive 剥离** | `render_html_to_image`、`render_card`、`render_markdown_to_image`、**`render_chart_spec`**（声明式 SVG 图表；由 **`render_agent`** 白名单持有） |
 | `by_trigger` | 向量检索按需 | 插件 `to_ai` 自动注册的触发器工具 |
 | `mcp` | 启动按已保存清单注册，不连接；注册、注销、重载后用完整注册表同步向量。`find_tools` 的 `need` 等于工具名或插件名时直接挂上 | `mcp_{server}_{tool}`，插件名 `mcp_{server}` |
-| `default` | 框架内置文件/系统工具为**子 Agent 专属**；第三方插件默认注册的 `default` 工具可由主人格经 `call_tool` 按需调用 | 框架内置：文件读写、`execute_file`、`execute_shell_command`、`_get_current_date` |
+| `default` | 框架内置 `default` 工具为**子 Agent 专属**；第三方插件默认注册的 `default` 工具可由主人格经 `call_tool` 按需调用 | 框架内置：`_get_current_date` |
 | `meta` | **不被向量检索**，由 gs_agent 按门控显式注入 | `find_tools`、`call_tool`（见 §7.5） |
 
 > **通道核是固定名单**（`MAIN_AGENT_CORE_TOOLS`，群/私同一份，含 `find_tools` / `call_tool` 共 13 项）：发现（`find_tools`）、按需执行（`call_tool`）、沙箱代码（`run_code`）、委派（`create_subagent`）、回想（`search_cognition`）、深读（`read_handle`）、手账（`read_life_journal`）、发送（`send_message_by_ai`）、联网搜索（`web_search_tool`）、识图（`read_image`）、定时创建（`schedule_task`）、表情收藏（`record_meme`）、指令申诉（`dispute_directive`）。主会话对这 13 项做**线缆级永冻**（无图轮也保持 schema 稳定，避免抖动打穿前缀缓存；`read_video`、`capability_map` 均不占冻结核席位；定时任务统一入口为 `schedule_task`）。
@@ -102,7 +102,7 @@ worker 子进程，脚本在那些 worker 里跑，不在 Core 的 Python 解释
 >
 > 主人格 system **不**贴工具族速览（避免把插件名写进每个会话的稳定前缀）。
 > `format_capability_family_overview` 只出现在 `find_tools` / `get_self_persona_info` 回执。
-> `capability_map` 与速览都不列 exclusive / `visible_to_capability_only` / media·plugin_dev·default·meta。
+> `capability_map` 与速览都不列 exclusive / `visible_to_capability_only` / media·default·meta。
 
 ## 7.3 主 Agent 三层工具池（`gs_agent.py::_execute_run`）
 
@@ -259,7 +259,7 @@ step2  tools[] 完全不变（KV 前缀缓存零击穿）
 `prepare` 每个 step 对每个工具求值，返回 `None` 即本步对模型隐藏（schema 都不下发）。判定
 抛异常时**默认可见**。
 
-通用谓词集中在 `buildin_tools/visibility.py`，管理员专属工具共用 `visible_to_admin`（例如 `execute_shell_command`、`install_skill`）：
+通用谓词集中在 `buildin_tools/visibility.py`，管理员专属工具共用 `visible_to_admin`（例如 `install_skill`）：
 - **后台与能力代理（无 ev）**：返回 `True` 不隐藏，由 `check_func` 执行期兜底。
 - **交互式用户**：仅管理员（`ev.user_pm == 0`）可见。
 
@@ -275,7 +275,7 @@ step2  tools[] 完全不变（KV 前缀缓存零击穿）
 > `_cmd_visible_to_master` / `_has_pending_for_master` **刻意不共用**：它们还叠加了命令执行器
 > `enable` 开关与 `operator_user_ids` 操作员白名单（后者无 ev 时偏隐藏），语义不同不要合并。
 >
-> **高危执行工具**（`execute_file` / `execute_shell_command`）不走 `visible_to_admin`。
+> **高危执行工具**（如 `run_command`、`run_skill_script` 及插件注册的高危工具）不走 `visible_to_admin`。
 > 它们用 `tool_risk.visible_to_master_operator` + `check_high_risk_operator`：只认
 > `core_config["masters"]`，**无 Event 也拒绝**（不认任务行上的 `user_pm`）。
 > 主人格和子代理同一道门。详见 [§8.3](./08-heartbeat-scheduled-planning.md)。

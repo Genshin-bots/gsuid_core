@@ -1015,8 +1015,6 @@ async def request_subtask_approval(
     *,
     dedupe_key: str = "",
     effect: str = "",
-    plugin_name: str = "",
-    plugin_action: str = "",
 ) -> None:
     """把子任务挂为 waiting_approval，并向统一审批中心提交一条 master 级请求。
 
@@ -1040,10 +1038,6 @@ async def request_subtask_approval(
         "agent_profile": task.agent_profile or "",
         "ws_bot_id": task.WS_BOT_ID or "",
     }
-    if plugin_name:
-        payload["plugin_name"] = plugin_name
-    if plugin_action:
-        payload["plugin_action"] = plugin_action
     existing = None
     if dedupe_key:
         existing = await approval_center.AIApprovalRequest.get_pending_by_dedupe(dedupe_key)

@@ -79,8 +79,6 @@ class CogScope:
     bot_self_id: str = ""
     # 私聊必须是 None。回退成 user_id 只会去查一个空的幻影 group:{user_id}。
     group_id: Optional[str] = None
-    # 开发文档库（source=skill_doc）不对普通用户暴露
-    include_skill_doc: bool = False
     # 语义性开关，由调用方从配置显式表态（不在这里给默认真值）
     enable_system2: bool = False
     enable_user_global: bool = True

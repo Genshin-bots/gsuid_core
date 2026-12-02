@@ -270,12 +270,7 @@ def _assemble_trigger_output(call_ctx: Dict[str, Any], extra: object = None) -> 
 async def run_trigger_via_mockbot(real_bot: Bot, fake_ev: Event, func: Any, extra: object = None) -> str:
     """用 MockBot 实跑一个触发器处理函数并收集其产出（不真正发给用户）。
 
-    供两处复用：
-    - to_ai 触发器的 AI 工具包装（``_ai_tool_wrapper`` 内联了等价逻辑）；
-    - 插件开发自测工具（``plugin_developer.test_plugin_command``）对**纯命令**触发器
-      （未声明 to_ai）的实跑——纯命令插件本就无需 to_ai 即可工作，自测也应支持，
-      避免开发代理因"找不到 to_ai 触发器"反复改代码陷入死循环。
-
+    供 to_ai 触发器包装与自主行动复跑触发器复用。
     返回收集到的文本 / 资源摘要；触发器无任何产出时返回空串（话术交调用方决定）。
     异常向上抛出，由调用方按需包装。
     """

@@ -71,6 +71,8 @@ from .reranker import rerank_results
 
 # 知识库 dense 命名向量名（旧库为单一无名向量；改名即触发结构迁移，见 init_knowledge_collection）
 KNOWLEDGE_DENSE_VECTOR = "dense"
+# 已下线的 .agents/skills 文档保留来源标识；启动清理历史残留，检索/挂载层同步排除。
+LEGACY_SKILL_DOC_SOURCE = "skill_doc"
 
 # 集合初始化串行锁：避免 init_all 与 reload_ai_rag 并发重建集合导致冲突与重复重嵌。
 _knowledge_collection_init_lock = asyncio.Lock()
@@ -857,7 +859,7 @@ async def add_knowledge_document(
                 plugin=plugin,
                 qdrant_id=get_point_id(cid),
                 content_hash=_row_content_hash(cid, ctitle, content, tags),
-                origin=origin_text if idx == 0 and source != "skill_doc" else "",
+                origin=origin_text if idx == 0 and source != LEGACY_SKILL_DOC_SOURCE else "",
                 chunker_id=chunker_stamp(),
                 created_at=now,
                 updated_at=now,
@@ -910,6 +912,55 @@ async def delete_knowledge_document(doc_id: str) -> Dict[str, Any]:
                     pass
 
     return {"doc_id": doc_id, "deleted_chunks": len(qids)}
+
+
+async def purge_legacy_skill_doc_chunks() -> tuple[int, int]:
+    """启动清理：删除已下线的 .agents/skills（LEGACY_SKILL_DOC_SOURCE）历史分片。"""
+    from gsuid_core.ai_core.rag.base import client
+
+    sql_deleted = 0
+    qdrant_deleted = 0
+    sql_qids: list[str] = []
+    try:
+        sql_deleted, sql_qids = await AIKnowledgeChunk.delete_by_source(LEGACY_SKILL_DOC_SOURCE)
+    except Exception as e:
+        logger.warning(i18n_t("log.rag.kb_purge_legacy_skill_doc_fail", e=e))
+
+    if client is not None:
+        src_filter = _source_filter(LEGACY_SKILL_DOC_SOURCE)
+        try:
+            q_count = (await client.count(collection_name=KNOWLEDGE_COLLECTION_NAME, count_filter=src_filter)).count
+        except Exception as e:
+            logger.warning(i18n_t("log.rag.kb_purge_legacy_skill_doc_fail", e=e))
+            q_count = 0
+        if q_count > 0 or sql_qids:
+            try:
+                await client.delete(
+                    collection_name=KNOWLEDGE_COLLECTION_NAME,
+                    points_selector=src_filter,
+                )
+                qdrant_deleted = q_count if q_count > 0 else len(sql_qids)
+            except Exception as e:
+                logger.warning(i18n_t("log.rag.kb_purge_legacy_skill_doc_fail", e=e))
+                if sql_qids:
+                    try:
+                        await client.delete(
+                            collection_name=KNOWLEDGE_COLLECTION_NAME,
+                            points_selector=PointIdsList(points=list(sql_qids)),
+                        )
+                        qdrant_deleted = len(sql_qids)
+                    except Exception as e2:
+                        logger.warning(i18n_t("log.rag.kb_purge_legacy_skill_doc_fail", e=e2))
+
+    if sql_deleted > 0 or qdrant_deleted > 0:
+        logger.info(
+            i18n_t(
+                "log.rag.kb_purged_legacy_skill_doc",
+                sql_deleted=sql_deleted,
+                qdrant_deleted=qdrant_deleted,
+            )
+        )
+    return sql_deleted, qdrant_deleted
 
 
 async def iter_export_manual_knowledge() -> AsyncIterator[str]:
@@ -1417,8 +1468,8 @@ async def query_knowledge(
         plugin_filter: 可选，按插件名过滤（任一命中）
         category_filter: 可选，按知识类别过滤
         exclude_plugins: 可选，**排除**这些插件命名空间（must_not，任一命中即排除）。
-        exclude_sources: 可选，**排除**这些来源（must_not）。用于把整类保留文档挡在通用检索之外——
-            如 ``["skill_doc"]`` 把 .agents/skills 开发文档整类挡在日常聊天 RAG 外，避免污染。
+        exclude_sources: 可选，**排除**这些来源（must_not）。用于把保留文档来源挡在通用检索之外
+            （如 ``[LEGACY_SKILL_DOC_SOURCE]`` 防止历史残留分片污染日常聊天 RAG）。
 
     Returns:
         匹配的知识点列表

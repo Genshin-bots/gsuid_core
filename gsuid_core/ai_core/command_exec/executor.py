@@ -264,7 +264,7 @@ def resolve_cwd(work_dir: Optional[str]) -> tuple[Optional[Path], Optional[str]]
 
 
 def _resolve_workspace_cwd() -> Optional[Path]:
-    # planning 是可选子系统:未加载时按「无任务上下文」处理（与旧 command_executor 一致）。
+    # planning 是可选子系统：未加载时按「无任务上下文」处理。
     try:
         from gsuid_core.ai_core.planning.runtime import get_plan_context
     except ImportError:

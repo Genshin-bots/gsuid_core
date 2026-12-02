@@ -5,8 +5,8 @@
 
 1. 节点门：``master_only`` 或白名单含高危工具的节点，非主人不能 ``create_subagent`` /
    ``register_kanban_task`` / 重派；执行器在跑起来之前再拦一次。
-2. 工具门：``execute_file`` / ``execute_shell_command`` / ``run_command`` /
-   ``run_skill_script`` 无论主人格还是子代理，非主人或没有 Event 都拒绝。
+2. 工具门：``run_command`` / ``run_skill_script`` 无论主人格还是子代理，
+   非主人或没有 Event 都拒绝。
    子代理装配时会把这些名字从工具列表剥掉；Agent 的 ``wrap_tool_execute``
    在函数体之前再拦一次，技能脚本也走这道门。
 """
@@ -26,11 +26,9 @@ from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.control.lines import TOOLS_EXECUTION_GATED_DENY
 from gsuid_core.ai_core.agent_node.models import AgentNode
 
-# 会在宿主上跑代码或 shell 的工具。写文件不算：没执行入口就落在沙盒里。
+# 会在宿主上跑脚本或 shell 的工具。写文件不算：没执行入口就落在沙盒里。
 HIGH_RISK_TOOL_NAMES: frozenset[str] = frozenset(
     {
-        "execute_file",
-        "execute_shell_command",
         "run_command",
         "run_skill_script",
     }

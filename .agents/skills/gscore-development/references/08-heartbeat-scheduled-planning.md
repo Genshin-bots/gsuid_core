@@ -189,27 +189,22 @@ current_task；引用类工具用自然语言句柄（`resolver.resolve_task_ref
 > **后台 kanban 定时 tick**（无主人格在场）从不登记 → 照常自动播报。句柄禁止写进给用户看的话
 > （配合 `send_chat_result._strip_resource_handles`，见 [§7.13](./07-tool-registry-and-agent.md)）。
 
-内置 6 画像：`research_agent` / `code_agent` / `aigc_creator` / `data_analyst` /
-`memory_curator` / `scheduler_assistant` + 内部 `capability_evaluator`。业务画像（如
-`finance_agent`）由插件注册（`source` 三态 builtin/plugin/user，用户画像落
-`data/ai_core/capability_agents/<id>.json` 启动自动挂回）。
+内置 5 画像：`research_agent` / `render_agent` / `internal_reporter` /
+`memory_curator` / `scheduler_assistant` + 内部 `capability_evaluator`。代码工程画像
+（如 `GsCoder` 的 `coder_agent`）与业务画像（如 `finance_agent`）由插件注册（`source` 三态
+builtin/plugin/user，用户画像落 `data/ai_core/capability_agents/<id>.json` 启动自动挂回）。
 
-> **仅主人节点 + 高危执行工具（2026-09-22）**：`code_agent` / `plugin_developer_agent`
-> 以及白名单含 `execute_file` / `execute_shell_command` / `run_command` 的节点是
-> `master_only`。非主人在 `create_subagent`、`register_kanban_task`、重派、执行器派活前
-> 都会被拒（认主人名单，不认任务上的 `user_pm`）。即便节点门被绕过，`execute_file`、
-> `execute_shell_command`、`run_command`、`run_skill_script` 在**主人格和子代理**里仍由
+> **仅主人节点 + 高危执行工具**：显式声明 `master_only=True` 的节点（如插件注册的编码节点），
+> 以及白名单含 `run_command` / `run_skill_script` 的节点仅主人可委派。非主人在 `create_subagent`、
+> `register_kanban_task`、重派、执行器派活前都会被拒（认主人名单，不认任务上的 `user_pm`）。
+> 即便节点门被绕过，`run_command`、`run_skill_script` 在**主人格和子代理**里仍由
 > `wrap_tool_execute`（`block_high_risk_execute`）在函数体之前拒绝；非主人的能力代理
 > 装配时还会把这些名字从列表里剥掉，技能工具集对非主人隐藏 `run_skill_script`。
 > 实现在 `ai_core/tool_risk.py`。
 
-> **Windows subprocess 兼容（2026-08-14 更正）**：此处此前写「SelectorEventLoop 不支持子进程，
-> `code_agent` 跑 `execute_shell_command`/`execute_file` 在 Windows 必抛 `NotImplementedError`」
-> ——**该前提已过期**。`core.py` 现在不设事件循环策略，Windows 跑 `ProactorEventLoop`，
-> asyncio 子进程可用（详见 [§12.3](./12-developer-pitfalls.md)）。
-> 两个工具里仍保留「Windows 走同步 `subprocess.run` + `asyncio.to_thread`」的分支，
-> 现为**冗余兜底**（timeout 仍转 `asyncio.TimeoutError` 保持上层契约），不必删除，
-> 但**新工具不要再照抄这个平台分支**。
+> **Windows subprocess 兼容**：`core.py` 不设事件循环策略，Windows 跑 `ProactorEventLoop`，
+> `asyncio.create_subprocess_exec` 可用（详见 [§12.3](./12-developer-pitfalls.md)）。
+> 新增工具直接使用 asyncio 子进程，不要按平台分支走同步 `subprocess.run`。
 
 ### HITL 人工审批（确认码，2026-10-26）
 
@@ -219,9 +214,9 @@ current_task；引用类工具用自然语言句柄（`resolver.resolve_task_ref
 通过。模型没有转达工具。
 
 同一事项已有待审批时不再开新票、不再发第二条私聊。`check_approval` 只报告状态，
-不返回确认码。`create_subagent(plugin_developer_agent)` 在插件安装还挂着时直接拒绝。
+不返回确认码。
 
-带确认码的新票：批准后领域回调做副作用（复制插件 / 执行冻住的命令或工具体），
+带确认码的新票：批准后领域回调执行冻住的命令或工具体，
 再把续作卡回灌进**提交时的那个会话**（能力代理是 `capagent_…`，不是群会话），
 权限沿用提交时的 `user_pm`。拒绝或超时发关闭通知。副作用失败、续作没有做成，
 或原来的会话已经不在时，关联任务标失败，不回灌。没有确认码哈希的旧票仍走

@@ -7,8 +7,7 @@
 > - **本章说的「运行时 Skill」**：`SKILL.md` + 可选 `scripts/` + 资源文件组成的「带元数据的可执行操作」，
 >   由框架自研 `ai_core/skills/loader.py` 加载并生成紧凑中文索引，主人格 / 能力代理通过 `load_skill` /
 >   `list_skills` / `read_skill_resource` / `run_skill_script` 按需调用。**本章 `ai_skill` 注册的就是它。**
-> - **开发文档 skill**：`.agents/skills/<skill>/`（如本 `gscore-plugin-development`），是给 AI 看的开发指南，
->   由 `rag/skills_kb.py` 索引进知识库、供 `search_skill_docs` 检索。**与 `ai_skill` 无关。**
+> - **开发文档 skill**：`.agents/skills/<skill>/`（如本 `gscore-plugin-development`），是给编码 Agent 看的开发指南。**与 `ai_skill` 无关。**
 
 ## 21.1 与 `@ai_tools` 的区别
 

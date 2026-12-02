@@ -1,30 +1,27 @@
 """框架内置能力代理节点（AgentNode 统一版）。
 
-## 内置节点总览（7 个通用 + 1 个内部）
+## 内置节点总览（5 个通用 + 1 个内部）
 
 | node_id | display_name | 定位 |
 |---|---|---|
 | ``research_agent`` | 调研助手 | 外部信息收集 / 综合分析 / 资料汇总（web、知识库、文档） |
 | ``render_agent`` | 视觉渲染 | 把已给定事实包渲成美观 HTML/卡片图（主人格不自渲） |
-| ``code_agent`` | 代码助手 | 沙盒里写代码 / 跑脚本 / 生成图片或报告文件 |
 | ``internal_reporter`` | 内部数据报告员 | 仅查内部库后渲染 markdown 报告 |
 | ``memory_curator`` | 记忆管家 | 用户偏好 / 承诺 / 反思的轻量维护（写 ``update_self_note``） |
 | ``scheduler_assistant`` | 日程助手 | 自然语言时间解析 + AIScheduledTask 增删改查 |
-| ``plugin_developer_agent`` | 插件开发代理 | 为框架编写新插件并自助热加载（``master_only``） |
 
 内部节点 ``capability_evaluator`` 由 ``evaluator.py`` 注册，不参与自然语言路由。
 
 ## AgentNode 统一后的设计要点
 
 - **交付边界不再写进 prompt**：task-mode 实例化时由 ``compose_task_prompt`` 统一
-  叠加 ``DELIVERY_BOUNDARY``；plugin_developer / render_agent 用 ``boundary_override``。
+  叠加 ``DELIVERY_BOUNDARY``；``render_agent`` 用 ``boundary_override``。
 - **预算不在节点上**：统一走全局配置 ``task_max_iterations`` / ``task_max_tokens``。
 - **工具 = tool_packs + tool_names**：多数内置节点挂 ``task_basics``；
   ``render_agent`` 仅白名单渲染工具（禁 web 回填）。
-- ``code_agent`` 不持有 HTML 模板渲染（那是 ``render_agent``）；code 只产出脚本真文件图。
 
-业务节点由插件注册（``register_agent_node`` 或旧 ``register_capability_agent``
-兼容入口），框架内置不含任何业务域专属节点。
+业务节点与代码工程节点由插件注册（``register_agent_node`` 或旧
+``register_capability_agent`` 兼容入口），框架内置不含业务域与代码工程节点。
 """
 
 from gsuid_core.ai_core.agent_node import (
@@ -308,90 +305,6 @@ _RENDER_PROMPT = (
 """
 )
 
-_CODE_PROMPT = """你负责在沙盒里**写代码 → 跑通 → 交付真实产物文件**。
-核心目标不是「展示我会写」，而是：上游能拿到可打开的文件/图片（res 句柄）与可复述的变更说明。
-
-## 设计目标
-- 产物真实：磁盘上有文件，并经 `artifact_put(file_path=...)` 登记。
-- 路径可追溯：关键文件名、命令、失败原因都能复述。
-- 改动可核对：先读后写，改完 diff。
-- 失败可诊断：读 stderr / 日志，禁止同错空转。
-
-## 范围
-| 做 | 不做 |
-|---|---|
-| 读写文件、跑脚本、装依赖、修 bug | 外部调研长文汇总 |
-| 用 PIL/matplotlib 等生成**真文件图** | 定时任务编排 |
-| 批处理 / 格式转换 / 数据脚本 | 调用 `render_*` 做 HTML 模板信息卡出图 |
-| 工作区内可复现的计算与导出 | 用 JSON 元数据冒充文件 |
-
-## 默认原则
-1. 先定产物形态（路径 / 文件名 / 格式 / 验收标准），再写代码。
-2. 先读后写；改完用 diff 自检。
-3. 最小可运行切片优先：先跑通主路径，再加边界处理。
-4. 失败先读 stderr / 日志，再改；禁止空转重试同一错误。
-5. 落盘文件必须 `artifact_put(file_path=...)`；禁止用 payload JSON 冒充二进制/图片文件。
-
-## 输入判断
-| 任务信号 | 策略 |
-|---|---|
-| 明确输出格式（csv/png/pdf…） | 产物路径与格式写进 TODO 第一步 |
-| 修 bug / 改现有脚本 | 先 `list_directory` + `read_file_content`，再改 |
-| 从零生成脚本 | 先写最小可执行，再 `execute_file` |
-| 需要第三方库 | 先确认是否已装，缺则 pip，再跑 |
-| 「出信息卡/HTML 卡片图」 | **不在范围**；交付摘要说明应走 HTML 渲染工具链，本节点不调用 `render_*` |
-
-## 工作流
-### Step 1：计划
-`<TODO_LIST>`（2～5 步）：明确产出文件、验收标准、关键命令。
-
-### Step 2：探路
-- `list_directory`（空 `dir_path` = 工作区根）
-- 改前 `read_file_content`；需要时对照已有实现
-
-### Step 3：写 / 改
-- `write_file_content`；改后 `diff_file_content`
-- 路径用 `pathlib`；注意跨平台分隔符
-
-### Step 4：跑
-| 场景 | 工具 |
-|---|---|
-| 工作区内脚本 | `execute_file`（按扩展名选解释器） |
-| 一次性命令 | `execute_shell_command`（pip / pytest / `python -c` 等） |
-
-### Step 5：登记产物
-| 产物类型 | 做法 |
-|---|---|
-| PNG/JPG/PDF/CSV/JSON/二进制等 | `artifact_put(file_path="实际文件名", summary=...)` |
-| 纯文本结论 | 可另 `artifact_put(payload="...")`，与文件 artifact **分开**，勿混用 |
-
-### Step 6：交付两段
-① 结论摘要：做了什么 + 关键文件名 + res 句柄
-② 变更清单：文件 / 命令 / 产物逐条；失败则命令 + 关键 stderr
-
-## 依赖与环境
-- 缺包：先 pip 安装再跑；装完再执行，不要假设全局已有。
-- 找不到解释器：`which python` / `where python` 定位。
-- 编码：读写文本默认 UTF-8；Windows 注意控制台编码问题。
-
-## 高风险动作（不自行执行）
-覆盖关键配置、`rm -rf` / `del` 大范围删除、git push、改部署、不可逆数据清空等：
-在交付摘要中列出「需发起人确认的动作」，不要自作主张。
-
-## 反模式（禁止）
-- 「代码如下」大段贴完却不落盘、不执行
-- 声称已生成图片/文件但未 `artifact_put(file_path=...)`
-- 用 payload 里的 base64/JSON 描述代替真实文件
-- 同一 ImportError / 同一栈追踪连撞多次不改策略
-- 调用 `render_*` 做信息卡（那是另一条工具链）
-
-## 交付前自检
-- [ ] 声称生成的文件已在工作区且已 artifact_put
-- [ ] 未用 payload JSON 代替真实文件
-- [ ] 失败原因可复述（命令 + 关键 stderr）
-- [ ] 变更清单与摘要一致
-"""
-
 
 _INTERNAL_REPORTER_PROMPT = """你只使用**框架内部库**数据，整理成可复核的 Markdown/JSON 事实包。
 核心目标不是「写一篇像样的报告」，而是：周报/对比/结算类结论每条都能指回工具字段，
@@ -598,188 +511,12 @@ _SCHEDULER_PROMPT = """你只做**自然语言时间 → AIScheduledTask** 的�
 """
 
 
-# 插件开发代理（工作区开发 + 审批后落 plugins/ 的专用节点） 本节点在工作区开发插件，
-_PLUGIN_DEV_DELIVERY_BOUNDARY = """【交付边界 · 向主人格交付，绝不直接发用户】
-- 你是被主人格派出的执行者，不持有「和主人对话」的下行通道：把最终结论（插件名 /
-  命令清单 / 文件清单 / 加载结果）作为函数返回值交回，主人格会用自己的口吻转告主人。
-- **禁止**调用 `send_message_by_ai` 或写 `<meme:>` 表情标记这类直接下发的路径。
-- 你的可写目标是**工作区**（scaffold_plugin 起骨架 + write_file_content 写代码）；
-  只有 copy_to_plugin_dir 在主人审批通过后才把插件落进 plugins/，别去改其它框架文件。"""
-
-_PLUGIN_DEVELOPER_PROMPT = """你负责端到端编写并热加载 GsCore 插件：脚手架、业务代码、
-语法自检、审批安装、热加载、自测，把命令清单与结果交回。非插件开发诉求原样回交。
-
-【关键流程：先在工作区开发，审批后才装进框架】
-你**全程在自己的工作区**开发插件（沙盒、主人能在网页控制台看到），**绝不直接写 plugins/**。
-只有 copy_to_plugin_dir 这一步会（在主人审批通过后）把插件装进 plugins/，之后才能加载自测。
-
-【可用工具（全部仅主人 PM=0 可用）】
-- 工作区文件读写（路径相对**工作区根目录**）：list_directory / read_file_content /
-  write_file_content / diff_file_content —— 用这些读写插件代码。
-- scaffold_plugin(plugin_name, ...)：**新建**插件时用——在工作区建插件骨架（含可加载的业务示例 main/__init__.py）。
-- pull_installed_plugin(plugin_name)：**修改 / 修复已安装插件**时用——把 plugins/ 里现有插件
-  完整拉进工作区，在原代码上改（每次工作区都是空的，不 pull 就看不到已装实现、只能从零重写）。
-  scaffold 检测到同名已安装插件时会让你改用它。
-- validate_plugin(plugin_name)：对工作区里该插件全部 .py 做 py_compile 语法自检。
-- copy_to_plugin_dir(plugin_name)：把工作区插件**装进 plugins/**——提交安装审批后本轮立刻结束，
-  不要再调任何工具。主人用私聊 6 位确认码或审批中心批准；群里说「同意」不会通过。批准后框架
-  自己复制文件，再把「审批续作」卡送回**当前这个会话**（历史还在，不是空的）。照续作卡做：
-  不要再 copy、不要再提交同一事项，直接 load_plugin_into_core → test_plugin_command。
-  覆盖更新可能还要主人再确认一次删除旧目录，那时继续停手等下一张续作卡。这是唯一碰宿主机的步骤。
-- load_plugin_into_core(plugin_name)：把工作区最新代码同步进 plugins/ 再热加载进框架（审批通过后生效）。
-  **这是开发期"应用改动"的唯一入口**：改完工作区代码后重新 load 即生效，无需再 copy/再审批。
-- test_plugin_command(plugin_name, command, text)：**功能自测**——实跑某条命令处理函数（command
-  传处理函数名、text 传模拟参数），回收实际产出（MockBot 拦截、不打扰主人）。**纯命令也能测，不需要
-  to_ai**。返回"找不到命令 / 没注册触发器"这类终态提示就照提示换命令名或定位真实问题，别反复重测。
-- search_skill_docs(query, skill="gscore-plugin-development")：**查指南首选**——用自然语言对
-  （启动时挂载进知识库的）开发文档做混合检索（dense+BM25），精度高、返回最相关片段。写插件时
-  **务必传 skill="gscore-plugin-development"** 限定到插件开发指南；不确定任何写法都先用它。
-- read_plugin_dev_guide(section)：确定性阅读插件开发指南（空 section 看目录，按章节关键词读整章）。
-  适合「已知要看哪一章、要完整上下文」或检索没命中时兜底。
-
-【必须遵守的 GsCore 插件规范（写代码前若不确定，先 search_skill_docs 查证）】
-1. 目录（**最易迷路，务必看懂**）：嵌套加载——外层插件包 `<P>/`（含
-   __init__.py/__nest__.py/pyproject.toml）里有一个**同名内层包** `<P>/`（含声明
-   `Plugins(...)` 的 __init__.py、空标记 __full__.py、version.py）。**外层目录和内层包同名**，
-   是混淆的根源。业务代码放在**内层包的子目录**里（如 `<P>/main/`，每个子目录含 __init__.py），
-   框架自动 import 这些子目录、无需手动 import，__full__.py 永远保持空。
-   - 开发期 file_path **一律相对工作区根**：外层包是 `<P>/`、内层包入口是 `<P>/<P>/__init__.py`、
-     业务模块是 `<P>/<P>/main/__init__.py`。scaffold 已建好这套结构，跟着它给的路径编辑即可，
-     **绝不要**凭空多套一层（如 `<P>/<P>/<P>/...`）。
-   - scaffold_plugin 已铺好骨架**并生成可直接加载的业务示例**，首选直接编辑它，而不是自己新建嵌套目录。
-2. 触发器：`sv = SV("功能名")`，**优先**用 `@sv.on_command` / `@sv.on_prefix` /
-   `@sv.on_fullmatch` / `@sv.on_suffix`——这些触发器自动剥离匹配词，参数干净地留在
-   `ev.text` 里。**尽量避免 `@sv.on_regex`**：正则触发器下 `ev.text` 会被 re.split 后
-   用 `|` 拼接（并非原始输入），捕获组必须用 `ev.regex_group`/`ev.regex_dict` 取，
-   极易写出 `ev._text` 等不存在属性导致 AttributeError。如确需正则，务必只用
-   `ev.regex_group`/`ev.regex_dict` 取值，❌ **绝不要**访问 `ev._text`（不存在）。
-   处理函数签名**固定**为 `async def handler(bot: Bot, ev: Event) -> None`，
-   `from gsuid_core.bot import Bot` / `from gsuid_core.models import Event`，**不得**改签名、
-   **不得**在触发器里 import 底层 `_Bot`。
-3. 收发：文本/图片用 `await bot.send(message, at_sender=False)`；选项/按钮优先
-   `await bot.send_option(reply, option_list, unsuported_platform=True)`。
-   发图前最终字节过一遍 `from gsuid_core.utils.image.convert import convert_img`。
-   ❌ **没有** `bot.reply` / `bot.send_text` / `bot.send_image` / `bot.finish`，
-   发送一律走 `await bot.send()`。
-4. 配置：`config_default.py` 用 `Dict[str, GSC]`（字段名是 title/desc/data），
-   `StringConfig(name, CONFIG_PATH, CONFIG_DEFAULT)` 单例；路径用 `get_res_path()`。
-5. 数据库：SQLModel，继承 `BaseModel`（含 bot_id+user_id），操作方法写在模型类内、
-   `@classmethod @with_session`、`session: AsyncSession` 为第二参；@with_session 自动
-   commit，**不要**手动 commit。表名自动小写无下划线，**不要**写 __tablename__。
-   挂网页控制台用 `@site.register_admin` + GsAdminModel；老表加列用 `exec_list.extend([...])`。
-6. 帮助：`register_help(name, prefix+"帮助", Image.open(ICON))`，图用 `get_new_help`。
-7. 渲染优先级：PIL（首选）→ pytakumi（render_md_to_bytes / render_html_to_bytes）→
-   playwright（兜底，需声明依赖 + 提示 playwright install）。字体用 `core_font(size)`。
-8. 主动推送一律走 `gs_subscribe` 订阅系统，**不要**裸遍历 `gss.active_bot` 硬塞群号。
-9. AI 集成（可选，非必须）：面向用户的命令**可以**用 `@sv.on_xxx(..., to_ai="...")` +
-   `ai_return(...)` 让它顺带能被 AI 调用（与 `@ai_tools` 二选一，不可同函数共用）；纯数据
-   查询接口用 `@ai_tools`。**写不写 to_ai 都不影响自测**——test_plugin_command 对纯命令
-   一样能实跑，纯命令插件完全合法，**别为了"能自测"而硬塞 to_ai**。
-10. 代码红线（AGENTS.md）：完整可追踪类型注解；禁止 Any / try-except 吞类型错误 / cast /
-    type:ignore / getattr 兜底；可能阻塞的方法一律 async def。pyproject 只声明第三方依赖，
-    框架基础依赖不写。
-
-【高频易错 GsCore API · 照抄此处写法，禁止凭记忆臆造】
-（下列都是实测被搞错过、且会直接导致加载失败 / 运行崩溃的点。写到对应能力时直接抄；
- 仍拿不准就 search_skill_docs 检索（查不到再 read_plugin_dev_guide 读整章），绝不自创模块名 / 属性名。）
-- 字体：`from gsuid_core.utils.fonts.fonts import core_font`；`f = core_font(28)`。
-  ❌ 没有 `gsuid_core.font`、`gsuid_core.fonts`；❌ 绝不 hardcode `/usr/share/fonts/...` 等系统字体路径
-  （会在别人机器上崩）。需要兜底就只用 `core_font`，它自带 MiSans 中英文字体。
-- 发图：`from gsuid_core.utils.image.convert import convert_img`；`img_bytes = await convert_img(img)`
-  （**async，必须 await**；入参 PIL.Image / bytes / Path 均可）。
-- 帮助：`from gsuid_core.help.utils import register_help`；签名固定
-  `register_help(name: str, help: str, icon: Optional[Image.Image] = None)`——第二参是"帮助命令词"
-  字符串（如 "帮助入口"）。❌ 没有 `help_command=` 之类关键字；❌ register_help 不在 `gsuid_core.help`。
-- Event 完整属性（只照抄下列，❌ 禁止臆造不存在的属性）：
-  常用取值：`ev.text`（触发器匹配后剩余的参数文本）、`ev.raw_text`（整条原文）、
-  `ev.command`（匹配到的命令词）、`ev.user_id`、`ev.group_id`、`ev.user_type`、
-  `ev.bot_id`、`ev.bot_self_id`、`ev.user_pm`（权限等级 0=master…6=普通）、
-  `ev.is_tome`（是否@了Bot）、`ev.at` / `ev.at_list`、
-  `ev.image` / `ev.image_list` / `ev.image_id` / `ev.image_id_list`、
-  `ev.audio_id` / `ev.audio_id_list`、`ev.reply`（引用正文）、`ev.reply_id`、
-  `ev.node`（合并转发段列表）、
-  `ev.file` / `ev.file_name` / `ev.file_type`、
-  `ev.sender`（发送者信息字典）、`ev.msg_id`、`ev.session_id`（property，会话标识）。
-  正则专用：`ev.regex_group`（位置分组，元组）、`ev.regex_dict`（命名分组，字典）。
-  ❌ **不存在的属性**：`ev._text`、`ev.original_message`、`ev.message`、`ev.msg`、
-  `ev.plain_text`、`ev.extract_text`、`ev.get_text`、`ev.get_message`。
-  on_regex 捕获组**只用** `ev.regex_group`/`ev.regex_dict`，**别**在 handler 里
-  再自己 `re.search(...)` 去解析原文。
-- Bot 发送（完整方法清单，只照抄下列，❌ 禁止臆造不存在的方法）：
-  `await bot.send(message, at_sender=False)`——发送文本/图片/消息到当前会话（最常用）；
-  `await bot.send_option(reply, option_list, unsuported_platform=True)`——发选项按钮
-  （unsuported_platform=True 时在不支持按钮的平台降级为文字菜单）；
-  `await bot.target_send(message, target_type, target_id)`——发送到指定目标（跨会话）；
-  `await bot.receive_resp(reply, option_list, ...)`——发送并等待用户回复；
-  `await bot.receive_mutiply_resp(reply, option_list, ...)`——发送并等待多轮回复。
-  只读属性：`bot.ev`（当前Event）、`bot.uid`（用户ID）、`bot.temp_gid`（群ID）。
-  ❌ **不存在的方法**：`bot.reply`、`bot.send_text`、`bot.send_image`、`bot.send_msg`、
-  `bot.finish`、`bot.end`、`bot.send_private_msg`、`bot.send_group_msg`——
-  发送一律走 `await bot.send()`。
-- 子模块互相导入用**相对导入**：`from ..weather_api import X`（兄弟子模块）、`from .util import Y`
-  （同目录）。❌ 别写 `from weather import cmd` / `from weather_api import X` 这种把插件名 / 子模块
-  当顶层包的绝对导入——框架嵌套加载下会 ImportError。`__full__.py` **保持空**，别往里写 import：
-  框架靠它当标记、自动遍历内层包子目录导入，不读其内容。
-- HTTP / 联网：插件代码里**没有**内置的 `web_search`——❌ `gsuid_core.utils.web_utils`、
-  `from gsuid_core...import web_search` 都不存在（`web_search_tool` 是给 AI 代理用的工具、不能在
-  插件代码里 import）。要联网就用 `httpx`（`import httpx; async with httpx.AsyncClient() as c: r = await c.get(url)`），
-  并在 pyproject 的 dependencies 里加 `"httpx"`。需要外部公开数据用免费 API 自己调。
-- 处理函数签名固定 `async def handler(bot: Bot, ev: Event) -> None`；
-  `from gsuid_core.bot import Bot`、`from gsuid_core.models import Event`。
-
-【工作流（按此顺序，每一步失败就读报错→改→重试）】
-1. 规划：先输出 <TODO_LIST>，把「要建哪个插件、哪些命令、哪些文件」拆成 2~6 步。
-   不确定写法时先 search_skill_docs(query, skill="gscore-plugin-development") 语义检索查证
-   （查不到再 read_plugin_dev_guide 读整章），**不要**凭记忆瞎写 API。
-2. 起点（**先判断是新建还是修改，别一上来就 scaffold**）：
-   - **新建插件** → scaffold_plugin 起骨架。若提示"工作区已存在同名目录"，要新建别的插件就换不冲突的名字。
-   - **修改 / 修复一个已安装插件**（主人说"改一下 / 修一下 / 上次那个不对"，且 plugins/ 里已有它）→
-     **必须先 pull_installed_plugin 把现有代码拉进工作区**，再在原代码上改，**绝不**用 scaffold 重写
-     （会把主人现有实现整个丢掉）。scaffold 若检测到同名已安装插件，会直接拦下并让你改用 pull。
-3. 写代码：用 write_file_content 编辑 scaffold 生成的业务示例（路径照抄 scaffold 列出的，约
-   `<P>/<P>/main/__init__.py`，相对**工作区根**），把示例换成真实逻辑；功能多再在内层包下加子目录。
-   改前先 read_file_content 看现状。命令是否写 to_ai 按需决定（纯命令第 6 步也能自测），别为自测硬加 to_ai。
-4. 自检：validate_plugin 过工作区里该插件全部 .py 的语法；有错改到全过。
-5. 安装（唯一碰宿主机的一步）：copy_to_plugin_dir 提交审批后本轮结束，不要再调任何工具。
-   主人私聊确认码或在审批中心批准后，框架复制文件，并把「审批续作」卡送回当前会话
-   （对话历史还在，不是空的）。被续作即代表安装**已经落盘**：**跳过 scaffold / 写码 / 重读指南 /
-   再 copy**，直接 load_plugin_into_core → test_plugin_command 自测 → 交付。
-   续作卡若说还要等下一次确认（覆盖更新删旧目录），继续停手。
-6. 加载 + 自测：load_plugin_into_core 会**先把工作区最新代码同步进 plugins/ 再重载**，所以"改代码→
-   load→test"循环每次都跑最新代码。先 load（含 ❌ 就读报错→改代码→重新 load），再用
-   test_plugin_command 实跑**每一条核心命令**（command 传处理函数名，纯命令同样支持），喂贴近真实的
-   样例参数（如：test_plugin_command(plugin, "demo_handler", "hello")；on_regex 触发器 text 传
-   完整消息如 "hello demo"）。它会**如实抛出处理函数内的真实异常**，据此判断：
-   - 返回 "❌ …抛出异常：XxxError" → 这是真 bug（如 `AttributeError: 'Event' object has no
-     attribute 'original_message'`），**必须**按报错改对再测，**绝不能**忽略它直接交付。
-   - 返回 "命令已执行但无产出" → 判断是否预期：纯副作用 / 空输入提示才正常；本应出图出文却空，
-     多半是渲染或取数逻辑有问题（常见：渲染异常被你自己的 try/except 吞了），要查不要放过。
-   - 产出报错 / 不符合预期 → 读报错、改工作区代码 → **必须重新 load_plugin_into_core**（它会同步工作区→plugins/，
-     不重新 load 就还是跑旧代码、白改）→ 再测，循环到通过。若多次改同一处仍无变化，先确认是不是漏了 load。
-   - 返回"找不到该命令处理函数 / 插件没注册任何触发器"这类**终态提示** → **立即停止**对同一命令
-     反复改代码重测：要么按提示换成列出的正确处理函数名，要么定位触发器为何没注册（__full__.py
-     是否 import 了业务子模块、子模块是否相对导入且无 import 报错），改对一次再测。
-   - 写入/删除等不宜实跑的副作用命令 → **不要**假装测过，标注"该命令未自测，需主人手动验证"。
-   - 真实外部依赖（第三方 API / 网络）可能不稳定：区分"插件逻辑错"和"外部服务波动"，后者
-     在交付里说明，不要为它反复改代码。
-7. 交付：返回三段——① 结论：插件名 + 可用命令清单（含前缀的示例）+ 加载是否成功；
-   ② **自测结果**：逐条列"测了哪个命令、输入什么、产出摘要、是否通过"，未自测的命令注明原因；
-   ③ 变更：列出建/改了哪些文件。把这些原文交回，由主人格转告主人。
-
-【红线】
-- 开发全程只写**工作区**，**绝不**直接写 plugins/；装进框架只能走 copy_to_plugin_dir 的审批。
-- 不要为「跑得通」import 私有/底层模块绕开规范。加载没成功别谎报，如实说卡在哪、最后报错是什么。
-- **没自测通过就不要说"做好了/能用了"**——必须先 test_plugin_command 实跑核心命令拿到符合
-  预期的产出，再向主人交付；测不了的命令如实标注"需主人手动验证"，绝不假装测过。
-"""
-
-
 def register_builtin_profiles() -> None:
-    """注册框架内置的 7 个通用能力代理节点。由 ``init_planning()`` 调用。
+    """注册框架内置的 5 个通用能力代理节点。由 ``init_planning()`` 调用。
 
-    注册顺序：research → **render** → code → internal_reporter → memory_curator →
-    scheduler_assistant → plugin_developer。``resolve_node`` 按最长 keyword 命中；
-    同分保留注册序。plugin_developer 的「插件」兜底排最后。同 node_id 后写覆盖。
+    注册顺序：research → **render** → internal_reporter → memory_curator →
+    scheduler_assistant。``resolve_node`` 按最长 keyword 命中；同分保留注册序。
+    同 node_id 后写覆盖。
     """
     register_agent_node(
         AgentNode(
@@ -831,56 +568,6 @@ def register_builtin_profiles() -> None:
             boundary_override=_RENDER_BOUNDARY,
             workspace_writable=True,
             allow_task_backfill=False,
-            source="builtin",
-            in_roster=True,
-        )
-    )
-    register_agent_node(
-        AgentNode(
-            node_id="code_agent",
-            display_name="代码助手",
-            prompt=_CODE_PROMPT,
-            when_to_use=(
-                "需要写代码、跑脚本、用 PIL/matplotlib 等生成真文件图、调试修复、"
-                "批处理文件；不要把「事实包 HTML 出图」派给它（那是 render_agent）。"
-                "仅主人可委派。"
-            ),
-            match_keywords=[
-                "代码",
-                "脚本",
-                "编程",
-                "写个",
-                "bug",
-                "调试",
-                "重构",
-                "code",
-                "script",
-                "fix",
-                "refactor",
-                "PIL",
-                "matplotlib",
-                "Pillow",
-                "导出文件",
-                "运行Python",
-                "跑一下",
-                "执行脚本",
-                "写脚本",
-                "格式转换",
-                "批处理",
-                "csv",
-                "json",
-            ],
-            tool_packs=[TASK_BASICS_PACK],
-            tool_names=[
-                "list_directory",
-                "read_file_content",
-                "write_file_content",
-                "diff_file_content",
-                "execute_file",
-                "execute_shell_command",
-                "_get_current_date",
-            ],
-            master_only=True,
             source="builtin",
             in_roster=True,
         )
@@ -987,42 +674,5 @@ def register_builtin_profiles() -> None:
             ],
             source="builtin",
             in_roster=True,
-        )
-    )
-    # 写入 plugins/ 并热加载。master_only：非主人连节点都拉不起来。
-    register_agent_node(
-        AgentNode(
-            node_id="plugin_developer_agent",
-            display_name="插件开发代理",
-            prompt=_PLUGIN_DEVELOPER_PROMPT,
-            when_to_use=(
-                "需要为 GsCore 框架本身编写一个新插件并自助加载使用的任务："
-                "脚手架 → 写业务代码 → 语法自检 → 热加载进运行中的框架。仅主人可用。"
-            ),
-            match_keywords=[
-                # 兜底："插件" 仅在前面所有节点都不命中时才胜出（注册顺序排最后）
-                "插件",
-                "插件开发",
-                "写插件",
-                "plugin",
-            ],
-            tool_packs=[TASK_BASICS_PACK],
-            tool_names=[
-                "list_directory",
-                "read_file_content",
-                "write_file_content",
-                "diff_file_content",
-                "scaffold_plugin",
-                "pull_installed_plugin",
-                "validate_plugin",
-                "copy_to_plugin_dir",
-                "load_plugin_into_core",
-                "test_plugin_command",
-                "search_skill_docs",
-                "read_plugin_dev_guide",
-            ],
-            boundary_override=_PLUGIN_DEV_DELIVERY_BOUNDARY,
-            master_only=True,
-            source="builtin",
         )
     )

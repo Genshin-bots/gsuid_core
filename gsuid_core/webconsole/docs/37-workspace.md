@@ -37,7 +37,7 @@ GET /api/ai/kanban/tasks/{task_id}/workspace/files
         "modified_at": "2026-05-22T10:11:12"
       },
       {
-        "path": "code_agent/poster.html",
+        "path": "poster.html",
         "size_bytes": 8765,
         "modified_at": "2026-05-22T10:13:01"
       }
@@ -46,8 +46,8 @@ GET /api/ai/kanban/tasks/{task_id}/workspace/files
 }
 ```
 
-`path` 是 workspace 内的相对路径。`code_agent/` 这种子目录由调度器为不同
-画像创建（`ensure_workspace(root, task, profile)`）。
+`path` 是 workspace 内的相对路径。同一子任务的中间文件与最终产物统一平铺在
+`workspace/` 下（不再按画像拆分子目录）。
 
 ---
 
@@ -88,7 +88,7 @@ multipart/form-data：
 ```
 
 主用场景：**主人给某个子任务"喂"一份输入文件**，让能力代理在下一次唤醒时
-可以读取它（通过 `read_file_content` / `execute_file`）。
+可以读取它（通过 `artifact_get` 或插件工作区文件工具）。
 
 ---
 
@@ -138,7 +138,7 @@ POST /api/ai/kanban/tasks/{task_id}/workspace/apply-patch
 - 文件表格：路径 / 大小 / 修改时间 / 操作（下载 / 删除 — 删除走
   `DELETE /api/ai/artifacts/{res_id}`，因为每个文件都对应一个 artifact）；
 - 顶部「上传文件」按钮 → `POST /workspace/import`；
-- 底部「提交 Patch」按钮（仅 code_agent 任务）→ `POST /workspace/apply-patch`。
+- 底部「提交 Patch」按钮（按需对代码/研发类任务展示，如插件提供的编程代理任务）→ `POST /workspace/apply-patch`。
 
 ### 5.2 越界事件告警
 
