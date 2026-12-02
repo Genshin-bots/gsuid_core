@@ -1596,7 +1596,12 @@ def test_capability_agent_tool_approval_suspend_resume_and_reject(
                 assert len(dm_acks) == 1 and dm_acks[0].startswith("已确认 #")
                 assert not resume_started.is_set()
                 await asyncio.wait_for(resume_started.wait(), timeout=2.0)
-                await ac_mod.shutdown_approval_tasks()
+                import gsuid_core.ai_core.planning.kanban_executor as kexec_mod
+
+                assert child_c.id in kexec_mod._rt.running_node_tasks
+                assert kexec_mod.cancel_running_node(child_c.id) is True
+                await asyncio.gather(*list(ac_mod._BG_RESOLVE_TASKS), return_exceptions=True)
+                assert child_c.id not in kexec_mod._rt.running_node_tasks
                 cancelled_task = await AIAgentTask.get_by_id(child_c.id)
                 assert cancelled_task is not None and cancelled_task.status == "failed"
                 assert after_run_events[-1][:3] == (sid_c, child_c.id, "failed")

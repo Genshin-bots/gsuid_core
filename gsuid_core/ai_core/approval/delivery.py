@@ -7,6 +7,7 @@ import json
 import time
 import asyncio
 from typing import TYPE_CHECKING, Optional
+from contextlib import AbstractContextManager, nullcontext
 
 from gsuid_core.bot import Bot, _Bot
 from gsuid_core.i18n import t
@@ -275,14 +276,29 @@ async def reinject_approved(row: AIApprovalRequest, result_text: str) -> None:
     final_text = ""
     try:
         try:
-            raw = await agent.run(
-                user_message=card,
-                bot=bot,
-                ev=ev,
-                tools=tools,
-                return_mode=return_mode,
-                is_framework_injection=True,
-            )
+            hard_limit: float | None = None
+            track_cm: AbstractContextManager[None] = nullcontext()
+            if return_mode == "return":
+                from gsuid_core.ai_core.planning.runtime import get_plan_context
+                from gsuid_core.ai_core.planning.kanban_executor import (
+                    _KANBAN_NODE_HARD_TIMEOUT_SEC,
+                    track_running_node,
+                )
+
+                hard_limit = _KANBAN_NODE_HARD_TIMEOUT_SEC
+                plan_ctx = get_plan_context()
+                if plan_ctx is not None and plan_ctx.task_id and not plan_ctx.task_id.startswith("adhoc_"):
+                    track_cm = track_running_node(plan_ctx.root_task_id or plan_ctx.task_id, plan_ctx.task_id)
+            with track_cm:
+                async with asyncio.timeout(hard_limit):
+                    raw = await agent.run(
+                        user_message=card,
+                        bot=bot,
+                        ev=ev,
+                        tools=tools,
+                        return_mode=return_mode,
+                        is_framework_injection=True,
+                    )
             final_text = str(raw)
             if return_mode == "return":
                 from gsuid_core.ai_core.capability_agents.runner import normalize_capability_error
@@ -301,7 +317,11 @@ async def reinject_approved(row: AIApprovalRequest, result_text: str) -> None:
             logger.exception(t("log.ai.approval_resume_fail", p0=row.short_id, e=e))
             from gsuid_core.ai_core.capability_agents.runner import CAPABILITY_AGENT_ERROR_PREFIX
 
-            err_msg = f"{type(e).__name__}: {e}"
+            err_msg = (
+                f"执行超时（超过 {int(hard_limit)}s）"
+                if isinstance(e, TimeoutError) and hard_limit is not None
+                else f"{type(e).__name__}: {e}"
+            )
             final_text = f"{CAPABILITY_AGENT_ERROR_PREFIX}: {err_msg}"
             await _fail_task(row, err_msg, notify_delivery=(return_mode == "return"), bot=bot)
             return
@@ -494,7 +514,7 @@ async def _fail_task(
     from gsuid_core.ai_core.planning.models import AIAgentTask
 
     task = await AIAgentTask.get_by_id(linked_id)
-    if task is None:
+    if task is None or task.status in ("paused", "failed", "completed", "cancelled"):
         return
     await kanban.mark_subtask_failed(task, reason[:1000])
     if not notify_delivery:
@@ -514,7 +534,7 @@ async def _settle_capability(row: AIApprovalRequest, raw: str, bot: Optional[Bot
     from gsuid_core.ai_core.planning.kanban_executor import _finish_capability_delivery
 
     task = await AIAgentTask.get_by_id(linked_id)
-    if task is None or task.status in ("waiting_approval", "failed", "completed", "cancelled"):
+    if task is None or task.status in ("paused", "waiting_approval", "failed", "completed", "cancelled"):
         return
     text = raw.strip()
     if text_is_approval_halt(text) or session_has_pending(row.origin_session_id):

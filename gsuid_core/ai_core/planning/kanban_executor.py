@@ -22,11 +22,11 @@
 import re
 import time
 import asyncio
-from typing import List, Tuple, Literal, Optional, Sequence
+from typing import List, Tuple, Literal, Optional, Protocol, Sequence
 from datetime import datetime
-from contextlib import suppress
+from contextlib import suppress, contextmanager
 from dataclasses import field, dataclass
-from collections.abc import MutableMapping
+from collections.abc import Iterator, MutableMapping
 
 from gsuid_core.bot import Bot
 from gsuid_core.i18n import t
@@ -355,6 +355,12 @@ _DELIVERY_WAKE_MAX = 4
 _STALE_INTERACTIVE_GROUP_DELIVERY_SEC = 1800.0
 
 
+class _CancellableTask(Protocol):
+    def done(self) -> bool: ...
+    def cancelled(self) -> bool: ...
+    def cancel(self, msg: object = None) -> bool: ...
+
+
 @dataclass
 class _KanbanRuntime:
     """进程内 Kanban 调度与回灌运行时态（单实例收口，取代分散全局集合）。"""
@@ -364,7 +370,7 @@ class _KanbanRuntime:
     active_delivery_wakes: set[str] = field(default_factory=set)
     inline_claimed_roots: dict[str, float] = field(default_factory=dict)
     delivered_roots: dict[str, float] = field(default_factory=dict)
-    running_node_tasks: dict[str, asyncio.Task[str]] = field(default_factory=dict)
+    running_node_tasks: dict[str, _CancellableTask] = field(default_factory=dict)
     root_running_nodes: dict[str, set[str]] = field(default_factory=dict)
     delivery_pending: dict[str, tuple[AIAgentTask, str]] = field(default_factory=dict)
     delivery_flush_tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
@@ -372,6 +378,30 @@ class _KanbanRuntime:
 
 
 _rt = _KanbanRuntime()
+
+
+@contextmanager
+def track_running_node(
+    root_id: str,
+    task_id: str,
+    task: _CancellableTask | None = None,
+) -> Iterator[None]:
+    """登记在途任务节点协程，供暂停 / 取消 / 改派即时中断并在退出时自动清理。"""
+    active: _CancellableTask | None = task if task is not None else asyncio.current_task()
+    if root_id not in _rt.root_running_nodes:
+        _rt.root_running_nodes[root_id] = set()
+    _rt.root_running_nodes[root_id].add(task_id)
+    if active is not None:
+        _rt.running_node_tasks[task_id] = active
+    try:
+        yield
+    finally:
+        if active is not None and task_id in _rt.running_node_tasks and _rt.running_node_tasks[task_id] is active:
+            _rt.running_node_tasks.pop(task_id, None)
+        if root_id in _rt.root_running_nodes:
+            _rt.root_running_nodes[root_id].discard(task_id)
+            if not _rt.root_running_nodes[root_id]:
+                _rt.root_running_nodes.pop(root_id, None)
 
 
 def cancel_running_node(task_id: str) -> bool:
@@ -961,9 +991,6 @@ async def _run_one_task_node(root: AIAgentTask, child: AIAgentTask) -> None:
         # 3) 让能力代理执行（登记在途协程供暂停/终结/改派即时中断）
         raw_result: str = ""
         cap_task: asyncio.Task[str] | None = None
-        if root.id not in _rt.root_running_nodes:
-            _rt.root_running_nodes[root.id] = set()
-        _rt.root_running_nodes[root.id].add(fresh.id)
         try:
             from gsuid_core.ai_core.capability_agents.runner import run_capability_agent
 
@@ -978,9 +1005,9 @@ async def _run_one_task_node(root: AIAgentTask, child: AIAgentTask) -> None:
                     persona_name=fresh.persona_name or root.persona_name or "",
                 )
             )
-            _rt.running_node_tasks[fresh.id] = cap_task
-            async with asyncio.timeout(_KANBAN_NODE_HARD_TIMEOUT_SEC) as _hard_to:
-                raw_result = await cap_task
+            with track_running_node(root.id, fresh.id, cap_task):
+                async with asyncio.timeout(_KANBAN_NODE_HARD_TIMEOUT_SEC) as _hard_to:
+                    raw_result = await cap_task
         except TimeoutError as e:
             if _hard_to.expired():
                 if cap_task is not None:
@@ -1024,12 +1051,6 @@ async def _run_one_task_node(root: AIAgentTask, child: AIAgentTask) -> None:
             )
             return
         finally:
-            if fresh.id in _rt.running_node_tasks and _rt.running_node_tasks[fresh.id] is cap_task:
-                _rt.running_node_tasks.pop(fresh.id, None)
-            if root.id in _rt.root_running_nodes:
-                _rt.root_running_nodes[root.id].discard(fresh.id)
-                if not _rt.root_running_nodes[root.id]:
-                    _rt.root_running_nodes.pop(root.id, None)
             reset_plan_context(token)
 
         # 3.5) 剥离静默标记：能力代理声明"本轮无值得播报"时，完成+归档但不推群

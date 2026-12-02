@@ -1602,7 +1602,7 @@ class GsCoreAIAgent(RunOnceMixin):
 
 
 def _is_http_timeout_error(exc: BaseException) -> bool:
-    if isinstance(exc, httpx2.TimeoutException):
+    if isinstance(exc, (httpx2.TimeoutException, TimeoutError)):
         return True
     if "httpx" in sys.modules:
         import httpx

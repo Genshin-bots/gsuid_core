@@ -2696,6 +2696,58 @@ def test_kanban_wall_clock_routing_artifact_priority_and_stale_guard(
     ):
         assert stale_interactive_group_minutes(fresh_task, now=now) == 0
 
+    import time as time_mod
+
+    from pydantic_ai.messages import ModelResponseStreamEvent
+    from pydantic_ai.exceptions import UsageLimitExceeded
+
+    import gsuid_core.ai_core.agent_run.loop as loop_mod
+    from gsuid_core.ai_core.gs_agent import _is_http_timeout_error
+    from gsuid_core.ai_core.agent_run.state import RunOnceState
+
+    class _StalledStream:
+        def __aiter__(self) -> _StalledStream:
+            return self
+
+        async def __anext__(self) -> ModelResponseStreamEvent:
+            await asyncio.Event().wait()
+            raise StopAsyncIteration
+
+    def _mk_state(start_time: float) -> RunOnceState:
+        return RunOnceState(
+            user_message="测试",
+            bot=None,
+            ev=None,
+            rag_context=None,
+            tools=[],
+            return_mode="return",
+            output_type=None,
+            intent=None,
+            has_active_task=False,
+            budget_gate=False,
+            suppress_intermediate_text=False,
+            fake_done_retry=False,
+            turn_graph=None,
+            is_framework_injection=False,
+            start_time=start_time,
+        )
+
+    async def _verify_stream_timeouts() -> None:
+        monkeypatch.setattr(loop_mod, "_STREAM_EVENT_IDLE_TIMEOUT_SEC", 0.04)
+        st_idle = _mk_state(time_mod.time())
+        with pytest.raises(TimeoutError, match="model_stream_idle_timeout") as idle_exc:
+            await loop_mod._next_stream_event(None, st_idle, _StalledStream())
+        assert _is_http_timeout_error(idle_exc.value) is True
+        assert st_idle.wall_timed_out is False
+
+        monkeypatch.setattr(loop_mod, "_STREAM_EVENT_IDLE_TIMEOUT_SEC", 5.0)
+        st_wall = _mk_state(time_mod.time() - (10.0 + loop_mod.WALL_CLOCK_HARD_GRACE_SEC - 0.04))
+        with pytest.raises(UsageLimitExceeded, match="wall_clock_budget_exceeded"):
+            await loop_mod._next_stream_event(10.0, st_wall, _StalledStream())
+        assert st_wall.wall_timed_out is True
+
+    asyncio.run(_verify_stream_timeouts())
+
 
 def test_provider_lanes_tool_exclusivity_and_session_busy_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     """双车道并发、独占工具共享不连坐与活跃会话忙闲检测。"""

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import time
+import asyncio
 from typing import Any, Sequence
+from collections.abc import AsyncIterator
 
 from pydantic_graph import End
 from pydantic_ai.agent import CallToolsNode, ModelRequestNode
@@ -47,6 +49,7 @@ from gsuid_core.ai_core.agent_run.guards import (
 )
 from gsuid_core.ai_core.agent_run.support import (
     _MAIN_PERSONA_CREATE_BY,
+    WALL_CLOCK_HARD_GRACE_SEC,
     iter_wrap_due,
     add_response_usage,
     canonical_tool_call,
@@ -68,6 +71,46 @@ from gsuid_core.ai_core.configs.provider_router import (
     provider_router,
     priority_for_create_by,
 )
+
+# 单条流事件空闲上限（秒）：防网关 SSE keep-alive 重置 httpx read timeout 导致永久挂死。
+_STREAM_EVENT_IDLE_TIMEOUT_SEC = 180.0
+
+
+def _remaining_wall_hard_sec(wall_clock_budget: float | None, st: RunOnceState) -> float | None:
+    if wall_clock_budget is None or wall_clock_budget <= 0:
+        return None
+    elapsed = time.time() - st.start_time - wall_clock.excluded_seconds(st.wall_acc)
+    return max(0.0, wall_clock_budget + WALL_CLOCK_HARD_GRACE_SEC - elapsed)
+
+
+async def _next_stream_event(
+    wall_clock_budget: float | None,
+    st: RunOnceState,
+    stream_iter: AsyncIterator[ModelResponseStreamEvent],
+) -> ModelResponseStreamEvent | None:
+    wall_left = _remaining_wall_hard_sec(wall_clock_budget, st)
+    if wall_left is not None and wall_left <= 0:
+        st.wall_timed_out = True
+        raise UsageLimitExceeded("wall_clock_budget_exceeded")
+    if wall_left is not None and wall_left <= _STREAM_EVENT_IDLE_TIMEOUT_SEC:
+        hit_wall_cap = True
+        wait_sec = wall_left
+    else:
+        hit_wall_cap = False
+        wait_sec = _STREAM_EVENT_IDLE_TIMEOUT_SEC
+    step_cm = asyncio.timeout(wait_sec)
+    try:
+        async with step_cm:
+            return await anext(stream_iter)
+    except StopAsyncIteration:
+        return None
+    except TimeoutError as exc:
+        if step_cm.expired():
+            if hit_wall_cap:
+                st.wall_timed_out = True
+                raise UsageLimitExceeded("wall_clock_budget_exceeded") from exc
+            raise TimeoutError(f"model_stream_idle_timeout ({int(_STREAM_EVENT_IDLE_TIMEOUT_SEC)}s)") from exc
+        raise
 
 
 def _response_has_function_tool_call(parts: Sequence[object]) -> bool:
@@ -148,27 +191,45 @@ class LoopPhase:
                         logger.info(i18n_t("log.agent.generation_cancelled_supersede"))
                         return
                     st.req_start = time.perf_counter()
-                    async with node.stream(agent_run.ctx) as request_stream:
-                        _log_captured_thinking_effort(self, effort_slot)
-                        try:
-                            async for event in request_stream:
-                                if st.cancel_ev is not None and st.cancel_ev.is_set():
-                                    st.generation_cancelled = True
-                                    logger.info(i18n_t("log.agent.generation_cancelled_supersede"))
-                                    break
-                                st.last_event_at = time.perf_counter()
-                                if st.first_event_at is None:
-                                    st.first_event_at = st.last_event_at
-                                await _handle_stream_event(self, st, event, text_starts=text_starts, splitter=splitter)
-                        finally:
-                            vis, th = splitter.flush()
-                            if th:
-                                st.thinking_streamed = True
-                                self._emit_trace("thinking_delta", th)
-                            if vis:
-                                await _push_stream_text_delta(self, st, vis, None)
-                            if bot is not None:
-                                await bot.flush_text_delta()
+                    wall_left = _remaining_wall_hard_sec(self.wall_clock_budget, st)
+                    if wall_left is not None and wall_left <= 0:
+                        st.wall_timed_out = True
+                        raise UsageLimitExceeded("wall_clock_budget_exceeded")
+                    wall_cm = asyncio.timeout(wall_left)
+                    try:
+                        async with wall_cm:
+                            async with node.stream(agent_run.ctx) as request_stream:
+                                _log_captured_thinking_effort(self, effort_slot)
+                                stream_iter = request_stream.__aiter__()
+                                try:
+                                    while True:
+                                        event = await _next_stream_event(self.wall_clock_budget, st, stream_iter)
+                                        if event is None:
+                                            break
+                                        if st.cancel_ev is not None and st.cancel_ev.is_set():
+                                            st.generation_cancelled = True
+                                            logger.info(i18n_t("log.agent.generation_cancelled_supersede"))
+                                            break
+                                        st.last_event_at = time.perf_counter()
+                                        if st.first_event_at is None:
+                                            st.first_event_at = st.last_event_at
+                                        await _handle_stream_event(
+                                            self, st, event, text_starts=text_starts, splitter=splitter
+                                        )
+                                finally:
+                                    vis, th = splitter.flush()
+                                    if th:
+                                        st.thinking_streamed = True
+                                        self._emit_trace("thinking_delta", th)
+                                    if vis:
+                                        await _push_stream_text_delta(self, st, vis, None)
+                                    if bot is not None:
+                                        await bot.flush_text_delta()
+                    except TimeoutError as exc:
+                        if wall_cm.expired():
+                            st.wall_timed_out = True
+                            raise UsageLimitExceeded("wall_clock_budget_exceeded") from exc
+                        raise
             finally:
                 _log_captured_thinking_effort(self, effort_slot)
 
