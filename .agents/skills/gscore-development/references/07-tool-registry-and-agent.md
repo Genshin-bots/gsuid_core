@@ -421,8 +421,7 @@ grant / 自动提交审批），不依赖 LLM 自觉。详见
 [`docs/AGENT_NODE_UNIFICATION_20260707.md`](../../../../docs/AGENT_NODE_UNIFICATION_20260707.md)。
 
 **MCP 能力节点（2026-11）**：启用且 `register_as_ai_tools` 的 MCP 服务在启动时自动
-注册 `source="mcp"` 的 AgentNode（`node_id = mcp_{config_id}`，`in_roster=False` 固定、
-不进主人格花名册）。`mcp/node_profile.py` 生成基线节点；用户在控制台改的名字/描述/关键词
+注册 `source="mcp"` 的 AgentNode（`node_id = mcp_{config_id}`，仅内置核心节点常驻主人格花名册，MCP/插件/用户节点均不直接逐行进 `system_prompt`）。`mcp/node_profile.py` 生成基线节点；用户在控制台改的名字/描述/关键词
 以**覆盖层**（`MCPNodeOverlay`，`capability_agents/persistence.py`）落盘并与基线合并；
 generated_profile 由 `mcp/profile_generator.py` 用 `task_level="high"` 异步补全并直接生效。
 `find_tools` 对同一 MCP server 直调工具最多暴露 2 个，命中时对应节点必入专用档

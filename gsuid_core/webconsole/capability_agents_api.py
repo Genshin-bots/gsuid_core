@@ -259,7 +259,6 @@ async def patch_capability_agent(
         master_only=body.master_only if body.master_only is not None else existing.master_only,
         source="user",
         plugin=existing.plugin,
-        in_roster=existing.in_roster,
     )
     register_agent_node(patched)
     save_user_profile(patched)

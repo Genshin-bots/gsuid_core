@@ -69,7 +69,6 @@ class AgentNodeDTO(TypedDict, total=False):
     source: ProfileSource
     plugin: str
     version: int
-    in_roster: bool
     # 仅 source="mcp"：when_to_use 文案来源（user/market/generated/auto）
     desc_origin: str
 
@@ -94,7 +93,6 @@ def _node_to_dto(node: AgentNode) -> AgentNodeDTO:
         source=node.source,
         plugin=node.plugin or "",
         version=node.version,
-        in_roster=node.in_roster,
     )
     if node.source == "mcp":
         from gsuid_core.ai_core.mcp.node_profile import mcp_desc_origin
@@ -133,7 +131,6 @@ def _dto_to_node(dto: Dict[str, Any]) -> Optional[AgentNode]:
         master_only=bool(dto["master_only"]) if "master_only" in dto else False,
         source="user",
         plugin=str(dto["plugin"]) if "plugin" in dto and dto["plugin"] else "",
-        in_roster=bool(dto["in_roster"]) if "in_roster" in dto else False,
     )
 
 

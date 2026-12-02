@@ -145,10 +145,10 @@ async def build_observation(persona_name: str, *, now: float | None = None) -> O
     proactive_records = await _recent_proactive_records(persona_name, clock)
     from gsuid_core.pool import to_thread
     from gsuid_core.ai_core.journal.manager import read_journal_for_context
-    from gsuid_core.ai_core.agent_node.registry import list_nodes
+    from gsuid_core.ai_core.agent_node.registry import list_nodes, is_builtin_roster_node
 
     journal_text, _ = await to_thread(read_journal_for_context)(persona_name)
-    nodes = [n for n in list_nodes() if n.in_roster]
+    nodes = [n for n in list_nodes() if is_builtin_roster_node(n)]
     roster = [f"{n.node_id}: {n.display_name}" for n in nodes[:8]]
     return ObservationDigest(
         persona_name=persona_name,

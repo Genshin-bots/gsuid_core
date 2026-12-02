@@ -4,7 +4,7 @@
 - 工具名取**注册表真值**（实际挂上的 ``mcp_<server>_<tool>`` 名），不可被覆盖；
 - 描述/关键词按优先级取：用户覆盖层 > 中文 description > generated_profile > 英文/拼接兜底；
 - 用户编辑只落覆盖层（``capability_agents.persistence`` 的 mcp/ 子目录），节点本体不落盘；
-- 节点不进人格花名册（in_roster=False），但可被语义路由 / find_tools / 委派命中。
+- 节点不进人格常驻花名册（仅框架内置核心节点常驻），但可被语义路由 / find_tools / 委派命中。
 """
 
 import re
@@ -295,12 +295,11 @@ def build_mcp_node_base(config_id: str, config: MCPConfig, registered_names: Lis
         master_only=any(config.get_tool_required_pm(t.name) <= 1 for t in config.tools),
         source="mcp",
         plugin="",
-        in_roster=False,
     )
 
 
 def apply_mcp_overlay(node: AgentNode, overlay: MCPNodeOverlay) -> AgentNode:
-    """把用户覆盖层合到自动生成节点上（tool_names / source / in_roster 不可覆盖）。"""
+    """把用户覆盖层合到自动生成节点上（tool_names / source 不可覆盖）。"""
     if "display_name" in overlay:
         node.display_name = overlay["display_name"]
     if "when_to_use" in overlay:
@@ -381,7 +380,7 @@ def compute_mcp_overlay(
 ) -> MCPNodeOverlay:
     """合并覆盖层：已提供字段与自动生成基线做差，未提供字段保留旧覆盖。
 
-    与基线一致的值从覆盖层剔除；tool_names / source / in_roster 不可覆盖。
+    与基线一致的值从覆盖层剔除；tool_names / source 不可覆盖。
     """
     out = MCPNodeOverlay(current)
     _overlay_str_field(out, "display_name", base.display_name, provided)

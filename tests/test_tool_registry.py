@@ -3923,7 +3923,7 @@ def test_chinese_skills_and_compact_roster_contracts(tmp_path: Path, monkeypatch
         skills.clear()
         skills.update(old_skills)
 
-    # 2) 花名册只常驻 5 核心内置 + 1 行插件聚合摘要 + tool_packs 反查 + 当轮动态代理补提示
+    # 2) 花名册只常驻 4 核心内置 + 1 行插件聚合摘要 + tool_packs 反查 + 当轮动态代理补提示
     register_builtin_profiles()
 
     @ai_tools(category="common", capability_domain="演示专属域")
@@ -3957,8 +3957,10 @@ def test_chinese_skills_and_compact_roster_contracts(tmp_path: Path, monkeypatch
         )
     )
     try:
+        assert "in_roster" not in AgentNode.__dataclass_fields__
         roster = format_capability_roster(None)
         assert "`research_agent`" in roster and "`render_agent`" in roster
+        assert "`memory_curator`" not in roster
         assert "`_test_plugin_specialist`" not in roster
         assert "DemoPlugin[演示]" in roster
         owners = owning_nodes_of_tools(["_demo_pack_only_tool"])

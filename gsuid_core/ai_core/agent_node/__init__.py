@@ -16,12 +16,14 @@ from .models import (
     compose_plain_session_prompt,
 )
 from .registry import (
+    BUILTIN_ROSTER_NODE_IDS,
     get_node,
     list_nodes,
     resolve_node,
     register_agent_node,
     match_capability_node,
     unregister_agent_node,
+    is_builtin_roster_node,
     persona_capability_spec,
     format_capability_roster,
     unregister_nodes_of_plugin,
@@ -60,6 +62,8 @@ __all__ = [
     "unregister_nodes_of_plugin",
     "get_node",
     "list_nodes",
+    "BUILTIN_ROSTER_NODE_IDS",
+    "is_builtin_roster_node",
     "match_capability_node",
     "resolve_node",
     "format_capability_roster",

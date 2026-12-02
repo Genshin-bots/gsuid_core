@@ -265,9 +265,24 @@ _OFF_ROSTER_SUMMARY_MAX: int = 180
 _OFF_ROSTER_LABELS_PER_GROUP: int = 3
 
 
+BUILTIN_ROSTER_NODE_IDS: frozenset[str] = frozenset(
+    {
+        "research_agent",
+        "render_agent",
+        "internal_reporter",
+        "scheduler_assistant",
+    }
+)
+
+
+def is_builtin_roster_node(node: AgentNode) -> bool:
+    """是否为直接逐行写入主人格 system_prompt 花名册的框架内置核心节点。"""
+    return node.source == "builtin" and node.node_id in BUILTIN_ROSTER_NODE_IDS
+
+
 def is_off_roster_capability_node(node: AgentNode) -> bool:
     """判断节点是否为未常驻花名册的可委派能力代理（排除人格投影与内部评测节点）。"""
-    return not node.in_roster and node.source != "persona" and node.node_id != "capability_evaluator"
+    return not is_builtin_roster_node(node) and node.source != "persona" and node.node_id != "capability_evaluator"
 
 
 def _short_display_label(node: AgentNode) -> str:
@@ -311,9 +326,9 @@ def _format_off_roster_summary(nodes: list[AgentNode]) -> str:
 
 
 def format_capability_roster(persona_name: str | None = None) -> str:
-    """可委派短花名册：核心节点逐行展示 + 非花名册节点 1 行插件聚合摘要。"""
+    """可委派短花名册：内置核心节点逐行展示 + 非花名册节点 1 行插件聚合摘要。"""
     allowed = list_persona_capability_nodes(persona_name)
-    pinned: list[AgentNode] = [n for n in allowed if n.in_roster]
+    pinned: list[AgentNode] = [n for n in allowed if is_builtin_roster_node(n)]
     cap = _CAPABILITY_ROSTER_LINE_MAX
     lines: list[str] = []
     for node in pinned:
