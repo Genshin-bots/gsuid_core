@@ -2576,6 +2576,12 @@ def test_kanban_wall_clock_routing_artifact_priority_and_stale_guard(
     no_write_prompt = _format_subtask_prompt(many_task, many_task, [])
     assert "无本地文件写入与 HTML 出图能力" in no_write_prompt
     assert "唯一可写目录是框架绑定的 Artifact Workspace" not in no_write_prompt
+    fake_nodes["render_agent"] = AgentNode(
+        node_id="render_agent",
+        display_name="视觉渲染",
+        prompt="p",
+        workspace_writable=True,
+    )
     ren_task = _make_kanban_task("root_ren", agent_profile="render_agent", created_at=now - timedelta(minutes=1))
     assert 'artifact_put(file_path="workspace 内文件名"' in _format_subtask_prompt(ren_task, ren_task, [])
 

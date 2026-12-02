@@ -423,10 +423,15 @@ def _stabilize_session_toolset_for(host: RunOnceHost, core: ToolList, ctx_tags: 
     if _frozen_core_eligible_for(host) and host._session_toolset_frozen is not None:
         names = list(host._session_toolset_frozen)
     else:
+        exclusive: set[str] = (
+            _capability_exclusive_tool_names()
+            if (not host.is_subagent and host.create_by != "CapabilityAgent")
+            else set()
+        )
         names = stabilize_session_tool_names(
             host._session_toolset_frozen,
             list(dict.fromkeys(t.name for t in core)),
-            exclusive=_capability_exclusive_tool_names(),
+            exclusive=exclusive,
             ceiling=_SESSION_TOOL_CEILING,
         )
         host._session_toolset_frozen = names
@@ -927,7 +932,7 @@ def _apply_tool_mutations_for(host: RunOnceHost, st: RunOnceState, ensured: List
 
 def _reseal_tools_for(host: RunOnceHost, st: RunOnceState) -> None:
     """内核收口：主人格交互轮再剥一遍 exclusive，然后去重。"""
-    if host.create_by in _INTERACTIVE_CREATE_BY:
+    if not host.is_subagent and host.create_by != "CapabilityAgent" and host.create_by in _INTERACTIVE_CREATE_BY:
         exclusive = _capability_exclusive_tool_names()
         if exclusive:
             before = {t.name for t in st.tools}
@@ -1114,7 +1119,11 @@ class ToolsPhase:
                     st.tools = _without_progress_tool(st.tools)
 
                 did_strip_exclusive = False
-                if self.create_by in _INTERACTIVE_CREATE_BY:
+                if (
+                    not self.is_subagent
+                    and self.create_by != "CapabilityAgent"
+                    and self.create_by in _INTERACTIVE_CREATE_BY
+                ):
                     exclusive = _capability_exclusive_tool_names()
                     if exclusive:
                         before = {t.name for t in st.tools}

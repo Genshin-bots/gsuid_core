@@ -73,6 +73,18 @@ def _node_tool_names(profile: Optional[str]) -> set[str]:
     return set(resolve_pack_tool_names(node.tool_packs)) | set(node.tool_names)
 
 
+def _node_can_write_workspace(profile: Optional[str]) -> bool:
+    """判断能力节点是否持有 Artifact Workspace 本地文件写入能力。"""
+    if not profile:
+        return False
+    from gsuid_core.ai_core.agent_node import get_node
+
+    node = get_node(profile)
+    if node is not None and node.workspace_writable:
+        return True
+    return bool(_node_tool_names(profile) & _WORKSPACE_FILE_WRITE_TOOLS)
+
+
 def _sanitize_fallback_spoken(text: str) -> str:
     """无主 session 后台兜底播报清洗：委托共享异步回灌内核。"""
     from gsuid_core.ai_core.async_delivery import sanitize_fallback_spoken
@@ -181,9 +193,7 @@ def _format_subtask_prompt(
             parts.append(f"- [{art.id}] kind={art.artifact_kind} from={art.from_profile or '-'} | {art.summary[:120]}")
             if preview:
                 parts.append(f"  preview: {preview}")
-    can_write_files = child.agent_profile == "render_agent" or bool(
-        _node_tool_names(child.agent_profile) & _WORKSPACE_FILE_WRITE_TOOLS
-    )
+    can_write_files = _node_can_write_workspace(child.agent_profile)
     if can_write_files:
         file_rule = (
             "\n- 真实文件落地产物（PNG / PDF / CSV / 二进制等）必须用"

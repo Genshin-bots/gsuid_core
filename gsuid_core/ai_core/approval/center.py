@@ -30,6 +30,7 @@ from .models import (
     AIApprovalRequest,
     halt_line,
     action_failed,
+    session_has_pending,
     note_pending_session,
     clear_pending_session,
     current_caller_session_id,
@@ -108,6 +109,8 @@ class ApprovalPayload(TypedDict, total=False):
     reason: str
     task_id: str
     root_task_id: str
+    adhoc_task_id: str
+    adhoc_root_task_id: str
     agent_profile: str
     plugin_name: str
     plugin_action: str
@@ -119,14 +122,8 @@ class ApprovalPayload(TypedDict, total=False):
     point_cost: int
 
 
-@dataclass
-class _ToolGrant:
-    expires_at: float
-    args_repr: str
-
-
-# tool_call 策略门的一次性放行。参数必须和批准时的那一份相同。
-_TOOL_GRANTS: Dict[Tuple[str, str], _ToolGrant] = {}
+# tool_call 策略门的一次性放行：(user_id, tool_name, args_repr) -> expires_at，隔离并发任务。
+_TOOL_GRANTS: Dict[Tuple[str, str, str], float] = {}
 _TOOL_GRANT_TTL = 600.0
 
 
@@ -402,21 +399,25 @@ async def _drop_session_if_clear(origin_session_id: str) -> None:
 
 
 async def _fail_linked_task(row: AIApprovalRequest, reason: str, *, rejected: bool = True) -> None:
-    """把还挂着的 Kanban 任务标失败。拒绝走审批日志，执行失败只记失败原因。"""
-    if row.category != "kanban_subtask" or not row.ref_key:
-        return
-    from gsuid_core.ai_core.planning import kanban
-    from gsuid_core.ai_core.planning.models import AIAgentTask
+    """把还挂着的 Kanban 任务标失败，并收尾已无待决票据的能力代理会话。"""
+    from .delivery import _linked_task_id, teardown_suspended_capability
 
-    task = await AIAgentTask.get_by_id(row.ref_key)
-    if task is None or task.status in ("failed", "completed", "cancelled"):
+    # 同会话尚有其它 pending 票时延后收尾，避免误杀并发待决审批
+    if rejected and session_has_pending(row.origin_session_id):
         return
-    if rejected:
-        if task.status != "waiting_approval":
-            return
-        await kanban.approve_subtask(task, False, reason)
-        return
-    await kanban.mark_subtask_failed(task, reason[:1000])
+    linked_id = _linked_task_id(row)
+    if linked_id and not linked_id.startswith("adhoc_"):
+        from gsuid_core.ai_core.planning import kanban
+        from gsuid_core.ai_core.planning.models import AIAgentTask
+
+        task = await AIAgentTask.get_by_id(linked_id)
+        if task is not None and task.status not in ("failed", "completed", "cancelled"):
+            if rejected:
+                if task.status == "waiting_approval":
+                    await kanban.approve_subtask(task, False, reason)
+            else:
+                await kanban.mark_subtask_failed(task, reason[:1000])
+    await teardown_suspended_capability(row, reason)
 
 
 async def _expire_one(row: AIApprovalRequest) -> bool:
@@ -568,8 +569,6 @@ async def resolve_row(
     if cat is None:
         logger.warning(t("log.ai.approval_request_domain_registered_register", p0=row.short_id, p1=row.category))
         text = f"{'✅ 已批准' if approved else '🚫 已拒绝'} #{row.short_id}（该领域无后续动作）。"
-        if not approved:
-            await _fail_linked_task(row, note or "拒绝")
     else:
         try:
             text = await cat.on_resolve(row, approved, note)
@@ -577,6 +576,8 @@ async def resolve_row(
             logger.exception(t("log.ai.approval_domain_callback_fail", p0=row.category, e=e))
             await _fail_linked_task(row, f"{type(e).__name__}: {e}", rejected=False)
             return f"⚠️ 裁决已记录（#{row.short_id} {'批准' if approved else '拒绝'}），但后续动作执行失败：{e}"
+    if not approved:
+        await _fail_linked_task(row, note or "拒绝")
     if not row.confirm_code_hash:
         return text
     if not approved:
@@ -599,22 +600,23 @@ async def resolve_row(
 
 
 def grant_tool_call(user_id: str, tool_name: str, args_repr: str = "") -> None:
-    """发放一次性工具放行。只认批准时冻结的那份参数。"""
-    _TOOL_GRANTS[(str(user_id), tool_name)] = _ToolGrant(time.time() + _TOOL_GRANT_TTL, args_repr)
+    """发放一次性工具放行。只认批准时冻结的那份参数，按参数隔离防并发覆盖。"""
+    now = time.time()
+    for stale_key in [k for k, exp in _TOOL_GRANTS.items() if exp <= now]:
+        del _TOOL_GRANTS[stale_key]
+    _TOOL_GRANTS[(str(user_id), tool_name, args_repr)] = now + _TOOL_GRANT_TTL
 
 
 def consume_tool_grant(user_id: str, tool_name: str, args_repr: str = "") -> bool:
-    key = (str(user_id), tool_name)
+    key = (str(user_id), tool_name, args_repr)
     if key not in _TOOL_GRANTS:
         return False
-    grant = _TOOL_GRANTS[key]
-    if grant.expires_at <= time.time():
-        del _TOOL_GRANTS[key]
-        return False
-    if grant.args_repr != args_repr:
-        return False
-    del _TOOL_GRANTS[key]
-    return True
+    expires_at = _TOOL_GRANTS.pop(key)
+    return expires_at > time.time()
+
+
+# 进程重启后 _TOOL_BODIES 丢失时的固定放行提示（供 delivery._card 识别并切换续作指引）
+RESTART_RECALL_HINT = "原来的调用不在这个进程里了。用相同参数再调用一次该工具会放行。"
 
 
 async def _on_resolve_tool_call(row: AIApprovalRequest, approved: bool, note: str) -> str:
@@ -626,7 +628,7 @@ async def _on_resolve_tool_call(row: AIApprovalRequest, approved: bool, note: st
         from .delivery import _payload_str
 
         grant_tool_call(row.operator_user_id, row.ref_key, _payload_str(row.payload_json, "args"))
-        return f"已批准 #{row.short_id}。原来的调用不在这个进程里了。用相同参数再调用一次该工具会放行。"
+        return f"已批准 #{row.short_id}。{RESTART_RECALL_HINT}"
     result = await body()
     if isinstance(result, str):
         return result
@@ -675,15 +677,52 @@ async def match_confirm_message(ev: Event) -> bool:
     return True
 
 
+async def hold_kanban_task_waiting(
+    task_id: str,
+    root_task_id: Optional[str] = None,
+    *,
+    pending_note: str = "",
+) -> None:
+    """将关联的非 adhoc 看板任务置为 waiting_approval 并刷新根状态，不复活已终结任务。"""
+    if not task_id or task_id.startswith("adhoc_"):
+        return
+    from datetime import datetime as _dt
+
+    from gsuid_core.ai_core.planning import kanban
+    from gsuid_core.ai_core.planning.models import AIAgentTask, AIAgentTaskLog
+
+    task = await AIAgentTask.get_by_id(task_id)
+    if task is None or task.status in ("completed", "failed", "cancelled"):
+        return
+    was_waiting = task.status == "waiting_approval"
+    update_fields = (
+        {"status": "waiting_approval", "failure_reason": pending_note[:4000], "updated_at": _dt.now()}
+        if pending_note
+        else {"status": "waiting_approval", "updated_at": _dt.now()}
+    )
+    await AIAgentTask.update_data_by_data(select_data={"id": task_id}, update_data=update_fields)
+    if pending_note and not was_waiting:
+        await AIAgentTaskLog.add_log(task_id, "approval", f"工具审批挂起：{pending_note[:400]}")
+    eff_root = root_task_id if root_task_id is not None else task.root_task_id
+    if eff_root and not eff_root.startswith("adhoc_"):
+        await kanban.refresh_root_status(eff_root)
+
+
 async def tool_call_gate(
     ev: Optional[Event],
     tool_name: str,
     tier: str,
     args_repr: str,
     run_body: Optional[Callable[[], Awaitable[object]]] = None,
+    *,
+    title: str = "",
+    effect: str = "",
+    dedupe_key: str = "",
 ) -> Optional[str]:
     """工具执行前的审批闸。返回 None=放行；返回字符串=挂起，运行器应结束本轮。"""
     if ev is None:
+        if tier == "master":
+            return "🚫 缺少会话身份上下文，拒绝执行需主人审批的操作。"
         logger.debug(t("log.ai.approval_name_ev_context_policy", tool_name=tool_name))
         return None
     operator = str(ev.user_id)
@@ -701,22 +740,66 @@ async def tool_call_gate(
         return None
     if consume_tool_grant(operator, tool_name, args_key):
         return None
-    dedupe = f"tool:{tool_name}:{operator}"
+
+    from gsuid_core.ai_core.planning.runtime import get_plan_context
+
+    plan_ctx = get_plan_context()
+    raw_tid = plan_ctx.task_id if plan_ctx is not None and plan_ctx.task_id else ""
+    # adhoc_* 仅提供临时工作区目录，无 AIAgentTask 库表行，不写任务表状态
+    linked_task_id = raw_tid if not raw_tid.startswith("adhoc_") else ""
+    root_tid = (plan_ctx.root_task_id or "") if plan_ctx is not None and linked_task_id else ""
+
+    if dedupe_key:
+        # 按 raw_tid（含 Kanban task_id 与 adhoc_*）隔离去重键，避免并发会话挂靠他人票据卡死或泄漏
+        dedupe = f"{dedupe_key}:{raw_tid}" if (raw_tid and raw_tid not in dedupe_key) else dedupe_key
+    else:
+        dedupe = f"tool:{tool_name}:{operator}:{raw_tid}" if raw_tid else f"tool:{tool_name}:{operator}"
     existing = await AIApprovalRequest.get_pending_by_dedupe(dedupe)
+    if existing is not None and _row_is_due(existing, int(time.time())):
+        await _expire_one(existing)
+        existing = None
     if existing is not None:
+        caller = current_caller_session_id()
+        if caller:
+            note_pending_session(caller)
+        if linked_task_id:
+            await hold_kanban_task_waiting(linked_task_id, root_tid, pending_note=existing.title)
         return halt_line(existing.short_id, delivered=False, reused=True)
+
+    payload: ApprovalPayload = {"args": args_key}
+    parent_sid = ""
+    if plan_ctx is not None and plan_ctx.agent_profile:
+        payload["agent_profile"] = plan_ctx.agent_profile
+    if plan_ctx is not None and raw_tid.startswith("adhoc_"):
+        payload["adhoc_task_id"] = raw_tid
+        if plan_ctx.root_task_id:
+            payload["adhoc_root_task_id"] = plan_ctx.root_task_id
+    if plan_ctx is not None and linked_task_id:
+        payload["task_id"] = linked_task_id
+        payload["root_task_id"] = root_tid
+        from gsuid_core.ai_core.planning.models import AIAgentTask
+
+        linked_task = await AIAgentTask.get_by_id(linked_task_id)
+        if linked_task is not None:
+            parent_sid = linked_task.session_id or ""
+
+    eff_title = title or f"工具调用请求: {tool_name}（{args_repr[:120]}）"
+    eff_effect = effect or f"调用工具 {tool_name}"
     row = await submit(
         category="tool_call",
-        title=f"工具调用请求: {tool_name}（{args_repr[:120]}）",
+        title=eff_title,
         ev=ev,
         audience="master" if tier == "master" else "user",
         ref_key=tool_name,
-        payload={"args": args_key},
+        payload=payload,
         dedupe_key=dedupe,
-        effect=f"调用工具 {tool_name}",
+        effect=eff_effect,
+        parent_session_id=parent_sid,
     )
     if row.status != "pending":
         return None
+    if linked_task_id:
+        await hold_kanban_task_waiting(linked_task_id, root_tid, pending_note=eff_title)
     if run_body is not None:
         remember_tool_body(row.request_id, run_body)
     delivered, reused = submit_meta(row.request_id)

@@ -311,6 +311,10 @@ def apply_mcp_overlay(node: AgentNode, overlay: MCPNodeOverlay) -> AgentNode:
         node.prompt = overlay["prompt"]
     if "boundary_override" in overlay:
         node.boundary_override = overlay["boundary_override"]
+    if "workspace_writable" in overlay:
+        node.workspace_writable = overlay["workspace_writable"]
+    if "allow_task_backfill" in overlay:
+        node.allow_task_backfill = overlay["allow_task_backfill"]
     if "master_only" in overlay:
         node.master_only = overlay["master_only"]
     if "tool_packs" in overlay:
@@ -355,6 +359,21 @@ def _overlay_list_field(
         del out[key]
 
 
+def _overlay_bool_field(
+    out: MCPNodeOverlay,
+    key: "Literal['master_only', 'workspace_writable', 'allow_task_backfill']",
+    base_value: bool,
+    provided: dict[str, Any],
+) -> None:
+    if key not in provided:
+        return
+    value = provided[key]
+    if isinstance(value, bool) and value != base_value:
+        out[key] = value
+    elif key in out:
+        del out[key]
+
+
 def compute_mcp_overlay(
     current: MCPNodeOverlay,
     base: AgentNode,
@@ -371,12 +390,9 @@ def compute_mcp_overlay(
     _overlay_str_field(out, "boundary_override", base.boundary_override, provided)
     _overlay_list_field(out, "match_keywords", base.match_keywords, provided)
     _overlay_list_field(out, "tool_packs", base.tool_packs, provided)
-    if "master_only" in provided:
-        value = provided["master_only"]
-        if isinstance(value, bool) and value != base.master_only:
-            out["master_only"] = value
-        elif "master_only" in out:
-            del out["master_only"]
+    _overlay_bool_field(out, "master_only", base.master_only, provided)
+    _overlay_bool_field(out, "workspace_writable", base.workspace_writable, provided)
+    _overlay_bool_field(out, "allow_task_backfill", base.allow_task_backfill, provided)
     return out
 
 

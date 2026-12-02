@@ -158,7 +158,14 @@ def test_auth_password_roles_and_ecdh_crypto(monkeypatch: pytest.MonkeyPatch) ->
 def test_persona_journal_read_routes_require_admin() -> None:
     from fastapi.testclient import TestClient
 
+    import gsuid_core.webconsole.kanban_api  # noqa: F401
     import gsuid_core.webconsole.persona_api  # noqa: F401
+    import gsuid_core.webconsole.plugins_api  # noqa: F401
+    import gsuid_core.webconsole.approvals_api  # noqa: F401
+    import gsuid_core.webconsole.artifacts_api  # noqa: F401
+    import gsuid_core.webconsole.workspace_api  # noqa: F401
+    import gsuid_core.webconsole.github_auth_api  # noqa: F401
+    import gsuid_core.webconsole.capability_agents_api  # noqa: F401
     from gsuid_core.webconsole.app_app import app
     from gsuid_core.webconsole.web_api import require_auth
 
@@ -168,6 +175,59 @@ def test_persona_journal_read_routes_require_admin() -> None:
         client = TestClient(app)
         assert client.get("/api/persona/tester/journal").status_code == 403
         assert client.get("/api/persona/tester/journal/archives").status_code == 403
+        # GitHub 写端点仅限管理员
+        assert client.post("/api/github/device/start").status_code == 403
+        assert client.post("/api/github/device/poll").status_code == 403
+        assert client.post("/api/github/disconnect").status_code == 403
+        assert client.put("/api/github/star/owner/repo-a").status_code == 403
+        assert client.delete("/api/github/star/owner/repo-a").status_code == 403
+        # 审批中心 / 工作区 / 看板读写 / 产物读写 / 能力代理写 / 插件服务写均仅限管理员
+        assert client.get("/api/ai/approvals/list").status_code == 403
+        assert client.post("/api/ai/approvals/req_1/resolve", json={"approved": True}).status_code == 403
+        assert client.get("/api/ai/kanban/board").status_code == 403
+        assert client.get("/api/ai/kanban/tasks/t1").status_code == 403
+        assert client.get("/api/ai/capability-agents/kanban-candidates").status_code == 403
+        assert client.get("/api/ai/kanban/tasks/t1/workspace/files").status_code == 403
+        assert client.get("/api/ai/kanban/tasks/t1/workspace/files/raw", params={"path": "a.txt"}).status_code == 403
+        assert (
+            client.post("/api/ai/kanban/tasks/t1/workspace/import", files={"upload": ("a.txt", b"x")}).status_code
+            == 403
+        )
+        assert (
+            client.post("/api/ai/kanban/tasks/t1/workspace/apply-patch", json={"patch_text": "diff"}).status_code == 403
+        )
+        assert (
+            client.post("/api/ai/kanban/tasks", json={"goal": "g", "subtasks": [{"description": "s"}]}).status_code
+            == 403
+        )
+        assert client.post("/api/ai/kanban/tasks/t1/pause").status_code == 403
+        assert client.post("/api/ai/kanban/tasks/t1/resume").status_code == 403
+        assert client.post("/api/ai/kanban/tasks/t1/fail", json={"reason": "x"}).status_code == 403
+        assert client.delete("/api/ai/kanban/tasks/t1/hard").status_code == 403
+        assert client.delete("/api/ai/kanban/tasks", params={"status": "failed"}).status_code == 403
+        assert client.post("/api/ai/kanban/subtasks/t1/respawn", json={}).status_code == 403
+        assert client.post("/api/ai/kanban/subtasks/t1/approve", json={"approved": True}).status_code == 403
+        assert client.patch("/api/ai/kanban/subtasks/t1", json={"goal": "x"}).status_code == 403
+        assert client.post("/api/ai/capability-agents/evaluate-mesh", json={"user_goal": "g"}).status_code == 403
+        assert (
+            client.post(
+                "/api/ai/capability-agents",
+                json={"node_id": "demo_u", "display_name": "d", "prompt": "p"},
+            ).status_code
+            == 403
+        )
+        assert client.patch("/api/ai/capability-agents/demo_u", json={"display_name": "d2"}).status_code == 403
+        assert client.delete("/api/ai/capability-agents/demo_u").status_code == 403
+        assert client.get("/api/ai/artifacts").status_code == 403
+        assert client.get("/api/ai/artifacts/art_1").status_code == 403
+        assert client.get("/api/ai/artifacts/art_1/raw").status_code == 403
+        assert client.delete("/api/ai/artifacts/art_1").status_code == 403
+        assert client.post("/api/ai/artifacts/art_1/extend-ttl").status_code == 403
+        assert client.post("/api/plugins/Demo/service", json={}).status_code == 403
+        assert client.post("/api/plugins/Demo/service/pm", json={}).status_code == 403
+        assert client.post("/api/plugins/Demo/sv/DemoSV", json={}).status_code == 403
+        assert client.post("/api/plugins/Demo/sv/DemoSV/pm", json={}).status_code == 403
+        assert client.post("/api/plugins/Demo/toggle", json={}).status_code == 403
     finally:
         del app.dependency_overrides[require_auth]
 
@@ -605,3 +665,846 @@ def test_web_fetch_ssrf_guard_blocks_private_and_redirect_targets(monkeypatch: p
     with pytest.raises(ValueError):
         asyncio.run(wf._fetch_via_local("https://public-ok.example/start"))
     assert visited_urls == ["https://public-ok.example/start"]
+
+
+def test_workspace_protection_sync_and_plugin_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """工作区保护与快照同步单一真值源、嵌套插件工具/钩子/节点生命周期及审批门回归契约。"""
+    import types
+
+    import gsuid_core.ai_core.approval.center as ac_mod
+    import gsuid_core.ai_core.planning.workspace as ws_mod
+    from gsuid_core.ai_core.register import (
+        _get_plugin_name_from_module,
+        _plugin_name_from_source_file,
+    )
+    from gsuid_core.ai_core.approval.models import action_failed
+    from gsuid_core.ai_core.planning.models import AIAgentArtifact
+
+    ws_root = tmp_path / "artifacts" / "root_1" / "task_1" / "workspace"
+    ws_root.mkdir(parents=True)
+    ceiling = tmp_path / "host_core"
+    (ceiling / "data" / "GsCore_BACKUP_PATH").mkdir(parents=True)
+    (ceiling / "data" / "ai_core" / "mcp").mkdir(parents=True)
+    (ceiling / "gsuid_core" / "plugins" / "DemoSelf").mkdir(parents=True)
+
+    synced_changes: list[list[tuple[Path, int]]] = []
+
+    async def _fake_register_artifacts(
+        root_task_id: str,
+        task_id: str,
+        workspace: Path,
+        changes: list[tuple[Path, int]],
+        agent_profile: str = "",
+        parent_task_id: str | None = None,
+    ) -> list[AIAgentArtifact]:
+        _ = root_task_id, task_id, workspace, agent_profile, parent_task_id
+        synced_changes.append(list(changes))
+        return []
+
+    monkeypatch.setattr(ws_mod, "register_workspace_artifacts", _fake_register_artifacts)
+
+    async def _exercise() -> None:
+        # 1) 脱敏环境变量隔离 HOME / USERPROFILE / TEMP / TMP / TMPDIR 与 GIT_CONFIG_NOSYSTEM
+        iso_home = ws_root.parent / "_isolated_home"
+        env_map = ws_mod.default_sanitized_workspace_env(isolated_home=iso_home)
+        expected_home = str(iso_home.resolve())
+        expected_tmp = str((iso_home / "_tmp").resolve())
+        assert env_map["HOME"] == expected_home and env_map["USERPROFILE"] == expected_home
+        assert env_map["TEMP"] == expected_tmp and env_map["TMP"] == expected_tmp and env_map["TMPDIR"] == expected_tmp
+        assert env_map["GIT_CONFIG_NOSYSTEM"] == "1"
+
+        # 2) 路径语法与宿主敏感保护单一真值源（覆盖 .env.*、DB/WAL/Journal、配置文件、受保护目录与自定义禁写前缀）
+        assert ws_mod.validate_raw_path_syntax("data/config.json::$DATA") != ""
+        assert ws_mod.validate_raw_path_syntax("a\x00b") != ""
+        assert ws_mod.validate_raw_path_syntax("pkg/mod.py") == ""
+
+        for blocked in (
+            ceiling / ".env",
+            ceiling / ".env.production.local",
+            ceiling / "data" / "config.json",
+            ceiling / "data" / "webconsole_sessions.json",
+            ceiling / "data" / "ai_core" / "qdrant_configs.json",
+            ceiling / "data" / "ai_core" / "mcp" / "s.json",
+            ceiling / "data" / "GsCore_BACKUP_PATH" / "snap.txt",
+            ceiling / "data" / "GsData.db-journal",
+            ceiling / ".git" / "config",
+        ):
+            assert ws_mod.is_protected_host_path(blocked, ceiling=ceiling, for_write=False), f"应拒绝: {blocked}"
+        assert not ws_mod.is_protected_host_path(ceiling / ".env.example", ceiling=ceiling, for_write=False)
+        assert not ws_mod.is_protected_host_path(
+            ceiling / "gsuid_core" / "plugins" / "DemoSelf" / "a.py",
+            ceiling=ceiling,
+            for_write=False,
+            extra_write_blocked_prefixes=(("gsuid_core", "plugins", "demoself"),),
+        )
+        assert ws_mod.is_protected_host_path(
+            ceiling / "gsuid_core" / "plugins" / "DemoSelf" / "a.py",
+            ceiling=ceiling,
+            for_write=True,
+            extra_write_blocked_prefixes=(("gsuid_core", "plugins", "demoself"),),
+        )
+        # resolve_safe_path 与 _can_auto_import_file 均已接入统一守卫（沙箱内允许 config.json）
+        from gsuid_core.ai_core.planning.runtime import PlanRunContext
+
+        assert ws_mod.resolve_safe_path("data/config.json", ws_root)[0] == (ws_root / "data" / "config.json").resolve()
+        assert ws_mod.resolve_safe_path(".env.local", ws_root)[0] is None
+        assert ws_mod.resolve_safe_path("note.txt::$DATA", ws_root)[0] is None
+        monkeypatch.setattr(ws_mod, "gs_data_path", ceiling / "data")
+        monkeypatch.setattr(ws_mod, "core_path", ceiling / "gsuid_core")
+        pctx_guard = PlanRunContext(task_id="t1", step_id=None, root_task_id="r1", artifact_workspace=ws_root)
+        assert not ws_mod._can_auto_import_file(ceiling / "data" / "gscoder" / "repos.json", pctx_guard)
+        assert not ws_mod._can_auto_import_file(ceiling / "data" / "demo" / "app.db-wal", pctx_guard)
+        assert ws_mod._can_auto_import_file(ceiling / "data" / "demo" / "chart.png", pctx_guard)
+
+        # 3) 工作区文件同步去重与快照差量过滤（跳过缓存、日志与 WAL 文件）
+        synced_mtimes: dict[str, float] = {}
+        mod_file = ws_root / "pkg" / "mod.py"
+        mod_file.parent.mkdir(parents=True)
+        mod_file.write_text("x = 1\n", encoding="utf-8")
+        await ws_mod.sync_workspace_file(
+            mod_file,
+            artifact_root=ws_root,
+            root_task_id="root_1",
+            task_id="task_1",
+            agent_profile="coder_agent",
+            synced_mtimes=synced_mtimes,
+        )
+        assert len(synced_changes) == 1 and synced_changes[0][0][0].name == "mod.py"
+        await ws_mod.sync_workspace_file(
+            mod_file,
+            artifact_root=ws_root,
+            root_task_id="root_1",
+            task_id="task_1",
+            agent_profile="coder_agent",
+            synced_mtimes=synced_mtimes,
+        )
+        assert len(synced_changes) == 1
+
+        before = ws_mod.take_filtered_workspace_snapshot(ws_root, ws_root)
+        (ws_root / "generated.json").write_text("{}", encoding="utf-8")
+        (ws_root / "cache.db-wal").write_bytes(b"wal")
+        (ws_root / ".coder_logs").mkdir(exist_ok=True)
+        (ws_root / ".coder_logs" / "a.log").write_text("log", encoding="utf-8")
+        diff_res = ws_mod.diff_filtered_workspace_snapshot(ws_root, ws_root, before)
+        diff_names = {p.name for p, _, _ in diff_res}
+        assert "generated.json" in diff_names
+        assert not (diff_names & {"cache.db-wal", "a.log"})
+
+        # 4) 嵌套插件源码路径归属推断（P0-2）、action_failed 识别 ⛔（P0-7）与并发 _TOOL_GRANTS 不串味
+        fake_code = types.CodeType(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            b"",
+            (),
+            (),
+            (),
+            str(tmp_path / "plugins" / "gsuid_core" / "gsuid_core" / "plugins" / "DemoNested" / "tools.py"),
+            "fake_tool",
+            "fake_tool",
+            1,
+            b"",
+            b"",
+            (),
+            (),
+        )
+        fake_fn = types.FunctionType(fake_code, {})
+        assert _plugin_name_from_source_file(fake_fn) == "DemoNested"
+        assert _get_plugin_name_from_module("DemoNested.tools", func=fake_fn) == "DemoNested"
+        assert _get_plugin_name_from_module("gsuid_core.buildin_plugins.core_command.demo", func=fake_fn) == "core"
+        from gsuid_core.ai_core.agent_node.registry import _plugin_name_from_path
+
+        assert (
+            _plugin_name_from_path(
+                str(tmp_path / "plugins" / "gsuid_core" / "gsuid_core" / "plugins" / "DemoNested" / "node.py")
+            )
+            == "DemoNested"
+        )
+        assert action_failed("⛔ 安全中止：TOCTOU 防掉包拦截")
+
+        ac_mod._TOOL_GRANTS.clear()
+        ac_mod.grant_tool_call("u1", "coder_shell", "args_a")
+        ac_mod.grant_tool_call("u1", "coder_shell", "args_b")
+        assert ac_mod.consume_tool_grant("u1", "coder_shell", "args_a")
+        assert ac_mod.consume_tool_grant("u1", "coder_shell", "args_b")
+        assert not ac_mod.consume_tool_grant("u1", "coder_shell", "args_a")
+
+        # 5) AgentNodeDTO 与 capability_agents_api 往返保留 workspace_writable / allow_task_backfill
+        import gsuid_core.ai_core.capability_agents.persistence as cap_persist
+        from gsuid_core.ai_core.agent_node import AgentNode
+        from gsuid_core.webconsole.capability_agents_api import (
+            PatchNodeRequest,
+            CreateNodeRequest,
+            patch_capability_agent,
+            create_capability_agent,
+            delete_capability_agent,
+        )
+        from gsuid_core.ai_core.capability_agents.persistence import _dto_to_node, _node_to_dto
+
+        dto = _node_to_dto(
+            AgentNode(
+                node_id="custom_writer",
+                display_name="自定义写入节点",
+                prompt="p",
+                shared_tool_names=["demo_shared_tool"],
+                workspace_writable=True,
+                allow_task_backfill=False,
+                source="user",
+            )
+        )
+        assert "workspace_writable" in dto and dto["workspace_writable"] is True
+        assert "allow_task_backfill" in dto and dto["allow_task_backfill"] is False
+        assert "shared_tool_names" in dto and dto["shared_tool_names"] == ["demo_shared_tool"]
+        restored = _dto_to_node(dict(dto))
+        assert (
+            restored is not None
+            and restored.workspace_writable is True
+            and restored.allow_task_backfill is False
+            and restored.shared_tool_names == ["demo_shared_tool"]
+        )
+
+        # MCP 节点覆盖层必须保留 workspace_writable / allow_task_backfill 差量并可落盘回读
+        from gsuid_core.ai_core.mcp.node_profile import apply_mcp_overlay, compute_mcp_overlay
+
+        monkeypatch.setattr(cap_persist, "_MCP_OVERLAY_DIR", tmp_path / "cap_agents" / "mcp")
+        mcp_base = AgentNode(node_id="mcp_demo", display_name="Demo MCP", prompt="p", source="mcp")
+        mcp_ov = compute_mcp_overlay(
+            cap_persist.MCPNodeOverlay(),
+            mcp_base,
+            {"workspace_writable": True, "allow_task_backfill": False},
+        )
+        cap_persist.save_mcp_overlay("mcp_demo", mcp_ov)
+        loaded_ov = cap_persist.load_mcp_overlay("mcp_demo")
+        assert "workspace_writable" in loaded_ov and loaded_ov["workspace_writable"] is True
+        assert "allow_task_backfill" in loaded_ov and loaded_ov["allow_task_backfill"] is False
+        merged_mcp = apply_mcp_overlay(
+            AgentNode(node_id="mcp_demo", display_name="Demo MCP", prompt="p", source="mcp"),
+            loaded_ov,
+        )
+        assert merged_mcp.workspace_writable is True and merged_mcp.allow_task_backfill is False
+
+        monkeypatch.setattr(cap_persist, "_PERSIST_DIR", tmp_path / "cap_agents")
+        admin_sess = make_session_record("admin")
+        created_res = await create_capability_agent(
+            CreateNodeRequest.model_validate(
+                {
+                    "node_id": "tmp_user_patch_node",
+                    "display_name": "可写用户节点",
+                    "prompt": "p",
+                    "workspace_writable": True,
+                    "allow_task_backfill": False,
+                }
+            ),
+            admin_sess,
+        )
+        assert created_res["status"] == 0
+        patched_res = await patch_capability_agent(
+            "tmp_user_patch_node",
+            PatchNodeRequest(display_name="改名不丢字段"),
+            admin_sess,
+        )
+        assert patched_res["status"] == 0
+        assert patched_res["data"]["workspace_writable"] is True
+        assert patched_res["data"]["allow_task_backfill"] is False
+        assert (await delete_capability_agent("tmp_user_patch_node", admin_sess))["status"] == 0
+
+        # 6) 插件热重载摘钩匹配 plugins.<Name>.* 与卸载插件 AgentNode 恢复被覆盖内置/用户节点
+        from gsuid_core.ai_core.hooks import AgentHookPoint, HookRegistration, drop_hooks_for_module
+        from gsuid_core.ai_core.agent_node import (
+            get_node,
+            register_agent_node,
+            unregister_agent_node,
+            unregister_nodes_of_plugin,
+        )
+        from gsuid_core.ai_core.hooks.registry import _REGISTRY as _HOOK_REG
+        from gsuid_core.ai_core.agent_node.registry import _NODES as _NODE_REG
+
+        def _dummy_hook(_ctx: object) -> None:
+            return None
+
+        _HOOK_REG.setdefault(AgentHookPoint.AFTER_RUN, []).extend(
+            [
+                HookRegistration(
+                    point=AgentHookPoint.AFTER_RUN,
+                    func=_dummy_hook,
+                    priority=500,
+                    order=999999,
+                    module="plugins.DemoNested.DemoNested.hooks",
+                    kit_id=None,
+                    create_by=None,
+                    personas=None,
+                    include_subagent=False,
+                    include_correction=False,
+                    include_framework=False,
+                    timeout_ms=500,
+                ),
+                HookRegistration(
+                    point=AgentHookPoint.AFTER_RUN,
+                    func=_dummy_hook,
+                    priority=500,
+                    order=999998,
+                    module="gsuid_core.ai_core.approval.hooks",
+                    kit_id=None,
+                    create_by=None,
+                    personas=None,
+                    include_subagent=False,
+                    include_correction=False,
+                    include_framework=False,
+                    timeout_ms=500,
+                ),
+            ]
+        )
+        assert drop_hooks_for_module("DemoNested") == 1
+        assert drop_hooks_for_module("approval") == 0
+        _HOOK_REG[AgentHookPoint.AFTER_RUN] = [
+            h for h in _HOOK_REG[AgentHookPoint.AFTER_RUN] if h.module != "gsuid_core.ai_core.approval.hooks"
+        ]
+
+        register_agent_node(
+            AgentNode(node_id="tmp_builtin_shadow_test", display_name="内置", prompt="b", source="builtin")
+        )
+        register_agent_node(
+            AgentNode(node_id="tmp_builtin_after_test", display_name="后置内置", prompt="b2", source="builtin")
+        )
+        register_agent_node(
+            AgentNode(
+                node_id="tmp_builtin_shadow_test",
+                display_name="插件覆盖",
+                prompt="p",
+                source="plugin",
+                plugin="DemoNested",
+            )
+        )
+        assert unregister_nodes_of_plugin("DemoNested") == 1
+        restored_builtin = get_node("tmp_builtin_shadow_test")
+        assert restored_builtin is not None and restored_builtin.source == "builtin"
+        node_keys = list(_NODE_REG.keys())
+        assert node_keys.index("tmp_builtin_shadow_test") < node_keys.index("tmp_builtin_after_test")
+        unregister_agent_node("tmp_builtin_shadow_test")
+        unregister_agent_node("tmp_builtin_after_test")
+
+        register_agent_node(
+            AgentNode(node_id="tmp_user_shadow_test", display_name="用户节点", prompt="u", source="user")
+        )
+        register_agent_node(
+            AgentNode(
+                node_id="tmp_user_shadow_test",
+                display_name="插件覆盖用户",
+                prompt="p",
+                source="plugin",
+                plugin="DemoNested",
+            )
+        )
+        assert unregister_nodes_of_plugin("DemoNested") == 1
+        restored_user = get_node("tmp_user_shadow_test")
+        assert restored_user is not None and restored_user.source == "user"
+        unregister_agent_node("tmp_user_shadow_test")
+
+    asyncio.run(_exercise())
+
+
+def test_capability_agent_tool_approval_suspend_resume_and_reject(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """能力代理工具审批契约：flush 不断链挂起、看板单票续作 + 二次 AFTER_RUN + 清 failure_reason、拒绝与去重落态。"""
+    from pydantic_ai.models.test import TestModel
+
+    import gsuid_core.ai_core.gs_agent as gs_agent_mod
+    import gsuid_core.ai_core.session_logger as slog_mod
+    import gsuid_core.ai_core.approval.center as ac_mod
+    import gsuid_core.ai_core.planning.kanban as kanban_mod
+    import gsuid_core.ai_core.planning.workspace as ws_mod
+    import gsuid_core.utils.database.base_models as base_models
+    import gsuid_core.ai_core.planning.kanban_executor as kexec_mod
+    from tests._support import isolated_sqlite_db
+    from gsuid_core.models import Event
+    from gsuid_core.ai_core import approval as approval_center
+    from gsuid_core.ai_core.hooks import (
+        AgentHookPoint,
+        AgentHookContext,
+        on_agent_hook,
+        drop_hooks_for_kit,
+    )
+    from gsuid_core.ai_core.agent_node import AgentNode, register_agent_node, unregister_agent_node
+    from gsuid_core.webconsole.kanban_api import (
+        SubtaskApproveRequest,
+        SubtaskRespawnRequest,
+        approve_kanban_subtask,
+        respawn_kanban_subtask,
+    )
+    from gsuid_core.ai_core.approval.models import (
+        AIApprovalRequest,
+        bind_caller_session,
+        reset_caller_session,
+        text_is_approval_halt,
+    )
+    from gsuid_core.ai_core.planning.kanban import create_kanban_tree
+    from gsuid_core.ai_core.planning.models import AIAgentTask
+    from gsuid_core.ai_core.planning.runtime import (
+        PlanRunContext,
+        get_plan_context,
+        bind_plan_context,
+        reset_plan_context,
+    )
+    from gsuid_core.ai_core.session_registry import get_ai_session_registry
+    from gsuid_core.ai_core.capability_agents.runner import (
+        CAPABILITY_AGENT_ERROR_PREFIX,
+        run_capability_agent,
+    )
+
+    sub_logs = tmp_path / "session_logs" / "subagents"
+    main_logs = tmp_path / "session_logs"
+    sub_logs.mkdir(parents=True)
+    monkeypatch.setattr(slog_mod, "AI_SESSION_LOGS_PATH", main_logs)
+    monkeypatch.setattr(slog_mod, "AI_SUBAGENT_LOGS_PATH", sub_logs)
+    monkeypatch.setattr(ws_mod, "ARTIFACT_ROOT", tmp_path / "artifacts")
+    monkeypatch.setattr(gs_agent_mod, "get_model_for_task", lambda _lvl, _kind=None: TestModel())
+
+    async def _noop_delivery(**_kw: object) -> None:
+        return None
+
+    monkeypatch.setattr(kexec_mod, "_finish_capability_delivery", _noop_delivery)
+
+    executed_bodies: list[str] = []
+    after_run_events: list[tuple[str, str, str, str, str]] = []
+    kit_id = "test.cap_approval_lifecycle"
+
+    @on_agent_hook(
+        AgentHookPoint.AFTER_RUN,
+        create_by=("CapabilityAgent",),
+        include_subagent=True,
+        kit_id=kit_id,
+    )
+    async def _observe_after_run(hctx: AgentHookContext) -> None:
+        pctx = get_plan_context()
+        tid = pctx.task_id if pctx is not None else ""
+        t_row = await AIAgentTask.get_by_id(tid) if tid else None
+        t_status = t_row.status if t_row is not None else "none"
+        after_run_events.append((hctx.session_id, tid, t_status, hctx.result_text or "", hctx.query or ""))
+
+    async def _fake_agent_run(
+        self: gs_agent_mod.GsCoreAIAgent,
+        user_message: object,
+        ev: Event | None = None,
+        is_framework_injection: bool = False,
+        **_kw: object,
+    ) -> str:
+        tok = bind_caller_session(self.session_id)
+        try:
+            if self._session_logger is not None:
+                if is_framework_injection:
+                    self._session_logger.log_system_injection(str(user_message))
+                else:
+                    self._session_logger.log_user_input(str(user_message))
+            if is_framework_injection:
+                return "审批动作已生效，子任务执行完毕。"
+            if "检查禁止回填" in str(user_message):
+                return "无需审批直接完成"
+            dedupe = "shared:gate:demo" if "SHARED_DEDUPE" in str(user_message) else ""
+
+            async def _frozen_action() -> str:
+                executed_bodies.append(self.session_id)
+                return "✅ 已单次安装示例模块"
+
+            halt = await approval_center.tool_call_gate(
+                ev,
+                "demo_install_tool",
+                "master",
+                str(user_message)[:80],
+                _frozen_action,
+                title="申请单次安装示例模块",
+                effect="写入示例插件目录",
+                dedupe_key=dedupe,
+            )
+            return halt or "无需审批直接完成"
+        finally:
+            reset_caller_session(tok)
+
+    monkeypatch.setattr(gs_agent_mod.GsCoreAIAgent, "run", _fake_agent_run)
+
+    async def _scenario() -> None:
+        async with isolated_sqlite_db(tmp_path, monkeypatch) as (_engine, maker):
+            monkeypatch.setattr(base_models, "_db_initialized", True)
+            monkeypatch.setattr(kanban_mod, "async_maker", maker)
+            approval_center.register_builtin_categories()
+            register_agent_node(
+                AgentNode(
+                    node_id="test_gate_coder",
+                    display_name="测试审批编码节点",
+                    prompt="测试节点",
+                    workspace_writable=True,
+                    source="plugin",
+                    plugin="TestGatePlugin",
+                )
+            )
+            ev = Event(
+                bot_id="console",
+                bot_self_id="100000000",
+                msg_id="m_gate_1",
+                user_type="direct",
+                group_id=None,
+                user_id="100000001",
+                user_pm=0,
+            )
+            try:
+                root, children = await create_kanban_tree(
+                    goal="测试工具审批挂起与续作",
+                    owner_user_id="100000001",
+                    scope_key="user:100000001",
+                    bot_id="console",
+                    persona_name=None,
+                    subtasks=[
+                        {"description": "待批准子任务", "agent_profile": "test_gate_coder"},
+                        {"description": "待拒绝子任务", "agent_profile": "test_gate_coder"},
+                        {"description": "撞去重子任务", "agent_profile": "test_gate_coder"},
+                    ],
+                )
+                child_ok, child_rej, child_dup = children
+                for ch in children:
+                    await AIAgentTask.update_data_by_data(select_data={"id": ch.id}, update_data={"status": "running"})
+
+                # 0) 缺失事件上下文时 master 审批门必须 fail-closed 拒放行
+                missing_ev_halt = await approval_center.tool_call_gate(
+                    None,
+                    "demo_install_tool",
+                    "master",
+                    "no-ev",
+                )
+                assert missing_ev_halt is not None and "缺少会话身份上下文" in missing_ev_halt
+
+                # ── 1) 挂起 → flush 不断链 → 看板批准端点复用原 tool_call 票 → 续作完成 + 二次 AFTER_RUN ──
+                ws_ok = ws_mod.ensure_workspace(root.id, child_ok.id, agent_profile="test_gate_coder")
+                ctx_ok = PlanRunContext(
+                    task_id=child_ok.id,
+                    root_task_id=root.id,
+                    artifact_workspace=ws_ok,
+                    allowed_write_roots=[ws_ok],
+                    agent_profile="test_gate_coder",
+                )
+                suffix_ok = f"kanban_{root.id}_{child_ok.id}"
+                sid_ok = f"capagent_test_gate_coder_{suffix_ok}"
+                tok_ok = bind_plan_context(ctx_ok)
+                try:
+                    out_halt = await run_capability_agent(
+                        "test_gate_coder",
+                        "安装示例模块 A",
+                        ev,
+                        session_id_suffix=suffix_ok,
+                    )
+                finally:
+                    reset_plan_context(tok_ok)
+
+                assert text_is_approval_halt(out_halt)
+                held_ok = await AIAgentTask.get_by_id(child_ok.id)
+                assert held_ok is not None and held_ok.status == "waiting_approval"
+                assert held_ok.failure_reason == "申请单次安装示例模块"
+
+                # 会话保持在注册表且日志已 flush 落盘、未写入 session_ended
+                kept_agent = get_ai_session_registry().get_ai_session(sid_ok)
+                assert kept_agent is not None and kept_agent._session_logger is not None
+                log_file_ok = kept_agent._session_logger._file_path
+                assert log_file_ok.is_file()
+                flushed_json = json.loads(log_file_ok.read_text(encoding="utf-8"))
+                assert flushed_json["ended_at"] is None
+                assert after_run_events[-1][:3] == (sid_ok, child_ok.id, "waiting_approval")
+                from gsuid_core.ai_core.planning.models import AIAgentTaskLog
+
+                ok_logs = await AIAgentTaskLog.get_for_task(child_ok.id)
+                assert any(lg.event_type == "approval" for lg in ok_logs)
+
+                admin_session = make_session_record("admin")
+                # 看板批准端点直接命中关联的 tool_call 票据，不额外伪造 kanban_subtask 票据
+                resp_ok = await approve_kanban_subtask(
+                    child_ok.id,
+                    SubtaskApproveRequest(approved=True, note="同意安装"),
+                    _=admin_session,
+                )
+                assert resp_ok["status"] == 0
+                assert await AIApprovalRequest.list_pending(category="kanban_subtask", ref_key=child_ok.id) == []
+                assert executed_bodies == [sid_ok]
+
+                done_ok = await AIAgentTask.get_by_id(child_ok.id)
+                assert done_ok is not None and done_ok.status == "completed"
+                assert done_ok.failure_reason is None
+                assert after_run_events[-1][:3] == (sid_ok, child_ok.id, "completed")
+                assert after_run_events[-1][4] == "待批准子任务"
+                assert not get_ai_session_registry().has_ai_session(sid_ok)
+                closed_json = json.loads(log_file_ok.read_text(encoding="utf-8"))
+                assert closed_json["ended_at"] is not None
+
+                # ── 2) 同任务去重复用 + 兄弟子任务隔离独立票据 + 拒绝带错误前缀回传 AFTER_RUN ──
+                ws_rej = ws_mod.ensure_workspace(root.id, child_rej.id, agent_profile="test_gate_coder")
+                ctx_rej = PlanRunContext(
+                    task_id=child_rej.id,
+                    root_task_id=root.id,
+                    artifact_workspace=ws_rej,
+                    allowed_write_roots=[ws_rej],
+                    agent_profile="test_gate_coder",
+                )
+                suffix_rej = f"kanban_{root.id}_{child_rej.id}"
+                sid_rej = f"capagent_test_gate_coder_{suffix_rej}"
+                tok_rej = bind_plan_context(ctx_rej)
+                try:
+                    out_rej_halt = await run_capability_agent(
+                        "test_gate_coder",
+                        "SHARED_DEDUPE 危险操作",
+                        ev,
+                        session_id_suffix=suffix_rej,
+                    )
+                    # 同一子任务重复触发同 dedupe_key 复用原票据
+                    same_task_dup = await approval_center.tool_call_gate(
+                        ev,
+                        "demo_install_tool",
+                        "master",
+                        "same-task-dup",
+                        dedupe_key="shared:gate:demo",
+                    )
+                finally:
+                    reset_plan_context(tok_rej)
+                assert text_is_approval_halt(out_rej_halt)
+                rej_tickets = await AIApprovalRequest.list_pending_for_task(child_rej.id)
+                assert len(rej_tickets) == 1
+                from gsuid_core.ai_core.approval.models import halt_line
+
+                assert same_task_dup == halt_line(rej_tickets[0].short_id, delivered=False, reused=True)
+                assert get_ai_session_registry().has_ai_session(sid_rej)
+
+                # 兄弟子任务使用相同显式 dedupe_key 时应自动按 task_id 隔离建独立票据，不被前票孤立卡死
+                ws_dup = ws_mod.ensure_workspace(root.id, child_dup.id, agent_profile="test_gate_coder")
+                ctx_dup = PlanRunContext(
+                    task_id=child_dup.id,
+                    root_task_id=root.id,
+                    artifact_workspace=ws_dup,
+                    allowed_write_roots=[ws_dup],
+                    agent_profile="test_gate_coder",
+                )
+                tok_dup = bind_plan_context(ctx_dup)
+                try:
+                    dup_halt = await approval_center.tool_call_gate(
+                        ev,
+                        "demo_install_tool",
+                        "master",
+                        "dup",
+                        dedupe_key="shared:gate:demo",
+                    )
+                finally:
+                    reset_plan_context(tok_dup)
+                assert dup_halt is not None and text_is_approval_halt(dup_halt)
+                held_dup = await AIAgentTask.get_by_id(child_dup.id)
+                assert held_dup is not None and held_dup.status == "waiting_approval"
+                dup_tickets = await AIApprovalRequest.list_pending_for_task(child_dup.id)
+                assert len(dup_tickets) == 1
+
+                # 拒绝 child_rej → 转为 failed 且 AFTER_RUN 收到错误前缀；child_dup 独立票据保持可用
+                resp_rej = await approve_kanban_subtask(
+                    child_rej.id,
+                    SubtaskApproveRequest(approved=False, note="拒绝该操作"),
+                    _=admin_session,
+                )
+                assert resp_rej["status"] == 0
+                failed_rej = await AIAgentTask.get_by_id(child_rej.id)
+                assert failed_rej is not None and failed_rej.status == "failed"
+                assert failed_rej.failure_reason is not None and "拒绝该操作" in failed_rej.failure_reason
+                assert not get_ai_session_registry().has_ai_session(sid_rej)
+                assert after_run_events[-1][:3] == (sid_rej, child_rej.id, "failed")
+                assert after_run_events[-1][3].startswith(CAPABILITY_AGENT_ERROR_PREFIX)
+                assert after_run_events[-1][4] == "待拒绝子任务"
+                assert len(await AIApprovalRequest.list_pending_for_task(child_dup.id)) == 1
+                # 同任务若存在多张挂起票，看板拒绝应一并清理，不留僵尸票
+                tok_dup2 = bind_plan_context(ctx_dup)
+                try:
+                    dup_halt2 = await approval_center.tool_call_gate(
+                        ev,
+                        "demo_install_tool",
+                        "master",
+                        "dup-second",
+                        dedupe_key="shared:gate:demo:extra",
+                    )
+                finally:
+                    reset_plan_context(tok_dup2)
+                assert dup_halt2 is not None and len(await AIApprovalRequest.list_pending_for_task(child_dup.id)) == 2
+                resp_dup_rej = await approve_kanban_subtask(
+                    child_dup.id,
+                    SubtaskApproveRequest(approved=False, note="独立拒绝兄弟票"),
+                    _=admin_session,
+                )
+                assert resp_dup_rej["status"] == 0
+                assert await AIApprovalRequest.list_pending_for_task(child_dup.id) == []
+                failed_dup = await AIAgentTask.get_by_id(child_dup.id)
+                assert failed_dup is not None and failed_dup.status == "failed"
+
+                # 已终结任务（failed/cancelled）触发 hold_kanban_task_waiting 绝不复活回 waiting_approval
+                await ac_mod.hold_kanban_task_waiting(child_dup.id, root.id, pending_note="迟到的挂起")
+                still_failed = await AIAgentTask.get_by_id(child_dup.id)
+                assert still_failed is not None and still_failed.status == "failed"
+
+                # ── 3) adhoc 能力代理挂起后，_bind_task 能按冻结的 adhoc_* 重建原沙箱 PlanRunContext ──
+                import gsuid_core.ai_core.approval.delivery as delivery_mod
+
+                adhoc_ws = ws_mod.ensure_workspace("adhoc_sess_1", "adhoc_coder_1", agent_profile="test_gate_coder")
+                adhoc_ctx = PlanRunContext(
+                    task_id="adhoc_coder_1",
+                    root_task_id="adhoc_sess_1",
+                    artifact_workspace=adhoc_ws,
+                    allowed_write_roots=[adhoc_ws],
+                    agent_profile="test_gate_coder",
+                )
+                tok_adhoc = bind_plan_context(adhoc_ctx)
+                try:
+                    adhoc_halt = await approval_center.tool_call_gate(
+                        ev,
+                        "demo_install_tool",
+                        "master",
+                        "adhoc-op",
+                        dedupe_key="adhoc:gate:ws",
+                    )
+                finally:
+                    reset_plan_context(tok_adhoc)
+                assert adhoc_halt is not None and text_is_approval_halt(adhoc_halt)
+                adhoc_row = await AIApprovalRequest.get_pending_by_dedupe("adhoc:gate:ws:adhoc_coder_1")
+                assert adhoc_row is not None
+                adhoc_payload = json.loads(adhoc_row.payload_json)
+                assert "task_id" not in adhoc_payload
+                assert adhoc_payload["adhoc_task_id"] == "adhoc_coder_1"
+                assert adhoc_payload["adhoc_root_task_id"] == "adhoc_sess_1"
+                # 并发第二个 adhoc 会话撞同 dedupe_key 时应隔离建独立票，避免会话泄漏
+                adhoc_ctx2 = PlanRunContext(
+                    task_id="adhoc_coder_2",
+                    root_task_id="adhoc_sess_2",
+                    artifact_workspace=adhoc_ws,
+                    allowed_write_roots=[adhoc_ws],
+                    agent_profile="test_gate_coder",
+                )
+                tok_adhoc2 = bind_plan_context(adhoc_ctx2)
+                try:
+                    adhoc_halt2 = await approval_center.tool_call_gate(
+                        ev,
+                        "demo_install_tool",
+                        "master",
+                        "adhoc-op-2",
+                        dedupe_key="adhoc:gate:ws",
+                    )
+                finally:
+                    reset_plan_context(tok_adhoc2)
+                assert adhoc_halt2 is not None and text_is_approval_halt(adhoc_halt2)
+                adhoc_row2 = await AIApprovalRequest.get_pending_by_dedupe("adhoc:gate:ws:adhoc_coder_2")
+                assert adhoc_row2 is not None and adhoc_row2.request_id != adhoc_row.request_id
+                rebound_tok = await delivery_mod._bind_task(adhoc_row)
+                assert rebound_tok is not None
+                try:
+                    rebound_ctx = get_plan_context()
+                    assert rebound_ctx is not None
+                    assert rebound_ctx.task_id == "adhoc_coder_1"
+                    assert rebound_ctx.artifact_workspace == adhoc_ws
+                finally:
+                    reset_plan_context(rebound_tok)
+
+                # ── 4) 重启后审批放行文案切换、同会话并发拒票透传、缺 agent_profile 回查与统一挂起刷新根状态 ──
+                await AIApprovalRequest.add(
+                    request_id="req_sib_rej",
+                    short_id="SR01",
+                    category="tool_call",
+                    title="被拒并发动作",
+                    audience="master",
+                    origin_session_id="capagent_sib_session",
+                    operator_user_id="100000001",
+                    status="rejected",
+                    resolved_note="高危动作拒批",
+                    created_at=100,
+                    resolved_at=120,
+                )
+                sib_ok_row = AIApprovalRequest(
+                    request_id="req_sib_ok",
+                    short_id="SO02",
+                    category="tool_call",
+                    title="批准动作",
+                    audience="master",
+                    origin_session_id="capagent_sib_session",
+                    operator_user_id="100000001",
+                    created_at=100,
+                )
+                sib_card = await delivery_mod._card(sib_ok_row, "已执行。")
+                assert "同会话已拒/超时（请勿重试）" in sib_card and "#SR01" in sib_card
+
+                restart_card = await delivery_mod._card(
+                    adhoc_row,
+                    f"已批准 #{adhoc_row.short_id}。{ac_mod.RESTART_RECALL_HINT}",
+                )
+                assert "已批准（待重新执行）" in restart_card
+                assert "重新调用刚批准的工具" in restart_card
+                assert "不要重做刚批准的那一步" not in restart_card
+
+                no_profile_row = AIApprovalRequest(
+                    request_id="req_no_prof",
+                    short_id="NP01",
+                    category="kanban_subtask",
+                    title="补票测试",
+                    audience="master",
+                    ref_key=child_ok.id,
+                    operator_user_id="100000001",
+                    origin_session_id=sid_ok,
+                    payload_json=json.dumps({"task_id": child_ok.id, "root_task_id": root.id}),
+                )
+                assert await delivery_mod._resolve_agent_profile(no_profile_row) == "test_gate_coder"
+
+                root_p, children_p = await create_kanban_tree(
+                    goal="测试重派主人门与暂停刷新根状态",
+                    owner_user_id="100000099",
+                    scope_key="user:100000099",
+                    bot_id="console",
+                    persona_name=None,
+                    subtasks=[{"description": "普通用户子任务", "agent_profile": "test_gate_coder"}],
+                )
+                child_p = children_p[0]
+                await AIAgentTask.update_data_by_data(select_data={"id": root_p.id}, update_data={"status": "running"})
+                await AIAgentTask.update_data_by_data(select_data={"id": child_p.id}, update_data={"status": "running"})
+                await ac_mod.hold_kanban_task_waiting(child_p.id, root_p.id)
+                refreshed_root = await AIAgentTask.get_by_id(root_p.id)
+                assert refreshed_root is not None and refreshed_root.status == "waiting_approval"
+
+                register_agent_node(
+                    AgentNode(
+                        node_id="test_master_only_node",
+                        display_name="主人专用测试节点",
+                        prompt="m",
+                        master_only=True,
+                        allow_task_backfill=False,
+                        source="plugin",
+                        plugin="TestGatePlugin",
+                    )
+                )
+                respawn_denied = await respawn_kanban_subtask(
+                    child_p.id,
+                    SubtaskRespawnRequest(new_agent_profile="test_master_only_node"),
+                    _=admin_session,
+                )
+                assert respawn_denied["status"] == 1 and "仅主人可触发" in respawn_denied["msg"]
+
+                # allow_task_backfill=False 时 run_capability_agent 跳过 search_tools 向量回填
+                import gsuid_core.ai_core.rag.tools as rag_tools_mod
+
+                search_called = False
+
+                async def _fail_if_backfill(**_kw: object) -> list[object]:
+                    nonlocal search_called
+                    search_called = True
+                    return []
+
+                monkeypatch.setattr(rag_tools_mod, "search_tools", _fail_if_backfill)
+                await run_capability_agent("test_master_only_node", "检查禁止回填", ev)
+                assert not search_called
+            finally:
+                drop_hooks_for_kit(kit_id)
+                unregister_agent_node("test_gate_coder")
+                unregister_agent_node("test_master_only_node")
+                ac_mod._TOOL_BODIES.clear()
+                ac_mod._PENDING_OPERATORS.clear()
+
+    asyncio.run(_scenario())

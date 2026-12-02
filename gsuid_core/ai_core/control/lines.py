@@ -407,10 +407,12 @@ def approval_resume_line(
     phase: str,
     next_step: str,
     handle_line: str,
+    closed_note: str = "",
 ) -> str:
     """审批通过后的续作卡。不要用交付帧开头，否则入史会被收成一行。"""
     goal = " ".join(goal_line.split())[:180]
     done = " ".join(happened.split())[:1500]
+    extra = f"\n同会话已拒/超时（请勿重试）：{closed_note}" if closed_note else ""
     return (
         "审批续作。\n"
         f"任务：{task_id} #{ordinal} {display_name}\n"
@@ -419,7 +421,7 @@ def approval_resume_line(
         f"刚刚：{done}\n"
         f"账本：{phase}\n"
         f"句柄：{handle_line}\n"
-        f"下一步：{next_step}\n"
+        f"下一步：{next_step}{extra}\n"
         "不要再 scaffold，不要再提交同一事项的审批。"
     )
 

@@ -70,29 +70,41 @@ F = TypeVar("F", bound=ToolFunc)
 CheckFunc = Callable[..., Union[Tuple[bool, str], Awaitable[Tuple[bool, str]]]]
 
 
-def _get_plugin_name_from_module(module_path: str) -> str:
-    """根据模块路径获取插件名称
-
-    Args:
-        module_path: 函数的模块路径，例如 gsuid_core.ai_core.buildin_tools.web_search
-
-    Returns:
-        插件名称，如果在plugins下则返回插件文件夹名，否则返回"core"
-    """
-    parts = module_path.split(".")
-    # 查找 gsuid_core.plugins 的位置
+def _plugin_name_from_source_file(func: Optional[Callable[..., object]]) -> str:
+    """从函数源码路径提取 plugins/<Name>，兼容顶层包导入且防父目录同名 plugins 误命中。"""
+    if func is None:
+        return ""
     try:
-        plugins_idx = parts.index("plugins")
-        if plugins_idx >= 0 and plugins_idx < len(parts) - 1:
-            # 返回 plugins 后的第一个文件夹名称
-            return parts[plugins_idx + 1]
-    except ValueError:
-        pass
+        src = inspect.getsourcefile(func) or inspect.getfile(func)
+    except (OSError, TypeError):
+        return ""
+    if not src:
+        return ""
+    parts = Path(src).resolve().parts
+    for require_core_parent in (True, False):
+        for i in range(len(parts) - 2, -1, -1):
+            if parts[i] != "plugins":
+                continue
+            if require_core_parent and (i == 0 or parts[i - 1] != "gsuid_core"):
+                continue
+            name = parts[i + 1][:-3] if parts[i + 1].endswith(".py") else parts[i + 1]
+            if name and not name.startswith("_") and name != "gsuid_core":
+                return name
+    return ""
 
-    # 如果不在plugins下，检查是否在 gsuid_core 目录下（核心模块）
+
+def _get_plugin_name_from_module(module_path: str, func: Optional[Callable[..., object]] = None) -> str:
+    """根据模块路径与源码路径获取插件名称；buildin_plugins 保持 core 归属。"""
+    parts = module_path.split(".")
+    if "plugins" in parts:
+        idx = parts.index("plugins")
+        if idx + 1 < len(parts) and parts[idx + 1]:
+            return parts[idx + 1]
     if "gsuid_core" in parts:
         return "core"
-
+    from_file = _plugin_name_from_source_file(func)
+    if from_file:
+        return from_file
     return "unknown"
 
 
@@ -568,7 +580,7 @@ def ai_tools(
             prepare_fn = _prepare
 
         # 获取插件名称
-        plugin_name = _get_plugin_name_from_module(fn.__module__)
+        plugin_name = _get_plugin_name_from_module(fn.__module__, fn)
         from gsuid_core.logger import hl_plugin
         from gsuid_core.ai_core.schema_brief import brief_looks_thin, make_schema_brief
 

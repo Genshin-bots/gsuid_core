@@ -81,11 +81,24 @@ def list_hooks() -> Dict[str, List[str]]:
     return {p.name: [r.label for r in regs] for p, regs in _REGISTRY.items() if regs}
 
 
+def _module_belongs_to_prefix(module_name: str, prefix: str) -> bool:
+    return (
+        module_name == prefix
+        or module_name.startswith(f"{prefix}.")
+        or module_name == f"plugins.{prefix}"
+        or module_name.startswith(f"plugins.{prefix}.")
+        or f".plugins.{prefix}." in module_name
+        or module_name.endswith(f".plugins.{prefix}")
+    )
+
+
 def drop_hooks_for_module(module_prefix: str) -> int:
-    """按模块前缀摘钩（插件热重载）。返回摘掉的条数。"""
+    """按模块前缀或插件名空间（含 plugins.<Name>.*）摘钩。返回摘掉的条数。"""
+    if not module_prefix:
+        return 0
     removed = 0
     for point, regs in _REGISTRY.items():
-        keep = [r for r in regs if not r.module.startswith(module_prefix)]
+        keep = [r for r in regs if not _module_belongs_to_prefix(r.module, module_prefix)]
         removed += len(regs) - len(keep)
         _REGISTRY[point] = keep
     if removed:

@@ -199,6 +199,29 @@ def _event_for(row: AIApprovalRequest) -> Event:
     )
 
 
+def _linked_task_id(row: AIApprovalRequest) -> str:
+    if row.category == "kanban_subtask" and row.ref_key:
+        return row.ref_key
+    return _payload_str(row.payload_json, "task_id")
+
+
+async def _resolve_agent_profile(row: AIApprovalRequest, agent: Optional["GsCoreAIAgent"] = None) -> str:
+    """解析审批关联的能力代理 node_id：优先 payload，次取活跃会话，最后回查任务表。"""
+    profile = _payload_str(row.payload_json, "agent_profile")
+    if profile:
+        return profile
+    if agent is not None and agent.capability_node_id:
+        return agent.capability_node_id
+    linked_id = _linked_task_id(row)
+    if linked_id:
+        from gsuid_core.ai_core.planning.models import AIAgentTask
+
+        task = await AIAgentTask.get_by_id(linked_id)
+        if task is not None and task.agent_profile:
+            return task.agent_profile
+    return ""
+
+
 async def _agent_for(row: AIApprovalRequest, ev: Event) -> Optional["GsCoreAIAgent"]:
     registry = get_ai_session_registry()
     session_id = (row.origin_session_id or "").strip()
@@ -209,13 +232,7 @@ async def _agent_for(row: AIApprovalRequest, ev: Event) -> Optional["GsCoreAIAge
         return agent
     if not session_id.startswith("capagent_"):
         return None
-    profile = _payload_str(row.payload_json, "agent_profile")
-    if not profile and row.ref_key:
-        from gsuid_core.ai_core.planning.models import AIAgentTask
-
-        task = await AIAgentTask.get_by_id(row.ref_key)
-        if task is not None and task.agent_profile:
-            profile = task.agent_profile
+    profile = await _resolve_agent_profile(row)
     if not profile:
         return None
     from gsuid_core.ai_core.capability_agents.runner import reopen_capability_agent
@@ -230,20 +247,26 @@ async def reinject_approved(row: AIApprovalRequest, result_text: str) -> None:
     if agent is None:
         logger.warning(t("log.ai.approval_resume_missing_session", p0=row.short_id, p1=row.origin_session_id))
         await _fail_task(row, "原来的会话不在了")
-        await notify_parent_group(row, (result_text or "已批准，原来的会话不在了。")[:800])
+        fallback_msg = (result_text or "已批准，原来的会话不在了。")[:800]
+        if row.audience == "master":
+            await _dm_master(row, fallback_msg)
+        else:
+            await notify_parent_group(row, fallback_msg)
         return
     card = await _card(row, result_text)
     raw_bot = _pick_ws_bot(_payload_str(row.payload_json, "ws_bot_id"), row.bot_id, fallback_any=False)
     bot = Bot(raw_bot, ev) if raw_bot is not None else None
-    return_mode = "return" if (row.origin_session_id or "").startswith("capagent_") else "by_bot"
+    sid = (row.origin_session_id or "").strip()
+    return_mode = "return" if sid.startswith("capagent_") else "by_bot"
     tools = None
     if return_mode == "return":
-        profile = _payload_str(row.payload_json, "agent_profile")
+        profile = await _resolve_agent_profile(row, agent)
         if profile:
             from gsuid_core.ai_core.capability_agents.runner import capability_tools
 
             tools = capability_tools(profile, ev)
     token = await _bind_task(row)
+    final_text = ""
     try:
         try:
             raw = await agent.run(
@@ -254,19 +277,47 @@ async def reinject_approved(row: AIApprovalRequest, result_text: str) -> None:
                 return_mode=return_mode,
                 is_framework_injection=True,
             )
+            final_text = str(raw)
         except Exception as e:
             # 审批行已经落成批准。这里把关联任务标失败，避免停在 running。
             logger.exception(t("log.ai.approval_resume_fail", p0=row.short_id, e=e))
-            await _fail_task(row, f"{type(e).__name__}: {e}")
+            from gsuid_core.ai_core.capability_agents.runner import CAPABILITY_AGENT_ERROR_PREFIX
+
+            err_msg = f"{type(e).__name__}: {e}"
+            final_text = f"{CAPABILITY_AGENT_ERROR_PREFIX}: {err_msg}"
+            await _fail_task(row, err_msg)
             return
+        if return_mode == "return":
+            await _settle_capability(row, final_text, bot)
     finally:
+        if return_mode == "return":
+            from gsuid_core.ai_core.capability_agents.runner import finalize_capability_turn
+
+            await finalize_capability_turn(
+                session_id=sid,
+                agent=agent,
+                ev=ev,
+                bot=bot,
+                query=await _task_query_for(row),
+                result_text=final_text,
+            )
         if token is not None:
             from gsuid_core.ai_core.planning.runtime import reset_plan_context
 
             reset_plan_context(token)
-    if return_mode == "return":
-        await _settle_capability(row, str(raw), bot)
     logger.info(t("log.ai.approval_resume_ok", p0=row.short_id))
+
+
+async def _task_query_for(row: AIApprovalRequest) -> str:
+    """优先取关联看板任务的原始目标文本，保持 AFTER_RUN 的 query 与首轮一致。"""
+    linked_id = _linked_task_id(row)
+    if linked_id and not linked_id.startswith("adhoc_"):
+        from gsuid_core.ai_core.planning.models import AIAgentTask
+
+        task = await AIAgentTask.get_by_id(linked_id)
+        if task is not None and (task.goal or task.display_name):
+            return task.goal or task.display_name
+    return row.title
 
 
 async def _card(row: AIApprovalRequest, result_text: str) -> str:
@@ -274,10 +325,11 @@ async def _card(row: AIApprovalRequest, result_text: str) -> str:
     ordinal = 0
     display = row.category
     goal = row.title
-    if row.category == "kanban_subtask" and row.ref_key:
+    linked_id = _linked_task_id(row)
+    if linked_id:
         from gsuid_core.ai_core.planning.models import AIAgentTask
 
-        task = await AIAgentTask.get_by_id(row.ref_key)
+        task = await AIAgentTask.get_by_id(linked_id)
         if task is not None:
             task_id = task.id
             ordinal = task.ordinal
@@ -285,11 +337,30 @@ async def _card(row: AIApprovalRequest, result_text: str) -> str:
             goal = task.goal or task.display_name
     handles = _RES.findall(result_text)
     handle_line = handles[0] if handles else "无句柄，正文如下"
-    phase = "installed" if "已安装" in result_text else "已执行"
-    if row.category == "kanban_subtask" and "插件" in (row.effect or row.title):
-        next_step = "加载，然后自测"
+    from .center import RESTART_RECALL_HINT
+
+    if RESTART_RECALL_HINT in result_text:
+        phase = "已批准（待重新执行）"
+        next_step = "进程重启导致原调用未执行，请用相同参数重新调用刚批准的工具（本次将自动放行），再继续后续步骤。"
     else:
-        next_step = "按上面的结果继续，不要重做刚批准的那一步。"
+        phase = "installed" if "已安装" in result_text else "已执行"
+        if row.category == "kanban_subtask" and "插件" in (row.effect or row.title):
+            next_step = "加载，然后自测"
+        else:
+            next_step = "按上面的结果继续，不要重做刚批准的那一步。"
+    closed_note = ""
+    if row.origin_session_id:
+        closed_siblings = await AIApprovalRequest.list_recent_closed_for_origin(
+            row.origin_session_id,
+            since=row.created_at,
+            exclude_id=row.id,
+        )
+        if closed_siblings:
+            closed_note = "；".join(
+                f"#{s.short_id} {s.title[:40]}（{'已拒绝' if s.status == 'rejected' else '已超时'}"
+                f"{f'：{s.resolved_note[:30]}' if s.resolved_note else ''}）"
+                for s in closed_siblings
+            )
     return approval_resume_line(
         task_id=task_id,
         ordinal=ordinal,
@@ -301,21 +372,49 @@ async def _card(row: AIApprovalRequest, result_text: str) -> str:
         phase=phase,
         next_step=next_step,
         handle_line=handle_line,
+        closed_note=closed_note,
     )
 
 
-async def _bind_task(row: AIApprovalRequest) -> "Token[PlanRunContext | None] | None":
-    if row.category != "kanban_subtask" or not row.ref_key:
-        return None
-    from gsuid_core.ai_core.planning.models import AIAgentTask
+async def _bind_task(
+    row: AIApprovalRequest,
+    *,
+    flip_running: bool = True,
+) -> "Token[PlanRunContext | None] | None":
     from gsuid_core.ai_core.planning.runtime import PlanRunContext, bind_plan_context
     from gsuid_core.ai_core.planning.workspace import ensure_workspace
 
-    task = await AIAgentTask.get_by_id(row.ref_key)
+    linked_id = _linked_task_id(row)
+    if not linked_id or linked_id.startswith("adhoc_"):
+        adhoc_tid = _payload_str(row.payload_json, "adhoc_task_id")
+        if not adhoc_tid:
+            return None
+        adhoc_rid = _payload_str(row.payload_json, "adhoc_root_task_id") or adhoc_tid
+        profile = _payload_str(row.payload_json, "agent_profile")
+        workspace = ensure_workspace(adhoc_rid, adhoc_tid, agent_profile=profile)
+        ctx = PlanRunContext(
+            task_id=adhoc_tid,
+            step_id=None,
+            root_task_id=adhoc_rid,
+            artifact_workspace=workspace,
+            allowed_write_roots=[workspace],
+            agent_profile=profile,
+        )
+        return bind_plan_context(ctx)
+    from gsuid_core.ai_core.planning.models import AIAgentTask
+
+    task = await AIAgentTask.get_by_id(linked_id)
     if task is None:
         return None
-    if task.status == "waiting_approval":
-        await AIAgentTask.update_data_by_data(select_data={"id": task.id}, update_data={"status": "running"})
+    if flip_running and task.status == "waiting_approval":
+        await AIAgentTask.update_data_by_data(
+            select_data={"id": task.id},
+            update_data={"status": "running", "failure_reason": None},
+        )
+        if task.root_task_id:
+            from gsuid_core.ai_core.planning import kanban
+
+            await kanban.refresh_root_status(task.root_task_id)
     root_id = task.root_task_id or task.id
     workspace = ensure_workspace(root_id, task.id, agent_profile=task.agent_profile or "")
     ctx = PlanRunContext(
@@ -329,36 +428,68 @@ async def _bind_task(row: AIApprovalRequest) -> "Token[PlanRunContext | None] | 
     return bind_plan_context(ctx)
 
 
+async def teardown_suspended_capability(row: AIApprovalRequest, reason: str) -> None:
+    """审批被拒或超时后收尾挂起的能力代理会话（关日志、移出注册表、带任务上下文触发 AFTER_RUN）。"""
+    sid = (row.origin_session_id or "").strip()
+    if not sid.startswith("capagent_") or session_has_pending(sid):
+        return
+    from gsuid_core.ai_core.capability_agents.runner import (
+        CAPABILITY_AGENT_ERROR_PREFIX,
+        finalize_capability_turn,
+    )
+
+    ev = _event_for(row)
+    agent = get_ai_session_registry().get_ai_session(sid)
+    token = await _bind_task(row, flip_running=False)
+    err_out = (
+        reason
+        if reason.lstrip().startswith(CAPABILITY_AGENT_ERROR_PREFIX)
+        else f"{CAPABILITY_AGENT_ERROR_PREFIX}: {reason}"
+    )
+    try:
+        await finalize_capability_turn(
+            session_id=sid,
+            agent=agent,
+            ev=ev,
+            bot=None,
+            query=await _task_query_for(row),
+            result_text=err_out,
+        )
+    finally:
+        if token is not None:
+            from gsuid_core.ai_core.planning.runtime import reset_plan_context
+
+            reset_plan_context(token)
+
+
 async def _fail_task(row: AIApprovalRequest, reason: str) -> None:
-    if row.category != "kanban_subtask" or not row.ref_key:
+    linked_id = _linked_task_id(row)
+    if not linked_id:
         return
     from gsuid_core.ai_core.planning import kanban
     from gsuid_core.ai_core.planning.models import AIAgentTask
 
-    task = await AIAgentTask.get_by_id(row.ref_key)
+    task = await AIAgentTask.get_by_id(linked_id)
     if task is not None:
         await kanban.mark_subtask_failed(task, reason[:1000])
 
 
-async def _pause_task(task_id: str) -> None:
-    from gsuid_core.ai_core.planning.models import AIAgentTask
-
-    await AIAgentTask.update_data_by_data(select_data={"id": task_id}, update_data={"status": "waiting_approval"})
-
-
 async def _settle_capability(row: AIApprovalRequest, raw: str, bot: Optional[Bot]) -> None:
-    if row.category != "kanban_subtask" or not row.ref_key:
+    linked_id = _linked_task_id(row)
+    if not linked_id:
         return
     from gsuid_core.ai_core.planning import kanban
     from gsuid_core.ai_core.planning.models import AIAgentTask
     from gsuid_core.ai_core.planning.kanban_executor import _finish_capability_delivery
 
-    task = await AIAgentTask.get_by_id(row.ref_key)
-    if task is None or task.status in ("waiting_approval", "failed", "completed"):
+    task = await AIAgentTask.get_by_id(linked_id)
+    if task is None or task.status in ("waiting_approval", "failed", "completed", "cancelled"):
         return
     text = raw.strip()
     if text_is_approval_halt(text) or session_has_pending(row.origin_session_id):
-        await _pause_task(task.id)
+        from .center import hold_kanban_task_waiting
+
+        await hold_kanban_task_waiting(task.id, task.root_task_id)
         return
     root = await AIAgentTask.get_by_id(task.root_task_id) if task.root_task_id else task
     if root is None:

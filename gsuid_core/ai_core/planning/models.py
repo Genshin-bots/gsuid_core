@@ -463,6 +463,23 @@ class AIAgentTaskLog(_PlanCRUD, SQLModel, table=True):
         )
         return list(result.scalars().all())
 
+    @classmethod
+    @with_read_session
+    async def count_by_event(
+        cls,
+        session: AsyncSession,
+        task_id: str,
+        event_type: str,
+    ) -> int:
+        stmt = (
+            select(func.count())
+            .select_from(cls)
+            .where(col(cls.task_id) == task_id)
+            .where(col(cls.event_type) == event_type)
+        )
+        row = await session.execute(stmt)
+        return int(row.scalar_one() or 0)
+
 
 # Artifact 类型；workspace_file 由命令执行后扫描 workspace 变更登记；draft 为重渲作废草稿
 ARTIFACT_KINDS = ("output", "workspace_file", "log", "report", "patch", "draft")

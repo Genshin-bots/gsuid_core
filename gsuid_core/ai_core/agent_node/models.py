@@ -71,6 +71,10 @@ class AgentNode:
     tool_query: str = ""
     # ── task-mode 行为 ──
     boundary_override: str = ""
+    # 节点是否持有 Artifact Workspace 文件写入能力（供 Kanban 提示词装配读取）。
+    workspace_writable: bool = False
+    # 运行时是否允许按 task 文本向量检索回填额外工具；纯封闭白名单节点（如 render_agent）置 False。
+    allow_task_backfill: bool = True
     # 非主人不能拉起。白名单含高危执行工具时 tool_risk 也会当成仅主人。
     master_only: bool = False
     # ── interaction（入口模式行为；spoke 时忽略）──

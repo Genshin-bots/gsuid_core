@@ -20,6 +20,8 @@ from .persona_proj import get_persona_node, list_persona_nodes
 
 # node_id -> AgentNode（保持插入序：resolve_node 的关键词命中顺序依赖它）
 _NODES: Dict[str, AgentNode] = {}
+# 被插件节点覆盖的内置或用户节点备份，供插件热重载卸载时恢复原节点
+_SHADOWED_NODES: Dict[str, AgentNode] = {}
 
 # 推断 plugin 时跳过注册栈自身帧（落到真实调用方）
 _PLUGIN_INFER_SKIP_PREFIXES = (
@@ -35,23 +37,22 @@ _PLUGIN_DIR_MARKERS = frozenset({"plugins", "buildin_plugins"})
 
 
 def _plugin_name_from_path(path: str) -> str:
-    """从源码路径提取插件目录名：.../plugins/<Name>/... → Name。"""
+    """从源码路径提取插件目录名，优先匹配 gsuid_core/plugins/<Name>，次取最内层段。"""
     if not path:
         return ""
     try:
         parts = Path(path).resolve().parts
     except OSError:
         parts = Path(path).parts
-    for i, part in enumerate(parts):
-        if part not in _PLUGIN_DIR_MARKERS:
-            continue
-        if i + 1 >= len(parts):
-            continue
-        name = parts[i + 1]
-        if name.endswith(".py"):
-            name = name[:-3]
-        if name and not name.startswith("_"):
-            return name
+    for require_core_parent in (True, False):
+        for i in range(len(parts) - 2, -1, -1):
+            if parts[i] not in _PLUGIN_DIR_MARKERS:
+                continue
+            if require_core_parent and (i == 0 or parts[i - 1] != "gsuid_core"):
+                continue
+            name = parts[i + 1][:-3] if parts[i + 1].endswith(".py") else parts[i + 1]
+            if name and not name.startswith("_") and name != "gsuid_core":
+                return name
     return ""
 
 
@@ -125,16 +126,36 @@ def register_agent_node(node: AgentNode) -> None:
                         p1=", ".join(stray),
                     )
                 )
+    if node.node_id in _NODES:
+        prev = _NODES[node.node_id]
+        if prev.source in ("builtin", "user") and node.source == "plugin":
+            _SHADOWED_NODES[node.node_id] = prev
+        elif node.source in ("builtin", "user"):
+            _SHADOWED_NODES.pop(node.node_id, None)
     _NODES[node.node_id] = node
     logger.info(t("log.ai.agentnode_registered_node_source", p0=node.node_id, p1=node.display_name, p2=node.source))
 
 
 def unregister_agent_node(node_id: str) -> bool:
-    """移除一个非 persona 节点；返回是否真的删了一项。"""
+    """移除一个非 persona 节点；若曾覆盖内置或用户节点则原地恢复以维持注册序。"""
     if node_id in _NODES:
+        if node_id in _SHADOWED_NODES:
+            _NODES[node_id] = _SHADOWED_NODES.pop(node_id)
+            return True
         _NODES.pop(node_id)
         return True
     return False
+
+
+def unregister_nodes_of_plugin(plugin_name: str) -> int:
+    """移除指定插件注册的全部 AgentNode，并恢复其曾覆盖的内置或用户节点。"""
+    target = (plugin_name or "").strip()
+    if not target:
+        return 0
+    to_drop = [nid for nid, node in list(_NODES.items()) if node.source == "plugin" and node.plugin == target]
+    for nid in to_drop:
+        unregister_agent_node(nid)
+    return len(to_drop)
 
 
 def get_node(node_id: str) -> Optional[AgentNode]:

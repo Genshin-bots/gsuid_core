@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse
 from gsuid_core.i18n import t
 from gsuid_core.utils.path_safety import PathEscapeError, ensure_under_any
 from gsuid_core.webconsole.app_app import app
-from gsuid_core.webconsole.web_api import require_auth
+from gsuid_core.webconsole.web_api import SessionRecord, require_admin
 from gsuid_core.ai_core.planning.models import AIAgentArtifact
 from gsuid_core.ai_core.planning.workspace import ARTIFACT_ROOT
 from gsuid_core.utils.database.base_models import async_maker
@@ -46,7 +46,7 @@ def _artifact_dict(a: AIAgentArtifact) -> Dict[str, Any]:
 
 @app.get("/api/ai/artifacts", summary="列表", tags=ARTIFACTS)
 async def list_artifacts(
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
     root_task_id: Optional[str] = Query(None),
     task_id: Optional[str] = Query(None),
     scope: Optional[str] = Query(None, description="传 `all` 走全局浏览分支"),
@@ -107,7 +107,7 @@ def _is_image_mime(mime: str) -> bool:
 @app.get("/api/ai/artifacts/{res_id}", summary="详情 + 预览", tags=ARTIFACTS)
 async def get_artifact_detail(
     res_id: str,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     art = await AIAgentArtifact.get_by_id(res_id)
     if art is None:
@@ -154,7 +154,7 @@ async def get_artifact_detail(
 @app.get("/api/ai/artifacts/{res_id}/raw", summary="下载原始 payload", tags=ARTIFACTS)
 async def download_artifact_raw(
     res_id: str,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ):
     art = await AIAgentArtifact.get_by_id(res_id)
     if art is None or not art.payload_path:
@@ -171,7 +171,7 @@ async def download_artifact_raw(
 @app.delete("/api/ai/artifacts/{res_id}", summary="删除", tags=ARTIFACTS)
 async def delete_artifact(
     res_id: str,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     art = await AIAgentArtifact.get_by_id(res_id)
     if art is None:
@@ -193,7 +193,7 @@ async def delete_artifact(
 @app.post("/api/ai/artifacts/{res_id}/extend-ttl", summary="延长 TTL", tags=ARTIFACTS)
 async def extend_artifact_ttl(
     res_id: str,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
     days: int = Query(30, ge=1, le=365),
 ) -> Dict[str, Any]:
     art = await AIAgentArtifact.get_by_id(res_id)

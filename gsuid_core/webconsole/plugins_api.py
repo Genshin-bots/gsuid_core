@@ -929,7 +929,7 @@ async def update_plugin_config_item(
 
 @app.post("/api/plugins/{plugin_name}/service", summary="更新插件服务配置", tags=PLUGINS)
 async def update_plugin_service_config(
-    request: Request, plugin_name: str, data: Dict[str, Any], _user: Dict[str, Any] = Depends(require_auth)
+    request: Request, plugin_name: str, data: Dict[str, Any], _user: Dict[str, Any] = Depends(require_admin)
 ):
     """
     更新插件服务配置
@@ -982,7 +982,7 @@ async def update_plugin_service_field(
     plugin_name: str,
     field_name: str,
     value: Any = Body(...),
-    _user: Dict[str, Any] = Depends(require_auth),
+    _user: Dict[str, Any] = Depends(require_admin),
 ):
     """
     更新插件服务配置的单个字段
@@ -1051,7 +1051,7 @@ async def update_sv_config(
     plugin_name: str,
     sv_name: str,
     data: Dict[str, Any],
-    _user: Dict[str, Any] = Depends(require_auth),
+    _user: Dict[str, Any] = Depends(require_admin),
 ):
     """
     更新单个服务配置
@@ -1094,7 +1094,7 @@ async def update_sv_field(
     sv_name: str,
     field_name: str,
     value: Any = Body(...),
-    _user: Dict[str, Any] = Depends(require_auth),
+    _user: Dict[str, Any] = Depends(require_admin),
 ):
     """
     更新单个服务配置的单个字段
@@ -1133,7 +1133,7 @@ async def update_sv_field(
 
 @app.post("/api/plugins/{plugin_name}/toggle", summary="切换插件开关", tags=PLUGINS)
 async def toggle_plugin(
-    request: Request, plugin_name: str, enabled: bool, _user: Dict[str, Any] = Depends(require_auth)
+    request: Request, plugin_name: str, enabled: bool, _user: Dict[str, Any] = Depends(require_admin)
 ):
     """
     启用或禁用插件

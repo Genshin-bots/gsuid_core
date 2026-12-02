@@ -265,7 +265,7 @@ async def _ensure_adhoc_workspace(node_id: str, ev: Optional[Event]):
         yield existing
         return
 
-    # ad-hoc 路径：建临时 workspace
+    # ad-hoc 路径：建临时 workspace（adhoc_* 无 AIAgentTask 库表行，挂起态靠 session_has_pending 识别）
     sess_hash = "anon"
     if ev is not None and ev.session_id:
         sess_hash = hashlib.md5(ev.session_id.encode()).hexdigest()[:10]
@@ -339,6 +339,63 @@ def _link_capability_loggers(ev: Optional[Event], agent: object, child_session_i
     )
 
 
+async def finalize_capability_turn(
+    *,
+    session_id: str,
+    agent: Optional["GsCoreAIAgent"],
+    ev: Optional[Event],
+    bot: Optional[Bot],
+    query: str,
+    result_text: str,
+    persona_name: str = "",
+) -> None:
+    """能力代理单轮收尾：挂起时 flush 保留会话，终态时先异步关日志并移出注册表，再触发 AFTER_RUN。
+
+    注意：终态下 AFTER_RUN 触发时该 session_id 已移出 AISessionRegistry（确保日志已落盘、不泄漏），
+    hook 应从 AgentHookContext 或已落盘日志读取信息，而非按 session_id 取活会话。
+    """
+    import asyncio
+
+    from gsuid_core.ai_core.hooks import AgentHookPoint, AgentHookContext, fire_hooks, should_fire
+    from gsuid_core.ai_core.approval.models import session_has_pending
+    from gsuid_core.ai_core.planning.runtime import get_plan_context
+    from gsuid_core.ai_core.session_registry import get_ai_session_registry
+
+    plan_ctx = get_plan_context()
+    keep = session_has_pending(session_id)
+    if not keep and plan_ctx is not None and plan_ctx.task_id and not plan_ctx.task_id.startswith("adhoc_"):
+        from gsuid_core.ai_core.planning.models import AIAgentTask
+
+        held = await AIAgentTask.get_by_id(plan_ctx.task_id)
+        keep = held is not None and held.status == "waiting_approval"
+
+    session_logger = agent._session_logger if agent is not None else None
+    if keep:
+        if session_logger is not None:
+            await asyncio.to_thread(session_logger.flush)
+    else:
+        removed = await get_ai_session_registry().aremove_ai_session(session_id)
+        if not removed and session_logger is not None:
+            await asyncio.to_thread(session_logger.close)
+
+    if should_fire(AgentHookPoint.AFTER_RUN):
+        eff_persona = persona_name or (agent.persona_name if agent is not None else None) or None
+        await fire_hooks(
+            AgentHookPoint.AFTER_RUN,
+            AgentHookContext(
+                point=AgentHookPoint.AFTER_RUN,
+                ev=ev,
+                bot=bot,
+                session_id=session_id,
+                persona_name=eff_persona,
+                create_by="CapabilityAgent",
+                is_subagent=True,
+                query=query,
+                result_text=result_text,
+            ),
+        )
+
+
 async def run_capability_agent(
     profile_id: str,
     task: str,
@@ -364,9 +421,8 @@ async def run_capability_agent(
         return f"⚠️ 能力代理节点不存在: {profile_id}"
 
     tools = _resolve_tools(node)
-    # render_agent：只吃白名单渲染工具，禁止 task 向量回填把 web_search 捞进来。
-    # 其余节点：packs + tool_names 为保底，再按 task 检索增补专业工具。
-    if node.node_id != "render_agent":
+    # 封闭白名单节点（allow_task_backfill=False）跳过 task 向量回填，防止捞入域外工具。
+    if node.allow_task_backfill:
         try:
             from gsuid_core.ai_core.rag.tools import search_tools, expand_tools_to_families
 
@@ -431,6 +487,7 @@ async def run_capability_agent(
                 p3=task[:50],
             )
         )
+        final_out = ""
         try:
             result = await agent.run(
                 user_message=task,
@@ -451,23 +508,21 @@ async def run_capability_agent(
                     has_real_file = any(bool(a.payload_path) and not (a.mime or "").startswith("text/") for a in arts)
                 if not has_real_file:
                     summary = " ".join(out_str.split())[:180] or "业务工具调用均报错"
-                    return f"{CAPABILITY_AGENT_ERROR_PREFIX}: {summary}"
-            return out_str
+                    final_out = f"{CAPABILITY_AGENT_ERROR_PREFIX}: {summary}"
+                    return final_out
+            final_out = out_str
+            return final_out
         except Exception as e:
             logger.error(i18n_t("log.ai.cap_agent_fail_execution_failed", p0=node.node_id, e=e))
-            return f"{CAPABILITY_AGENT_ERROR_PREFIX}: {e}"
+            final_out = f"{CAPABILITY_AGENT_ERROR_PREFIX}: {e}"
+            return final_out
         finally:
-            from gsuid_core.ai_core.planning.runtime import get_plan_context
-
-            plan_ctx = get_plan_context()
-            keep = False
-            if plan_ctx is not None and plan_ctx.task_id:
-                from gsuid_core.ai_core.planning.models import AIAgentTask
-
-                held = await AIAgentTask.get_by_id(plan_ctx.task_id)
-                keep = held is not None and held.status == "waiting_approval"
-            # 挂起后还要 session.run 续作，日志和注册表都留着。
-            if not keep:
-                session_logger = agent._session_logger
-                if session_logger is not None:
-                    session_logger.close()
+            await finalize_capability_turn(
+                session_id=session_id,
+                agent=agent,
+                ev=ev,
+                bot=bot,
+                query=task,
+                result_text=final_out,
+                persona_name=persona_name,
+            )

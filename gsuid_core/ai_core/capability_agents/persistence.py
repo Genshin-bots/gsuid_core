@@ -43,6 +43,8 @@ class MCPNodeOverlay(TypedDict, total=False):
     match_keywords: List[str]
     prompt: str
     boundary_override: str
+    workspace_writable: bool
+    allow_task_backfill: bool
     master_only: bool
     tool_packs: List[str]
 
@@ -58,8 +60,11 @@ class AgentNodeDTO(TypedDict, total=False):
     match_keywords: List[str]
     tool_packs: List[str]
     tool_names: List[str]
+    shared_tool_names: List[str]
     tool_query: str
     boundary_override: str
+    workspace_writable: bool
+    allow_task_backfill: bool
     master_only: bool
     source: ProfileSource
     plugin: str
@@ -80,8 +85,11 @@ def _node_to_dto(node: AgentNode) -> AgentNodeDTO:
         match_keywords=list(node.match_keywords),
         tool_packs=list(node.tool_packs),
         tool_names=list(node.tool_names),
+        shared_tool_names=list(node.shared_tool_names),
         tool_query=node.tool_query,
         boundary_override=node.boundary_override,
+        workspace_writable=node.workspace_writable,
+        allow_task_backfill=node.allow_task_backfill,
         master_only=node.master_only,
         source=node.source,
         plugin=node.plugin or "",
@@ -117,8 +125,11 @@ def _dto_to_node(dto: Dict[str, Any]) -> Optional[AgentNode]:
             [str(x) for x in dto["tool_packs"]] if "tool_packs" in dto and dto["tool_packs"] else [TASK_BASICS_PACK]
         ),
         tool_names=[str(x) for x in dto["tool_names"]] if "tool_names" in dto else [],
+        shared_tool_names=[str(x) for x in dto["shared_tool_names"]] if "shared_tool_names" in dto else [],
         tool_query=str(dto["tool_query"]) if "tool_query" in dto and dto["tool_query"] else "",
         boundary_override=str(dto["boundary_override"]) if "boundary_override" in dto else "",
+        workspace_writable=bool(dto["workspace_writable"]) if "workspace_writable" in dto else False,
+        allow_task_backfill=bool(dto["allow_task_backfill"]) if "allow_task_backfill" in dto else True,
         master_only=bool(dto["master_only"]) if "master_only" in dto else False,
         source="user",
         plugin=str(dto["plugin"]) if "plugin" in dto and dto["plugin"] else "",
@@ -148,17 +159,27 @@ def load_mcp_overlay(node_id: str) -> MCPNodeOverlay:
     if not isinstance(raw, dict):
         return MCPNodeOverlay()
     overlay = MCPNodeOverlay()
-    for key in ("display_name", "when_to_use", "prompt", "boundary_override"):
-        value = raw.get(key)
-        if isinstance(value, str) and value.strip():
-            overlay[key] = value
-    for key in ("match_keywords", "tool_packs"):
-        value = raw.get(key)
-        if isinstance(value, list):
-            overlay[key] = [str(x) for x in value if isinstance(x, str) and x.strip()]
-    master_only = raw.get("master_only")
-    if isinstance(master_only, bool):
-        overlay["master_only"] = master_only
+    str_keys: tuple[Literal["display_name", "when_to_use", "prompt", "boundary_override"], ...] = (
+        "display_name",
+        "when_to_use",
+        "prompt",
+        "boundary_override",
+    )
+    for sk in str_keys:
+        if sk in raw and isinstance(raw[sk], str) and raw[sk].strip():
+            overlay[sk] = raw[sk]
+    list_keys: tuple[Literal["match_keywords", "tool_packs"], ...] = ("match_keywords", "tool_packs")
+    for lk in list_keys:
+        if lk in raw and isinstance(raw[lk], list):
+            overlay[lk] = [str(x) for x in raw[lk] if isinstance(x, str) and x.strip()]
+    bool_keys: tuple[Literal["master_only", "workspace_writable", "allow_task_backfill"], ...] = (
+        "master_only",
+        "workspace_writable",
+        "allow_task_backfill",
+    )
+    for bk in bool_keys:
+        if bk in raw and isinstance(raw[bk], bool):
+            overlay[bk] = raw[bk]
     return overlay
 
 

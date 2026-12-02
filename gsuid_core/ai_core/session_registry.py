@@ -94,6 +94,15 @@ class AISessionRegistry:
         del self._ai_sessions[session_id]
         return True
 
+    async def aremove_ai_session(self, session_id: str) -> bool:
+        """异步移除会话并在工作线程关闭 logger，避免阻塞事件循环。"""
+        session = self._ai_sessions.pop(session_id, None)
+        if session is None:
+            return False
+        if session._session_logger is not None:
+            await asyncio.to_thread(session._session_logger.close)
+        return True
+
     def has_ai_session(self, session_id: str) -> bool:
         """
         检查指定session是否有AI会话对象
@@ -235,7 +244,7 @@ class AISessionRegistry:
         for session_id in sessions_to_remove:
             session = self._ai_sessions[session_id]
             await distill_idle_session(session)
-            self.remove_ai_session(session_id)
+            await self.aremove_ai_session(session_id)
 
         return len(sessions_to_remove)
 

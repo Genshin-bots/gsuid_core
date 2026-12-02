@@ -1440,6 +1440,12 @@ class AISessionLogger:
             "entries": self.entries,
         }
 
+    def flush(self) -> None:
+        """整写落盘当前日志并刷新文件头，但不写 session_ended、不关闭会话（供挂起待续作使用）。"""
+        if self._closed:
+            return
+        self._persist_sync(force_full=True)
+
     def close(self) -> None:
         """
         关闭 Logger，执行最终持久化

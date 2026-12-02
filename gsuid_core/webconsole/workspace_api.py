@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse
 
 from gsuid_core.i18n import t
 from gsuid_core.webconsole.app_app import app
-from gsuid_core.webconsole.web_api import require_auth
+from gsuid_core.webconsole.web_api import SessionRecord, require_admin
 from gsuid_core.ai_core.planning.models import AIAgentTask, AIAgentTaskLog, AIAgentArtifact
 from gsuid_core.ai_core.planning.workspace import (
     DEFAULT_TTL_DAYS,
@@ -44,7 +44,7 @@ def _safe_relpath(workspace: Path, requested: str) -> Path:
 @app.get("/api/ai/kanban/tasks/{task_id}/workspace/files", summary="列出工作区文件", tags=WORKSPACE)
 async def list_workspace_files(
     task_id: str,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     task = await AIAgentTask.get_by_id(task_id)
     if task is None:
@@ -74,7 +74,7 @@ async def list_workspace_files(
 @app.get("/api/ai/kanban/tasks/{task_id}/workspace/files/raw", summary="下载单文件", tags=WORKSPACE)
 async def download_workspace_file(
     task_id: str,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
     path: str = Query(..., description="workspace 相对路径"),
 ):
     task = await AIAgentTask.get_by_id(task_id)
@@ -93,7 +93,7 @@ async def download_workspace_file(
 @app.post("/api/ai/kanban/tasks/{task_id}/workspace/import", summary="上传文件到 workspace", tags=WORKSPACE)
 async def upload_workspace_file(
     task_id: str,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
     upload: UploadFile = File(...),
     sub_path: str = Query("", description="存放到 workspace 下的子目录（可空）"),
 ) -> Dict[str, Any]:
@@ -155,7 +155,7 @@ class ApplyPatchRequest(BaseModel):
 async def submit_workspace_patch(
     task_id: str,
     body: ApplyPatchRequest,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     task = await AIAgentTask.get_by_id(task_id)
     if task is None:

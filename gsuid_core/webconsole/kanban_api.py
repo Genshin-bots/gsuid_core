@@ -19,7 +19,7 @@ from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.planning import kanban
 from gsuid_core.webconsole.app_app import app
-from gsuid_core.webconsole.web_api import require_auth
+from gsuid_core.webconsole.web_api import SessionRecord, require_admin
 from gsuid_core.ai_core.planning.models import (
     AIAgentTask,
     AIAgentTaskLog,
@@ -169,7 +169,7 @@ async def assemble_kanban_board(
 
 @app.get("/api/ai/kanban/board", summary="看板（5 列聚合视图）", tags=KANBAN)
 async def get_kanban_board(
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
     scope_key: Optional[str] = Query(None),
     bot_id: Optional[str] = Query(None),
     group_id: Optional[str] = Query(None),
@@ -195,7 +195,7 @@ async def get_kanban_board(
 @app.get("/api/ai/kanban/tasks/{task_id}", summary="任务详情", tags=KANBAN)
 async def get_kanban_task_detail(
     task_id: str,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
     log_limit: int = Query(200, ge=1, le=2000),
 ) -> Dict[str, Any]:
     task = await AIAgentTask.get_by_id(task_id)
@@ -277,7 +277,7 @@ def _artifact_card(a: AIAgentArtifact) -> Dict[str, Any]:
 @app.post("/api/ai/kanban/tasks", summary="管理端直接创建任务树（绕过 LLM 评估）", tags=KANBAN)
 async def admin_create_kanban_task(
     body: KanbanCreateRequest,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     """管理端绕过 LLM 评估直接创建任务树（用于演示 / 调试）。
 
@@ -328,7 +328,7 @@ async def admin_create_kanban_task(
 
 
 @app.post("/api/ai/kanban/tasks/{task_id}/pause", summary="暂停看板任务", tags=KANBAN)
-async def pause_kanban_task(task_id: str, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+async def pause_kanban_task(task_id: str, _: SessionRecord = Depends(require_admin)) -> Dict[str, Any]:
     task = await AIAgentTask.get_by_id(task_id)
     if task is None:
         return {"status": 1, "msg": "任务不存在", "data": None}
@@ -341,7 +341,7 @@ async def pause_kanban_task(task_id: str, _: Dict[str, Any] = Depends(require_au
 
 
 @app.post("/api/ai/kanban/tasks/{task_id}/resume", summary="恢复看板任务", tags=KANBAN)
-async def resume_kanban_task(task_id: str, _: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+async def resume_kanban_task(task_id: str, _: SessionRecord = Depends(require_admin)) -> Dict[str, Any]:
     task = await AIAgentTask.get_by_id(task_id)
     if task is None:
         return {"status": 1, "msg": "任务不存在", "data": None}
@@ -358,7 +358,7 @@ async def resume_kanban_task(task_id: str, _: Dict[str, Any] = Depends(require_a
 async def fail_kanban_task(
     task_id: str,
     body: TaskFailRequest,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     task = await AIAgentTask.get_by_id(task_id)
     if task is None:
@@ -382,7 +382,7 @@ async def hard_delete_kanban_task(
     task_id: str,
     delete_files: bool = Query(True, description="是否同时删除 data/ai_core/artifacts 下的 workspace / payload 文件"),
     include_instances: bool = Query(False, description="删除周期模板时是否同时删除它克隆出的历史实例树"),
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     """硬删除 Kanban 任务树。
 
@@ -400,7 +400,7 @@ async def hard_delete_kanban_task(
 
 @app.delete("/api/ai/kanban/tasks", summary="批量删除（按分类选择）", tags=KANBAN)
 async def bulk_delete_kanban_tasks(
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
     scope_key: Optional[str] = Query(None, description="作用域筛选"),
     bot_id: Optional[str] = Query(None, description="关联 bot 筛选"),
     group_id: Optional[str] = Query(None, description="群号筛选"),
@@ -460,11 +460,18 @@ async def bulk_delete_kanban_tasks(
 async def respawn_kanban_subtask(
     task_id: str,
     body: SubtaskRespawnRequest,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     task = await AIAgentTask.get_by_id(task_id)
     if task is None or task.node_kind != "subtask":
         return {"status": 1, "msg": "子任务不存在", "data": None}
+    if body.new_agent_profile:
+        from gsuid_core.ai_core.tool_risk import operator_is_master, node_requires_master
+        from gsuid_core.ai_core.agent_node import get_node
+
+        target = get_node(body.new_agent_profile)
+        if target is not None and node_requires_master(target) and not operator_is_master(task.owner_user_id):
+            return {"status": 1, "msg": f"能力代理 {target.node_id} 仅主人可触发", "data": None}
     ok, msg = await kanban.respawn_child_task(
         task,
         new_description=body.new_description,
@@ -482,7 +489,7 @@ async def respawn_kanban_subtask(
 async def approve_kanban_subtask(
     task_id: str,
     body: SubtaskApproveRequest,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     """兼容端点：内部统一转到审批中心（category=kanban_subtask）裁决。"""
     task = await AIAgentTask.get_by_id(task_id)
@@ -492,7 +499,7 @@ async def approve_kanban_subtask(
 
     from gsuid_core.ai_core import approval as approval_center
 
-    rows = await approval_center.AIApprovalRequest.list_pending(category="kanban_subtask", ref_key=task_id)
+    rows = await approval_center.AIApprovalRequest.list_pending_for_task(task_id)
     if not rows:
         # 升级前遗留的无票据 waiting_approval：补开一张票再走统一裁决，账本不留暗路
         if task.status != "waiting_approval":
@@ -504,12 +511,29 @@ async def approve_kanban_subtask(
             ref_key=task_id,
             operator_user_id=task.owner_user_id,
             origin_session_id=task.session_id or "",
-            payload={"task_id": task_id, "root_task_id": task.root_task_id or ""},
+            payload={
+                "task_id": task_id,
+                "root_task_id": task.root_task_id or "",
+                "agent_profile": task.agent_profile or "",
+                "ws_bot_id": task.WS_BOT_ID or "",
+            },
         )
         rows = [row]
+    extra_rows = rows[1:]
+    if not body.approved and extra_rows:
+        # 拒绝任务时先关闭同任务其余挂起票，避免遗留僵尸票阻断会话收尾
+        for extra in extra_rows:
+            await approval_center.resolve_row(
+                extra,
+                False,
+                resolver_user_id=approval_center.CONSOLE_RESOLVER,
+                note=body.note or "同任务已拒绝",
+            )
     msg = await approval_center.resolve_row(
         rows[0], body.approved, resolver_user_id=approval_center.CONSOLE_RESOLVER, note=body.note
     )
+    if body.approved and extra_rows:
+        msg = f"{msg}（该任务另有 {len(extra_rows)} 条待审批请求未处理）"
     return {"status": 0, "msg": msg, "data": {"task_id": task_id}}
 
 
@@ -517,7 +541,7 @@ async def approve_kanban_subtask(
 async def patch_kanban_subtask(
     task_id: str,
     body: SubtaskPatchRequest,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     task = await AIAgentTask.get_by_id(task_id)
     if task is None or task.node_kind != "subtask":
@@ -558,7 +582,7 @@ class EvaluateMeshRequest(BaseModel):
 @app.post("/api/ai/capability-agents/evaluate-mesh", summary="触发评估", tags=KANBAN)
 async def trigger_capability_evaluation(
     body: EvaluateMeshRequest,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     """前端"测试评估覆盖"按钮触发——一次性跑 capability_evaluator 并返回结果。"""
     from gsuid_core.ai_core.capability_agents.evaluator import evaluate_capability
@@ -574,7 +598,7 @@ async def trigger_capability_evaluation(
 
 
 @app.get("/api/ai/capability-agents/kanban-candidates", summary="可用代理候选", tags=KANBAN)
-async def list_kanban_candidates(_: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+async def list_kanban_candidates(_: Dict[str, Any] = Depends(require_admin)) -> Dict[str, Any]:
     """返回可用于 Kanban 任务树的代理列表（不含内部 capability_evaluator）。"""
     from gsuid_core.ai_core.agent_node import list_nodes
 

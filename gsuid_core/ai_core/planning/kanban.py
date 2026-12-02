@@ -749,12 +749,18 @@ async def mark_subtask_running(task: AIAgentTask) -> bool:
 
 async def mark_subtask_completed(task: AIAgentTask, output_artifact_id: str = "") -> None:
     now = datetime.now()
-    update_data: Dict[str, object] = {"status": "completed", "updated_at": now, "last_heartbeat_at": now}
+    update_data: Dict[str, object] = {
+        "status": "completed",
+        "failure_reason": None,
+        "updated_at": now,
+        "last_heartbeat_at": now,
+    }
     if output_artifact_id:
         update_data["output_artifact_id"] = output_artifact_id
         task.output_artifact_id = output_artifact_id
     await _patch_task(task.id, **update_data)
     task.status = "completed"
+    task.failure_reason = None
     task.updated_at = now
     task.last_heartbeat_at = now
     await AIAgentTaskLog.add_log(task.id, "step_done", f"子任务完成 | output_artifact={output_artifact_id or '-'}")
@@ -1074,7 +1080,8 @@ async def approve_subtask(task: AIAgentTask, approved: bool, note: str = "") -> 
         return False, f"子任务状态 {task.status} 不在待审批"
     now = datetime.now()
     if approved:
-        await _patch_task(task.id, status="pending", updated_at=now)
+        await _patch_task(task.id, status="pending", failure_reason=None, updated_at=now)
+        task.failure_reason = None
         log_msg, reply = f"主人批准：{note}", "已批准，子任务进入 pending 等待调度"
     else:
         await _patch_task(task.id, status="failed", failure_reason=f"主人拒绝：{note}"[:4000], updated_at=now)

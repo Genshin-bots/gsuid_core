@@ -829,6 +829,8 @@ def register_builtin_profiles() -> None:
                 "_get_current_date",
             ],
             boundary_override=_RENDER_BOUNDARY,
+            workspace_writable=True,
+            allow_task_backfill=False,
             source="builtin",
             in_roster=True,
         )

@@ -39,6 +39,8 @@ register_agent_node(
         tool_packs=[TASK_BASICS_PACK],    # artifact/state/record/search/web
         tool_names=["my_plugin_tool_a", "my_plugin_tool_b"],
         boundary_override="",             # 空=默认 DELIVERY_BOUNDARY
+        workspace_writable=False,         # 自带本地工作区写入工具时设 True
+        allow_task_backfill=True,         # 封闭白名单节点（禁向量回填）设 False
         source="plugin",
     )
 )
@@ -48,10 +50,12 @@ register_agent_node(
 |------|------|
 | `node_id` | 稳定句柄；主人格应填 **node_id**，勿自造 |
 | `prompt` | 纯职能、无角色口癖；**不要**手写「禁止 send_message_by_ai」长段（默认边界会叠） |
-| `tool_packs` | 多数业务挂 `task_basics`；**纯渲染节点**可 `[]` 并关掉回填（见 `render_agent`） |
+| `tool_packs` | 多数业务挂 `task_basics`；**纯渲染节点**可 `[]` 并设 `allow_task_backfill=False`（见 `render_agent`） |
 | `tool_names` | 业务工具白名单；trigger 的 `to_ai` 名 = 处理函数名 |
 | `match_keywords` | `resolve_node` **按注册序首个命中**；勿与兄弟节点抢词 |
 | `boundary_override` | 仅特殊通道（如允许渲染工具发图）时覆写 |
+| `workspace_writable` | 节点持有自定义本地工作区写入工具时设 `True`，使 Kanban 注入真实文件 `artifact_put` 契约与工作区边界提示 |
+| `allow_task_backfill` | 默认 `True`；纯封闭白名单节点设 `False` 以跳过运行时 task 向量回填 |
 
 > 旧 `CapabilityAgentProfile` / `register_capability_agent` 仍兼容但已废弃（下个大版本移除）；新代码只用 `AgentNode`。
 > 预算不在节点上：全局 `task_max_iterations` / `task_max_tokens`。
@@ -93,7 +97,7 @@ create_subagent(agent_profile="render_agent", task=完整事实包+版式要求)
 ```
 
 `task_basics` 会带上 `web_search_tool`——**白名单挡不住 web**，靠 prompt + 交付自检。
-若节点**绝不该搜网**（如纯渲染），设 `tool_packs=[]` 并在 runner 对 `node_id` 跳过 task 回填
+若节点**绝不该搜网**（如纯渲染），设 `tool_packs=[]` 且 `allow_task_backfill=False` 跳过 task 向量回填
 （框架已对 `render_agent` 这样做）。
 
 ### ② 数据时效自检（通用，非业务词）

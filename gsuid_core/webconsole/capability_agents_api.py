@@ -29,7 +29,7 @@ from gsuid_core.ai_core.agent_node import (
     register_agent_node,
 )
 from gsuid_core.webconsole.app_app import app
-from gsuid_core.webconsole.web_api import require_auth
+from gsuid_core.webconsole.web_api import SessionRecord, require_auth, require_admin
 from gsuid_core.ai_core.capability_agents import (
     AgentNodeDTO,
     save_user_profile,
@@ -60,6 +60,14 @@ class CreateNodeRequest(BaseModel):
     tool_names: List[str] = Field(default_factory=list, description="显式工具白名单（按名）")
     tool_query: str = Field("", description="可选：再做一次向量检索补充工具的查询词")
     boundary_override: str = Field("", description="可选：覆写 task-mode 交付边界（空=框架默认）")
+    workspace_writable: Optional[bool] = Field(
+        None,
+        description="节点是否持有 Artifact Workspace 本地文件写入能力",
+    )
+    allow_task_backfill: Optional[bool] = Field(
+        None,
+        description="运行时是否允许按 task 向量检索补充额外工具（默认 True）",
+    )
     master_only: Optional[bool] = Field(
         None,
         description="仅主人可触发。白名单含高危执行工具时即使用 false 也会被运行时锁成仅主人",
@@ -78,6 +86,8 @@ class PatchNodeRequest(BaseModel):
     tool_names: Optional[List[str]] = None
     tool_query: Optional[str] = None
     boundary_override: Optional[str] = None
+    workspace_writable: Optional[bool] = None
+    allow_task_backfill: Optional[bool] = None
     master_only: Optional[bool] = None
 
 
@@ -128,7 +138,7 @@ async def get_capability_agent_detail(
 @app.post("/api/ai/capability-agents", summary="新建", tags=CAPABILITY_AGENTS)
 async def create_capability_agent(
     body: CreateNodeRequest,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     """新建一个用户自定义节点（写入磁盘 + 统一注册表）。
 
@@ -147,12 +157,22 @@ async def create_capability_agent(
         return {"status": 1, "msg": f"节点 {body.node_id} 已存在，请改用 PATCH 编辑", "data": None}
 
     base_node = get_node(body.base) if body.base else None
-    if body.master_only is not None:
-        master_only = body.master_only
-    elif base_node is not None:
-        master_only = base_node.master_only
-    else:
-        master_only = False
+    master_only = (
+        body.master_only
+        if body.master_only is not None
+        else (base_node.master_only if base_node is not None else False)
+    )
+    workspace_writable = (
+        body.workspace_writable
+        if body.workspace_writable is not None
+        else (base_node.workspace_writable if base_node is not None else False)
+    )
+    allow_task_backfill = (
+        body.allow_task_backfill
+        if body.allow_task_backfill is not None
+        else (base_node.allow_task_backfill if base_node is not None else True)
+    )
+    shared_tool_names = list(base_node.shared_tool_names) if base_node is not None and not body.tool_names else []
     node = AgentNode(
         node_id=body.node_id,
         display_name=body.display_name or (base_node.display_name if base_node is not None else body.node_id),
@@ -170,8 +190,11 @@ async def create_capability_agent(
         tool_names=list(
             body.tool_names if body.tool_names else (base_node.tool_names if base_node is not None else [])
         ),
+        shared_tool_names=shared_tool_names,
         tool_query=body.tool_query or (base_node.tool_query if base_node is not None else ""),
         boundary_override=body.boundary_override or (base_node.boundary_override if base_node is not None else ""),
+        workspace_writable=workspace_writable,
+        allow_task_backfill=allow_task_backfill,
         master_only=master_only,
         source="user",
     )
@@ -192,7 +215,7 @@ async def create_capability_agent(
 async def patch_capability_agent(
     node_id: str,
     body: PatchNodeRequest,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     """编辑一个**用户自建**节点。builtin / plugin / persona 节点拒绝修改；
     mcp 节点走覆盖层合并（只存与自动生成值的差量）。"""
@@ -222,12 +245,21 @@ async def patch_capability_agent(
         match_keywords=list(body.match_keywords) if body.match_keywords is not None else list(existing.match_keywords),
         tool_packs=list(body.tool_packs) if body.tool_packs is not None else list(existing.tool_packs),
         tool_names=list(body.tool_names) if body.tool_names is not None else list(existing.tool_names),
+        shared_tool_names=list(existing.shared_tool_names),
         tool_query=body.tool_query if body.tool_query is not None else existing.tool_query,
         boundary_override=(
             body.boundary_override if body.boundary_override is not None else existing.boundary_override
         ),
+        workspace_writable=(
+            body.workspace_writable if body.workspace_writable is not None else existing.workspace_writable
+        ),
+        allow_task_backfill=(
+            body.allow_task_backfill if body.allow_task_backfill is not None else existing.allow_task_backfill
+        ),
         master_only=body.master_only if body.master_only is not None else existing.master_only,
         source="user",
+        plugin=existing.plugin,
+        in_roster=existing.in_roster,
     )
     register_agent_node(patched)
     save_user_profile(patched)
@@ -268,7 +300,7 @@ def _patch_mcp_node(node_id: str, body: PatchNodeRequest) -> Dict[str, Any]:
 @app.delete("/api/ai/capability-agents/{node_id}", summary="删除", tags=CAPABILITY_AGENTS)
 async def delete_capability_agent(
     node_id: str,
-    _: Dict[str, Any] = Depends(require_auth),
+    _: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     """删除一个**用户自建**节点（同时清磁盘文件 + 统一注册表）。
     对 mcp 节点而言"删除"= 清除用户覆盖层、恢复自动生成。"""

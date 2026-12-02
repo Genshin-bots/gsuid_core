@@ -5,6 +5,7 @@ Agent 主动请求（request_user/master_approval）、工具策略门（tool_ca
 payload 是提交时冻结的快照，裁决后 category handler 只作用于快照。
 """
 
+import json
 import time
 from typing import List, Optional
 from contextvars import Token, ContextVar
@@ -193,6 +194,64 @@ class AIApprovalRequest(BaseIDModel, table=True):
 
     @classmethod
     @with_read_session
+    async def list_recent_closed_for_origin(
+        cls,
+        session: AsyncSession,
+        origin_session_id: str,
+        *,
+        since: int = 0,
+        exclude_id: Optional[int] = None,
+        limit: int = 5,
+    ) -> List["AIApprovalRequest"]:
+        """查询同会话自某时刻起已拒绝或超时的兄弟票据，供并发审批续作时告知 Agent。"""
+        if not origin_session_id:
+            return []
+        stmt = (
+            select(cls)
+            .where(
+                col(cls.origin_session_id) == origin_session_id,
+                col(cls.status).in_(("rejected", "expired")),
+                col(cls.resolved_at) >= since,
+            )
+            .order_by(desc(col(cls.resolved_at)))
+            .limit(limit)
+        )
+        if exclude_id is not None:
+            stmt = stmt.where(col(cls.id) != exclude_id)
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def list_pending_for_task(cls, session: AsyncSession, task_id: str) -> List["AIApprovalRequest"]:
+        """查询某 Kanban 子任务关联的全部 pending 票据（含 kanban_subtask 与 tool_call 等领域）。"""
+        if not task_id:
+            return []
+
+        stmt = (
+            select(cls)
+            .where(
+                col(cls.status) == "pending",
+                (col(cls.ref_key) == task_id) | col(cls.payload_json).contains(task_id),
+            )
+            .order_by(desc(col(cls.created_at)))
+        )
+        rows = list((await session.execute(stmt)).scalars().all())
+        matched: List[AIApprovalRequest] = []
+        for r in rows:
+            if r.category == "kanban_subtask" and r.ref_key == task_id:
+                matched.append(r)
+                continue
+            try:
+                data: object = json.loads(r.payload_json or "{}")
+            except ValueError:
+                continue
+            if isinstance(data, dict) and "task_id" in data and data["task_id"] == task_id:
+                matched.append(r)
+        return matched
+
+    @classmethod
+    @with_read_session
     async def pending_origin_session_ids(cls, session: AsyncSession) -> List[str]:
         stmt = select(col(cls.origin_session_id)).where(col(cls.status) == "pending").distinct()
         result = await session.execute(stmt)
@@ -269,7 +328,7 @@ def text_is_approval_halt(text: str) -> bool:
 def action_failed(text: str) -> bool:
     """领域回调或续作正文表示这一步没有做成。"""
     body = text.strip()
-    return body.startswith(("安装失败", "❌", "🚫", "⚠️ 能力代理执行失败"))
+    return body.startswith(("安装失败", "❌", "🚫", "⛔", "⚠️ 能力代理执行失败"))
 
 
 def halt_line(short_id: str, *, delivered: bool, reused: bool) -> str:
