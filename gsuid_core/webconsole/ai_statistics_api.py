@@ -5,7 +5,7 @@ AI Statistics APIs
 包括 Token 消耗、费用估算、延迟统计、意图分布、Heartbeat 决策等。
 """
 
-from typing import Any, Dict, List, Optional, TypedDict
+from typing import Any, Dict, List, Literal, Optional, TypedDict
 from datetime import datetime, timedelta
 
 from fastapi import Depends
@@ -15,6 +15,11 @@ from gsuid_core.ai_core.statistics import statistics_manager
 from gsuid_core.webconsole.app_app import app
 from gsuid_core.webconsole.web_api import require_auth
 from gsuid_core.ai_core.statistics.price import calculate_model_cost
+from gsuid_core.webconsole.session_store import SessionRecord
+from gsuid_core.ai_core.statistics.manager import (
+    HeartbeatGroupRow,
+    TokenTrendBreakdownData,
+)
 
 from ._api_tags import AI_STATS
 
@@ -196,20 +201,26 @@ async def get_token_usage_by_range(
 async def get_active_users(
     date: Optional[str] = None,
     limit: int = 20,
-    _: Dict[str, Any] = Depends(require_auth),
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    _: SessionRecord = Depends(require_auth),
 ) -> Dict[str, Any]:
     """
-    获取活跃用户/群组排行
-
-    Args:
-        date: 日期字符串，格式为 "YYYY-MM-DD"，默认为今天
-        limit: 返回数量限制
-
-    Returns:
-        status: 0成功，1失败
-        data: 活跃用户/群组列表
+    获取活跃用户/群组排行（支持单日 date 或闭区间 start_date/end_date）。
     """
     try:
+        if start_date is not None or end_date is not None:
+            now_str = datetime.now().strftime("%Y-%m-%d")
+            s_str = start_date or end_date or now_str
+            e_str = end_date or start_date or now_str
+            try:
+                datetime.strptime(s_str, "%Y-%m-%d")
+                datetime.strptime(e_str, "%Y-%m-%d")
+            except ValueError:
+                return {"status": 1, "msg": "日期格式错误，应为 YYYY-MM-DD", "data": None}
+            rows = await statistics_manager.get_active_users_by_range(s_str, e_str, limit=limit)
+            return {"status": 0, "msg": "ok", "data": rows}
+
         if date is None:
             date = datetime.now().strftime("%Y-%m-%d")
 
@@ -225,6 +236,65 @@ async def get_active_users(
         return {"status": 1, "msg": f"未找到 {date} 日期的统计数据", "data": None}
     except Exception as e:
         return {"status": 1, "msg": f"获取活跃用户失败: {str(e)}", "data": None}
+
+
+class TokenTrendBreakdownResponse(TypedDict):
+    status: int
+    msg: str
+    data: TokenTrendBreakdownData | None
+
+
+class HeartbeatGroupsResponse(TypedDict):
+    status: int
+    msg: str
+    data: list[HeartbeatGroupRow] | None
+
+
+@app.get(
+    "/api/ai/statistics/token-trend-breakdown",
+    summary="按模型或类型获取区间每日 Token 趋势",
+    tags=AI_STATS,
+)
+async def get_token_trend_breakdown(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    group_by: Literal["model", "type"] = "model",
+    _: SessionRecord = Depends(require_auth),
+) -> TokenTrendBreakdownResponse:
+    """按需懒加载单表按日序列（供模型/类型详情弹窗展示分日趋势）。"""
+    now = datetime.now()
+    e_str = end_date or now.strftime("%Y-%m-%d")
+    s_str = start_date or (now - timedelta(days=6)).strftime("%Y-%m-%d")
+    try:
+        datetime.strptime(s_str, "%Y-%m-%d")
+        datetime.strptime(e_str, "%Y-%m-%d")
+    except ValueError:
+        return {"status": 1, "msg": "日期格式错误，应为 YYYY-MM-DD", "data": None}
+    data = await statistics_manager.get_token_trend_breakdown(s_str, e_str, group_by)
+    return {"status": 0, "msg": "ok", "data": data}
+
+
+@app.get(
+    "/api/ai/statistics/heartbeat/groups",
+    summary="获取区间内各群组 Heartbeat 巡检明细",
+    tags=AI_STATS,
+)
+async def get_heartbeat_groups(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    _: SessionRecord = Depends(require_auth),
+) -> HeartbeatGroupsResponse:
+    """按需按群组聚合 Heartbeat 发言/静默统计（SQL GROUP BY + 今日内存合并）。"""
+    now = datetime.now()
+    e_str = end_date or now.strftime("%Y-%m-%d")
+    s_str = start_date or e_str
+    try:
+        datetime.strptime(s_str, "%Y-%m-%d")
+        datetime.strptime(e_str, "%Y-%m-%d")
+    except ValueError:
+        return {"status": 1, "msg": "日期格式错误，应为 YYYY-MM-DD", "data": None}
+    rows = await statistics_manager.get_heartbeat_groups_by_range(s_str, e_str)
+    return {"status": 0, "msg": "ok", "data": rows}
 
 
 @app.get("/api/ai/statistics/trigger-distribution", summary="获取触发方式占比", tags=AI_STATS)

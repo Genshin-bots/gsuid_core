@@ -114,9 +114,11 @@ GET /api/ai/performance/hourly/range?start_date=2026-06-01&end_date=2026-06-09
 | ttft_min_ms       | TTFT 最小值（毫秒，仅统计有效样本）             |
 | ttft_max_ms       | TTFT 最大值（毫秒，仅统计有效样本）             |
 | ttft_avg_ms       | TTFT 平均值（毫秒，总和 / 有效样本数）          |
+| ttft_sample_count | TTFT 有效样本数（跨日/跨小时加权平均用）        |
 | tps_min           | TPS 最小值（tokens/s，仅统计有效样本）          |
 | tps_max           | TPS 最大值（tokens/s，仅统计有效样本）          |
 | tps_avg           | TPS 平均值（tokens/s，总和 / 有效样本数）       |
+| tps_sample_count  | TPS 有效样本数（跨日/跨小时加权平均用）         |
 | input_tokens      | 输入 Token 总数                                 |
 | output_tokens     | 输出 Token 总数                                 |
 | cache_read_tokens | 缓存读取 Token 总数                             |

@@ -290,13 +290,12 @@ GET /api/ai/statistics/token-by-range
 
 **字段说明**:
 - `total`: 整个时间段四类 Token 的总量与预估总费用，`total_tokens` = `input + output + cache_read + cache_write`，`total_cost` 为该周期的预估总费用（美元 USD）
-- `daily`: 按天的 Token 明细数组（升序），每项含四类 Token、当日 `total_tokens`、当日预估费用 `total_cost`，以及效率字段
-  `user_turn_count` / `agent_run_count` / `avg_tokens_per_user_turn` / `avg_tokens_per_agent_run` /
-  `avg_agent_runs_per_user_turn`
-- `efficiency`: 区间汇总的效率（回合数/运行数累加，均值按区间合计重算）
+- `daily`: 按天的 Token 明细数组（升序），每项含四类 Token、当日 `total_tokens`、当日预估费用 `total_cost`，效率字段（`user_turn_count` / `agent_run_count` / `root_agent_run_count` / `nested_agent_run_count` / `avg_tokens_per_user_turn` / `avg_tokens_per_agent_run` / `avg_agent_runs_per_user_turn`），以及按日延迟与调用/记忆指标（`avg_latency` / `p95_latency` / `latency_samples` / `error_total` / `intent_*` / `trigger_*` / `rag_hit_count` / `rag_miss_count` / `heartbeat_should_speak_*` / `memory_*`）
+- `efficiency`: 区间汇总的完整效率指标（回合数 / 运行数 / Root 与嵌套运行数 / 回合 Token 累加，均值按区间合计重算）
 - `by_model`: 跨天聚合的按模型 Token 分布，按 `total_tokens` **降序**排列，用于占比图
 - `by_type`: 跨天聚合的按 `chat_type` Token 与请求次数（`request_count`，按每次 LLM 模型请求计数，补列前历史行为 `0`）分布，同样按 `total_tokens` 降序。与 `by_model`
   同区间同口径，前端的「各模型 / 各类型」两张构成卡与任务路由图谱直接吃这份，一次请求即可
+- `intent_distribution` / `trigger_distribution` / `rag` / `heartbeat` / `memory`: 区间汇总的意图分布、触发方式、RAG 命中率、Heartbeat 转化率与记忆管道统计，结构与 `/summary` 一致
 - `latency`: 区间延迟（秒）。`avg` 由各日 `avg_latency` 按当日 `latency_sample_count`
   **加权**得出 —— 每日样本量实测能差两个数量级（439 vs 3339），直接取算术平均会被小样本日拉偏；
   `p95` 是区间内各日 P95 的**最大值**，逐日 P95 无法合并成一个真 P95，前端据此标注成「峰值」；
@@ -488,6 +487,26 @@ const byType = data.by_type.map((t) => ({ name: t.type, value: t.total_tokens })
 
 ---
 
+## 20.3.1 按模型或类型获取区间每日趋势
+
+```
+GET /api/ai/statistics/token-trend-breakdown?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD&group_by=model
+```
+
+按需懒加载单表按日序列（`group_by` 可为 `model` 或 `type`），用于详情弹窗展示按模型或按类型的分日趋势。今日数据自动合并内存实时态。
+
+---
+
+## 20.3.2 获取区间内各群组 Heartbeat 巡检明细
+
+```
+GET /api/ai/statistics/heartbeat/groups?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD
+```
+
+在 SQL 侧按 `group_id` 聚合区间内 `should_speak_true` / `should_speak_false` / `total` / `conversion_rate`，今日包含在区间内时与内存实时值合并去重。
+
+---
+
 ## 20.4 获取活跃用户/群组排行
 
 ```
@@ -495,8 +514,9 @@ GET /api/ai/statistics/active-users
 ```
 
 **Query 参数**:
-- `date`: 日期字符串，格式为 "YYYY-MM-DD"，默认为今天
-- `limit`: 返回数量限制，默认为 20
+- `date`: 日期字符串，格式为 "YYYY-MM-DD"，默认为今天（单日模式）
+- `start_date` / `end_date`: 可选区间参数，传入任意一项时切换为闭区间 SQL 聚合模式（自动合并今日内存实时值）
+- `limit`: 返回数量限制，默认为 20（区间模式夹取 `[1, 200]`）
 
 **响应**:
 ```json

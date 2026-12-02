@@ -7,7 +7,7 @@ AI 模块统计管理器
 """
 
 import asyncio
-from typing import Any, Dict, List, Optional, Sequence, TypedDict, NotRequired
+from typing import Any, Dict, List, Literal, Optional, Sequence, TypedDict, NotRequired
 from datetime import datetime, timedelta
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -63,6 +63,74 @@ class _TypeUsageRow(TypedDict):
     total_tokens: NotRequired[int]
 
 
+class HourlyPerfRangeRow(TypedDict):
+    date: str
+    hour: int
+    provider: str
+    model: str
+    request_count: int
+    ttft_min_ms: float
+    ttft_max_ms: float
+    ttft_avg_ms: float
+    ttft_sample_count: int
+    tps_min: float
+    tps_max: float
+    tps_avg: float
+    tps_sample_count: int
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_write_tokens: int
+    tool_call_count: int
+
+
+class HeartbeatGroupRow(TypedDict):
+    group_id: str
+    should_speak_true: int
+    should_speak_false: int
+    total: int
+    conversion_rate: float
+
+
+class ActiveUserRow(TypedDict):
+    group_id: str
+    user_id: str
+    ai_interaction: int
+    message_count: int
+
+
+class TokenTrendSeriesItem(TypedDict):
+    name: str
+    total_tokens: int
+    total_cost: float
+    total_requests: int
+    daily_tokens: list[int]
+    daily_cost: list[float]
+    daily_requests: list[int]
+
+
+class TokenTrendBreakdownData(TypedDict):
+    start_date: str
+    end_date: str
+    group_by: Literal["model", "type"]
+    dates: list[str]
+    series: list[TokenTrendSeriesItem]
+
+
+def _normalize_date_range(
+    start_date: str,
+    end_date: str,
+    max_days: int = 366,
+) -> tuple[datetime, datetime, str, str]:
+    start = datetime.strptime(start_date, "%Y-%m-%d")
+    end = datetime.strptime(end_date, "%Y-%m-%d")
+    if start > end:
+        start, end = end, start
+    if (end - start).days + 1 > max_days:
+        start = end - timedelta(days=max_days - 1)
+    return start, end, start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+
+
 @dataclass(frozen=True, slots=True)
 class _DayStatSlice:
     """单日聚合切片，统一承载内存实时态（今日）与数据库历史行。"""
@@ -73,15 +141,26 @@ class _DayStatSlice:
     cache_write_tokens: int
     user_turn_count: int
     agent_run_count: int
+    root_agent_run_count: int
+    nested_agent_run_count: int
     user_turn_agent_run_count: int
     user_turn_input_tokens: int
     user_turn_output_tokens: int
+    user_turn_cache_read_tokens: int
+    user_turn_cache_write_tokens: int
     models: tuple[_TokenSliceRow, ...]
     types: tuple[_TypeSliceRow, ...]
     latency_avg: float
     latency_p95: float
     latency_samples: int
     errors: dict[str, int]
+    intents: tuple[int, int, int] = (0, 0, 0)
+    triggers: tuple[int, int, int, int] = (0, 0, 0, 0)
+    memory: tuple[int, int, int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0, 0, 0)
+    rag_hit: int = 0
+    rag_miss: int = 0
+    heartbeat_true: int = 0
+    heartbeat_false: int = 0
 
 
 def _safe_avg(numerator: float, denominator: int) -> float:
@@ -220,7 +299,14 @@ def _efficiency_dict(src: BotState | AIDailyStatistics) -> dict[str, int | float
     }
 
 
-def _slice_from_live_state(b: BotState) -> _DayStatSlice:
+def _slice_from_live_state(
+    b: BotState,
+    *,
+    rag_hit: int = 0,
+    rag_miss: int = 0,
+) -> _DayStatSlice:
+    hb_true = sum(int(h["should_speak_true"]) for h in b.heartbeats.values())
+    hb_false = sum(int(h["should_speak_false"]) for h in b.heartbeats.values())
     return _DayStatSlice(
         input_tokens=b.total_tokens["input"],
         output_tokens=b.total_tokens["output"],
@@ -228,9 +314,13 @@ def _slice_from_live_state(b: BotState) -> _DayStatSlice:
         cache_write_tokens=b.total_tokens["cache_write"],
         user_turn_count=int(b.user_turn_count or 0),
         agent_run_count=int(b.agent_run_count or 0),
+        root_agent_run_count=int(b.root_agent_run_count or 0),
+        nested_agent_run_count=int(b.nested_agent_run_count or 0),
         user_turn_agent_run_count=int(b.user_turn_agent_run_count or 0),
         user_turn_input_tokens=int(b.user_turn_tokens.input_tokens or 0),
         user_turn_output_tokens=int(b.user_turn_tokens.output_tokens or 0),
+        user_turn_cache_read_tokens=int(b.user_turn_tokens.cache_read_tokens or 0),
+        user_turn_cache_write_tokens=int(b.user_turn_tokens.cache_write_tokens or 0),
         models=tuple(
             (m, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens)
             for m, u in b.token_by_model.items()
@@ -243,6 +333,27 @@ def _slice_from_live_state(b: BotState) -> _DayStatSlice:
         latency_p95=b.latencies.p95,
         latency_samples=len(b.latencies.latencies),
         errors=_errors_from_state(b),
+        intents=(int(b.intents["chat"]), int(b.intents["tool"]), int(b.intents["qa"])),
+        triggers=(
+            int(b.triggers["mention"]),
+            int(b.triggers["keyword"]),
+            int(b.triggers["heartbeat"]),
+            int(b.triggers["scheduled"]),
+        ),
+        memory=(
+            int(b.memory_observations or 0),
+            int(b.memory_ingestions or 0),
+            int(b.memory_ingestion_errors or 0),
+            int(b.memory_extraction_errors or 0),
+            int(b.memory_retrievals or 0),
+            int(b.memory_entities_created or 0),
+            int(b.memory_edges_created or 0),
+            int(b.memory_episodes_created or 0),
+        ),
+        rag_hit=rag_hit,
+        rag_miss=rag_miss,
+        heartbeat_true=hb_true,
+        heartbeat_false=hb_false,
     )
 
 
@@ -250,6 +361,9 @@ def _slice_from_db_rows(
     stats: Optional[AIDailyStatistics],
     model_rows: Sequence[AITokenUsageByModel],
     type_rows: Sequence[AITokenUsageByType],
+    *,
+    rag_row: Optional[AIRAGMissStatistics] = None,
+    hb_counts: tuple[int, int] = (0, 0),
 ) -> _DayStatSlice:
     return _DayStatSlice(
         input_tokens=(stats.total_input_tokens or 0) if stats else 0,
@@ -258,9 +372,13 @@ def _slice_from_db_rows(
         cache_write_tokens=(stats.total_cache_write_tokens or 0) if stats else 0,
         user_turn_count=int(stats.user_turn_count or 0) if stats else 0,
         agent_run_count=int(stats.agent_run_count or 0) if stats else 0,
+        root_agent_run_count=int(stats.root_agent_run_count or 0) if stats else 0,
+        nested_agent_run_count=int(stats.nested_agent_run_count or 0) if stats else 0,
         user_turn_agent_run_count=int(stats.user_turn_agent_run_count or 0) if stats else 0,
         user_turn_input_tokens=int(stats.user_turn_input_tokens or 0) if stats else 0,
         user_turn_output_tokens=int(stats.user_turn_output_tokens or 0) if stats else 0,
+        user_turn_cache_read_tokens=int(stats.user_turn_cache_read_tokens or 0) if stats else 0,
+        user_turn_cache_write_tokens=int(stats.user_turn_cache_write_tokens or 0) if stats else 0,
         models=tuple(
             (
                 row.model_name,
@@ -286,6 +404,31 @@ def _slice_from_db_rows(
         latency_p95=(stats.p95_latency or 0.0) if stats else 0.0,
         latency_samples=int(stats.latency_sample_count or 0) if stats else 0,
         errors=_errors_from_daily_stats(stats),
+        intents=(
+            int(stats.intent_chat_count or 0) if stats else 0,
+            int(stats.intent_tool_count or 0) if stats else 0,
+            int(stats.intent_qa_count or 0) if stats else 0,
+        ),
+        triggers=(
+            int(stats.trigger_mention_count or 0) if stats else 0,
+            int(stats.trigger_keyword_count or 0) if stats else 0,
+            int(stats.trigger_heartbeat_count or 0) if stats else 0,
+            int(stats.trigger_scheduled_count or 0) if stats else 0,
+        ),
+        memory=(
+            int(stats.memory_observations or 0) if stats else 0,
+            int(stats.memory_ingestions or 0) if stats else 0,
+            int(stats.memory_ingestion_errors or 0) if stats else 0,
+            int(stats.memory_extraction_errors or 0) if stats else 0,
+            int(stats.memory_retrievals or 0) if stats else 0,
+            int(stats.memory_entities_created or 0) if stats else 0,
+            int(stats.memory_edges_created or 0) if stats else 0,
+            int(stats.memory_episodes_created or 0) if stats else 0,
+        ),
+        rag_hit=int(rag_row.hit_count or 0) if rag_row else 0,
+        rag_miss=int(rag_row.miss_count or 0) if rag_row else 0,
+        heartbeat_true=hb_counts[0],
+        heartbeat_false=hb_counts[1],
     )
 
 
@@ -313,6 +456,36 @@ def _day_slice_row(date_str: str, sl: _DayStatSlice, *, include_cache: bool) -> 
             "avg_agent_runs_per_user_turn": _safe_avg(sl.user_turn_agent_run_count, sl.user_turn_count),
         }
     )
+    if include_cache:
+        row.update(
+            {
+                "root_agent_run_count": sl.root_agent_run_count,
+                "nested_agent_run_count": sl.nested_agent_run_count,
+                "avg_latency": round(sl.latency_avg, 3),
+                "p95_latency": round(sl.latency_p95, 3),
+                "latency_samples": sl.latency_samples,
+                "error_total": sum(sl.errors.values()),
+                "intent_chat": sl.intents[0],
+                "intent_tool": sl.intents[1],
+                "intent_qa": sl.intents[2],
+                "trigger_mention": sl.triggers[0],
+                "trigger_keyword": sl.triggers[1],
+                "trigger_heartbeat": sl.triggers[2],
+                "trigger_scheduled": sl.triggers[3],
+                "rag_hit_count": sl.rag_hit,
+                "rag_miss_count": sl.rag_miss,
+                "heartbeat_should_speak_true": sl.heartbeat_true,
+                "heartbeat_should_speak_false": sl.heartbeat_false,
+                "memory_observations": sl.memory[0],
+                "memory_ingestions": sl.memory[1],
+                "memory_ingestion_errors": sl.memory[2],
+                "memory_extraction_errors": sl.memory[3],
+                "memory_retrievals": sl.memory[4],
+                "memory_entities_created": sl.memory[5],
+                "memory_edges_created": sl.memory[6],
+                "memory_episodes_created": sl.memory[7],
+            }
+        )
     return row
 
 
@@ -402,9 +575,11 @@ class StatisticsManager:
             "ttft_min_ms": entry.ttft_ms_min,
             "ttft_max_ms": entry.ttft_ms_max,
             "ttft_avg_ms": entry.ttft_ms_avg,
+            "ttft_sample_count": entry.ttft_sample_count,
             "tps_min": entry.tps_min,
             "tps_max": entry.tps_max,
             "tps_avg": entry.tps_avg,
+            "tps_sample_count": entry.tps_sample_count,
             "input_tokens": entry.input_tokens,
             "output_tokens": entry.output_tokens,
             "cache_read_tokens": entry.cache_read_tokens,
@@ -1019,6 +1194,54 @@ class StatisticsManager:
             logger.warning(i18n_t("log.ai.statisticsmanager_query_hourly_performance_fail", e=e))
             return []
 
+    async def get_hourly_performance_by_range(
+        self,
+        start_date: str,
+        end_date: str,
+        max_days: int = 366,
+    ) -> list[HourlyPerfRangeRow]:
+        """闭区间小时级性能统计（DB 基线 + 内存未持久化增量合并，含样本数）。"""
+        _, _, start_str, end_str = _normalize_date_range(start_date, end_date, max_days)
+        merged: dict[HourlyPerfKey, HourlyPerformanceEntry] = {}
+        for row in await AIHourlyPerformance.get_range_data(start_str, end_str):
+            merged[(row.date, row.hour, row.provider, row.model_name)] = self._hourly_row_to_entry(row)
+        for key, entry in list(self._hourly_perf.items()):
+            d, hour, provider, model = key
+            if d < start_str or d > end_str:
+                continue
+            if key in merged:
+                merged[key].merge(entry)
+            else:
+                fresh = HourlyPerformanceEntry()
+                fresh.merge(entry)
+                merged[key] = fresh
+
+        rows: list[HourlyPerfRangeRow] = []
+        for (d, hour, provider, model), entry in sorted(merged.items()):
+            rows.append(
+                {
+                    "date": d,
+                    "hour": hour,
+                    "provider": provider,
+                    "model": model,
+                    "request_count": entry.request_count,
+                    "ttft_min_ms": entry.ttft_ms_min,
+                    "ttft_max_ms": entry.ttft_ms_max,
+                    "ttft_avg_ms": entry.ttft_ms_avg,
+                    "ttft_sample_count": entry.ttft_sample_count,
+                    "tps_min": entry.tps_min,
+                    "tps_max": entry.tps_max,
+                    "tps_avg": entry.tps_avg,
+                    "tps_sample_count": entry.tps_sample_count,
+                    "input_tokens": entry.input_tokens,
+                    "output_tokens": entry.output_tokens,
+                    "cache_read_tokens": entry.cache_read_tokens,
+                    "cache_write_tokens": entry.cache_write_tokens,
+                    "tool_call_count": entry.tool_call_count,
+                }
+            )
+        return rows
+
     async def get_daily_token_counts(self, days: int = 60) -> List[Dict[str, Any]]:
         """近 N 天每日 input/output token 汇总，供日历选择器展示。
 
@@ -1136,34 +1359,26 @@ class StatisticsManager:
         end_date: str,
         max_days: int = 366,
     ) -> Dict[str, Any]:
-        """获取指定时间段（闭区间）的 Token 消耗、效率、延迟与错误统计。
+        """获取指定时间段（闭区间）的 Token 消耗、效率、延迟、错误与调用/记忆统计。
 
         返回字段：``start_date`` / ``end_date`` / ``days`` / ``total`` / ``efficiency`` /
-        ``daily`` / ``by_model`` / ``by_type`` / ``latency`` / ``errors``。
-        今日走内存实时态、历史走 DB、无数据日补 0；``start_date > end_date`` 自动交换，
-        超过 ``max_days`` 保留靠近 ``end_date`` 的天数；日期格式非法抛 ``ValueError``。
-
-        Why 一次性扫区间：三张表各发一次 BETWEEN（走 date 索引），往返数恒为 3，
-        避免逐日查导致 90 天档 2N 次往返卡死。延迟 ``avg`` 按 ``latency_sample_count``
-        加权（迁移前全 0 样本退回日均值算术平均），``p95`` 取区间内各日峰值。
+        ``daily`` / ``by_model`` / ``by_type`` / ``latency`` / ``errors`` /
+        ``intent_distribution`` / ``trigger_distribution`` / ``rag`` / ``heartbeat`` /
+        ``memory``。今日走内存实时态、历史走 DB、无数据日补 0。
         """
-        start = datetime.strptime(start_date, "%Y-%m-%d")
-        end = datetime.strptime(end_date, "%Y-%m-%d")
-        if start > end:
-            start, end = end, start
-        if (end - start).days + 1 > max_days:
-            start = end - timedelta(days=max_days - 1)
+        start, end, start_str, end_str = _normalize_date_range(start_date, end_date, max_days)
 
-        start_str = start.strftime("%Y-%m-%d")
-        end_str = end.strftime("%Y-%m-%d")
-
-        daily_stats_rows, model_rows, type_rows = await asyncio.gather(
+        daily_stats_rows, model_rows, type_rows, rag_rows, hb_rows = await asyncio.gather(
             AIDailyStatistics.get_stats_between(start_str, end_str),
             AITokenUsageByModel.get_data_between(start_str, end_str),
             AITokenUsageByType.get_data_between(start_str, end_str),
+            AIRAGMissStatistics.get_data_between(start_str, end_str),
+            AIHeartbeatMetrics.get_daily_totals_between(start_str, end_str),
         )
 
         stats_by_date = {row.date: row for row in daily_stats_rows}
+        rag_by_date = {row.date: row for row in rag_rows}
+        hb_by_date = {d: (s, ns) for d, s, ns in hb_rows}
         model_by_date: Dict[str, List[AITokenUsageByModel]] = defaultdict(list)
         for row in model_rows:
             model_by_date[row.date].append(row)
@@ -1177,15 +1392,26 @@ class StatisticsManager:
         total = TokenUsage()
         sum_user_turns = 0
         sum_agent_runs = 0
+        sum_root_runs = 0
+        sum_nested_runs = 0
         sum_ut_agent_runs = 0
         sum_ut_in = 0
         sum_ut_out = 0
+        sum_ut_cr = 0
+        sum_ut_cw = 0
         lat_weight_sum = 0.0
         lat_weight_n = 0
         lat_peak = 0.0
         lat_day_avg_sum = 0.0
         lat_day_count = 0
         err_acc: Dict[str, int] = {key: 0 for key in _ERROR_KEYS}
+        intent_acc = [0, 0, 0]
+        trigger_acc = [0, 0, 0, 0]
+        mem_acc = [0, 0, 0, 0, 0, 0, 0, 0]
+        sum_rag_hit = 0
+        sum_rag_miss = 0
+        sum_hb_true = 0
+        sum_hb_false = 0
 
         cur = start
         while cur <= end:
@@ -1193,21 +1419,31 @@ class StatisticsManager:
             cur += timedelta(days=1)
 
             sl = (
-                _slice_from_live_state(self._bot_state)
+                _slice_from_live_state(
+                    self._bot_state,
+                    rag_hit=int(self._rag["hit"]),
+                    rag_miss=int(self._rag["miss"]),
+                )
                 if date_str == self._today
                 else _slice_from_db_rows(
                     stats_by_date[date_str] if date_str in stats_by_date else None,
                     model_by_date[date_str],
                     type_by_date[date_str],
+                    rag_row=rag_by_date[date_str] if date_str in rag_by_date else None,
+                    hb_counts=hb_by_date[date_str] if date_str in hb_by_date else (0, 0),
                 )
             )
             daily.append(_day_slice_row(date_str, sl, include_cache=True))
             total.add(sl.input_tokens, sl.output_tokens, sl.cache_read_tokens, sl.cache_write_tokens)
             sum_user_turns += sl.user_turn_count
             sum_agent_runs += sl.agent_run_count
+            sum_root_runs += sl.root_agent_run_count
+            sum_nested_runs += sl.nested_agent_run_count
             sum_ut_agent_runs += sl.user_turn_agent_run_count
             sum_ut_in += sl.user_turn_input_tokens
             sum_ut_out += sl.user_turn_output_tokens
+            sum_ut_cr += sl.user_turn_cache_read_tokens
+            sum_ut_cw += sl.user_turn_cache_write_tokens
             if sl.latency_samples > 0:
                 lat_weight_sum += sl.latency_avg * sl.latency_samples
                 lat_weight_n += sl.latency_samples
@@ -1217,6 +1453,16 @@ class StatisticsManager:
             lat_peak = max(lat_peak, sl.latency_p95)
             for err_k, err_v in sl.errors.items():
                 err_acc[err_k] += err_v
+            for idx in range(3):
+                intent_acc[idx] += sl.intents[idx]
+            for idx in range(4):
+                trigger_acc[idx] += sl.triggers[idx]
+            for idx in range(8):
+                mem_acc[idx] += sl.memory[idx]
+            sum_rag_hit += sl.rag_hit
+            sum_rag_miss += sl.rag_miss
+            sum_hb_true += sl.heartbeat_true
+            sum_hb_false += sl.heartbeat_false
             for model_name, m_in, m_out, m_cr, m_cw in sl.models:
                 model_acc[model_name].add(m_in, m_out, m_cr, m_cw)
             for type_name, t_in, t_out, t_cr, t_cw, t_req in sl.types:
@@ -1253,6 +1499,7 @@ class StatisticsManager:
                 reverse=True,
             )
         ]
+        rag_total = sum_rag_hit + sum_rag_miss
 
         return {
             "start_date": start_str,
@@ -1269,9 +1516,19 @@ class StatisticsManager:
             "efficiency": {
                 "user_turn_count": sum_user_turns,
                 "agent_run_count": sum_agent_runs,
+                "root_agent_run_count": sum_root_runs,
+                "nested_agent_run_count": sum_nested_runs,
                 "user_turn_agent_run_count": sum_ut_agent_runs,
+                "user_turn_input_tokens": sum_ut_in,
+                "user_turn_output_tokens": sum_ut_out,
+                "user_turn_cache_read_tokens": sum_ut_cr,
+                "user_turn_cache_write_tokens": sum_ut_cw,
                 "avg_tokens_per_user_turn": _safe_avg(sum_ut_in + sum_ut_out, sum_user_turns),
+                "avg_input_tokens_per_user_turn": _safe_avg(sum_ut_in, sum_user_turns),
+                "avg_output_tokens_per_user_turn": _safe_avg(sum_ut_out, sum_user_turns),
                 "avg_tokens_per_agent_run": _safe_avg(total.input_tokens + total.output_tokens, sum_agent_runs),
+                "avg_input_tokens_per_agent_run": _safe_avg(total.input_tokens, sum_agent_runs),
+                "avg_output_tokens_per_agent_run": _safe_avg(total.output_tokens, sum_agent_runs),
                 "avg_agent_runs_per_user_turn": _safe_avg(sum_ut_agent_runs, sum_user_turns),
             },
             "daily": daily,
@@ -1288,7 +1545,219 @@ class StatisticsManager:
                 "samples": lat_weight_n,
             },
             "errors": {**err_acc, "total": sum(err_acc.values())},
+            "intent_distribution": _distribution_dict(
+                [("chat", intent_acc[0]), ("tool", intent_acc[1]), ("qa", intent_acc[2])]
+            ),
+            "trigger_distribution": _distribution_dict(
+                [
+                    ("mention", trigger_acc[0]),
+                    ("keyword", trigger_acc[1]),
+                    ("heartbeat", trigger_acc[2]),
+                    ("scheduled", trigger_acc[3]),
+                ]
+            ),
+            "rag": {
+                "hit_count": sum_rag_hit,
+                "miss_count": sum_rag_miss,
+                "hit_rate": round(sum_rag_hit / rag_total * 100, 2) if rag_total > 0 else 0.0,
+            },
+            "heartbeat": _heartbeat_dict(sum_hb_true, sum_hb_false),
+            "memory": {
+                "observations": mem_acc[0],
+                "ingestions": mem_acc[1],
+                "ingestion_errors": mem_acc[2],
+                "extraction_errors": mem_acc[3],
+                "retrievals": mem_acc[4],
+                "entities_created": mem_acc[5],
+                "edges_created": mem_acc[6],
+                "episodes_created": mem_acc[7],
+            },
         }
+
+    async def get_token_trend_breakdown(
+        self,
+        start_date: str,
+        end_date: str,
+        group_by: Literal["model", "type"],
+        max_days: int = 366,
+    ) -> TokenTrendBreakdownData:
+        """按模型或类型返回区间每日 Token/费用/请求趋势（按需懒加载，单表 BETWEEN）。"""
+        start, end, start_str, end_str = _normalize_date_range(start_date, end_date, max_days)
+        dates: list[str] = []
+        cur = start
+        while cur <= end:
+            dates.append(cur.strftime("%Y-%m-%d"))
+            cur += timedelta(days=1)
+        date_index = {d: idx for idx, d in enumerate(dates)}
+        n_days = len(dates)
+
+        tokens_by_name: dict[str, list[int]] = {}
+        cost_by_name: dict[str, list[float]] = {}
+        req_by_name: dict[str, list[int]] = {}
+
+        def _ensure(name: str) -> None:
+            if name not in tokens_by_name:
+                tokens_by_name[name] = [0] * n_days
+                cost_by_name[name] = [0.0] * n_days
+                req_by_name[name] = [0] * n_days
+
+        if group_by == "model":
+            db_rows = await AITokenUsageByModel.get_data_between(start_str, end_str)
+            for row in db_rows:
+                if row.date == self._today or row.date not in date_index:
+                    continue
+                idx = date_index[row.date]
+                name = row.model_name
+                _ensure(name)
+                inp = row.input_tokens or 0
+                outp = row.output_tokens or 0
+                cr = row.cache_read_tokens or 0
+                cw = row.cache_write_tokens or 0
+                tokens_by_name[name][idx] += inp + outp
+                cost_by_name[name][idx] = round(
+                    cost_by_name[name][idx] + calculate_model_cost(name, inp, outp, cr, cw),
+                    6,
+                )
+            if self._today in date_index:
+                idx = date_index[self._today]
+                for name, u in self._bot_state.token_by_model.items():
+                    _ensure(name)
+                    tokens_by_name[name][idx] += u.input_tokens + u.output_tokens
+                    cost_by_name[name][idx] = round(
+                        cost_by_name[name][idx]
+                        + calculate_model_cost(
+                            name, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens
+                        ),
+                        6,
+                    )
+        else:
+            db_type_rows = await AITokenUsageByType.get_data_between(start_str, end_str)
+            for row in db_type_rows:
+                if row.date == self._today or row.date not in date_index:
+                    continue
+                idx = date_index[row.date]
+                name = row.chat_type
+                _ensure(name)
+                tokens_by_name[name][idx] += (row.input_tokens or 0) + (row.output_tokens or 0)
+                req_by_name[name][idx] += row.request_count or 0
+            if self._today in date_index:
+                idx = date_index[self._today]
+                for name, u in self._bot_state.token_by_type.items():
+                    _ensure(name)
+                    tokens_by_name[name][idx] += u.input_tokens + u.output_tokens
+                    req_by_name[name][idx] += u.request_count
+
+        series: list[TokenTrendSeriesItem] = [
+            {
+                "name": name,
+                "total_tokens": sum(daily_tok),
+                "total_cost": round(sum(cost_by_name[name]), 6),
+                "total_requests": sum(req_by_name[name]),
+                "daily_tokens": daily_tok,
+                "daily_cost": cost_by_name[name],
+                "daily_requests": req_by_name[name],
+            }
+            for name, daily_tok in tokens_by_name.items()
+        ]
+        series.sort(key=lambda item: item["total_tokens"], reverse=True)
+        return {
+            "start_date": start_str,
+            "end_date": end_str,
+            "group_by": group_by,
+            "dates": dates,
+            "series": series,
+        }
+
+    async def get_heartbeat_groups_by_range(
+        self,
+        start_date: str,
+        end_date: str,
+        max_days: int = 366,
+    ) -> list[HeartbeatGroupRow]:
+        """按群组聚合闭区间内 Heartbeat 巡检次数（今日走内存避免与 DB 重复）。"""
+        _, _, start_str, end_str = _normalize_date_range(start_date, end_date, max_days)
+        today_in_range = start_str <= self._today <= end_str
+        db_rows = await AIHeartbeatMetrics.get_group_totals_between(
+            start_str,
+            end_str,
+            exclude_date=self._today if today_in_range else None,
+        )
+        acc: dict[str, list[int]] = {}
+        for group_id, speak_cnt, quiet_cnt in db_rows:
+            acc[group_id] = [speak_cnt, quiet_cnt]
+        if today_in_range:
+            for group_id, counts in self._bot_state.heartbeats.items():
+                speak_cnt = int(counts["should_speak_true"])
+                quiet_cnt = int(counts["should_speak_false"])
+                if speak_cnt == 0 and quiet_cnt == 0:
+                    continue
+                if group_id in acc:
+                    acc[group_id][0] += speak_cnt
+                    acc[group_id][1] += quiet_cnt
+                else:
+                    acc[group_id] = [speak_cnt, quiet_cnt]
+
+        rows: list[HeartbeatGroupRow] = []
+        for group_id, (speak_cnt, quiet_cnt) in acc.items():
+            total = speak_cnt + quiet_cnt
+            rows.append(
+                {
+                    "group_id": group_id,
+                    "should_speak_true": speak_cnt,
+                    "should_speak_false": quiet_cnt,
+                    "total": total,
+                    "conversion_rate": round(speak_cnt / total * 100, 2) if total > 0 else 0.0,
+                }
+            )
+        rows.sort(key=lambda item: (item["total"], item["should_speak_true"]), reverse=True)
+        return rows
+
+    async def get_active_users_by_range(
+        self,
+        start_date: str,
+        end_date: str,
+        limit: int = 50,
+        max_days: int = 366,
+    ) -> list[ActiveUserRow]:
+        """闭区间内按群组/用户聚合活跃排行（SQL 聚合 + 今日内存合并）。"""
+        _, _, start_str, end_str = _normalize_date_range(start_date, end_date, max_days)
+        safe_limit = max(1, min(limit, 200))
+        today_in_range = start_str <= self._today <= end_str
+        db_rows = await AIGroupUserActivityStats.get_top_between(
+            start_str,
+            end_str,
+            limit=max(safe_limit * 3, 200),
+            exclude_date=self._today if today_in_range else None,
+        )
+        acc: dict[tuple[str, str], list[int]] = {}
+        for group_id, user_id, ai_cnt, msg_cnt in db_rows:
+            acc[(group_id, user_id)] = [ai_cnt, msg_cnt]
+        if today_in_range:
+            for key, astats in self._bot_state.activities.items():
+                if ":" in key:
+                    group_id, user_id = key.split(":", 1)
+                else:
+                    group_id, user_id = "", key
+                ai_cnt = int(astats["ai_interaction"])
+                msg_cnt = int(astats["message"])
+                pair = (group_id, user_id)
+                if pair in acc:
+                    acc[pair][0] += ai_cnt
+                    acc[pair][1] += msg_cnt
+                else:
+                    acc[pair] = [ai_cnt, msg_cnt]
+
+        rows: list[ActiveUserRow] = [
+            {
+                "group_id": group_id,
+                "user_id": user_id,
+                "ai_interaction": counts[0],
+                "message_count": counts[1],
+            }
+            for (group_id, user_id), counts in acc.items()
+        ]
+        rows.sort(key=lambda item: (item["ai_interaction"], item["message_count"]), reverse=True)
+        return rows[:safe_limit]
 
     async def get_efficiency(self, date: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """获取指定日的效率指标；date 为空或今日走内存，历史走 DB。"""

@@ -20,7 +20,7 @@ from typing import Any, List, Optional
 from datetime import datetime
 
 from sqlmodel import Field, col, and_, select
-from sqlalchemy import Index, UniqueConstraint
+from sqlalchemy import Index, UniqueConstraint, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gsuid_core.i18n import t
@@ -203,14 +203,14 @@ class AITokenUsageByType(BaseIDModel, table=True):
     request_count: int = Field(default=0, title="请求次数")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_daily_data(
         cls,
         session: AsyncSession,
         date: str,
     ) -> list["AITokenUsageByType"]:
         """获取指定日期的统计数据"""
-        stmt = select(cls).where(and_(cls.date == date))
+        stmt = select(cls).where(col(cls.date) == date)
         result = await session.execute(stmt)
         return list(result.scalars().all())
 
@@ -312,14 +312,14 @@ class AITokenUsageByModel(BaseIDModel, table=True):
     cache_write_tokens: int = Field(default=0, title="缓存写入Token")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_daily_data(
         cls,
         session: AsyncSession,
         date: str,
     ) -> list["AITokenUsageByModel"]:
         """获取指定日期的统计数据"""
-        stmt = select(cls).where(and_(cls.date == date))
+        stmt = select(cls).where(col(cls.date) == date)
         result = await session.execute(stmt)
         return list(result.scalars().all()) or []
 
@@ -434,16 +434,45 @@ class AIGroupUserActivityStats(BaseIDModel, table=True):
         return result.scalars().first()
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_daily_data(
         cls,
         session: AsyncSession,
         date: str,
     ) -> list["AIGroupUserActivityStats"]:
         """获取指定日期的所有活跃统计数据"""
-        stmt = select(cls).where(and_(cls.date == date))
+        stmt = select(cls).where(col(cls.date) == date)
         result = await session.execute(stmt)
         return list(result.scalars().all()) or []
+
+    @classmethod
+    @with_read_session
+    async def get_top_between(
+        cls,
+        session: AsyncSession,
+        start_date: str,
+        end_date: str,
+        limit: int = 50,
+        exclude_date: str | None = None,
+    ) -> list[tuple[str, str, int, int]]:
+        """闭区间内按群组/用户聚合活跃排行（SQL GROUP BY，避免全表回传）。"""
+        ai_sum = func.sum(col(cls.ai_interaction_count))
+        msg_sum = func.sum(col(cls.message_count))
+        conditions = [col(cls.date) >= start_date, col(cls.date) <= end_date]
+        if exclude_date is not None:
+            conditions.append(col(cls.date) != exclude_date)
+        stmt = (
+            select(col(cls.group_id), col(cls.user_id), ai_sum, msg_sum)
+            .where(and_(*conditions))
+            .group_by(col(cls.group_id), col(cls.user_id))
+            .order_by(ai_sum.desc(), msg_sum.desc())
+            .limit(max(1, limit))
+        )
+        result = await session.execute(stmt)
+        rows: list[tuple[str, str, int, int]] = []
+        for group_id, user_id, ai_cnt, msg_cnt in result.all():
+            rows.append((str(group_id or ""), str(user_id or ""), int(ai_cnt or 0), int(msg_cnt or 0)))
+        return rows
 
     @classmethod
     @with_session
@@ -515,16 +544,62 @@ class AIHeartbeatMetrics(BaseIDModel, table=True):
         return result.scalars().first()
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_daily_data(
         cls,
         session: AsyncSession,
         date: str,
     ) -> list["AIHeartbeatMetrics"]:
         """获取指定日期的所有 Heartbeat 统计数据"""
-        stmt = select(cls).where(and_(cls.date == date))
+        stmt = select(cls).where(col(cls.date) == date)
         result = await session.execute(stmt)
         return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def get_daily_totals_between(
+        cls,
+        session: AsyncSession,
+        start_date: str,
+        end_date: str,
+    ) -> list[tuple[str, int, int]]:
+        """闭区间内按日聚合 Heartbeat 发言/静默次数（每日至多一行）。"""
+        stmt = (
+            select(
+                col(cls.date),
+                func.sum(col(cls.should_speak_count)),
+                func.sum(col(cls.should_not_speak_count)),
+            )
+            .where(and_(col(cls.date) >= start_date, col(cls.date) <= end_date))
+            .group_by(col(cls.date))
+            .order_by(col(cls.date).asc())
+        )
+        result = await session.execute(stmt)
+        return [(str(d or ""), int(s or 0), int(ns or 0)) for d, s, ns in result.all()]
+
+    @classmethod
+    @with_read_session
+    async def get_group_totals_between(
+        cls,
+        session: AsyncSession,
+        start_date: str,
+        end_date: str,
+        exclude_date: str | None = None,
+    ) -> list[tuple[str, int, int]]:
+        """闭区间内按群组聚合 Heartbeat 巡检计数。"""
+        speak_sum = func.sum(col(cls.should_speak_count))
+        quiet_sum = func.sum(col(cls.should_not_speak_count))
+        conditions = [col(cls.date) >= start_date, col(cls.date) <= end_date]
+        if exclude_date is not None:
+            conditions.append(col(cls.date) != exclude_date)
+        stmt = (
+            select(col(cls.group_id), speak_sum, quiet_sum)
+            .where(and_(*conditions))
+            .group_by(col(cls.group_id))
+            .order_by((speak_sum + quiet_sum).desc())
+        )
+        result = await session.execute(stmt)
+        return [(str(g or ""), int(s or 0), int(ns or 0)) for g, s, ns in result.all()]
 
     @classmethod
     @with_session
@@ -577,12 +652,29 @@ class AIRAGMissStatistics(BaseIDModel, table=True):
     miss_count: int = Field(default=0, title="未命中次数")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_daily_data(cls, session: AsyncSession, date: str) -> Optional["AIRAGMissStatistics"]:
         """获取指定日期的统计"""
-        stmt = select(cls).where(and_(cls.date == date))
+        stmt = select(cls).where(col(cls.date) == date)
         result = await session.execute(stmt)
         return result.scalars().first()
+
+    @classmethod
+    @with_read_session
+    async def get_data_between(
+        cls,
+        session: AsyncSession,
+        start_date: str,
+        end_date: str,
+    ) -> list["AIRAGMissStatistics"]:
+        """闭区间内按日 RAG 命中/未命中统计（走 idx_airagmissstatistics_date）。"""
+        stmt = (
+            select(cls)
+            .where(and_(col(cls.date) >= start_date, col(cls.date) <= end_date))
+            .order_by(col(cls.date).asc())
+        )
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
 
     @classmethod
     @with_session
@@ -640,7 +732,7 @@ class AIRAGDocumentStatistics(BaseIDModel, table=True):
         return result.scalars().first()
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_all_data(cls, session: AsyncSession) -> list["AIRAGDocumentStatistics"]:
         """获取所有文档统计"""
         stmt = select(cls)
@@ -747,19 +839,19 @@ class AIHourlyPerformance(BaseIDModel, table=True):
         return result.scalars().first()
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_daily_data(
         cls,
         session: AsyncSession,
         date: str,
     ) -> list["AIHourlyPerformance"]:
         """获取指定日期的所有小时统计数据"""
-        stmt = select(cls).where(cls.date == date).order_by(col(cls.hour).asc())
+        stmt = select(cls).where(col(cls.date) == date).order_by(col(cls.hour).asc())
         result = await session.execute(stmt)
         return list(result.scalars().all())
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_range_data(
         cls,
         session: AsyncSession,
@@ -771,8 +863,8 @@ class AIHourlyPerformance(BaseIDModel, table=True):
             select(cls)
             .where(
                 and_(
-                    cls.date >= start_date,
-                    cls.date <= end_date,
+                    col(cls.date) >= start_date,
+                    col(cls.date) <= end_date,
                 )
             )
             .order_by(col(cls.date).asc(), col(cls.hour).asc())

@@ -1265,6 +1265,12 @@ def test_ai_model_session_decorator_flags() -> None:
     import inspect
 
     from gsuid_core.ai_core.budget.models import AIBudgetWhitelist
+    from gsuid_core.ai_core.statistics.models import (
+        AIHeartbeatMetrics,
+        AIHourlyPerformance,
+        AIRAGMissStatistics,
+        AIGroupUserActivityStats,
+    )
     from gsuid_core.ai_core.meme.database_model import AiMemeRecord
     from gsuid_core.ai_core.mcp.credential_store import MCPUserCredential
     from gsuid_core.ai_core.planning.tool_output_store import AIToolOutputRecord
@@ -1279,6 +1285,12 @@ def test_ai_model_session_decorator_flags() -> None:
         AIToolOutputRecord.search,
         AIToolOutputRecord.list_admin,
         AIToolOutputRecord.distinct_tool_names,
+        AIHourlyPerformance.get_daily_data,
+        AIHourlyPerformance.get_range_data,
+        AIHeartbeatMetrics.get_daily_totals_between,
+        AIHeartbeatMetrics.get_group_totals_between,
+        AIGroupUserActivityStats.get_top_between,
+        AIRAGMissStatistics.get_data_between,
     ):
         assert inspect.getclosurevars(fn).nonlocals.get("read_only") is True, fn.__qualname__
     for fn in (
@@ -1873,5 +1885,147 @@ def test_meme_semantic_retrieval_and_selector_contracts(tmp_path: Path, monkeypa
             )
             assert picked is not None and picked.meme_id == "m_ocr_on" and pick_reason == "ok"
             assert "sess_pick_1" not in meme_selector._send_cooldowns
+
+    asyncio.run(_scenario())
+
+
+def test_ai_statistics_range_and_detail_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AI 统计区间聚合与按需明细契约：DB 历史与今日内存合并无重复计数，小时性能含样本数。"""
+    from gsuid_core.ai_core.statistics.models import (
+        AIDailyStatistics,
+        AIHeartbeatMetrics,
+        AITokenUsageByType,
+        AIHourlyPerformance,
+        AIRAGMissStatistics,
+        AITokenUsageByModel,
+        AIGroupUserActivityStats,
+    )
+    from gsuid_core.ai_core.statistics.manager import StatisticsManager
+    from gsuid_core.ai_core.statistics.dataclass_models import BotState, HourlyPerformanceEntry
+
+    async def _scenario() -> None:
+        async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="stats-detail.db"):
+            day1 = "2026-11-01"
+            day2 = "2026-11-02"
+
+            await AIDailyStatistics.upsert_daily_stats(
+                date=day1,
+                total_input_tokens=1000,
+                total_output_tokens=200,
+                total_cache_read_tokens=400,
+                user_turn_count=5,
+                agent_run_count=10,
+                root_agent_run_count=6,
+                nested_agent_run_count=4,
+                user_turn_agent_run_count=9,
+                user_turn_input_tokens=900,
+                user_turn_output_tokens=180,
+                avg_latency=2.0,
+                p95_latency=5.0,
+                latency_sample_count=10,
+                intent_chat_count=3,
+                intent_tool_count=2,
+                trigger_mention_count=4,
+                trigger_heartbeat_count=1,
+                api_timeout_count=1,
+                memory_observations=12,
+                memory_ingestions=10,
+                memory_retrievals=7,
+            )
+            await AITokenUsageByModel.upsert_token_usage(day1, "model-a", 1000, 200, 400, 0)
+            await AITokenUsageByType.upsert_token_usage(day1, "chat", 1000, 200, 400, 0, request_count=8)
+            await AIRAGMissStatistics.upsert_rag_stats(day1, hit_count=6, miss_count=4)
+            await AIHeartbeatMetrics.upsert_heartbeat_decision(day1, "group_1", True)
+            await AIHeartbeatMetrics.upsert_heartbeat_decision(day1, "group_1", False)
+            # 模拟今日已落库过一次，验证内存态合并时不会与 DB 今日行双重累加
+            await AIHeartbeatMetrics.upsert_heartbeat_decision(day2, "group_1", True)
+            await AIGroupUserActivityStats.upsert_activity(day1, "group_1", "100000001", 3, 20)
+            await AIGroupUserActivityStats.upsert_activity(day2, "group_1", "100000001", 99, 999)
+            await AIHourlyPerformance.upsert_performance(
+                date=day1,
+                hour=9,
+                provider="openai",
+                model_name="model-a",
+                request_count=4,
+                ttft_min_ms=100.0,
+                ttft_max_ms=300.0,
+                ttft_sum_ms=800.0,
+                ttft_sample_count=4,
+                tps_min=20.0,
+                tps_max=40.0,
+                tps_sum=120.0,
+                tps_sample_count=4,
+                input_tokens=1000,
+                output_tokens=200,
+                tool_call_count=2,
+            )
+
+            mgr = object.__new__(StatisticsManager)
+            mgr._initialized = True
+            mgr._today = day2
+            mgr._bot_state = BotState()
+            mgr._rag = {"hit": 4, "miss": 1, "documents": {}}
+            mgr._hourly_perf = {}
+            mgr.record_token_usage("model-a", "chat", 500, 100, 200, 0, request_count=3)
+            mgr.record_token_usage("model-b", "sub_agent", 300, 50, 0, 0, request_count=2)
+            mgr.record_agent_run(
+                owns_user_turn=True,
+                under_user_turn=True,
+                is_nested=False,
+                input_tokens=500,
+                output_tokens=100,
+            )
+            mgr.record_agent_run(
+                owns_user_turn=False,
+                under_user_turn=True,
+                is_nested=True,
+                input_tokens=300,
+                output_tokens=50,
+            )
+            mgr.record_latency(4.0)
+            mgr.record_intent("chat")
+            mgr.record_trigger("mention")
+            mgr.record_heartbeat_decision("group_1", True)
+            mgr.record_heartbeat_decision("group_2", False)
+            mgr.record_activity("group_1", "100000001", 2, 10)
+            mgr.record_memory_observation(5)
+            live_perf = HourlyPerformanceEntry()
+            live_perf.update(ttft_ms=500.0, tps=50.0, input_tokens=500, output_tokens=100, tool_call_count=1)
+            mgr._hourly_perf[(day2, 10, "openai", "model-a")] = live_perf
+
+            rng = await mgr.get_token_usage_by_range(day1, day2)
+            assert rng["efficiency"]["root_agent_run_count"] == 7
+            assert rng["efficiency"]["nested_agent_run_count"] == 5
+            assert rng["intent_distribution"]["chat"]["count"] == 4
+            assert rng["trigger_distribution"]["mention"]["count"] == 5
+            assert rng["rag"]["hit_count"] == 10 and rng["rag"]["miss_count"] == 5
+            assert rng["heartbeat"]["should_speak_true"] == 2
+            assert rng["heartbeat"]["should_speak_false"] == 2
+            assert rng["memory"]["observations"] == 17
+            assert rng["daily"][0]["avg_latency"] == 2.0 and rng["daily"][0]["error_total"] == 1
+            assert rng["daily"][1]["rag_hit_count"] == 4 and rng["daily"][1]["heartbeat_should_speak_true"] == 1
+
+            perf_rows = await mgr.get_hourly_performance_by_range(day1, day2)
+            assert len(perf_rows) == 2
+            assert perf_rows[0]["ttft_sample_count"] == 4 and perf_rows[1]["date"] == day2
+            assert perf_rows[1]["tps_sample_count"] == 1
+
+            by_model_trend = await mgr.get_token_trend_breakdown(day1, day2, "model")
+            assert by_model_trend["dates"] == [day1, day2]
+            assert by_model_trend["series"][0]["name"] == "model-a"
+            assert by_model_trend["series"][0]["daily_tokens"] == [1200, 600]
+
+            by_type_trend = await mgr.get_token_trend_breakdown(day1, day2, "type")
+            assert by_type_trend["series"][0]["name"] == "chat"
+            assert by_type_trend["series"][0]["daily_requests"] == [8, 3]
+
+            hb_groups = await mgr.get_heartbeat_groups_by_range(day1, day2)
+            g1 = next(item for item in hb_groups if item["group_id"] == "group_1")
+            # day1(1 true, 1 false) + day2 live(1 true, 0 false)，跳过 DB 中 day2 的重复行
+            assert g1["should_speak_true"] == 2 and g1["should_speak_false"] == 1
+
+            users = await mgr.get_active_users_by_range(day1, day2, limit=10)
+            # day1(3, 20) + day2 live(2, 10)，跳过 DB 中 day2(99, 999) 的重复行
+            assert users == [{"group_id": "group_1", "user_id": "100000001", "ai_interaction": 5, "message_count": 30}]
 
     asyncio.run(_scenario())
