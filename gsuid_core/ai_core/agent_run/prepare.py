@@ -318,8 +318,8 @@ class PreparePhase:
                 _has_reply = bool(st.ev.reply or st.ev.reply_id) if st.ev is not None else False
                 from gsuid_core.ai_core.outbound import inspect_quote_relation
 
-                is_rep_bot, is_bystander_q, is_stale_q = (
-                    inspect_quote_relation(st.ev) if st.ev is not None else (None, False, False)
+                is_rep_bot, is_bystander_q, is_stale_q, quoted_ch = (
+                    inspect_quote_relation(st.ev) if st.ev is not None else (None, False, False, "")
                 )
                 st.tg = interaction_scaffold.build_turn_graph(
                     _probe or _cur_text,
@@ -340,6 +340,7 @@ class PreparePhase:
                     is_reply_to_bot=is_rep_bot,
                     is_bystander_quote=is_bystander_q,
                     is_stale_quote=is_stale_q,
+                    quoted_channel=quoted_ch,
                 )
             st.addr_gated = bool(st.tg.address_gated)
             st.followup_detected = bool(st.tg.needs_task_tools)

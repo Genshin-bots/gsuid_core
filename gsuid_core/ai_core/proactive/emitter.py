@@ -70,6 +70,10 @@ def _resolve_active_bot(event: Event) -> Optional["_Bot"]:
     return None
 
 
+def _task_id_from_reason(trigger_reason: str) -> str:
+    return trigger_reason.removeprefix("task_id=").strip() if trigger_reason.startswith("task_id=") else ""
+
+
 def _target_key(event: Event) -> str:
     """C8 网关目标标识：群聊用 group_id，私聊用 user_id（与 decision/inspector 同口径）。"""
     return make_target_key(event.group_id, event.user_id)
@@ -134,8 +138,14 @@ async def _sync_to_main_session(
             log_file=log_file,
         )
     # 追加 assistant-only turn + 写 proactive_emission entry
+    tid = _task_id_from_reason(trigger_reason)
+    sync_content = (
+        f"[定时任务 {tid} · 由@{event.user_id}创建]\n{message}"
+        if source == "scheduled_task" and event.user_id and tid
+        else message
+    )
     session.append_proactive_assistant_turn(
-        content=message,
+        content=sync_content,
         source=source,
         trigger_reason=trigger_reason,
         generator_log_files=generator_log_files,
@@ -228,6 +238,12 @@ async def emit_proactive_message(
         "proactive_source": source,
         "trigger_reason": trigger_reason,
     }
+    if source == "scheduled_task":
+        extra_metadata["speech_channel"] = "scheduled_task"
+        if event.user_id:
+            extra_metadata["task_creator_id"] = str(event.user_id)
+        if tid := _task_id_from_reason(trigger_reason):
+            extra_metadata["source_label"] = tid
     from gsuid_core.ai_core.outbound import rewrite_cq_at, record_outbound, proactive_directed_target
     from gsuid_core.ai_core.output_gate import pre_send_gate
     from gsuid_core.ai_core.persona.settings import persona_name_from_event
@@ -349,11 +365,12 @@ async def emit_proactive_message(
                 import asyncio as _asyncio
                 from datetime import datetime as _dt
 
+                from gsuid_core.ai_core.control.lines import SCHEDULED_TASK_FOOTER_PREFIX
                 from gsuid_core.ai_core.journal.manager import record_journal_entry
                 from gsuid_core.ai_core.journal.storage import JournalEntry
                 from gsuid_core.ai_core.journal.sanitizer import is_rejected_journal_body, sanitize_journal_summary
 
-                _body_no_foot = out_msg.split("\n⏰ 定时任务", 1)[0].strip()
+                _body_no_foot = out_msg.split(SCHEDULED_TASK_FOOTER_PREFIX, 1)[0].strip()
                 if _body_no_foot and not is_rejected_journal_body(_body_no_foot):
                     _j_summary = sanitize_journal_summary(_body_no_foot, max_chars=110)
                     if _j_summary:

@@ -150,6 +150,25 @@ class InboxScheduler:
             for e in inbox.items.values()
         )
 
+    def dismiss_pending_followups(self, session_id: str, persona_name: str, user_id: str) -> int:
+        """续聊窗口关闭或达上限时，撤回该用户排队中的纯 followup 项（不触碰 in_flight 与新硬唤醒）。"""
+        key = (session_id, persona_name)
+        if not user_id or key not in self._inboxes:
+            return 0
+        inbox = self._inboxes[key]
+        queued_for_uid = [
+            e
+            for e in inbox.items.values()
+            if e.item.state == "pending" and e.item.seq not in inbox.in_flight_seqs and e.item.user_id == user_id
+        ]
+        if not queued_for_uid or any(e.item.kind != "followup" for e in queued_for_uid):
+            return 0
+        for entry in queued_for_uid:
+            entry.item.state = "dismissed"
+        if not any(e.item.state == "pending" and e.item.seq not in inbox.in_flight_seqs for e in inbox.items.values()):
+            inbox.dirty = False
+        return len(queued_for_uid)
+
     def submit(self, ws: _Bot, entry: PendingEntry) -> None:
         key = (entry.event.session_id, entry.persona_name)
         self._ws[key] = ws

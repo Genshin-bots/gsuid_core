@@ -287,6 +287,20 @@ async def _matched_capability_node_ids(need: str, *, limit: int = 5) -> list[str
     return ids
 
 
+def _pin_core_state_tools(generic_tools: Sequence[RankedHit]) -> list[str]:
+    """未锁定业务插件时，保底已词面命中的核心状态域工具，避免被弱相关插件误吞。"""
+    from gsuid_core.ai_core.register import find_tool_base
+    from gsuid_core.ai_core.tool_health import STATE_DRIVEN_FAMILY_DOMAINS
+
+    matched = [
+        hit
+        for hit in generic_tools
+        if (tb := find_tool_base(hit.name)) is not None and tb.capability_domain in STATE_DRIVEN_FAMILY_DOMAINS
+    ]
+    matched.sort(key=lambda h: h.score, reverse=True)
+    return [h.name for h in matched[:3]]
+
+
 def _apply_mcp_tool_quota(hits: list[RankedHit]) -> tuple[list[RankedHit], list[str]]:
     """同一 MCP server 直调工具最多 2 个；命中时返回其能力节点 id（必入专用档）。"""
     from gsuid_core.ai_core.register import find_tool_base
@@ -620,12 +634,15 @@ async def find_tools(
             if hit is not None:
                 dedicated_agents.append(hit)
 
+        pinned_names = list(identity_names)
+        if not _alias_plugin and (dedicated_tools or dedicated_agents) and generic_tools:
+            pinned_names.extend(_pin_core_state_tools(generic_tools))
         plan = build_find_tools_plan(
             dedicated_agents=dedicated_agents,
             dedicated_tools=dedicated_tools,
             generic_agents=generic_agents,
             generic_tools=generic_tools,
-            pinned_names=tuple(identity_names),
+            pinned_names=tuple(pinned_names),
         )
         if plan.is_empty():
             _record_capability_gap(need)

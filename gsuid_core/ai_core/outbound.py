@@ -310,7 +310,7 @@ def inspect_quote_relation(
     *,
     records: Optional[Sequence["MessageRecord"]] = None,
     primary_link: Optional["EventLink"] = None,
-) -> tuple[bool | None, bool, bool]:
+) -> tuple[bool | None, bool, bool, str]:
     """检查当前事件引用的消息与 Bot、当前说话人的物理关系（100% 结构化事实源）。
 
     优先消费当前 ``EventLink.reply_to_seq`` 命中内存记录，无缓存链接时回退按 ``reply_id`` 检索。
@@ -324,26 +324,29 @@ def inspect_quote_relation(
     if rec is None:
         reply_id = (ev.reply_id or "").strip()
         if not reply_id:
-            return None, False, False
+            return None, False, False, ""
 
         from gsuid_core.message_history import get_history_manager
 
         rec = get_history_manager().find_by_msg_id(ev, reply_id)
     if rec is None:
-        return None, False, False
+        return None, False, False, ""
 
     bot_self_id = str(ev.bot_self_id or "")
     is_bot = (rec.role == "assistant") or (bool(bot_self_id) and str(rec.user_id) == bot_self_id)
     if not is_bot:
-        return False, False, False
+        return False, False, False, ""
+
+    from gsuid_core.ai_core.history_format import PUBLIC_PUSH_CHANNELS
 
     meta = rec.metadata or {}
+    ch = str(meta["speech_channel"]) if "speech_channel" in meta and meta["speech_channel"] else ""
     reply_to_uid = str(meta["reply_to_user_id"]) if "reply_to_user_id" in meta else ""
     cur_uid = str(ev.user_id or "")
-    is_bystander = bool(reply_to_uid and cur_uid and reply_to_uid != cur_uid)
+    is_bystander = (ch not in PUBLIC_PUSH_CHANNELS) and bool(reply_to_uid and cur_uid and reply_to_uid != cur_uid)
     time_delta = max(0.0, time.time() - rec.timestamp)
     is_stale = time_delta > 180.0
-    return True, is_bystander, is_stale
+    return True, is_bystander, is_stale, ch
 
 
 async def resolve_quote(ev: Event) -> Optional[QuoteResolve]:
@@ -375,11 +378,15 @@ async def resolve_quote(ev: Event) -> Optional[QuoteResolve]:
             bot_self_id = str(ev.bot_self_id or "")
             is_self_echo = bool(bot_self_id) and str(rec.user_id) == bot_self_id
             if rec.role == "assistant" or is_self_echo:
+                from gsuid_core.ai_core.history_format import PUBLIC_PUSH_CHANNELS
+
                 meta = rec.metadata or {}
                 channel = meta["speech_channel"] if "speech_channel" in meta else None
                 reply_to_uid = str(meta["reply_to_user_id"]) if "reply_to_user_id" in meta else ""
                 reply_to_uname = str(meta["reply_to_user_name"]) if "reply_to_user_name" in meta else ""
-                is_bystander = bool(reply_to_uid and ev.user_id and reply_to_uid != str(ev.user_id))
+                is_bystander = channel not in PUBLIC_PUSH_CHANNELS and bool(
+                    reply_to_uid and ev.user_id and reply_to_uid != str(ev.user_id)
+                )
                 is_stale = time_delta > 180.0
                 target_desc = reply_to_uname or (f"用户{reply_to_uid}" if reply_to_uid else "群内")
                 if channel == "command":

@@ -35,6 +35,7 @@ from pydantic_ai import RunContext
 from gsuid_core.aps import scheduler
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
+from gsuid_core.models import Event
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 from gsuid_core.ai_core.scheduled_task.models import AIScheduledTask
@@ -400,23 +401,81 @@ async def _add_interval_task_impl(
 # ============ 查询任务 ============
 
 
+_STATUS_EMOJI: Dict[str, str] = {
+    "pending": "⏳",
+    "paused": "⏸️",
+    "executed": "✅",
+    "failed": "❌",
+    "cancelled": "🚫",
+}
+
+
+def _format_task_entry(task: AIScheduledTask, current_group_id: str) -> list[str]:
+    emoji = _STATUS_EMOJI[task.status] if task.status in _STATUS_EMOJI else "❓"
+    lines = [
+        f"\n{emoji} 任务ID: {task.task_id}",
+        # @形态而非裸号：出口的 @数字→at 转换能接住，防裸 QQ 号直出群聊（评审修复 E7）
+        f"   发起用户: @{task.user_id}",
+    ]
+    if current_group_id and str(task.group_id or "") != current_group_id:
+        lines.append("   （在其他会话设置）")
+    lines.append(f"   类型: {'🔄 循环' if task.task_type == 'interval' else '⏰ 一次性'}")
+    lines.append(f"   状态: {task.status}")
+    if task.task_type == "interval":
+        mins = (task.interval_seconds or 0) // 60
+        if mins >= 60:
+            hrs, rem = divmod(mins, 60)
+            interval_str = f"{hrs}小时{rem}分钟" if rem > 0 else f"{hrs}小时"
+        else:
+            interval_str = f"{mins}分钟"
+        lines.append(f"   间隔: 每 {interval_str}")
+        if task.next_run_time:
+            lines.append(f"   下次执行: {task.next_run_time.strftime('%Y-%m-%d %H:%M:%S')}")
+        lines.append(f"   执行: {task.current_executions or 0}/{task.max_executions or MAX_EXECUTION_LIMIT} 次")
+    elif task.trigger_time:
+        lines.append(f"   执行时间: {task.trigger_time.strftime('%Y-%m-%d %H:%M:%S')}")
+    prompt = task.task_prompt or ""
+    if len(prompt) > 30:
+        prompt = prompt[:30] + "..."
+    lines.append(f"   内容: {prompt}")
+    return lines
+
+
+async def _load_mutable_task(ev: Event, task_id: str) -> Tuple[Optional[AIScheduledTask], str]:
+    """加载待变更任务并校验权限：仅发起人、Bot 主人/超管（pm<=1）或本群群主/群管（pm<=3）可操作。"""
+    task = await AIScheduledTask.get_by_task_id(task_id)
+    if task is None:
+        return None, f"⚠️ 任务 {task_id} 不存在"
+    same_group = bool(ev.group_id and task.group_id and str(task.group_id) == str(ev.group_id))
+    can_manage = task.user_id == ev.user_id or ev.user_pm <= 1 or (same_group and ev.user_pm <= 3)
+    if not can_manage:
+        next_dt = task.next_run_time or task.trigger_time
+        next_str = next_dt.strftime("%Y-%m-%d %H:%M:%S") if next_dt else "未定"
+        return (
+            None,
+            f"⚠️ 权限不足，无法操作任务 {task_id}：该任务由 @{task.user_id} 创建（下次执行：{next_str}），"
+            f"仅发起人 @{task.user_id} 或管理员可修改/取消/暂停/恢复；请告知对方由 @{task.user_id} 或管理员来操作。",
+        )
+    return task, ""
+
+
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    covers=["列出当前说话人自己的定时提醒清单（仅本人，禁查他人；我设了哪些提醒、有哪些定时任务）"],
-    aliases=["定时任务·列出", "定时任务·我设了哪些"],
+    covers=["列出当前说话人的定时提醒清单与本群公开活跃定时任务（不含他人私有提醒）"],
+    aliases=["定时任务·列出", "定时任务·我设了哪些", "定时任务·本群提醒"],
 )
 async def list_scheduled_tasks(
     ctx: RunContext[ToolContext],
 ) -> str:
     """
-    列出当前说话人自己的定时任务（不含他人条目；他人打听别人设了哪些提醒时严禁调用，直接婉拒）
+    列出当前说话人的定时任务；群聊中同时只读附带本群活跃公开定时任务
 
-    当用户想查看、列出自己的定时任务、提醒、循环任务时调用此工具。
-    他人条目仅在已知任务 ID 时用 query_scheduled_task 只读查询。
+    当用户想查看自己的定时任务/提醒，或核对本群正在运行的群定时任务时调用此工具。
+    不包含其他群或私聊里他人的私有提醒（他人打听别处私有提醒时严禁调用，直接婉拒）。
 
     Returns:
-        提问者自己的活跃任务列表（含 ID、类型、状态、下次执行时间）；已结束任务只给计数
+        提问者自己的活跃任务与本群活跃公开任务（含 ID、发起人、状态、下次执行时间）
     """
     tool_ctx: ToolContext = ctx.deps
     ev = tool_ctx.ev
@@ -424,15 +483,19 @@ async def list_scheduled_tasks(
         return "⚠️ 无法获取事件信息"
 
     try:
-        # 只列提问者自己的任务（含其在它群/私聊设的）；他人条目不进列表。
         own_tasks = await AIScheduledTask.select_rows(user_id=ev.user_id)
-
         merged: dict[str, AIScheduledTask] = {}
         for task_data in own_tasks or []:
             task = task_data if isinstance(task_data, AIScheduledTask) else AIScheduledTask(**task_data)
             merged[task.task_id] = task
 
-        if not merged:
+        gid = str(ev.group_id or "")
+        group_others: list[AIScheduledTask] = []
+        if gid:
+            live_in_group = await AIScheduledTask.list_live_by_group(gid)
+            group_others = [tk for tk in live_in_group if tk.user_id != ev.user_id]
+
+        if not merged and not group_others:
             return f"📋 说话人 @{ev.user_id} 名下还没有任何定时任务（不含他人私有提醒）"
 
         # 只详列活跃任务、加条数上限：长期活跃群的全量历史任务会把当轮上下文撑爆
@@ -443,50 +506,25 @@ async def list_scheduled_tasks(
         shown = active[:_LIST_TASKS_MAX_SHOWN]
 
         lines = ["📋 定时任务列表：\n", "=" * 50]
-
-        for task in shown:
-            status_emoji = {
-                "pending": "⏳",
-                "paused": "⏸️",
-                "executed": "✅",
-                "failed": "❌",
-                "cancelled": "🚫",
-            }.get(task.status, "❓")
-
-            lines.append(f"\n{status_emoji} 任务ID: {task.task_id}")
-            # @形态而非裸号：出口的 @数字→at 转换能接住，防裸 QQ 号直出群聊（评审修复 E7）
-            lines.append(f"   发起用户: @{task.user_id}")
-            if ev.group_id and str(task.group_id or "") != str(ev.group_id):
-                lines.append("   （在其他会话设置）")
-            lines.append(f"   类型: {'🔄 循环' if task.task_type == 'interval' else '⏰ 一次性'}")
-            lines.append(f"   状态: {task.status}")
-
-            if task.task_type == "interval":
-                interval_minutes = (task.interval_seconds or 0) // 60
-                if interval_minutes >= 60:
-                    interval_hours = interval_minutes // 60
-                    interval_minutes = interval_minutes % 60
-                    if interval_minutes > 0:
-                        interval_str = f"{interval_hours}小时{interval_minutes}分钟"
-                    else:
-                        interval_str = f"{interval_hours}小时"
-                else:
-                    interval_str = f"{interval_minutes}分钟"
-                lines.append(f"   间隔: 每 {interval_str}")
-                lines.append(f"   执行: {task.current_executions or 0}/{task.max_executions or MAX_EXECUTION_LIMIT} 次")
-            else:
-                if task.trigger_time:
-                    lines.append(f"   执行时间: {task.trigger_time.strftime('%Y-%m-%d %H:%M:%S')}")
-
-            prompt = task.task_prompt or ""
-            if len(prompt) > 30:
-                prompt = prompt[:30] + "..."
-            lines.append(f"   内容: {prompt}")
+        if shown:
+            for task in shown:
+                lines.extend(_format_task_entry(task, gid))
+        else:
+            lines.append(f"\n（当前说话人 @{ev.user_id} 名下暂无活跃定时任务）")
 
         if len(active) > len(shown):
             lines.append(f"\n（另有 {len(active) - len(shown)} 个活跃任务未展开）")
         if inactive_count:
             lines.append(f"\n（另有 {inactive_count} 个已结束/已取消任务，可凭任务 ID 用 query_scheduled_task 查询）")
+
+        if group_others:
+            shown_group = group_others[:_LIST_TASKS_MAX_SHOWN]
+            lines.append("\n\n【本群其他成员设定的活跃群定时任务（只读，修改需发起人或管理员）】")
+            for task in shown_group:
+                lines.extend(_format_task_entry(task, gid))
+            if len(group_others) > len(shown_group):
+                lines.append(f"\n（另有 {len(group_others) - len(shown_group)} 个本群活跃任务未展开）")
+
         lines.append("\n" + "=" * 50)
         return "\n".join(lines)
 
@@ -609,13 +647,12 @@ async def modify_scheduled_task(
     "把那个任务改成…""定时任务的内容换一下""把时间改到后天""改成明晚8点""把循环次数改成 5 次"。
     只能修改 pending 或 paused 状态的任务。
 
-    重要：task_id 不能凭记忆猜测，必须先调用 list_scheduled_tasks 查到目标任务的
-    真实 task_id 后再传入。如果上一轮对话中 assistant 只说了"设好了"但没给出 ID，
-    那 ID 不在上下文里，必须重新 list 查询。
+    重要：task_id 不能凭记忆猜测，须来自 list_scheduled_tasks 返回结果或群时间线中明确的
+    定时任务 ID（不明确归属时可先调 query_scheduled_task 核实）。仅发起人本人或管理员可修改。
 
     Args:
         ctx: 工具执行上下文
-        task_id: 任务 ID（必须来自 list_scheduled_tasks 的返回结果）
+        task_id: 任务 ID（来自 list_scheduled_tasks 或群时间线定时任务标识）
         task_prompt: 新的任务描述，不修改则不传
         run_time: 新的执行时间，格式 "YYYY-MM-DD HH:MM:SS"，不修改则不传。必须是未来时间。
             一次性任务=新的触发时间；循环任务=下一次执行的时间（执行间隔保持不变）。
@@ -629,16 +666,9 @@ async def modify_scheduled_task(
     if ev is None:
         return "⚠️ 无法获取事件信息"
 
-    tasks = await AIScheduledTask.select_rows(task_id=task_id)
-    if not tasks:
-        return f"⚠️ 任务 {task_id} 不存在"
-
-    task = tasks[0]
-    if not isinstance(task, AIScheduledTask):
-        task = AIScheduledTask(**task)
-
-    if task.user_id != ev.user_id:
-        return "⚠️ 无权操作此任务"
+    task, err = await _load_mutable_task(ev, task_id)
+    if task is None:
+        return err
 
     if task.status not in ("pending", "paused"):
         return f"⚠️ 任务状态为 {task.status}，无法修改"
@@ -756,12 +786,12 @@ async def cancel_scheduled_task(
     当用户想停掉、删除、不再需要某个定时任务或提醒时调用此工具，触发场景如
     "取消那个任务""别再提醒我了""删掉定时任务 xxx"。取消后任务不再执行。
 
-    重要：task_id 不能凭记忆猜测，必须先调用 list_scheduled_tasks 查到目标任务的
-    真实 task_id 后再传入。多条任务中只取消用户指定的那一条，其余保留。
+    重要：task_id 不能凭记忆猜测，须来自 list_scheduled_tasks 返回结果或群时间线定时任务标识。
+    多条任务中只取消用户指定的那一条，其余保留；仅发起人本人或管理员可取消。
 
     Args:
         ctx: 工具执行上下文
-        task_id: 任务 ID（必须来自 list_scheduled_tasks 的返回结果）
+        task_id: 任务 ID（来自 list_scheduled_tasks 或群时间线定时任务标识）
 
     Returns:
         操作结果信息
@@ -771,16 +801,9 @@ async def cancel_scheduled_task(
     if ev is None:
         return "⚠️ 无法获取事件信息"
 
-    tasks = await AIScheduledTask.select_rows(task_id=task_id)
-    if not tasks:
-        return f"⚠️ 任务 {task_id} 不存在"
-
-    task = tasks[0]
-    if not isinstance(task, AIScheduledTask):
-        task = AIScheduledTask(**task)
-
-    if task.user_id != ev.user_id:
-        return "⚠️ 无权操作此任务"
+    task, err = await _load_mutable_task(ev, task_id)
+    if task is None:
+        return err
 
     if task.status != "pending":
         return f"⚠️ 任务状态为 {task.status}，无法取消"
@@ -822,12 +845,12 @@ async def pause_scheduled_task(
     "先暂停那个任务""这阵子别执行了""暂停循环提醒"。
     仅循环任务支持暂停，一次性任务不支持。
 
-    重要：task_id 不能凭记忆猜测，必须先调用 list_scheduled_tasks 查到目标任务的
-    真实 task_id 后再传入。
+    重要：task_id 不能凭记忆猜测，须来自 list_scheduled_tasks 返回结果或群时间线定时任务标识。
+    仅发起人本人或管理员可暂停。
 
     Args:
         ctx: 工具执行上下文
-        task_id: 任务 ID（必须来自 list_scheduled_tasks 的返回结果）
+        task_id: 任务 ID（来自 list_scheduled_tasks 或群时间线定时任务标识）
 
     Returns:
         操作结果信息
@@ -837,16 +860,9 @@ async def pause_scheduled_task(
     if ev is None:
         return "⚠️ 无法获取事件信息"
 
-    tasks = await AIScheduledTask.select_rows(task_id=task_id)
-    if not tasks:
-        return f"⚠️ 任务 {task_id} 不存在"
-
-    task = tasks[0]
-    if not isinstance(task, AIScheduledTask):
-        task = AIScheduledTask(**task)
-
-    if task.user_id != ev.user_id:
-        return "⚠️ 无权操作此任务"
+    task, err = await _load_mutable_task(ev, task_id)
+    if task is None:
+        return err
 
     if task.status != "pending":
         return f"⚠️ 任务状态为 {task.status}，无法暂停"
@@ -887,12 +903,12 @@ async def resume_scheduled_task(
     当用户想让之前暂停的循环任务继续执行时调用此工具，触发场景如
     "恢复那个任务""继续之前的循环提醒""把暂停的任务开起来"。
 
-    重要：task_id 不能凭记忆猜测，必须先调用 list_scheduled_tasks 查到目标任务的
-    真实 task_id 后再传入。
+    重要：task_id 不能凭记忆猜测，须来自 list_scheduled_tasks 返回结果或群时间线定时任务标识。
+    仅发起人本人或管理员可恢复。
 
     Args:
         ctx: 工具执行上下文
-        task_id: 任务 ID（必须来自 list_scheduled_tasks 的返回结果）
+        task_id: 任务 ID（来自 list_scheduled_tasks 或群时间线定时任务标识）
 
     Returns:
         操作结果信息
@@ -902,22 +918,16 @@ async def resume_scheduled_task(
     if ev is None:
         return "⚠️ 无法获取事件信息"
 
-    tasks = await AIScheduledTask.select_rows(task_id=task_id)
-    if not tasks:
-        return f"⚠️ 任务 {task_id} 不存在"
-
-    task = tasks[0]
-    if not isinstance(task, AIScheduledTask):
-        task = AIScheduledTask(**task)
-
-    if task.user_id != ev.user_id:
-        return "⚠️ 无权操作此任务"
+    task, err = await _load_mutable_task(ev, task_id)
+    if task is None:
+        return err
 
     if task.status != "paused":
         return f"⚠️ 任务状态为 {task.status}，无法恢复"
 
     try:
         execute_scheduled_task = _get_execute_scheduled_task()
+        next_run = datetime.now(TZ_SHANGHAI) + timedelta(seconds=task.interval_seconds or 0)
 
         if scheduler.get_job(task_id):
             scheduler.remove_job(task_id)
@@ -926,13 +936,11 @@ async def resume_scheduled_task(
             func=execute_scheduled_task,
             trigger="interval",
             seconds=task.interval_seconds,
-            start_date=datetime.now(TZ_SHANGHAI),
+            start_date=next_run,
             args=[task_id],
             id=task_id,
             replace_existing=True,
         )
-
-        next_run = datetime.now(TZ_SHANGHAI) + timedelta(seconds=task.interval_seconds or 0)
 
         await AIScheduledTask.update_data_by_data(
             select_data={"task_id": task_id},

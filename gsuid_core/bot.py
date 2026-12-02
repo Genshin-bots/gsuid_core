@@ -541,6 +541,9 @@ class _Bot:
                     # 显式 merge：调用方传入的 extra_metadata 覆盖默认推断的 type/image_count
                     if extra_metadata:
                         metadata.update(extra_metadata)
+                    digest = metadata.pop("outbound_visual_digest", None)
+                    if out_image_ids and isinstance(digest, str) and digest.strip():
+                        metadata["visual_digests"] = {rid: digest.strip() for rid in out_image_ids}
                     # history_format -> ai_core.models 顶层 import Bot，不能提到模块顶。
                     from gsuid_core.ai_core.history_format import outbound_history_fields
 

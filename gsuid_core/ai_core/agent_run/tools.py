@@ -61,6 +61,7 @@ _PROGRESS_TOOL = "check_delegation"
 _PINNED_SESSION_TOOLS: tuple[str, ...] = ("find_tools", "call_tool", "create_subagent")
 _SCHED_MANAGE_SEED_NAMES: tuple[str, ...] = (
     "list_scheduled_tasks",
+    "query_scheduled_task",
     "modify_scheduled_task",
     "cancel_scheduled_task",
     "pause_scheduled_task",

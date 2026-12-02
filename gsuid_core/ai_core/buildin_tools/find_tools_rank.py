@@ -202,7 +202,7 @@ def _extract_lexical_units(text: str) -> list[str]:
                 units.append(run[i : i + 2])
             if len(run) % 2 != 0:
                 units.append(run[-2:])
-    return units
+    return list(dict.fromkeys(units))
 
 
 def need_matches_tool_text(need: str, retrieval_text: str, covers: list[str]) -> bool:

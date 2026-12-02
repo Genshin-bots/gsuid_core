@@ -10,8 +10,7 @@ from typing import Sequence
 from gsuid_core.message_history import MessageRecord
 from gsuid_core.ai_core.inbox.turn import InboxTurn
 from gsuid_core.ai_core.thread_view import (
-    _RenderCtx,
-    _replies_around,
+    _latest_reply_after,
     format_pending_entry_line,
 )
 from gsuid_core.ai_core.control.lines import (
@@ -31,17 +30,18 @@ def render_pending_block(
     records: Sequence[MessageRecord],
     extra_lines: Sequence[str] = (),
 ) -> str:
-    """（待你回应）补充块：正文已在时间线标 ★#seq，仅补命令回执、滞后送达与出窗引用事实。"""
+    """（待你回应）补充块：正文已在时间线标 ★/☆#seq，仅补命令回执、滞后送达与出窗引用事实。"""
     seq_index = _index(records)
-    ctx = _RenderCtx(seq_index=seq_index, persona_name=turn.persona_name)
+    soft = turn.soft_seqs
     lines: list[str] = []
     for entry in turn.entries:
         if entry.receipt is not None:
-            lines.append(format_pending_entry_line(entry, seq_index, ctx))
+            lines.append(format_pending_entry_line(entry, seq_index))
             continue
-        _, later = _replies_around(seq_index, entry.item.user_id, entry.item.seq)
+        later = _latest_reply_after(seq_index, entry.item.user_id, entry.item.seq)
         if later is not None:
-            lines.append(f"★#{entry.item.seq} {pending_later_delivery_note(entry.item.seq, later)}")
+            mark = "☆" if entry.item.seq in soft else "★"
+            lines.append(f"{mark}#{entry.item.seq} {pending_later_delivery_note(entry.item.seq, later)}")
     lines.extend(extra_lines)
     if not lines:
         return ""
@@ -53,6 +53,7 @@ async def quote_fact_lines(turn: InboxTurn, records: Sequence[MessageRecord]) ->
     from gsuid_core.ai_core.outbound import resolve_quote
 
     seq_index = _index(records)
+    soft = turn.soft_seqs
     out: list[str] = []
     for entry in turn.entries:
         ev = entry.event
@@ -64,5 +65,6 @@ async def quote_fact_lines(turn: InboxTurn, records: Sequence[MessageRecord]) ->
             continue
         hit = await resolve_quote(ev)
         if hit is not None and hit.line:
-            out.append(f"★#{entry.item.seq} {hit.line}")
+            mark = "☆" if entry.item.seq in soft else "★"
+            out.append(f"{mark}#{entry.item.seq} {hit.line}")
     return out

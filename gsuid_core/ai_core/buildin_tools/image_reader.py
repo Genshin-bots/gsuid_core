@@ -345,6 +345,9 @@ def _schedule_digest_backfill(
     )
 
 
+_IMAGE_MEME_NOTE = "若仅为聊天表情包/动图贴纸且对方未要求解读，无需描述画面或逐帧复述（无其他问题时输出 <SILENCE>）。"
+
+
 def _build_direct_image_return(
     ctx: RunContext[ToolContext],
     *,
@@ -363,7 +366,7 @@ def _build_direct_image_return(
         image_url=image_ref_or_bytes if isinstance(image_ref_or_bytes, str) else "",
     )
     logger.info(t("log.ai.buildintools_read_image_directly_send", image_id=image_id))
-    shown = f"🖼️ 图片[{image_id}]已直接呈现给你，请直接查看后作答。"
+    shown = f"🖼️ 图片[{image_id}]已呈现。{_IMAGE_MEME_NOTE}"
     if prefix_note:
         shown = f"{prefix_note}\n{shown}"
     note = _self_visual_note(ctx, image_ref_or_bytes, question)
@@ -514,7 +517,7 @@ async def read_image(
         known_desc=description,
     )
     reads = _bump_read_count(ctx.deps.extra, image_id)
-    body = f"🖼️ 图片[{image_id}]的内容：\n" + wrap_untrusted("image_ocr", description)
+    body = f"🖼️ 图片[{image_id}]的内容：\n" + wrap_untrusted("image_ocr", description) + f"\n{_IMAGE_MEME_NOTE}"
     note = _self_visual_note(ctx, image_url, question)
     if note:
         body = f"{note}\n{body}"

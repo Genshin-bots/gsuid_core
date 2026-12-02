@@ -51,6 +51,14 @@ class InboxTurn:
         return tuple(dict.fromkeys(str(e.item.user_id) for e in self.entries if e.item.user_id))
 
     @property
+    def soft_seqs(self) -> frozenset[int]:
+        """本批内纯免唤醒续聊（☆）的 seq；同人另有非 followup 项时整人归 ★。"""
+        addressed = {e.item.user_id for e in self.entries if e.item.kind != "followup"}
+        return frozenset(
+            e.item.seq for e in self.entries if e.item.kind == "followup" and e.item.user_id not in addressed
+        )
+
+    @property
     def events_by_seq(self) -> dict[int, Event]:
         return {e.item.seq: e.event for e in self.entries}
 

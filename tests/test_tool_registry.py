@@ -186,6 +186,23 @@ def test_tool_keywords_ranking_and_orchestration_prompt() -> None:
     plan_text = format_find_tools_plan(plan, schemas={"send_init_command": '{"query": "string(必填)"}'})
     assert "call_tool" in plan_text and "send_init_command" in plan_text and '"query"' in plan_text
 
+    # 词素去重 + 未锁业务插件时核心状态域工具保底不被弱相关插件误吞
+    from gsuid_core.ai_core.buildin_tools.find_tools_rank import _extract_lexical_units
+    from gsuid_core.ai_core.buildin_tools.dynamic_tool_discovery import _pin_core_state_tools
+
+    units = _extract_lexical_units("修改定时提醒触发时间 提醒管理")
+    assert units.count("提醒") == 1
+    pinned_sched = _pin_core_state_tools([RankedHit(name="modify_scheduled_task", label="修改提醒", score=0.61)])
+    assert "modify_scheduled_task" in pinned_sched
+    agent_only_plan = build_find_tools_plan(
+        dedicated_agents=[RankedHit(name="demo_plugin_agent", label="插件专职")],
+        dedicated_tools=[],
+        generic_agents=[],
+        generic_tools=[RankedHit(name="modify_scheduled_task", label="修改提醒", score=0.61)],
+        pinned_names=tuple(pinned_sched),
+    )
+    assert "modify_scheduled_task" in agent_only_plan.loadable_tool_names()
+
 
 def test_tool_error_formatting_and_arg_canonicalization() -> None:
     msg = format_tool_execute_error("read_skill_resource", SkillNotFoundError("Skill 'data-analysis' not found."))
@@ -607,6 +624,47 @@ def test_subagent_kanban_lifecycle_and_seed_integrity(
         ctx_gated = make_run_ctx(ev=ev, allow_user_outbound=True, extra={TOOLS_EXECUTION_GATED_KEY: True})
         assert await call_tool(ctx_gated, "list_scheduled_tasks", "{}") == TOOLS_EXECUTION_GATED_DENY
         assert _tool_return_is_effectual_write("schedule_task", TOOLS_EXECUTION_GATED_DENY, failed=False) is False
+
+        # 群定时任务只读可见 + 跨群隐私隔离 + 发起人/管理员写权限与明确无权报错
+        from datetime import datetime, timedelta
+
+        from gsuid_core.ai_core.scheduled_task.models import AIScheduledTask
+
+        next_dt = datetime.now() + timedelta(hours=3)
+        for tid, gid, kind, prompt in (
+            ("scheduled_task_grp_a", "group_1", "interval", "测试群播报任务"),
+            ("scheduled_task_other_grp", "group_2", "once", "他群私有任务不应泄露"),
+        ):
+            await AIScheduledTask.full_insert_data(
+                bot_id="OneBot",
+                task_id=tid,
+                task_type=kind,
+                user_id="100000002",
+                group_id=gid,
+                user_type="group",
+                task_prompt=prompt,
+                status="pending",
+                interval_seconds=86400 if kind == "interval" else None,
+                max_executions=10,
+                next_run_time=next_dt if kind == "interval" else None,
+                trigger_time=next_dt if kind == "once" else None,
+            )
+
+        async def _call_as(uid: str, gid: str, pm: int, tool: str, args: str) -> str:
+            cev = Event("OneBot", "900000001", f"m_{uid}_{pm}", "group", gid, uid, {}, pm)
+            cctx = make_run_ctx(ev=cev, allow_user_outbound=True)
+            cctx.deps.events_by_seq = {1: cev}
+            return str(await call_tool(cctx, tool, args, source_seq=1))
+
+        grp_list = await _call_as("100000001", "group_1", 6, "list_scheduled_tasks", "{}")
+        assert "scheduled_task_grp_a" in grp_list and "scheduled_task_other_grp" not in grp_list
+        assert "暂无活跃定时任务" in grp_list
+        mod_args = json.dumps({"task_id": "scheduled_task_grp_a", "task_prompt": "改写内容"})
+        deny_mod = await _call_as("100000001", "group_1", 6, "modify_scheduled_task", mod_args)
+        assert "权限不足" in deny_mod and "@100000002" in deny_mod
+        assert "权限不足" in await _call_as("100000008", "group_2", 3, "modify_scheduled_task", mod_args)
+        assert "任务已修改" in await _call_as("100000008", "group_1", 3, "modify_scheduled_task", mod_args)
+        assert "任务已修改" in await _call_as("100000009", "group_1", 1, "modify_scheduled_task", mod_args)
 
         async def _mk_leaf(goal_text: str, *, profile: str = "research_agent") -> AIAgentTask:
             r, _ = await kanban.create_kanban_tree(
@@ -1551,7 +1609,8 @@ def test_subagent_read_image_vision_gate_large_slice_and_render_cap(
     tall_ret = asyncio.run(ir.read_image(ctx_sub, tall_id))
     assert isinstance(tall_ret, ToolReturn)
     assert isinstance(tall_ret.content, list) and len(tall_ret.content) >= 3
-    assert "切分为" in str(tall_ret.return_value)
+    assert "切分为" in str(tall_ret.return_value) and "表情包" in str(tall_ret.return_value)
+    assert "请直接查看后作答" not in str(tall_ret.return_value)
 
     wide_buf = io.BytesIO()
     Image.new("RGB", (4000, 1600), (16, 26, 36)).save(wide_buf, format="PNG")

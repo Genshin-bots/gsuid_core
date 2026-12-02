@@ -891,10 +891,20 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
             )
             _busy_rpm = 12  # 高活跃群抑制无 @ 续聊软唤醒阈值（条/分）
             has_at_others = any(uid != str(event.bot_self_id) for uid in link.at_targets)
+            # 群聊纯图/纯系统表情不触发免唤醒续聊（防日常表情包误唤醒）；同批补图仍走 in_settle_continuation
+            _has_followup_payload = bool(
+                (event.raw_text or "").strip()
+                or event.audio_id
+                or event.audio_id_list
+                or event.video_id_list
+                or event.file
+                or event.node
+            )
             in_followup = bool(
                 _fw
                 and event.group_id
                 and not event.at_list
+                and _has_followup_payload
                 and in_followup_window(session_id, event.user_id, _fw, _fmax, max_replies=_fmax_rep)
             )
             if in_followup and _busy_rpm > 0:

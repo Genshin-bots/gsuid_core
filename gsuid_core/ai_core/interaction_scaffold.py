@@ -31,6 +31,7 @@ from gsuid_core.ai_core.control.lines import (
     MEDIA_HANDLE_RE,
     MSG_SECTION_HEAD as _MSG_SECTION_HEAD,
     CLOCK_LINE_PATTERN,
+    SOFT_FOLLOWUP_HINT,
     SCHED_TASK_NOUN_BASE,
 )
 
@@ -177,19 +178,22 @@ def detect_ellipsis_followup(
 # （list/modify/cancel/pause）才能定位既有条目。用于把这些工具补进池（比省略跟进更宽的触发面）。
 _TASK_NOUN_RE = re.compile(rf"{SCHED_TASK_NOUN_BASE}|任务列表")
 _TASK_MANAGE_VERB_RE = re.compile(rf"改|挪|删|停|{_SCHED_MUTATE_VERBS}|列|看看|哪些|几个|多少个|查")
+_SCHED_RESCHEDULE_RE = re.compile(
+    r"(?:(?:以后|每天|下次|改[成到为]|挪到).{0,8}(?:早上|上午|中午|下午|晚上|凌晨|\d+[点时]).{0,8}(?:通知|推送|提醒|播报|发))"
+    r"|(?:(?:通知|推送|提醒|播报).{0,8}(?:改[成到为]|挪到|提前|延后|推迟))"
+)
 
 
 def references_task_management(current_text: str) -> bool:
     """当前消息是否在「管理已有的提醒/定时任务」（查询或增删改停）——需要调度族工具定位。
 
-    判据：同句出现调度实体名词（提醒/定时任务/日程…）+ 管理动词（查/改/删/停/列…）。
-    比 :func:`detect_ellipsis_followup` 触发面更宽，覆盖"查我有哪些提醒""把X的提醒去掉"
-    这类非省略、但同样需要 list/modify/cancel 才能完成的请求。
+    判据：同句出现调度实体名词（提醒/定时任务/日程…）+ 管理动词（查/改/删/停/列…），
+    或口语化周期改时表达（如「以后中午通知…」）。
     """
     t = extract_message_body(current_text)
     if not t or len(t) > 60:
         return False
-    return bool(_TASK_NOUN_RE.search(t) and _TASK_MANAGE_VERB_RE.search(t))
+    return bool((_TASK_NOUN_RE.search(t) and _TASK_MANAGE_VERB_RE.search(t)) or _SCHED_RESCHEDULE_RE.search(t))
 
 
 # ── C-2 会话级漂移预算 ──────────────────────────────────────────────
@@ -424,6 +428,7 @@ def build_turn_graph(
     is_reply_to_bot: Optional[bool] = None,
     is_bystander_quote: bool = False,
     is_stale_quote: bool = False,
+    quoted_channel: str = "",
 ) -> TurnGraph:
     """从本轮消息 + 近历史构建 TurnGraph（唯一权威结构源）。"""
     recent_list = list(recent) if recent is not None else []
@@ -445,11 +450,13 @@ def build_turn_graph(
     else:
         quoted_tome = bool(at_bot or is_tome) and has_reply and not textual
 
+    quote_directed = False
     if quoted_tome and not is_bystander_quote:
         body = extract_message_body(text)
         if references_task_management(body) or _QUOTE_DIRECTED_RE.match(body):
             quoted_tome = False
-    call = is_addressed_to_self(text, persona_name, is_tome, extra_names=extra)
+            quote_directed = True
+    call = is_addressed_to_self(text, persona_name, is_tome, extra_names=extra) or quote_directed
     multi = len(speakers) >= 2
     # C-3：明确 @ 了别人（协议 at_list 或兼容标注）且未同时呼叫自己 → 零工具硬静音
     at_other_present = has_at_other or (AT_OTHER_MARKER in text)
@@ -461,7 +468,7 @@ def build_turn_graph(
         max_len=followup_max_len,
         speaker_id=primary,
     )
-    task_mgmt = references_task_management(text)
+    task_mgmt = references_task_management(text) or (quoted_channel == "scheduled_task")
     if not call and not addr and not at_other_present:
         body = extract_message_body(text)
         if body and _SELF_ASK_RE.search(body):
@@ -574,6 +581,15 @@ def scaffold_hints_from_graph(
         hints.append(_turn("quote_tome"))
     if tg.ellipsis_followup:
         hints.append(_turn("followup"))
+    if (
+        tg.is_group
+        and tg.soft_triggered
+        and not tg.call_to_self
+        and not tg.quoted_tome
+        and not tg.ellipsis_followup
+        and not tg.task_management
+    ):
+        hints.append(SOFT_FOLLOWUP_HINT)
     if tg.style_push_count >= 2:
         hints.append(DRIFT_REMINDER)
     return hints

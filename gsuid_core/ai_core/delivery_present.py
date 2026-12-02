@@ -26,6 +26,7 @@ from gsuid_core.ai_core.control.lines import (
     CODE_SPAN_RE,
     MD_NUM_MARKER,
     MD_BULLET_MARKER,
+    SCHEDULED_TASK_FOOTER_PREFIX,
 )
 from gsuid_core.ai_core.protocol_text import (
     _RESOURCE_HANDLE_RE,
@@ -539,6 +540,16 @@ async def _send_registered_image(
     return True
 
 
+def _with_visual_digest(md: str, extra_metadata: Optional[Mapping[str, object]]) -> dict[str, object]:
+    """为渲染出图附加零成本单行摘要，供 bot.py 写入 A 轨 visual_digests。"""
+    meta: dict[str, object] = dict(extra_metadata) if extra_metadata else {}
+    if "outbound_visual_digest" not in meta:
+        one_line = " ".join(re.sub(r"[#*_`>\[\]]+", " ", md.split(SCHEDULED_TASK_FOOTER_PREFIX, 1)[0]).split())[:72]
+        if one_line:
+            meta["outbound_visual_digest"] = one_line
+    return meta
+
+
 async def _try_present_via_render_agent(
     md: str,
     bot: Bot,
@@ -582,12 +593,13 @@ async def _try_present_via_render_agent(
         return False
     sent = False
     seen: list[str] = []
+    send_meta = _with_visual_digest(md, extra_metadata)
     for match in _RESOURCE_HANDLE_RE.finditer(raw):
         handle = match.group(0).strip("`")
         if not handle.startswith("res_") or handle in seen:
             continue
         seen.append(handle)
-        if await _send_registered_image(handle, bot, ev, extra_metadata):
+        if await _send_registered_image(handle, bot, ev, send_meta):
             sent = True
     if not sent:
         logger.info(i18n_t("log.ai.send_chat_result_render_agent_miss"))
@@ -625,7 +637,7 @@ async def _send_report_images(
             logger.warning(i18n_t("log.ai.send_chat_result_render_report_artifact_fail", e=e))
             await bot.send(MessageSegment.text(md), extra_metadata=extra_metadata)
             continue
-        await bot.send(MessageSegment.image(image_bytes), extra_metadata=extra_metadata)
+        await bot.send(MessageSegment.image(image_bytes), extra_metadata=_with_visual_digest(md, extra_metadata))
         logger.info(i18n_t("log.ai.send_chat_result_report_artifact", p0=len(image_bytes)))
 
 
@@ -653,6 +665,6 @@ async def _try_render_markdown_image(
         logger.warning(i18n_t("log.ai.send_chat_result_render_long_markdown_fail", e=e))
         return False
 
-    await bot.send(MessageSegment.image(image_bytes), extra_metadata=extra_metadata)
+    await bot.send(MessageSegment.image(image_bytes), extra_metadata=_with_visual_digest(md, extra_metadata))
     logger.info(i18n_t("log.ai.send_chat_result_long_markdown_rendered", p0=len(image_bytes)))
     return True

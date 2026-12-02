@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 _GC_THRESHOLD = 512
 # 异步任务交付后的保底续聊窗口（秒）：给用户看图/读报告并回复留足时间，受 max_total 封顶
 DELIVERY_FOLLOWUP_MIN_WINDOW_S = 180
+# 续聊窗口内连续沉默达到该次数即关闭窗口
+FOLLOWUP_SILENCE_CLOSE_LIMIT = 3
 
 
 class FollowupWindowState(StrEnum):
@@ -33,13 +35,15 @@ class FollowupWindowState(StrEnum):
 @dataclass
 class _BurstState:
     burst_start: float  # 本轮连续对话起点（受 max_total 天花板约束）
-    last_hard_ts: float  # 最近一次硬触发时刻（窗口从此起算）
+    last_hard_ts: float  # 最近一次硬触发/定向引用回复时刻（控制台诊断用）
     soft_replies: int = 0  # 软触发已成功回复次数
     consecutive_silence: int = 0  # 连续被判定沉默次数
     override_until_ts: float = 0.0  # 异步交付保底截止时间戳（单调不因后续硬触发缩窗）
+    last_activity_ts: float = 0.0  # 最近一次成功回复时刻（硬/软均推进空闲超时）
 
     def window_deadline(self, window_seconds: int) -> float:
-        return max(self.last_hard_ts + window_seconds, self.override_until_ts)
+        base_ts = self.last_activity_ts or self.last_hard_ts
+        return max(base_ts + window_seconds, self.override_until_ts)
 
     def evaluate_state(
         self,
@@ -94,16 +98,18 @@ def _maybe_gc(window_seconds: int) -> None:
 
 
 def note_hard_trigger(session_id: str, user_id: str, window_seconds: int, max_total_seconds: int) -> None:
-    """登记一次硬触发（用户 @ 机器人 / 命中关键词 / 私聊）。"""
+    """登记一次硬触发（用户 @ 机器人 / 命中关键词 / 私聊 / 定向引用回复）。"""
     if window_seconds <= 0:
         return
     now = time.time()
     k = _key(session_id, user_id)
     st = _states[k] if k in _states else None
-    if st is None or now > st.window_deadline(window_seconds):
-        _states[k] = _BurstState(burst_start=now, last_hard_ts=now, soft_replies=0, consecutive_silence=0)
+    ceiling_expired = st is not None and max_total_seconds > 0 and (now - st.burst_start) > max_total_seconds
+    if st is None or now > st.window_deadline(window_seconds) or ceiling_expired:
+        _states[k] = _BurstState(burst_start=now, last_hard_ts=now, last_activity_ts=now)
     else:
         st.last_hard_ts = now
+        st.last_activity_ts = now
         st.consecutive_silence = 0
         st.soft_replies = 0
     _maybe_gc(window_seconds)
@@ -131,6 +137,7 @@ def note_delivery_followup(
         soft_replies=0,
         consecutive_silence=0,
         override_until_ts=now + eff,
+        last_activity_ts=now,
     )
     _maybe_gc(window_seconds)
 
@@ -146,25 +153,29 @@ def note_delivery_followup_from_config(session_id: str, user_id: str) -> None:
     note_delivery_followup(session_id, user_id, fw, fmax)
 
 
-def record_soft_reply(session_id: str, user_id: str) -> None:
-    """软触发成功回复一次，计数递增并重置沉默计数。"""
+def record_soft_reply(session_id: str, user_id: str, *, max_replies: int = 0) -> bool:
+    """软触发成功回复一次：递增计数、顺延空闲窗；触达 max_replies 返回 True。"""
     k = _key(session_id, user_id)
     if k not in _states:
-        return
+        return False
     st = _states[k]
     st.soft_replies += 1
     st.consecutive_silence = 0
+    st.last_activity_ts = time.time()
+    return bool(max_replies > 0 and st.soft_replies >= max_replies)
 
 
-def record_gate_silence(session_id: str, user_id: str) -> None:
-    """软门判定沉默一次，连续 2 次沉默时关闭续聊窗口。"""
+def record_gate_silence(session_id: str, user_id: str) -> bool:
+    """软门判定沉默一次；连续沉默达上限时关闭续聊窗口并返回 True。"""
     k = _key(session_id, user_id)
     if k not in _states:
-        return
+        return False
     st = _states[k]
     st.consecutive_silence += 1
-    if st.consecutive_silence >= 2:
+    if st.consecutive_silence >= FOLLOWUP_SILENCE_CLOSE_LIMIT:
         del _states[k]
+        return True
+    return False
 
 
 def get_followup_window_state(
@@ -264,10 +275,12 @@ def group_is_too_busy_for_followup(
     )
     if recent_other >= busy_per_min:
         return True
+    from gsuid_core.ai_core.history_format import is_persona_speech
+
     intervening = 0
     saw_last_bot = False
     for r in reversed(records):
-        if r.role == "assistant":
+        if is_persona_speech(r):
             meta = r.metadata
             if "reply_to_user_id" in meta and str(meta["reply_to_user_id"]) == speaker_uid:
                 saw_last_bot = True

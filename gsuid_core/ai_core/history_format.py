@@ -162,6 +162,8 @@ _THREAD_HANDLE_RE = re.compile(r"\b(?:res|img|aud|vid|fil)_[0-9a-fA-F]{6,}\b|\bd
 _THREAD_HANDLES_KEY = "thread_handles"
 _MAX_NOTED_HANDLES = 4
 _RECEIPT_CHANNELS: frozenset[str] = frozenset({"command", "tool_delivery"})
+PUBLIC_PUSH_CHANNELS: frozenset[str] = frozenset({"plugin_broadcast", "scheduled_task"})
+_NON_PERSONA_CHANNELS: frozenset[str] = _RECEIPT_CHANNELS | PUBLIC_PUSH_CHANNELS
 
 
 def outbound_history_fields(
@@ -172,7 +174,12 @@ def outbound_history_fields(
 ) -> dict[str, str]:
     """群出站补收件人。调用方已经写过的键不覆盖。"""
     extra: dict[str, str] = {}
-    if target_type != "direct" and sender_id and "reply_to_user_id" not in present_keys:
+    if (
+        target_type != "direct"
+        and sender_id
+        and "reply_to_user_id" not in present_keys
+        and "task_creator_id" not in present_keys
+    ):
         extra["reply_to_user_id"] = sender_id
     if "speech_channel" not in present_keys:
         extra["speech_channel"] = "command"
@@ -188,8 +195,8 @@ def _speech_channel(record: MessageRecord) -> str:
 
 
 def is_persona_speech(record: MessageRecord) -> bool:
-    """人格自己说的话；指令回执与工具交付不算。"""
-    return record.role == "assistant" and _speech_channel(record) not in _RECEIPT_CHANNELS
+    """人格自己说的话；指令回执、工具交付、群播报与定时任务推送不算。"""
+    return record.role == "assistant" and _speech_channel(record) not in _NON_PERSONA_CHANNELS
 
 
 def extract_thread_handles(text: str) -> List[str]:

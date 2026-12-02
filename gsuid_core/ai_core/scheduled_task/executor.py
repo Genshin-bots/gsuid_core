@@ -28,6 +28,7 @@ from gsuid_core.bot import Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.ai_core.control.lines import SCHEDULED_TASK_FOOTER_PREFIX
 from gsuid_core.ai_core.configs.task_kinds import TASK_SCHEDULED
 from gsuid_core.ai_core.persona_reset.guard import is_persona_frozen
 
@@ -54,8 +55,8 @@ def _ensure_aware(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=TZ_SHANGHAI)
-    return dt
+        return TZ_SHANGHAI.localize(dt)
+    return dt.astimezone(TZ_SHANGHAI)
 
 
 # 安全限制：最大循环执行次数
@@ -333,9 +334,13 @@ async def execute_scheduled_task(task_id: str) -> None:
                     )
                 )
             else:
-                # 更新下次执行时间
+                # 基于原计划触发锚点步进，消除每日执行耗时漂移与 start_date=now 自撞车告警
                 interval_sec = task.interval_seconds or 0
-                next_run = datetime.now(TZ_SHANGHAI) + timedelta(seconds=interval_sec)
+                now_sh = datetime.now(TZ_SHANGHAI)
+                anchor = _ensure_aware(task.next_run_time)
+                next_run = (anchor or now_sh) + timedelta(seconds=interval_sec)
+                while interval_sec > 0 and next_run <= now_sh:
+                    next_run += timedelta(seconds=interval_sec)
 
                 # 如果任务处于 paused 状态，不要重新注册
                 if task.status == "pending":
@@ -347,7 +352,7 @@ async def execute_scheduled_task(task_id: str) -> None:
                         func=execute_scheduled_task,
                         trigger="interval",
                         seconds=interval_sec,
-                        start_date=datetime.now(TZ_SHANGHAI),
+                        start_date=next_run,
                         args=[task_id],
                         id=task_id,
                         replace_existing=True,
@@ -396,7 +401,7 @@ async def execute_scheduled_task(task_id: str) -> None:
                     r=result_stripped[:200],
                 )
             )
-            fail_text = f"这次的定时任务没能执行成功，稍后再让我试试吧\n⏰ 定时任务 {task_id}"
+            fail_text = f"这次的定时任务没能执行成功，稍后再让我试试吧{SCHEDULED_TASK_FOOTER_PREFIX} {task_id}"
             await emit_proactive_message(
                 event=ev,
                 message=fail_text,
@@ -408,7 +413,7 @@ async def execute_scheduled_task(task_id: str) -> None:
             )
         elif result_stripped:
             # 溯源尾注（§5）。不用整行（…），避免和人设可见心声抢形态。
-            message_with_source = f"{result_stripped}\n⏰ 定时任务 {task_id}"
+            message_with_source = f"{result_stripped}{SCHEDULED_TASK_FOOTER_PREFIX} {task_id}"
             sent = await emit_proactive_message(
                 event=ev,
                 message=message_with_source,

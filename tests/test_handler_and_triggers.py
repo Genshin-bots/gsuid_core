@@ -431,7 +431,34 @@ def test_inbox_scheduler_settle_and_one_time_settlement(monkeypatch: pytest.Monk
             turn_wrapped = await rig.drain_next(TurnOutcome(reached_model=True, error=False, answered=frozenset({1})))
             assert turn_wrapped.from_seq == 0
 
-        # 5) 静默窗时长表驱动：通过公开 submit + 记录的 sleeps 验证首窗策略
+        # 5) 关窗撤回排队纯 followup：不误跑漏网软项，不伤同人新硬唤醒或他人项
+        rig_d = _InboxRig(start=2000.0, group_id="70003", manual_outcomes=True)
+        sid_d = rig_d.make_event("d0", uid="100000002").session_id
+        rig_d.submit(1, uid="100000002", kind="followup", strength="soft")
+        td1 = await rig_d.start_next()
+        e_queued = rig_d.submit(2, uid="100000002", kind="followup", strength="soft")
+        assert rig_d.sched.dismiss_pending_followups(sid_d, "测试人格", "100000002") == 1
+        assert e_queued.item.state == "dismissed"
+        rig_d.outcomes.put_nowait(TurnOutcome(reached_model=True, error=False, answered=frozenset()))
+        await td1
+        await rig_d.pump()
+        assert len(rig_d.batches) == 1 and not rig_d.sched.has_active_session(sid_d)
+
+        rig_d.submit(3, uid="100000002", kind="followup", strength="soft")
+        td2 = await rig_d.start_next()
+        e_soft = rig_d.submit(4, uid="100000002", kind="followup", strength="soft")
+        e_hard = rig_d.submit(5, uid="100000002", kind="mention", strength="hard")
+        assert rig_d.sched.dismiss_pending_followups(sid_d, "测试人格", "100000002") == 0
+        assert e_soft.item.state == "pending" and e_hard.item.state == "pending"
+        rig_d.outcomes.put_nowait(TurnOutcome(reached_model=True, error=False, answered=frozenset()))
+        await td2
+        td3 = await rig_d.start_next()
+        assert [e.item.seq for e in rig_d.batches[-1].entries] == [4, 5]
+        rig_d.outcomes.put_nowait(TurnOutcome(reached_model=True, error=False, answered=frozenset({5})))
+        await td3
+        await rig_d.pump()
+
+        # 6) 静默窗时长表驱动：通过公开 submit + 记录的 sleeps 验证首窗策略
         settle_cases: list[tuple[Literal["group", "direct"], WakeKind, Strength, str, bool, float]] = [
             ("direct", "private", "hard", "你好", False, 4.0),
             ("group", "mention", "hard", "今日指标如何？", False, 4.0),
@@ -786,7 +813,7 @@ def test_group_multi_speaker_coalesce_dedup_and_handle_event(monkeypatch: pytest
 
         e2e_base = Event("OneBot", "900000001", "e2e_0", "group", "70019", "100000001", {}, 6)
         e2e_base.WS_BOT_ID = "e2e_ws"
-        with isolated_history(e2e_base):
+        with isolated_history(e2e_base) as hm_e2e:
             await _e2e("e2e_1", [Message("at", "900000001"), Message("text", "帮我看看")], "100000001", "测试用户A")
             rig_e2e.now = e2e_t0 + 2.0
             await _e2e("e2e_2", [Message("text", "刚才报了个错")], "100000001", "测试用户A")
@@ -800,6 +827,22 @@ def test_group_multi_speaker_coalesce_dedup_and_handle_event(monkeypatch: pytest
             assert rig_e2e.batches[0].primary.event.msg_id == "e2e_1"
             assert rig_e2e.ws.queue.empty() and rig_e2e.turn_times == [pytest.approx(e2e_t0 + 6.0)]
 
+            # 群聊纯图/表情包不触发免唤醒续聊（仍记入 A 轨），但同批补图与显式 @Bot 照常生效
+            from gsuid_core.ai_core.followup_window import note_hard_trigger
+
+            stub_ai_cfg.config["follow_up_window"] = 60
+            note_hard_trigger(e2e_base.session_id, "100000001", 60, 300)
+            await _e2e("e2e_img_only", [Message("image", "https://example.invalid/meme.gif")], "100000001", "测试用户A")
+            assert len(rig_e2e.batches) == 1 and rig_e2e.ws.queue.empty()
+            assert hm_e2e.find_by_msg_id(e2e_base, "e2e_img_only") is not None
+            rig_e2e.pause_sleep()
+            await _e2e("e2e_ask", [Message("at", "900000001"), Message("text", "帮我看报错")], "100000001", "测试用户A")
+            rig_e2e.now = e2e_t0 + 8.0
+            await _e2e("e2e_shot", [Message("image", "https://example.invalid/shot.png")], "100000001", "测试用户A")
+            rig_e2e.release_sleep()
+            await rig_e2e.drain_next()
+            assert [e.event.msg_id for e in rig_e2e.batches[1].entries] == ["e2e_ask", "e2e_shot"]
+
         # 6) 活跃大群速率门控
         busy_recs = [
             MessageRecord(
@@ -810,6 +853,19 @@ def test_group_multi_speaker_coalesce_dedup_and_handle_event(monkeypatch: pytest
         assert group_is_too_busy_for_followup(busy_recs, speaker_uid="100000001", now=1000.0, busy_per_min=12) is True
         assert (
             group_is_too_busy_for_followup(busy_recs[:3], speaker_uid="100000001", now=1000.0, busy_per_min=12) is False
+        )
+        sched_push_rec = MessageRecord(
+            role="assistant",
+            content="定时播报",
+            user_id="900000001",
+            timestamp=900.0,
+            metadata={"speech_channel": "scheduled_task", "reply_to_user_id": "100000001"},
+        )
+        assert (
+            group_is_too_busy_for_followup(
+                [sched_push_rec, *busy_recs[:5]], speaker_uid="100000001", now=1000.0, busy_per_min=12
+            )
+            is False
         )
 
     asyncio.run(scenario())

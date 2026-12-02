@@ -258,7 +258,9 @@ def test_dynamic_context_ordering_and_suffix_policy() -> None:
     assert "R" * 10 in assembled and "R" * 150 not in assembled and "…" in assembled
     assert "P" * 10 not in assembled
 
-    # 未寻址群轮与软触发群轮：剥离产品块与记忆，保留口吻/历史/收件箱结构块
+    # 未寻址群轮与纯旁听软触发群轮：剥离产品块与记忆，且预取门同步跳过；引用轮（quoted_tome）放行记忆
+    from gsuid_core.ai_core.kits.memory import should_prefetch_memory
+
     idle = TurnGraph(
         user_type="group",
         message_text="hi",
@@ -268,11 +270,18 @@ def test_dynamic_context_ordering_and_suffix_policy() -> None:
         call_to_self=False,
     )
     for soft in (False, True):
+        idle.soft_triggered = soft
         idle_ctx = AgentHookContext(point=AgentHookPoint.COMPOSE_CONTEXT, turn_graph=idle, soft_triggered=soft)
         idle_ctx.blocks = {"voice_anchor": voice, "inbox_pending": pending, "task": "任务块"}
+        assert should_prefetch_memory(idle_ctx) is False
         out = _run_with_ctx(idle_ctx)
         assert voice in out and pending in out and "H" * 500 in out
         assert "任务块" not in out and "M" * 80 not in out
+
+    quoted_tg = TurnGraph("group", "这个改到中午", "测试人格", False, "u1", quoted_tome=True)
+    quoted_ctx = AgentHookContext(point=AgentHookPoint.COMPOSE_CONTEXT, turn_graph=quoted_tg)
+    quoted_ctx.blocks = {"voice_anchor": voice, "inbox_pending": pending}
+    assert should_prefetch_memory(quoted_ctx) is True and "M" * 80 in _run_with_ctx(quoted_ctx)
 
 
 def test_alias_filtering_and_session_history_relean() -> None:
@@ -739,6 +748,54 @@ def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> Non
             private=False,
         )
         assert "[图片 img_bcast0001: 测试游戏周边立牌长图]" in b_delta_2
+
+    # 软触发 ☆ 标记 + 定时任务频道渲染/零旁观者/排除人格复读扫描
+    from gsuid_core.ai_core.outbound import inspect_quote_relation
+    from gsuid_core.ai_core.history_format import is_persona_speech, outbound_history_fields
+
+    sched_ev = Event("OneBot", "900000001", "sched_0", "group", "group_sched_1", "100000001", {}, 6)
+    with isolated_history(sched_ev) as hm_s:
+        hm_s.add_message(sched_ev, role="user", content="设个每日测试播报", user_name="测试用户A")
+        push_meta: dict[str, object] = {
+            "msg_id": "sched_m1",
+            "speech_channel": "scheduled_task",
+            "source_label": "scheduled_task_demo01",
+            "task_creator_id": "100000001",
+            "image_id_list": ["img_sched0001"],
+            "visual_digests": {"img_sched0001": "测试源新增 3 条更新"},
+        }
+        assert "reply_to_user_id" not in outbound_history_fields(
+            set(push_meta), target_type="group", sender_id="100000001"
+        )
+        rec_push = hm_s.add_message(sched_ev, role="assistant", content="[图片]", metadata=push_meta)
+        ev_q = Event("OneBot", "900000001", "sched_q1", "group", "group_sched_1", "100000002", {}, 6)
+        ev_q.reply_id = "sched_m1"
+        rec_q = hm_s.add_message(
+            ev_q,
+            role="user",
+            content="以后中午通知测试消息",
+            user_name="测试用户B",
+            metadata={"msg_id": "sched_q1", "reply_id": "sched_m1"},
+        )
+        s_recs = hm_s.get_history(ev_q)
+        assert is_persona_speech(rec_push) is False and rec_q.link is not None
+        rel_q = inspect_quote_relation(ev_q, records=s_recs, primary_link=rec_q.link)
+        assert rel_q[:2] == (True, False) and rel_q[3] == "scheduled_task"
+        s_delta = render_delta(
+            s_recs,
+            from_seq=0,
+            head_seq=rec_q.link.seq,
+            backfill=False,
+            pending_seqs=frozenset({rec_q.link.seq}),
+            soft_seqs=frozenset({rec_q.link.seq}),
+            persona_name="测试人格",
+            private=False,
+        )
+        assert (
+            "[定时任务 scheduled_task_demo01 · 由测试用户A创建]: [图片 img_sched0001: 测试源新增 3 条更新]" in s_delta
+        )
+        assert f"☆#{rec_q.link.seq} " in s_delta and "↩#2(定时任务 scheduled_task_demo01 · 由测试用户A创建" in s_delta
+        assert "闲聊回复" not in s_delta
     late_rec = _user_rec(13, "100000002", "测试用户B", "一小时后的新追问", t0 + 3600)
     delta_late = render_delta(
         [*recs, late_rec],

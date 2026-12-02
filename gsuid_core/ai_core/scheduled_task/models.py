@@ -117,6 +117,16 @@ class AIScheduledTask(BaseBotIDModel, table=True):
 
     @classmethod
     @with_read_session
+    async def list_live_by_group(cls, session: AsyncSession, group_id: str) -> List["AIScheduledTask"]:
+        """指定群聊内仍在运行或已暂停的群级公开定时任务。"""
+        stmt = select(cls).where(
+            col(cls.group_id) == group_id,
+            col(cls.status).in_(LIVE_TASK_STATUSES),
+        )
+        return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    @with_read_session
     async def get_by_task_id(cls, session: AsyncSession, task_id: str) -> Optional["AIScheduledTask"]:
         stmt = select(cls).where(col(cls.task_id) == task_id)
         return (await session.execute(stmt)).scalars().first()

@@ -263,19 +263,31 @@ def test_state_machine_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
     fw_uid = "100000001"
 
     def _clear_window() -> None:
-        record_gate_silence(fw_sid, fw_uid)
-        record_gate_silence(fw_sid, fw_uid)
+        for _ in range(followup_window.FOLLOWUP_SILENCE_CLOSE_LIMIT):
+            record_gate_silence(fw_sid, fw_uid)
 
     _clear_window()
     try:
         note_hard_trigger(fw_sid, fw_uid, 30, 120)
         now = 105.0
         assert get_followup_window_state(fw_sid, fw_uid, 30, 120, max_replies=2) == FollowupWindowState.ACTIVE
-        record_soft_reply(fw_sid, fw_uid)
-        record_soft_reply(fw_sid, fw_uid)
+        # 软回复推进空闲窗但不重置 soft_replies，达上限返回 True
+        now = 125.0
+        assert record_soft_reply(fw_sid, fw_uid, max_replies=2) is False
+        now = 150.0
+        assert get_followup_window_state(fw_sid, fw_uid, 30, 120, max_replies=2) == FollowupWindowState.ACTIVE
+        assert record_soft_reply(fw_sid, fw_uid, max_replies=2) is True
         assert (
             get_followup_window_state(fw_sid, fw_uid, 30, 120, max_replies=2) == FollowupWindowState.REPLY_CAP_REACHED
         )
+
+        # 连续 3 次静默关窗（前 2 次不关，第 3 次关窗返回 True）
+        note_hard_trigger(fw_sid, fw_uid, 30, 120)
+        assert record_gate_silence(fw_sid, fw_uid) is False
+        assert record_gate_silence(fw_sid, fw_uid) is False
+        assert get_followup_window_state(fw_sid, fw_uid, 30, 120) == FollowupWindowState.ACTIVE
+        assert record_gate_silence(fw_sid, fw_uid) is True
+        assert get_followup_window_state(fw_sid, fw_uid, 30, 120) == FollowupWindowState.MISSING
 
         _clear_window()
         now = 200.0
@@ -293,12 +305,15 @@ def test_state_machine_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
         now = 385.0
         assert get_followup_window_state(fw_sid, fw_uid, 60, 300) == FollowupWindowState.WINDOW_EXPIRED
 
+        # 超天花板后再次硬触发应重置 burst_start（避免立即 ceiling_expired）
         now = 500.0
         note_delivery_followup(fw_sid, fw_uid, 60, 120)
         now = 619.0
         assert get_followup_window_state(fw_sid, fw_uid, 60, 120) == FollowupWindowState.ACTIVE
         now = 621.0
         assert get_followup_window_state(fw_sid, fw_uid, 60, 300) == FollowupWindowState.WINDOW_EXPIRED
+        note_hard_trigger(fw_sid, fw_uid, 60, 120)
+        assert get_followup_window_state(fw_sid, fw_uid, 60, 120) == FollowupWindowState.ACTIVE
     finally:
         _clear_window()
 

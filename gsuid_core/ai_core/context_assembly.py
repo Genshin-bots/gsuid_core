@@ -13,6 +13,7 @@ from gsuid_core.ai_core.relationship import RelationshipView
 
 if TYPE_CHECKING:
     from gsuid_core.ai_core.hooks import AgentHookContext
+    from gsuid_core.ai_core.interaction_scaffold import TurnGraph
 
 
 async def _load_stable_journal_block(event: Event, persona_name: str) -> Tuple[str, float]:
@@ -353,6 +354,13 @@ _SUFFIX_KEEP_ORDER: tuple[str, ...] = (
 )
 
 
+def turn_allows_full_context(tg: Optional["TurnGraph"]) -> bool:
+    """私聊或群聊点名/跟进/任务/引用轮次允许完整上下文与记忆预取，纯旁听跳过。"""
+    if tg is None or not tg.is_group:
+        return True
+    return bool(tg.call_to_self or tg.ellipsis_followup or tg.task_management or tg.quoted_tome)
+
+
 def suffix_allowed_blocks(ctx: "AgentHookContext") -> frozenset[str] | None:
     """群聊 suffix 允许的产品块。None = 不过滤（私聊 / 无 TurnGraph）。
 
@@ -362,8 +370,7 @@ def suffix_allowed_blocks(ctx: "AgentHookContext") -> frozenset[str] | None:
     tg = ctx.turn_graph
     if tg is None or not tg.is_group:
         return None
-    addressed = bool(tg.call_to_self or tg.ellipsis_followup or tg.task_management)
-    if not addressed:
+    if not turn_allows_full_context(tg):
         return _SUFFIX_EXEMPT_BLOCKS | _ALWAYS_SUFFIX_BLOCKS
     return _ADDRESSED_FULL_BLOCKS
 

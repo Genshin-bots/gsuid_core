@@ -24,7 +24,7 @@ _BLOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("speaker_bg", re.compile(r"【当前说话人背景】")),
     ("anchor_lore", re.compile(r"\[人物档案锚点\]|【人物档案锚点】")),
     ("life_journal", re.compile(r"\[生活手账\]")),
-    ("inbox_pending", re.compile(r"\[待你回应\]|（待你回应）|★#")),
+    ("inbox_pending", re.compile(r"\[待你回应\]|（待你回应）|[★☆]#")),
     ("evidence", re.compile(r"【(?:凭据与工具依据|工具证据)】")),
     ("history_block", re.compile(r"\[历史对话\]|\[(?:近期对话|群聊时间线)\]")),
     ("untrusted_fence", re.compile(r"<untrusted\b")),

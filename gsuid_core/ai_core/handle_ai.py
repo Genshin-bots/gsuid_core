@@ -23,6 +23,7 @@ from gsuid_core.ai_core.inbox.turn import (
     reset_turn,
     single_turn_from_event,
 )
+from gsuid_core.ai_core.inbox.state import WakeKind
 from gsuid_core.ai_core.thread_view import render_delta
 from gsuid_core.ai_core.relationship import RelationshipView, fetch_relationship, collect_priority_speakers
 from gsuid_core.message_history.link import EventLink
@@ -44,7 +45,7 @@ from gsuid_core.ai_core.followup_window import (
     record_soft_reply,
     record_gate_silence,
 )
-from gsuid_core.ai_core.inbox.scheduler import TurnOutcome, set_turn_runner
+from gsuid_core.ai_core.inbox.scheduler import TurnOutcome, set_turn_runner, get_inbox_scheduler
 from gsuid_core.ai_core.context_assembly import assemble_dynamic_context
 from gsuid_core.ai_core.configs.ai_config import ai_config
 from gsuid_core.ai_core.multimodal.payload import (
@@ -267,6 +268,41 @@ async def handle_inbox_turn(turn: InboxTurn, ws: _Bot) -> TurnOutcome:
                 restore_tool_policy(pol_tokens)
 
 
+def _settle_followup_windows(
+    turn: InboxTurn,
+    session: Optional[GsCoreAIAgent] = None,
+) -> None:
+    """按说话人独立结算续聊窗口，避免 followup 被 note_hard_trigger 清零或误算沉默。"""
+    delivered_uids = {str(e.item.user_id) for e in turn.entries if e.item.seq in turn.answered and e.item.user_id}
+    if not delivered_uids and session is not None and len(turn.distinct_speaker_ids) == 1:
+        if session.last_run_sent_visible_reply or session.last_run_sent_image:
+            delivered_uids.add(turn.distinct_speaker_ids[0])
+
+    kinds_by_uid: dict[str, set[WakeKind]] = {}
+    for e in turn.entries:
+        if e.item.user_id:
+            kinds_by_uid.setdefault(str(e.item.user_id), set()).add(e.item.kind)
+
+    fw = int(ai_config.get_config("follow_up_window").data or 0)
+    fmax = int(ai_config.get_config("follow_up_max_total").data or 0)
+    fmax_rep = int(ai_config.get_config("follow_up_max_replies").data or 0)
+    scheduler = get_inbox_scheduler()
+
+    for uid, kinds in kinds_by_uid.items():
+        delivered = uid in delivered_uids
+        if kinds & {"private", "mention", "name", "quote_self"}:
+            if delivered:
+                note_hard_trigger(turn.session_id, uid, fw, fmax)
+        elif "followup" in kinds:
+            closed = (
+                record_soft_reply(turn.session_id, uid, max_replies=fmax_rep)
+                if delivered
+                else record_gate_silence(turn.session_id, uid)
+            )
+            if closed:
+                scheduler.dismiss_pending_followups(turn.session_id, turn.persona_name, uid)
+
+
 async def run_interactive_turn(
     *,
     bot: Bot,
@@ -316,15 +352,6 @@ async def run_interactive_turn(
     else:
         query = turn.primary.event.raw_text or ""
 
-    def _count_soft_silence() -> None:
-        if not soft_triggered:
-            return
-        uids = {str(e.item.user_id) for e in turn.entries if e.item.kind == "followup" and e.item.user_id}
-        if not uids and event.user_id:
-            uids = {str(event.user_id)}
-        for uid in uids:
-            record_gate_silence(event.session_id, uid)
-
     bot_id = bot.bot_id if bot is not None else ""
     hook_ctx.persona_name = session.persona_name
     hook_ctx.mood_key = str(event.group_id) if event.group_id else str(event.user_id)
@@ -339,7 +366,7 @@ async def run_interactive_turn(
 
     from gsuid_core.ai_core.outbound import inspect_quote_relation
 
-    is_rep_bot, is_bystander_q, is_stale_q = inspect_quote_relation(
+    is_rep_bot, is_bystander_q, is_stale_q, quoted_channel = inspect_quote_relation(
         event, records=render_records, primary_link=_primary_link
     )
 
@@ -365,6 +392,7 @@ async def run_interactive_turn(
             for e in turn.entries
         )
     )
+    _pure_followup_turn = (soft_triggered and bool(turn.soft_seqs)) if inbox_turn is not None else soft_triggered
     turn_graph = build_turn_graph(
         query,
         persona_name=session.persona_name or "",
@@ -373,7 +401,7 @@ async def run_interactive_turn(
         primary_speaker=str(event.user_id or ""),
         recent=recent_history_texts(session.history),
         recent_user_bodies=_recent_user_bodies,
-        soft_triggered=soft_triggered,
+        soft_triggered=_pure_followup_turn,
         recent_tool_call=_recent_tool,
         has_reply=bool(event.reply or event.reply_id),
         at_bot=bool(_primary_link and _primary_link.at_self),
@@ -381,12 +409,13 @@ async def run_interactive_turn(
         is_reply_to_bot=is_rep_bot,
         is_bystander_quote=is_bystander_q,
         is_stale_quote=is_stale_q,
+        quoted_channel=quoted_channel,
     )
     hook_ctx.turn_graph = turn_graph
     # 一段入站门（零 DB / 零 LLM）：寻址门（含协议 @他人）、多人无呼叫互聊与复读刷屏直接拦下。
     if not admit_pre_router(turn_graph):
         logger.info(t("log.ai.gscore_group_open_gate_silence"))
-        _count_soft_silence()
+        _settle_followup_windows(turn)
         return InteractiveTurnResult("", "<SILENCE>", True, False, "", True, hook_ctx.relationship)
 
     await fire_hooks(AgentHookPoint.AFTER_SESSION, hook_ctx)
@@ -409,6 +438,7 @@ async def run_interactive_turn(
         private=not bool(event.group_id),
         session_id=turn.session_id,
         bot_id=bot_id,
+        soft_seqs=turn.soft_seqs,
     )
     hook_ctx.wake_kind = turn.primary.item.kind
     await fire_hooks(AgentHookPoint.CLASSIFY, hook_ctx)
@@ -419,7 +449,7 @@ async def run_interactive_turn(
         logger.info(t("log.ai.gscore_group_open_gate_silence"))
         if settle:
             await _settle_silent_turn(event, bot_id, query, intent, rel, hook_ctx.persona_name or "")
-        _count_soft_silence()
+        _settle_followup_windows(turn)
         return InteractiveTurnResult("", "<SILENCE>", True, False, intent, True, rel)
     logger.info(t("log.ai.gscore_ai_intent_mode", intent=intent or "-"))
     if soft_triggered and enqueue_ts is not None:
@@ -505,20 +535,6 @@ async def run_interactive_turn(
             consolidate_for_target(_arcs, event.group_id or "", event.user_id or "")
             await save_micro_arcs(_pn, _arcs)
 
-    # 收件箱落定：answered 的每人登记续聊窗口；followup 项按 answered/dismissed 记账。
-    if not is_error:
-        _fw = ai_config.get_config("follow_up_window").data
-        _fmax = ai_config.get_config("follow_up_max_total").data
-        answered_uids = {e.item.user_id for e in turn.entries if e.item.seq in turn.answered}
-        for uid in answered_uids:
-            note_hard_trigger(event.session_id, str(uid), _fw, _fmax)
-        if soft_triggered:
-            followup_uids = {e.item.user_id for e in turn.entries if e.item.kind == "followup"}
-            for uid in followup_uids:
-                if uid in answered_uids:
-                    record_soft_reply(event.session_id, str(uid))
-                else:
-                    record_gate_silence(event.session_id, str(uid))
     if deliver:
         await deliver_run_result(
             bot,
@@ -529,6 +545,8 @@ async def run_interactive_turn(
             is_error=is_error,
             intent=intent,
         )
+    if not is_error:
+        _settle_followup_windows(turn, session)
 
     if settle and session.persona_name:
         hook_ctx.tool_names_called = tuple(session._last_attempt_tool_calls)

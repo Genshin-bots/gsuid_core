@@ -277,6 +277,48 @@ def test_turn_graph_hints_and_group_gates() -> None:
     )
     assert tg_quote.quoted_tome and quote_tome_hint in scaffold_hints_from_graph(tg_quote)
 
+    from gsuid_core.ai_core.control.lines import SOFT_FOLLOWUP_HINT
+    from gsuid_core.ai_core.history_compact import _peel_ephemeral_system_lines
+
+    tg_soft = build_turn_graph(
+        "这个有啥好玩的",
+        persona_name="测试人格",
+        is_tome=False,
+        user_type="group",
+        primary_speaker="9001",
+        soft_triggered=True,
+    )
+    assert SOFT_FOLLOWUP_HINT in scaffold_hints_from_graph(tg_soft)
+    assert _peel_ephemeral_system_lines(f"正文{SOFT_FOLLOWUP_HINT}").strip() == "正文"
+
+    # 引用定时任务：改时请求视为定向任务管理；随口围观仍保留 quoted_tome 且开放查任务
+    tg_sched_move = build_turn_graph(
+        "以后中午通知测试重置消息 晚上睡觉了用不了",
+        persona_name="测试人格",
+        is_tome=False,
+        user_type="group",
+        primary_speaker="9002",
+        has_reply=True,
+        is_reply_to_bot=True,
+        is_stale_quote=True,
+        quoted_channel="scheduled_task",
+    )
+    assert tg_sched_move.task_management and tg_sched_move.call_to_self and not tg_sched_move.quoted_tome
+    assert scaffold_hints_from_graph(tg_sched_move) == []
+
+    tg_sched_idle = build_turn_graph(
+        "哈哈哈又更新了",
+        persona_name="测试人格",
+        is_tome=False,
+        user_type="group",
+        primary_speaker="9002",
+        has_reply=True,
+        is_reply_to_bot=True,
+        quoted_channel="scheduled_task",
+    )
+    assert tg_sched_idle.quoted_tome and tg_sched_idle.task_management
+    assert quote_tome_hint in scaffold_hints_from_graph(tg_sched_idle)
+
 
 def test_group_open_gate_and_addressing() -> None:
     for text, persona, extra, expected in [

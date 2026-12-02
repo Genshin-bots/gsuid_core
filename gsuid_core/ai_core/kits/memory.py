@@ -99,13 +99,10 @@ def format_retrieved_memory(
 
 
 def should_prefetch_memory(ctx: AgentHookContext) -> bool:
-    """私聊与群聊活跃唤醒轮预取记忆，群聊非唤醒旁白跳过。"""
-    tg = ctx.turn_graph
-    if tg is None or not tg.is_group:
-        return True
-    if not tg.call_to_self and not tg.needs_task_tools and not tg.soft_triggered:
-        return False
-    return True
+    """与 suffix_allowed_blocks 同源：私聊及群聊完整上下文轮次预取，纯旁听跳过。"""
+    from gsuid_core.ai_core.context_assembly import turn_allows_full_context
+
+    return turn_allows_full_context(ctx.turn_graph)
 
 
 def relevant_preference_contexts(query: str) -> List[str]:
