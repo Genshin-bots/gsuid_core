@@ -172,6 +172,9 @@ SIGN_ZZZ = ApiEndpoint(
     os="/event/sol/sign",
     name="SIGN_ZZZ",
 )
+SIGN_LIST_PP = ApiEndpoint(cn="/event/luna/hyg/home", name="SIGN_LIST_PP")
+SIGN_INFO_PP = ApiEndpoint(cn="/event/luna/hyg/info", name="SIGN_INFO_PP")
+SIGN_PP = ApiEndpoint(cn="/event/luna/hyg/sign", name="SIGN_PP")
 
 # --- Genshin ---
 DAILY_NOTE = ApiEndpoint(
