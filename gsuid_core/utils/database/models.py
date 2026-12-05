@@ -608,6 +608,7 @@ class GsBind(Bind, table=True):
     bbb_uid: Optional[str] = Field(default=None, title="崩坏三UID")
     zzz_uid: Optional[str] = Field(default=None, title="绝区零UID")
     wd_uid: Optional[str] = Field(default=None, title="未定UID")
+    pp_uid: Optional[str] = Field(default=None, title="星布谷地UID")
     mys_id: Optional[str] = Field(default=None, title="米游社通行证")
 
 
@@ -649,6 +650,7 @@ class GsUser(User, table=True):
     bbb_uid: Optional[str] = Field(default=None, title="崩坏三UID")
     zzz_uid: Optional[str] = Field(default=None, title="绝区零UID")
     wd_uid: Optional[str] = Field(default=None, title="未定UID")
+    pp_uid: Optional[str] = Field(default=None, title="星布谷地UID")
     mys_id: Optional[str] = Field(default=None, title="米游社通行证")
     region: Optional[str] = Field(default=None, title="原神地区")
     sr_region: Optional[str] = Field(default=None, title="星铁地区")

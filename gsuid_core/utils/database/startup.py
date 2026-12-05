@@ -64,6 +64,9 @@ exec_list = [
     "DROP INDEX IF EXISTS public.idx_group_name;",
     # i18n 用户语言偏好列：旧库补齐（NULL 表示跟随全局 LANGUAGE），向后兼容
     "ALTER TABLE coreuser ADD COLUMN language TEXT DEFAULT NULL;",
+    # 星布谷地 UID 列
+    "ALTER TABLE gsbind ADD COLUMN pp_uid VARCHAR DEFAULT NULL;",
+    "ALTER TABLE gsuser ADD COLUMN pp_uid VARCHAR DEFAULT NULL;",
     "ALTER TABLE Subscribe ADD COLUMN uid TEXT DEFAULT NULL;",
     "ALTER TABLE Subscribe ADD COLUMN WS_BOT_ID TEXT DEFAULT NULL;",
     "ALTER TABLE Subscribe ADD COLUMN extra_data TEXT DEFAULT NULL;",
