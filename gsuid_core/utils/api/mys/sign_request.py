@@ -11,12 +11,15 @@ from gsuid_core.utils.database.models import GsUser
 from .api import (
     SIGN,
     GS_BASE,
+    SIGN_PP,
     SIGN_SR,
     SIGN_ZZZ,
     SIGN_INFO,
     SIGN_LIST,
     SIGN_BASE_OS,
+    SIGN_INFO_PP,
     SIGN_INFO_SR,
+    SIGN_LIST_PP,
     SIGN_LIST_SR,
     MONTHLY_AWARD,
     SIGN_INFO_ZZZ,
@@ -51,36 +54,44 @@ _ACT_ID = {
         "prod_gf_jp": "e202406031448091",
         "prod_gf_sg": "e202406031448091",
     },
+    "pp": {
+        "prod_gf_cn": "e202611241658231",
+    },
 }
 
 _GAME_NAME = {
     "gs": "hk4e",
     "sr": "hkrpg",
     "zzz": "zzz",
+    "pp": "hyg",
 }
 
 _BASE_URL = {
     "gs": {"os": SIGN_BASE_OS, "cn": GS_BASE},
     "sr": {"os": SIGN_SR_BASE_OS, "cn": GS_BASE},
     "zzz": {"os": SIGN_BASE_OS, "cn": GS_BASE},
+    "pp": {"os": SIGN_BASE_OS, "cn": GS_BASE},
 }
 
 _SIGN_END_POINT: dict[str, ApiEndpoint] = {
     "gs": SIGN,
     "sr": SIGN_SR,
     "zzz": SIGN_ZZZ,
+    "pp": SIGN_PP,
 }
 
 _SIGN_INFO_END_POINT: dict[str, ApiEndpoint] = {
     "gs": SIGN_INFO,
     "sr": SIGN_INFO_SR,
     "zzz": SIGN_INFO_ZZZ,
+    "pp": SIGN_INFO_PP,
 }
 
 _SIGN_LIST_END_POINT: dict[str, ApiEndpoint] = {
     "gs": SIGN_LIST,
     "sr": SIGN_LIST_SR,
     "zzz": SIGN_LIST_ZZZ,
+    "pp": SIGN_LIST_PP,
 }
 
 _SIGN_ACT_ORIGIN = "https://act.mihoyo.com"

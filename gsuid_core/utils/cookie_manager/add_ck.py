@@ -281,7 +281,8 @@ async def get_all_bind_uid(bot_id: str, user_id: str) -> Tuple[Union[str, None],
     sr_uid = await GsBind.get_uid_by_game(user_id, bot_id, "sr")
     zzz_uid = await GsBind.get_uid_by_game(user_id, bot_id, "zzz")
     bbb_uid = await GsBind.get_uid_by_game(user_id, bot_id, "bbb")
-    return uid, sr_uid, zzz_uid, bbb_uid
+    pp_uid = await GsBind.get_uid_by_game(user_id, bot_id, "pp")
+    return uid, sr_uid, zzz_uid, bbb_uid, pp_uid
 
 
 async def _deal_ck(
@@ -291,14 +292,14 @@ async def _deal_ck(
     refresh_stoken: bool = True,
 ) -> str:
     simp_dict = SimpleCookie(mes)
-    uid, sr_uid, zzz_uid, bbb_uid = await get_all_bind_uid(bot_id, user_id)
+    uid, sr_uid, zzz_uid, bbb_uid, pp_uid = await get_all_bind_uid(bot_id, user_id)
     is_os = is_overseas_account(uid, sr_uid, zzz_uid)
     cookie_data = get_persist_cookie_data(simp_dict)
 
     uid_bind = sr_uid_bind = zzz_uid_bind = None
-    wd_uid_bind = bb_uid_bind = bbb_uid_bind = None
+    wd_uid_bind = bb_uid_bind = bbb_uid_bind = pp_uid_bind = None
 
-    if uid is None and sr_uid is None and zzz_uid is None and bbb_uid is None:
+    if uid is None and sr_uid is None and zzz_uid is None and bbb_uid is None and pp_uid is None:
         if uid is None:
             return UID_HINT
         elif sr_uid is None:
@@ -446,6 +447,8 @@ async def _deal_ck(
             elif i["game_id"] == 8:
                 zzz_uid_bind = i["game_role_id"]
                 zzz_uid_list.append(zzz_uid_bind)
+            elif i["game_id"] == 10:
+                pp_uid_bind = i["game_role_id"]
             elif i["game_id"] == 4:
                 wd_uid_bind = i["game_role_id"]
                 wd_uid_list.append(wd_uid_bind)
@@ -528,6 +531,8 @@ async def _deal_ck(
             "sr_region": SR_SERVER.get(sr_uid_bind[0], None) if sr_uid_bind else None,
             "zzz_region": zzz_region,
         }
+        if pp_uid_bind:
+            update_fields["pp_uid"] = pp_uid_bind
         if app_cookie:
             update_fields["stoken"] = app_cookie
         await GsUser.update_data_by_xx(
@@ -544,6 +549,7 @@ async def _deal_ck(
             bbb_uid=bbb_uid_bind,
             zzz_uid=zzz_uid_bind,
             wd_uid=wd_uid_bind,
+            pp_uid=pp_uid_bind,
             mys_id=account_id,
             cookie=account_cookie,
             stoken=app_cookie if app_cookie else None,

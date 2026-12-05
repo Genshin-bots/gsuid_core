@@ -18,6 +18,7 @@ GAME_NAME_MAP = {
     "gs": "原神",
     "sr": "崩铁",
     "zzz": "绝区零",
+    "pp": "星布谷地",
 }
 
 _COOKIE_EXPIRED_CODES = (-100, 10001)
