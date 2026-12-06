@@ -9,7 +9,7 @@ WINDOW_ROUTE_SYSTEM = """你是群聊窗口分诊器。只输出一行 JSON，�
 禁止把纯表情/复读/无意义口水话/网络烂梗/定型文/广告/第三方机器人或自动化脚本播报/无具体指代的互怼当成话题。
 
 输出结构：
-{"clusters":[{"lines":[0,3,6],"action":"extract|episode_only|discard","thread_ref":"T1|new|null","topic_title":"<=24字"}],"open_lines":[7]}
+{"clusters":[{"lines":[0,3,6],"action":"extract|episode_only|discard","thread_ref":"T1|new|null","topic_title":"<=24字"}],"open_lines":[7],"suspected_bots":[]}
 
 动作判据：
 - discard：纯表情/复读、无意义寒暄或瞬时口水话、烂梗/定型文/复制段子、广告或推广口令、
@@ -25,7 +25,9 @@ WINDOW_ROUTE_SYSTEM = """你是群聊窗口分诊器。只输出一行 JSON，�
 - 仅当话题明显属于跨多轮/跨时段持续演进的事件、多人互动冲突或阶段性计划时，
   命中下方卡片填 "T1"，明显开启新长线故事线才填 "new" 并给简洁 topic_title。
 
-open_lines：窗口末尾尚未聊完、需要留到下一窗合并理解的行号，最多 8 行且必须连续在末尾。没有则 []。"""
+open_lines：窗口末尾尚未聊完、需要留到下一窗合并理解的行号，最多 8 行且必须连续在末尾。没有则 []。
+suspected_bots：可选，仅当某发言人（括号内 user_id）明显是同群其他机器人/自动播报号，
+或群友明确指出其为机器人时列出；不确定或无则 []。"""
 
 WINDOW_ROUTE_USER = """[已有故事线]
 {thread_cards}

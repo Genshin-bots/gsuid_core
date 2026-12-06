@@ -1398,3 +1398,88 @@ def test_extract_update_failure_detection(tmp_path: Path, monkeypatch: pytest.Mo
         assert plugins_mod.extract_update_failure(ok_logs) is None
 
     asyncio.run(scenario())
+
+
+def test_peer_bot_zero_regex_lifecycle_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WP2+P1: 手动名单/!uid 豁免、masters 免疫、纯限频二人乒乓冷却、window_router 双窗确认与 24h TTL。"""
+    from gsuid_core.config import core_config
+    from gsuid_core.ai_core import peer_bot as pb
+    from gsuid_core.ai_core.memory.observer import is_external_bot_speaker
+    from gsuid_core.ai_core.configs.ai_config import memory_config as memory_runtime_config
+
+    pb.reset_peer_bot_state()
+    gid = "200000001"
+    master_uid = "100000000"
+    bot_uid = "100000099"
+    human_uid = "100000002"
+    manual_ext_uid = "100000088"
+
+    orig_get_cfg = core_config.get_config
+    orig_ext = memory_runtime_config.get_config("external_bot_ids").data
+    try:
+        monkeypatch.setattr(core_config, "get_config", lambda k: [master_uid] if k == "masters" else orig_get_cfg(k))
+        monkeypatch.setattr(memory_runtime_config.get_config("external_bot_ids"), "data", [manual_ext_uid])
+
+        t0 = time.time()
+        # 1. 手动名单生效 + masters 绝对免疫
+        assert is_external_bot_speaker(manual_ext_uid, gid) is True
+        pb.record_window_router_suspected(f"group:{gid}", [master_uid], now=t0)
+        assert pb.peer_bot_status(master_uid, gid, now=t0) == "none"
+
+        # 2. P1 防线：二人连续乒乓 >= 3 轮仅触发 5 分钟非 @ 冷却，绝不把真人标记为 suspected/confirmed
+        ping_uid = "100000077"
+        ts = t0
+        for _ in range(pb.DYADIC_PINGPONG_LIMIT):
+            pb.note_self_reply(gid, now=ts)
+            pb.observe_group_message(gid, ping_uid, now=ts + 5.0)
+            ts += 10.0
+        assert pb.is_dyadic_soft_cooled(gid, ping_uid, now=ts + 1.0) is True
+        assert pb.peer_bot_status(ping_uid, gid, now=ts + 1.0) == "none"
+        # 冷却到期后无第三人发言再发消息，绝不得无限续期锁死
+        t_after = ts + pb.DYADIC_COOLDOWN_S + 5.0
+        pb.observe_group_message(gid, ping_uid, now=t_after)
+        assert pb.is_dyadic_soft_cooled(gid, ping_uid, now=t_after) is False
+
+        # 2b. 显式 @Bot 轮次不计入乒乓；安静群慢节奏（超过单拍窗口）真人对话不误伤
+        at_uid = "100000078"
+        ts_at = t_after + 60.0
+        for _ in range(pb.DYADIC_PINGPONG_LIMIT):
+            pb.note_self_reply(gid, now=ts_at)
+            pb.observe_group_message(gid, at_uid, explicit_at=True, now=ts_at + 4.0)
+            ts_at += 10.0
+        pb.note_self_reply(gid, now=ts_at)
+        pb.observe_group_message(gid, at_uid, explicit_at=False, now=ts_at + 4.0)
+        assert pb.is_dyadic_soft_cooled(gid, at_uid, now=ts_at + 5.0) is False
+
+        slow_uid = "100000079"
+        ts_slow = ts_at + 60.0
+        for _ in range(pb.DYADIC_PINGPONG_LIMIT + 1):
+            pb.note_self_reply(gid, now=ts_slow)
+            pb.observe_group_message(gid, slow_uid, now=ts_slow + pb.DYADIC_WINDOW_S + 15.0)
+            ts_slow += pb.DYADIC_WINDOW_S + 25.0
+        assert pb.is_dyadic_soft_cooled(gid, slow_uid, now=ts_slow + 1.0) is False
+
+        # 3. window_router 单窗仅标 suspected（可被正常互动立刻洗白），同窗 10 分钟内重复不升格
+        pb.record_window_router_suspected(f"group:{gid}", [human_uid], now=t0)
+        assert pb.peer_bot_status(human_uid, gid, now=t0) == "suspected"
+        assert is_external_bot_speaker(human_uid, gid) is False
+        pb.record_agent_engaged(gid, human_uid, now=t0 + 5.0)
+        assert pb.peer_bot_status(human_uid, gid, now=t0 + 5.0) == "none"
+
+        # 4. 需 2 个独立窗口（间隔 >= 10m）才自动升格 confirmed；支持 !uid 豁免与 24h 内存 TTL
+        pb.record_window_router_suspected(f"group:{gid}", [bot_uid], now=t0)
+        pb.record_window_router_suspected(f"group:{gid}", [bot_uid], now=t0 + 60.0)
+        assert pb.peer_bot_status(bot_uid, gid, now=t0 + 60.0) == "suspected"
+
+        t_conf = t0 + pb.CONFIRM_MIN_GAP_S + 5.0
+        pb.record_window_router_suspected(f"group:{gid}", [bot_uid], now=t_conf)
+        assert pb.peer_bot_status(bot_uid, gid, now=t_conf) == "confirmed"
+
+        monkeypatch.setattr(memory_runtime_config.get_config("external_bot_ids"), "data", [f"!{bot_uid}"])
+        assert pb.peer_bot_status(bot_uid, gid, now=t_conf + 1.0) == "none"
+        monkeypatch.setattr(memory_runtime_config.get_config("external_bot_ids"), "data", [])
+        assert pb.peer_bot_status(bot_uid, gid, now=t_conf + pb.BOT_MEM_TTL_S - 10.0) == "confirmed"
+        assert pb.peer_bot_status(bot_uid, gid, now=t_conf + pb.BOT_MEM_TTL_S + 10.0) == "none"
+    finally:
+        monkeypatch.setattr(memory_runtime_config.get_config("external_bot_ids"), "data", orig_ext)
+        pb.reset_peer_bot_state()

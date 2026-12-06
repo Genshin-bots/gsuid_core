@@ -415,26 +415,52 @@ async def _drop_session_if_clear(origin_session_id: str) -> None:
         clear_pending_session(origin_session_id)
 
 
-async def _fail_linked_task(row: AIApprovalRequest, reason: str, *, rejected: bool = True) -> None:
-    """把还挂着的 Kanban 任务标失败，并收尾已无待决票据的能力代理会话。"""
-    from .delivery import _linked_task_id, teardown_suspended_capability
+async def _linked_task_is_active(row: AIApprovalRequest) -> bool:
+    """检查审批行关联的 Kanban 任务当前是否处于非终态。"""
+    from .delivery import _linked_task_id
+
+    linked_id = _linked_task_id(row)
+    if not linked_id or linked_id.startswith("adhoc_"):
+        return False
+    from gsuid_core.ai_core.planning.models import AIAgentTask
+
+    task = await AIAgentTask.get_by_id(linked_id)
+    return task is not None and task.status not in ("failed", "completed", "cancelled")
+
+
+async def _fail_linked_task(
+    row: AIApprovalRequest,
+    reason: str,
+    *,
+    rejected: bool = True,
+    notify_already_failed: bool = False,
+) -> None:
+    """把还挂着的 Kanban 任务标失败，收尾能力代理会话，并向父会话回灌失败通知。"""
+    from .delivery import _linked_task_id, teardown_suspended_capability, notify_capability_approval_closed
 
     # 同会话尚有其它 pending 票时延后收尾，避免误杀并发待决审批
     if rejected and session_has_pending(row.origin_session_id):
         return
     linked_id = _linked_task_id(row)
+    failed_task = None
     if linked_id and not linked_id.startswith("adhoc_"):
         from gsuid_core.ai_core.planning import kanban
         from gsuid_core.ai_core.planning.models import AIAgentTask
 
         task = await AIAgentTask.get_by_id(linked_id)
         if task is not None and task.status not in ("failed", "completed", "cancelled"):
-            if rejected:
-                if task.status == "waiting_approval":
-                    await kanban.approve_subtask(task, False, reason)
+            if rejected and task.status == "waiting_approval":
+                await kanban.approve_subtask(task, False, reason)
             else:
                 await kanban.mark_subtask_failed(task, reason[:1000])
+            task.status = "failed"
+            task.failure_reason = reason[:1000]
+            failed_task = task
+        elif notify_already_failed and task is not None and task.status == "failed":
+            failed_task = task
     await teardown_suspended_capability(row, reason)
+    if failed_task is not None and (row.origin_session_id or "").strip().startswith("capagent_"):
+        await notify_capability_approval_closed(row, failed_task, reason)
 
 
 async def _expire_one(row: AIApprovalRequest) -> bool:
@@ -626,6 +652,7 @@ async def resolve_row(
     if approved and row.confirm_code_hash:
         _spawn_approved_followup(row, cat, note)
         return f"已确认 #{row.short_id}，后台继续执行。"
+    was_active_task = (not approved) and await _linked_task_is_active(row)
     text = ""
     if cat is None:
         logger.warning(t("log.ai.approval_request_domain_registered_register", p0=row.short_id, p1=row.category))
@@ -635,10 +662,12 @@ async def resolve_row(
             text = await cat.on_resolve(row, approved, note)
         except Exception as e:
             logger.exception(t("log.ai.approval_domain_callback_fail", p0=row.category, e=e))
-            await _fail_linked_task(row, f"{type(e).__name__}: {e}", rejected=False)
+            await _fail_linked_task(
+                row, f"{type(e).__name__}: {e}", rejected=False, notify_already_failed=was_active_task
+            )
             return f"⚠️ 裁决已记录（#{row.short_id} {'批准' if approved else '拒绝'}），但后续动作执行失败：{e}"
     if not approved:
-        await _fail_linked_task(row, note or "拒绝")
+        await _fail_linked_task(row, note or "拒绝", notify_already_failed=was_active_task)
         if row.confirm_code_hash:
             from .delivery import notify_closed
 

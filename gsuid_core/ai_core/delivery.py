@@ -314,6 +314,7 @@ async def send_chat_result(
     _plan_group: bool = False,
     _reply_target: Optional[Tuple[int, str]] = None,
     preselected_meme: Optional["AiMemeRecord"] = None,
+    audit_outbound: bool = True,
 ) -> None:
     """
     解析并发送聊天结果，支持：
@@ -585,7 +586,7 @@ async def send_chat_result(
         if len(raw_blocks) > _budget:
             logger.debug(i18n_t("log.ai.persona_bubbles_clamped", p0=_budget))
         blocks = pack_outbound_bubbles(raw_blocks, _budget)
-        _audit = _outbound_auditor(ev)
+        _audit = _outbound_auditor(ev) if audit_outbound else None
         _total = len(blocks)
 
         for _idx, block in enumerate(blocks, 1):

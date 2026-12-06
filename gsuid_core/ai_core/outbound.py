@@ -18,6 +18,7 @@ from gsuid_core.models import Event
 
 if TYPE_CHECKING:
     from gsuid_core.message_history.manager import EventLink, MessageRecord
+    from gsuid_core.ai_core.database.outbound import DeliveryHit
 
 
 @dataclass
@@ -584,6 +585,57 @@ async def release_image_delivery(ev: Event | None, image_id: str) -> None:
         logger.debug(i18n_t("log.ai.outbound_read_skip", e=e))
 
 
+async def lookup_group_delivery_hit(ev: Event | None, image_id: str) -> Optional[DeliveryHit]:
+    """查询 res_ 句柄是否曾在本群公开交付过（不占位）。"""
+    rid = (image_id or "").strip()
+    if not rid.startswith("res_") or ev is None or not ev.group_id:
+        return None
+    gid = ledger_group_key(ev)
+    if not gid or not _db_ready():
+        return None
+    from sqlalchemy.exc import OperationalError, ProgrammingError
+
+    from gsuid_core.ai_core.database.outbound import DeliveryLedger
+
+    try:
+        return await DeliveryLedger.find_existing(gid, rid)
+    except (OperationalError, ProgrammingError) as e:
+        logger.debug(i18n_t("log.ai.outbound_read_skip", e=e))
+        return None
+
+
+async def resolve_artifact_semantic_topic(res_id: str, fallback_topic: str = "") -> str:
+    """为交付备忘提炼真实主题词（穿透「把事实包 res_xxx」壳句，保留可检索语义）。"""
+    rid = (res_id or "").strip()
+    parts: list[str] = []
+    if rid.startswith("res_") and _db_ready():
+        from sqlalchemy.exc import OperationalError, ProgrammingError
+
+        from gsuid_core.ai_core.planning.models import AIAgentTask, AIAgentArtifact
+
+        try:
+            art = await AIAgentArtifact.get_by_id(rid)
+            if art is not None:
+                art_sum = " ".join((art.summary or "").split()).strip()
+                if art_sum:
+                    parts.append(art_sum[:90])
+                root_id = art.root_task_id or art.task_id
+                if root_id:
+                    task = await AIAgentTask.get_by_id(root_id)
+                    if task is not None:
+                        goal_txt = " ".join((task.goal or "").split()).strip()
+                        disp_txt = " ".join((task.display_name or "").split()).strip()
+                        for cand in (disp_txt, goal_txt[:80]):
+                            if cand and cand not in " ".join(parts):
+                                parts.append(cand)
+        except (OperationalError, ProgrammingError) as e:
+            logger.debug(i18n_t("log.ai.outbound_read_skip", e=e))
+    fb = " ".join((fallback_topic or "").split()).strip()
+    if fb and fb not in " ".join(parts):
+        parts.append(fb[:60])
+    return " / ".join(parts)[:120]
+
+
 async def write_decision_memo(
     *,
     bot_self_id: str,
@@ -592,17 +644,22 @@ async def write_decision_memo(
     handle: str = "",
     owner_user_id: str = "",
     persona_name: str = "",
+    group_id: str = "",
+    title: str = "决策备忘",
 ) -> None:
-    """决策点即写。零 LLM，memo ≤60 字，7 天 TTL。"""
-    body = " ".join((text or "").split())[:60]
+    """决策/交付点即写。零 LLM，memo ≤180 字，7 天 TTL；群交付写 group scope 供同群检索。"""
+    body = " ".join((text or "").split())[:180]
     if not body:
         return
-    from gsuid_core.ai_core.memory.scope import self_scope_key
+    from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key, self_scope_key
     from gsuid_core.ai_core.cognition.nodes import AICogNode
     from gsuid_core.ai_core.cognition.types import CogKind
     from gsuid_core.ai_core.cognition.remember import MemoryWrite, remember
 
     bid = bot_self_id or "default"
+    gid = (group_id or "").strip()
+    scope_key = make_scope_key(ScopeType.GROUP, gid) if gid else self_scope_key(bid, persona_name)
+    effective_owner = "" if gid else owner_user_id
     key = (ref or f"decision:{bid}:{int(time.time())}")[:160]
     from sqlalchemy.exc import OperationalError, ProgrammingError
 
@@ -613,9 +670,9 @@ async def write_decision_memo(
             MemoryWrite(
                 kind=CogKind.SELF_NOTE,
                 ref=key,
-                scope_key=self_scope_key(bid, persona_name),
-                owner_user_id=owner_user_id,
-                title="决策备忘",
+                scope_key=scope_key,
+                owner_user_id=effective_owner,
+                title=(title or "决策备忘")[:40],
                 summary=body,
                 as_of=datetime.now().strftime("%Y-%m-%d %H:%M"),
                 source="decision_memo",

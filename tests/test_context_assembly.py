@@ -1076,6 +1076,7 @@ def test_prompt_dedup_self_model_guard_and_proactive_slimming(monkeypatch: pytes
                 summary="群摘要" * 120,
                 recent_lines=[
                     "【7x24快讯】某条很长的自动播报消息" * 5,
+                    "【求助】这个配置怎么改？",
                     "[图片 img_00000001]",
                     *[f"测试用户A: 正常群聊消息 {i} " + ("内容" * 30) for i in range(10)],
                 ],
@@ -1093,6 +1094,11 @@ def test_prompt_dedup_self_model_guard_and_proactive_slimming(monkeypatch: pytes
         self_journal_summary="手账内容" * 300,
         capability_roster=["research_agent: 调研助手"],
     )
+    from gsuid_core.ai_core.autonomy.select import is_noise_group_line
+
+    assert is_noise_group_line("【7x24快讯】某条很长的自动播报消息" * 5) is True
+    assert is_noise_group_line("【求助】这个配置怎么改？") is False
+    assert is_noise_group_line("【闲聊】今天下班好晚") is False
     rendered_digest = render_digest(digest, now=1_760_000_120.0)
     assert "7x24快讯" not in rendered_digest and "[图片 img_00000001]" not in rendered_digest
     assert "在线插件：" not in rendered_digest

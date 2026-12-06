@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 import asyncio
-from typing import TYPE_CHECKING, Literal, TypedDict
+from typing import TYPE_CHECKING, Literal, TypedDict, NotRequired
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
@@ -30,6 +30,7 @@ class TopicClusterSpec(TypedDict):
 class WindowRouteOutput(TypedDict):
     clusters: list[TopicClusterSpec]
     open_lines: list[int]
+    suspected_bots: NotRequired[list[str]]
 
 
 def format_window_line(index: int, record: "ObservationRecord") -> str:
@@ -77,7 +78,13 @@ def _fallback(records: list["ObservationRecord"]) -> WindowRouteOutput:
     }
 
 
-def _parse_output(raw: str, count: int, force_settle: bool) -> WindowRouteOutput | None:
+def _parse_output(
+    raw: str,
+    count: int,
+    force_settle: bool,
+    *,
+    allowed_speaker_ids: frozenset[str] | None = None,
+) -> WindowRouteOutput | None:
     data = extract_json_from_text(raw)
     if isinstance(data, list):
         data = next((item for item in data if isinstance(item, dict)), None)
@@ -135,7 +142,20 @@ def _parse_output(raw: str, count: int, force_settle: bool) -> WindowRouteOutput
                 "topic_title": "",
             }
         )
-    return {"clusters": clusters, "open_lines": open_lines}
+    out: WindowRouteOutput = {"clusters": clusters, "open_lines": open_lines}
+    raw_bots = data["suspected_bots"] if "suspected_bots" in data else None
+    if isinstance(raw_bots, list):
+        bots: list[str] = []
+        for item in raw_bots:
+            uid = str(item).strip() if isinstance(item, (str, int)) and not isinstance(item, bool) else ""
+            if not uid or uid in bots:
+                continue
+            if allowed_speaker_ids is not None and uid not in allowed_speaker_ids:
+                continue
+            bots.append(uid)
+        if bots:
+            out["suspected_bots"] = bots
+    return out
 
 
 _TRIVIAL_SINGLE_MAX_CHARS = 6
@@ -209,7 +229,7 @@ async def route_window(
     try:
         agent = GsCoreAIAgent(
             system_prompt=WINDOW_ROUTE_SYSTEM,
-            max_tokens=8192,
+            max_tokens=4096,
             create_by="MemWindowRouter",
             task_kind=TASK_MEMORY_WINDOW_ROUTER,
             task_level="low",
@@ -224,10 +244,24 @@ async def route_window(
             )
         finally:
             agent._session_logger.close()
-        parsed = _parse_output(raw if isinstance(raw, str) else str(raw), len(records), force_settle)
+        speaker_ids = frozenset(
+            r.speaker_id.strip()
+            for r in records
+            if r.speaker_id.strip() and not (r.is_assistant_context or r.speaker_id.startswith("__assistant_"))
+        )
+        parsed = _parse_output(
+            raw if isinstance(raw, str) else str(raw),
+            len(records),
+            force_settle,
+            allowed_speaker_ids=speaker_ids,
+        )
         if parsed is None:
             logger.debug(t("log.memory.window_router_invalid_output", scope_key=scope_key))
             return fallback
+        if "suspected_bots" in parsed and parsed["suspected_bots"]:
+            from gsuid_core.ai_core.peer_bot import record_window_router_suspected
+
+            record_window_router_suspected(scope_key, parsed["suspected_bots"])
         return parsed
     except (asyncio.TimeoutError, OSError, RuntimeError, ValueError) as e:
         logger.debug(t("log.memory.window_router_fallback", scope_key=scope_key, e=e))

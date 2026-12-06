@@ -104,6 +104,7 @@ class AIScheduledTask(BaseBotIDModel, table=True):
     current_executions: Optional[int] = Field(title="当前执行次数", default=0)
     start_time: Optional[datetime] = Field(title="开始时间", default=None)
     next_run_time: Optional[datetime] = Field(title="下次执行时间", default=None, index=True)
+    weekdays_only: bool = Field(title="仅工作日执行", default=False)
 
     @classmethod
     @with_read_session

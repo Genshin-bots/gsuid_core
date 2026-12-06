@@ -449,10 +449,8 @@ class _AutoUsageStreamedResponse(OpenAIStreamedResponse):
     @override
     async def _validate_response(self) -> AsyncIterator[ChatCompletionChunk]:
         usage_seen = 0
-        first_prompt_tokens = 0
-        prev_completion_tokens = -1
-        monotone = True
-        last_usage_chunk: ChatCompletionChunk | None = None
+        nonzero_prompt_seen = 0
+        last_nonzero_chunk: ChatCompletionChunk | None = None
         shadow_sum = RequestUsage()
 
         flipped = self._provider_url in DETECTED_CUMULATIVE_URLS or any(
@@ -463,30 +461,25 @@ class _AutoUsageStreamedResponse(OpenAIStreamedResponse):
 
         async for chunk in self._response:
             if chunk.usage is not None:
-                usage_seen += 1
-                last_usage_chunk = chunk
-                shadow_sum += self._map_usage(chunk)
                 prompt_tokens = chunk.usage.prompt_tokens or 0
                 completion_tokens = chunk.usage.completion_tokens or 0
-                if usage_seen == 1:
-                    first_prompt_tokens = prompt_tokens
-                else:
-                    monotone = monotone and (
-                        first_prompt_tokens > 0
-                        and prompt_tokens == first_prompt_tokens
-                        and completion_tokens >= prev_completion_tokens
-                    )
-                    if monotone and not flipped:
-                        flipped = True
-                        self._enable_replace_semantics()
-                prev_completion_tokens = completion_tokens
+                # 忽略全零占位 usage 帧；多帧重复带 prompt_tokens>0 必为累计语义。
+                if prompt_tokens > 0 or completion_tokens > 0:
+                    usage_seen += 1
+                    last_nonzero_chunk = chunk
+                    shadow_sum += self._map_usage(chunk)
+                    if prompt_tokens > 0:
+                        nonzero_prompt_seen += 1
+                        if nonzero_prompt_seen >= 2 and not flipped:
+                            flipped = True
+                            self._enable_replace_semantics()
             yield chunk
 
-        if not flipped or last_usage_chunk is None:
+        if not flipped or last_nonzero_chunk is None:
             return
-        if monotone:
-            self._usage: RequestUsage = self._map_usage(last_usage_chunk)
-            if usage_seen >= 2 and self._provider_url not in DETECTED_CUMULATIVE_URLS:
+        if usage_seen == 1 or nonzero_prompt_seen >= 2:
+            self._usage: RequestUsage = self._map_usage(last_nonzero_chunk)
+            if nonzero_prompt_seen >= 2 and self._provider_url not in DETECTED_CUMULATIVE_URLS:
                 DETECTED_CUMULATIVE_URLS.add(self._provider_url)
                 logger.warning(
                     t(

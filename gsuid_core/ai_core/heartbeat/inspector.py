@@ -50,6 +50,55 @@ MAX_CONCURRENT_LLM_CALLS = 5
 INACTIVE_THRESHOLD_HOURS = 1
 # 被动→主动冷却：最近一条 AI 消息（无论主动/被动）距今 < 此值（分钟）则不主动插话
 RECENT_AI_COOLDOWN_MINUTES = 45
+# 前置预筛窗口（秒）与极短单句字符阈值
+HEARTBEAT_ACTIVITY_WINDOW_SECONDS = 30 * 60
+HEARTBEAT_SHORT_SINGLE_MESSAGE_CHARS = 12
+
+
+def has_meaningful_human_activity(
+    history: List[MessageRecord],
+    *,
+    group_id: str,
+) -> bool:
+    """判断上次 AI 发言后（且在近 30 分钟窗口内）是否存在值得评估的有效人类消息。"""
+    from gsuid_core.ai_core.autonomy.select import is_noise_group_line
+    from gsuid_core.ai_core.memory.observer import is_external_bot_speaker
+    from gsuid_core.ai_core.interaction_scaffold import extract_message_body
+
+    if not history:
+        return False
+
+    last_ai_idx = -1
+    for idx in range(len(history) - 1, -1, -1):
+        if history[idx].role == "assistant":
+            last_ai_idx = idx
+            break
+
+    cutoff = history[-1].timestamp - HEARTBEAT_ACTIVITY_WINDOW_SECONDS
+    tail = history[last_ai_idx + 1 :] if last_ai_idx >= 0 else history
+    meaningful_bodies: list[str] = []
+    for rec in tail:
+        if rec.role != "user":
+            continue
+        if rec.timestamp < cutoff:
+            continue
+        if rec.metadata and "command_hit" in rec.metadata and bool(rec.metadata["command_hit"]):
+            continue
+        uid = rec.user_id.strip() if isinstance(rec.user_id, str) else ""
+        if uid and is_external_bot_speaker(uid, group_id or None):
+            continue
+        body = extract_message_body(rec.content).strip()
+        if not body or is_noise_group_line(body):
+            continue
+        meaningful_bodies.append(body)
+
+    if not meaningful_bodies:
+        return False
+    if len(meaningful_bodies) == 1:
+        sole = meaningful_bodies[0]
+        if len(sole) < HEARTBEAT_SHORT_SINGLE_MESSAGE_CHARS and "?" not in sole and "？" not in sole:
+            return False
+    return True
 
 
 class HeartbeatInspector:
@@ -383,7 +432,7 @@ class HeartbeatInspector:
 
         human_sig = f"{last_human.timestamp}:{last_human.user_id}:{len(history)}"
         prev_sig = self._last_decision_human_sig[target_key] if target_key in self._last_decision_human_sig else None
-        if prev_sig == human_sig and not merge_ctx:
+        if prev_sig == human_sig and not merge_ctx and not staged_arc:
             logger.debug(t("log.ai.heartbeat_session_history_unchanged_skip", target_key=target_key))
             statistics_manager.record_heartbeat_decision(
                 group_id=group_id or "",
@@ -391,6 +440,20 @@ class HeartbeatInspector:
             )
             return
         self._last_decision_human_sig[target_key] = human_sig
+
+        if not merge_ctx and not staged_arc and not has_meaningful_human_activity(history, group_id=group_id or ""):
+            logger.debug(
+                t(
+                    "log.ai.heartbeat_skipping_session_key_skip",
+                    session_key=event,
+                    skip_reason="有效人类活动不足（仅噪声或极短单句）",
+                )
+            )
+            statistics_manager.record_heartbeat_decision(
+                group_id=group_id or "",
+                should_speak=False,
+            )
+            return
 
         meta = await run_heartbeat(
             event,

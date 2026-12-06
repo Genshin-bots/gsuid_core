@@ -2387,7 +2387,10 @@ def test_ai_statistics_reload_retry_latency_and_rollover(tmp_path: Path, monkeyp
             write_hits: list[int] = []
             orig_daily_upsert = AIDailyStatistics.upsert_daily_stats
 
-            async def _spy_upsert(date: str, **kwargs: object) -> bool:
+            async def _spy_upsert(
+                date: str,
+                **kwargs: int | float | str | datetime.datetime | None,
+            ) -> bool:
                 write_hits.append(1)
                 return await orig_daily_upsert(date=date, **kwargs)
 
@@ -2493,3 +2496,117 @@ def test_ai_statistics_reload_retry_latency_and_rollover(tmp_path: Path, monkeyp
             assert ai_fields["minute"] == "*/5"
 
     asyncio.run(_scenario())
+
+
+def test_statistics_upsert_no_nested_write_lock_deadlock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A1: 统计模型 upsert_* 在单层 @with_session 内直接读写，绝不嵌套写锁死锁。"""
+    from gsuid_core.ai_core.statistics.models import (
+        AIDailyStatistics,
+        AIRAGDocumentStatistics,
+    )
+
+    async def _scenario() -> None:
+        async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="stats_a1.db"):
+            # 覆盖新增 + 更新双路径，确保不在持有写锁时二次进入 @with_session
+            assert await asyncio.wait_for(
+                AIRAGDocumentStatistics.upsert_rag_hit_count("doc_test_1", 3),
+                timeout=3.0,
+            )
+            assert await asyncio.wait_for(
+                AIRAGDocumentStatistics.upsert_rag_hit_count("doc_test_1", 7),
+                timeout=3.0,
+            )
+            assert await asyncio.wait_for(
+                AIRAGDocumentStatistics.upsert_rag_hit("doc_test_2"),
+                timeout=3.0,
+            )
+            doc1 = await AIRAGDocumentStatistics.get_by_document("doc_test_1")
+            doc2 = await AIRAGDocumentStatistics.get_by_document("doc_test_2")
+            assert doc1 is not None and doc1.hit_count == 7
+            assert doc2 is not None and doc2.hit_count == 1
+
+            assert await asyncio.wait_for(
+                AIDailyStatistics.upsert_daily_stats("2026-12-07", total_input_tokens=500, user_turn_count=2),
+                timeout=3.0,
+            )
+            assert await asyncio.wait_for(
+                AIDailyStatistics.upsert_daily_stats("2026-12-07", total_input_tokens=900, user_turn_count=4),
+                timeout=3.0,
+            )
+            daily = await AIDailyStatistics.get_daily_stats("2026-12-07")
+            assert daily is not None and daily.total_input_tokens == 900 and daily.user_turn_count == 4
+
+            # P2: 嵌套 @with_session 内调用 upsert_* 不得提前 commit 破坏外层事务回滚
+
+            from gsuid_core.utils.database.base_models import with_session
+
+            class _OuterTxHarness:
+                @classmethod
+                @with_session
+                async def outer_abort(cls, session: AsyncSession) -> None:
+                    session.add(AIRAGDocumentStatistics(document_name="doc_outer_abort", hit_count=1))
+                    await session.flush()
+                    assert await AIRAGDocumentStatistics.upsert_rag_hit_count("doc_nested_rollback", 99) is True
+                    raise RuntimeError("abort_outer")
+
+            with pytest.raises(RuntimeError, match="abort_outer"):
+                await _OuterTxHarness.outer_abort()
+            assert await AIRAGDocumentStatistics.get_by_document("doc_outer_abort") is None
+            assert await AIRAGDocumentStatistics.get_by_document("doc_nested_rollback") is None
+
+    asyncio.run(_scenario())
+
+
+def test_scheduled_task_weekdays_only_rollforward_and_skip() -> None:
+    """WP3: AIScheduledTask.weekdays_only 自动顺延周末到周一，非工作日不扣次数。"""
+    import datetime
+
+    from gsuid_core.ai_core.scheduled_task.executor import (
+        TZ_SHANGHAI,
+        next_weekday_dt,
+        advance_interval_run_time,
+    )
+
+    fri = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 4, 9, 30, 0))  # 周五
+    sat = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 5, 9, 30, 0))  # 周六
+    sun = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 6, 9, 30, 0))  # 周日
+    mon = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 7, 9, 30, 0))  # 周一
+    wed = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 9, 9, 30, 0))  # 周三
+    thu = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 10, 9, 30, 0))  # 周四
+
+    assert next_weekday_dt(fri) == fri
+    assert next_weekday_dt(sat) == mon
+    assert next_weekday_dt(sun) == mon
+
+    # 周五触发后推进 1 天循环：weekdays_only=True 跳至下周一，False 落周六
+    assert advance_interval_run_time(fri, fri, 86400, weekdays_only=True) == mon
+    assert advance_interval_run_time(fri, fri, 86400, weekdays_only=False) == sat
+    # 周三推进 1 天保持周四
+    assert advance_interval_run_time(wed, wed, 86400, weekdays_only=True) == thu
+    # 停机跨周末补推进仍落在工作日
+    assert advance_interval_run_time(fri, sat, 86400, weekdays_only=True) == mon
+
+    # mode="once" 误传 weekdays_only=True 明确提示，不静默建错一次性任务
+    from pydantic_ai import RunContext
+    from pydantic_ai.usage import RunUsage
+    from pydantic_ai.models.test import TestModel
+
+    from gsuid_core.models import Event
+    from gsuid_core.ai_core.models import ToolContext
+    from gsuid_core.ai_core.buildin_tools.scheduler import schedule_task
+
+    ev = Event("OneBot", "900000001", "m_wk", "direct", None, "100000001", {}, 6, raw_text="工作日提醒我")
+    ctx = RunContext(deps=ToolContext(bot=None, ev=ev), model=TestModel(), usage=RunUsage())
+    once_warn = asyncio.run(
+        schedule_task(
+            ctx,
+            mode="once",
+            task_prompt="早会提醒",
+            run_time="2026-12-08 09:00:00",
+            weekdays_only=True,
+        )
+    )
+    assert "weekdays_only 仅支持循环任务" in once_warn

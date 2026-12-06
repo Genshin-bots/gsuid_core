@@ -332,6 +332,25 @@ def to_openai_effort(value: str) -> OpenAIConfiguredEffort | None:
     return to_thinking_level(value)
 
 
+def _profile_thinks_by_default(profile: ModelProfile | None) -> bool:
+    return bool(
+        profile is not None and "thinking_enabled_by_default" in profile and profile["thinking_enabled_by_default"]
+    )
+
+
+def _resolve_fast_effort(
+    configured: ThinkingLevel | None,
+    *,
+    thinking_enabled_by_default: bool = False,
+) -> ThinkingLevel | None:
+    """快任务思考强度钳位：adaptive 仅对默认思考模型压到 low；显式 disable/minimal 保留，其余压到 low。"""
+    if configured is None:
+        return "low" if thinking_enabled_by_default else None
+    if configured is False or configured == "minimal":
+        return configured
+    return "low"
+
+
 def _with_thinking(settings: ModelSettings, model_effort: ThinkingLevel | None) -> ModelSettings:
     if model_effort is None:
         return settings
@@ -473,14 +492,15 @@ def get_openai_model_by_name(config_name: str, *, fast: bool = False) -> OpenAIM
     responses → OpenAIResponsesModel(/v1/responses)。两者均接受同一 OpenAIProvider，
     且对 gs_agent 暴露相同接口（client/model_name/system/profile/request_stream）。
 
-    ``fast=True`` 时不注入思考档位：隔离用户在配置文件里为聊天设置的 max/high，
-    供前置路由与后台分诊使用。
+    ``fast=True`` 时对思考模型将强度钳位到 ``low``（保留 disable/minimal），
+    且不强行覆写非思考模型的 ``supports_thinking``，供前置路由与后台分诊使用。
 
     Args:
         config_name: 配置文件名（不含扩展名）
     """
     from openai import AsyncOpenAI
     from pydantic_ai.models.openai import OpenAIChatModelSettings
+    from pydantic_ai.profiles.openai import openai_model_profile
     from pydantic_ai.providers.openai import OpenAIProvider
 
     from gsuid_core.ai_core.multimodal.openai_files import parse_video_part_extra
@@ -495,9 +515,14 @@ def get_openai_model_by_name(config_name: str, *, fast: bool = False) -> OpenAIM
     base_url, api_key, model_name, configured_effort, request_method, continuous_usage, usage_stats_mode = (
         get_openai_config_by_name(config_name)
     )
-    settings_effort: OpenAIConfiguredEffort | None = None if fast else configured_effort
-    if fast:
-        usage_stats_mode = "incremental"
+    settings_effort: OpenAIConfiguredEffort | None = (
+        _resolve_fast_effort(
+            configured_effort,
+            thinking_enabled_by_default=_profile_thinks_by_default(openai_model_profile(model_name)),
+        )
+        if fast
+        else configured_effort
+    )
 
     # §23 墙钟 + 按配置分池；max_retries=0 禁 SDK 内建重试，避免与 _execute_run 叠乘。
     _client = AsyncOpenAI(
@@ -574,6 +599,7 @@ def make_anthropic_model(
     base_url: str,
     http_client: httpx2.AsyncClient,
     profile_effort: ThinkingLevel | None = None,
+    use_explicit_profile_effort: bool = False,
 ) -> AnthropicModel:
     """构造 Anthropic 模型。思考形状用本进程从 400 正文里学到的事实。"""
     from anthropic import AsyncAnthropic
@@ -589,7 +615,12 @@ def make_anthropic_model(
         http_client=http_client,
     )
     learned = anthropic_profile_for_model(model_name)
-    keep_effort = user_thinking_profile(profile_effort if profile_effort is not None else model_effort)
+    eff_for_profile = (
+        profile_effort
+        if use_explicit_profile_effort
+        else (profile_effort if profile_effort is not None else model_effort)
+    )
+    keep_effort = user_thinking_profile(eff_for_profile)
 
     def _profile(default: ModelProfile) -> ModelProfile:
         return keep_effort(learned(default))
@@ -607,8 +638,17 @@ def get_anthropic_chat_model_by_name(config_name: str, *, fast: bool = False) ->
     Args:
         config_name: 配置文件名（不含扩展名）
     """
+    from pydantic_ai.profiles.anthropic import anthropic_model_profile
+
     base_url, api_key, model_name, configured_effort = get_anthropic_config_by_name(config_name)
-    settings_effort = None if fast else configured_effort
+    settings_effort: ThinkingLevel | None = (
+        _resolve_fast_effort(
+            configured_effort,
+            thinking_enabled_by_default=_profile_thinks_by_default(anthropic_model_profile(model_name)),
+        )
+        if fast
+        else configured_effort
+    )
 
     logger.info(
         t(
@@ -627,6 +667,7 @@ def get_anthropic_chat_model_by_name(config_name: str, *, fast: bool = False) ->
         base_url=base_url,
         http_client=_shared_model_httpx2_client("anthropic", config_name),
         profile_effort=configured_effort,
+        use_explicit_profile_effort=True,
     )
 
 
@@ -687,8 +728,17 @@ def get_gemini_model_by_name(config_name: str, *, fast: bool = False) -> "Google
             )
         ) from e
 
+    from pydantic_ai.profiles.google import google_model_profile
+
     base_url, api_key, model_name, configured_effort = get_gemini_config_by_name(config_name)
-    settings_effort = None if fast else configured_effort
+    settings_effort: ThinkingLevel | None = (
+        _resolve_fast_effort(
+            configured_effort,
+            thinking_enabled_by_default=_profile_thinks_by_default(google_model_profile(model_name)),
+        )
+        if fast
+        else configured_effort
+    )
 
     # 官方地址走 SDK 内建默认;仅中转地址才显式传 base_url。
     # http_client 走共享池并携带 §23 墙钟超时（genai 内部转发给 httpx，评审修复 E13）
@@ -1082,9 +1132,9 @@ def _build_model_by_full_name(full_name: str, *, fast: bool) -> AnyModel:
     return _MODEL_BUILDERS[provider](config_name, fast=fast)
 
 
-def get_model_by_full_name(full_name: str) -> AnyModel:
+def get_model_by_full_name(full_name: str, *, fast: bool = False) -> AnyModel:
     """按 provider++name 全名直接构建模型（供 provider 路由按需构建主/备模型）"""
-    return _build_model_by_full_name(full_name, fast=False)
+    return _build_model_by_full_name(full_name, fast=fast)
 
 
 def get_model_config_by_full_name(full_name: str) -> StringConfig:
@@ -1132,7 +1182,9 @@ def get_model_for_task(
     if not full_name:
         raise ValueError(t("log.ai.gscore_ai_config_model_file"))
 
-    return get_model_by_full_name(full_name)
+    from .task_kinds import is_fast_task_kind
+
+    return get_model_by_full_name(full_name, fast=is_fast_task_kind(task_kind))
 
 
 def get_model_fingerprint_for_task(task_level: TaskLevel, task_kind: str | None = None) -> str:

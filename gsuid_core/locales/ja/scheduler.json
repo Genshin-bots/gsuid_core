@@ -25,5 +25,6 @@
   "log.scheduler.sched_task_result_suppressed_bot": "[ScheduledTask] タスク結果の送信が抑止された / Bot が利用できない: task_id={task_id}",
   "log.scheduler.sched_task_status_pending_paused": "[ScheduledTask] タスクの status が pending/paused ではないため、実行をスキップする: task_id={task_id}, status={p0}",
   "log.scheduler.skip_load_task_master_ai_switch": "[ScheduledTask] AI マスタースイッチが無効のため、定期タスクの読み込みをスキップする",
-  "log.scheduler.skip_task_master_ai_switch_off": "[ScheduledTask] AI マスタースイッチが無効のため、定期タスクの実行をスキップする: {task_id}"
+  "log.scheduler.skip_task_master_ai_switch_off": "[ScheduledTask] AI マスタースイッチが無効のため、定期タスクの実行をスキップする: {task_id}",
+  "log.scheduler.skip_weekend_task": "[ScheduledTask] 平日限定タスクを週末のためスキップ: task_id={task_id}, 次回実行: {next_run}"
 }

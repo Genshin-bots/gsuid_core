@@ -652,5 +652,7 @@
   "log.ai.websearch_tavily_api_key_trying": "[WebSearch][Tavily] api_key ...{p0} failed, trying next",
   "log.ai.websearch_tavily_api_keys": "[WebSearch][Tavily] All api_keys failed",
   "log.ai.websearch_tavily_search_context": "[WebSearch][Tavily] Search with context: {query}, returned {p0} results",
+  "log.ai.peer_bot_auto_detected": "[PeerBot] Auto-confirmed external bot {user_id} in group {group_id} (independent windows={hits})",
+  "log.ai.peer_bot_dyadic_cooldown": "[PeerBot] Dyadic ping-pong ({exchanges} turns) with {user_id} in group {group_id}; cooling down non-mention wakes for 5m",
   "log.ai.websearch_tavily_search_query": "[WebSearch][Tavily] Search: {query}, returned {p0} results"
 }

@@ -103,7 +103,7 @@ def submit_image_observation(
 
     if not (speaker_id or "").strip() or _is_known_bot_speaker(speaker_id, bot_self_id):
         return 0
-    if is_external_bot_speaker(speaker_id) or not is_ai_list_allowed(speaker_id, group_id):
+    if is_external_bot_speaker(speaker_id, group_id) or not is_ai_list_allowed(speaker_id, group_id):
         return 0
     scope_id = str(group_id or speaker_id)
     submitted = 0

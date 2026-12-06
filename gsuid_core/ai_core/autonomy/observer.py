@@ -23,6 +23,7 @@ from gsuid_core.ai_core.autonomy.select import (
     GROUP_LINE_CHARS,
     CARE_COOLDOWN_SECONDS,
     GROUP_LOOKBACK_SECONDS,
+    GROUP_TOPIC_COOLDOWN_SECONDS,
     _age_label,
     care_floor,
     eligible_user_ids,
@@ -139,7 +140,14 @@ async def build_observation(persona_name: str, *, now: float | None = None) -> O
         preferences=user_prefs,
         dm_paused=dm_paused,
     )
-    groups = await _groups(lines, config, excluded_groups=active_groups)
+    group_stats = await AIAutonomyActivity.group_topic_stats_since(persona_name, clock - GROUP_LOOKBACK_SECONDS)
+    groups = await _groups(
+        lines,
+        config,
+        excluded_groups=active_groups,
+        now=clock,
+        group_topic_stats=group_stats,
+    )
     recent_tools = await _previous(persona_name, clock)
     bot_id, bot_self_id, ws_bot_id = _identity(lines, groups)
     proactive_records = await _recent_proactive_records(persona_name, clock)
@@ -219,6 +227,8 @@ async def _groups(
     config: StringConfig,
     *,
     excluded_groups: set[str] | None = None,
+    now: float | None = None,
+    group_topic_stats: dict[str, tuple[float, int]] | None = None,
 ) -> list[GroupObservation]:
     latest: dict[str, SpokenLine] = {}
     latest_ai: dict[str, float] = {}
@@ -237,7 +247,16 @@ async def _groups(
         current = latest[line.group_id] if line.group_id in latest else None
         if current is None or line.ts > current.ts:
             latest[line.group_id] = line
-    ordered = sorted(latest.values(), key=lambda line: line.ts, reverse=True)[:GROUP_CAP]
+    clock = time.time() if now is None else now
+    stats = group_topic_stats or {}
+
+    def _group_sort_key(line: SpokenLine) -> tuple[int, int, float]:
+        gid = line.group_id or ""
+        last_topic_ts, count_24h = stats[gid] if gid in stats else (0.0, 0)
+        in_cooldown = 1 if (last_topic_ts > 0.0 and (clock - last_topic_ts) < GROUP_TOPIC_COOLDOWN_SECONDS) else 0
+        return (in_cooldown, count_24h, -line.ts)
+
+    ordered = sorted(latest.values(), key=_group_sort_key)[:GROUP_CAP]
     found: list[GroupObservation] = []
     for line in ordered:
         if line.group_id is None:

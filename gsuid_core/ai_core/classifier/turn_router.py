@@ -1,12 +1,11 @@
-"""确定性结构单轮路由器（零 LLM）。
+"""确定性结构单轮路由器（零 LLM、零中文语义词表正则）。
 
-主会话已移除前置 LLM 路由调用；本模块仅保留纯语法/唤醒结构的 ``structural_route``，
-供 WebConsole 运维诊断（``ops_diagnostics_api.py``）与结构化路由单测复用。
+主会话已移除前置路由调用；本模块仅保留纯结构/唤醒判定的 ``structural_route``，
+供 WebConsole 运维诊断（``ops_diagnostics_api.py``）复用。
 """
 
 from __future__ import annotations
 
-import re
 from typing import Literal, Sequence
 from dataclasses import dataclass
 
@@ -28,19 +27,6 @@ AddressingKind = Literal[
     "repeat",
     "noise",
 ]
-
-# 纯语法/通用交际结构（不含垂直业务词表，遵守 §1.9）：供离线/诊断识别提问与委托。
-_IMPERATIVE_RE = re.compile(
-    r"(?:帮我|帮忙|麻烦你?|请你?|查一下|查下|查询|搜一下|搜下|搜索|看看|看下|列一下|列出|算一下|"
-    r"总结|整理|翻译|提醒我|告诉我|对比一下|画一?[张个幅]|发一?[个条份]|写一?[个篇份段]|"
-    r"做一?[个张份]|删[掉除]?|改一?下|修改|设置|设一?个|生成|下载|导出|保存|记录|分析|统计|检查|排查)"
-)
-_INTERROGATIVE_RE = re.compile(
-    r"(?:如何|怎么|怎样|为什么|为啥|多少|几个|几点|几天|多久|哪[里个些种位儿]|谁[是能会说]|什么|啥[时候意思叫]?|是否|能否|可不可以|有没有|(?:吗|呢)\s*$)"
-)
-_DIFF_MODALITY_RE = re.compile(r"(?:对比|比较|变化|区别|不同之处|改了什么|前后)")
-_ORDER_MODALITY_RE = re.compile(r"(?:时间线|先后顺序|按顺序|从头到尾|先后)")
-_SUM_MODALITY_RE = re.compile(r"(?:总结|汇总|梳理一下|一共|总共|全部列出|盘点)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,30 +73,20 @@ def structural_route(
     wake_kind: str = "",
     persona_names: Sequence[str] = (),
 ) -> TurnRouteDecision:
-    """离线/诊断确定性路由：按通用疑问/祈使语法与唤醒结构判意图与开口。"""
+    """运维诊断确定性路由：仅按标点、工具延续与唤醒结构判定，不做自然语言词表猜测。"""
     body = strip_router_header(query)
     if not body:
         intent: TurnIntent = "闲聊"
-    elif _IMPERATIVE_RE.search(body):
-        intent = "工具"
     elif prev_turn_used_tools and len(body) <= 24:
         intent = "工具"
-    elif body.endswith(("?", "？")) or _INTERROGATIVE_RE.search(body):
+    elif body.endswith(("?", "？")):
         intent = "问答"
     else:
         intent = "闲聊"
 
     memory_intent: MemoryIntent = "none" if intent == "闲聊" else "point_latest"
-    if body:
-        if _DIFF_MODALITY_RE.search(body):
-            memory_intent = "version_diff"
-        elif _ORDER_MODALITY_RE.search(body):
-            memory_intent = "timeline_order"
-        elif _SUM_MODALITY_RE.search(body):
-            memory_intent = "broad_summary"
-        elif wake_kind in ("mention", "private") and memory_intent == "none" and len(body) >= 3:
-            # 显式 @Bot 或私聊直通时不因缺问号饿死记忆检索（保留 1–2 字纯寒暄为 none）
-            memory_intent = "point_latest"
+    if body and wake_kind in ("mention", "private") and memory_intent == "none" and len(body) >= 3:
+        memory_intent = "point_latest"
 
     if wake_kind in ("mention", "private"):
         soft_speak = True

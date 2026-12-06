@@ -981,3 +981,190 @@ def test_pure_meme_no_match_guard_and_settle_retry_contracts(
         assert st_hit.main_channel_sends == 1
 
     asyncio.run(_scenario())
+
+
+def test_angle_guard_hash_tags_and_bare_tool_name_leak() -> None:
+    """WP3+A4: <#meme:...> 折叠为合法标签、<#>脏标签剥离；动态工具名拦截且放行代码块与用户原话。"""
+    from gsuid_core.ai_core.output_gate import pre_send_gate
+    from gsuid_core.ai_core.control.directive import GateDecision
+    from gsuid_core.ai_core.control.angle_guard import (
+        sanitize_illegal_angle_tags,
+        fold_protocol_tag_homoglyphs,
+    )
+    from gsuid_core.ai_core.control.outbound_detectors import EXPOSED_TOOLS_EXTRA_KEY
+
+    assert fold_protocol_tag_homoglyphs("来啦 <#meme:开心> <#@100000001>") == "来啦 <meme:开心> <@100000001>"
+    assert sanitize_illegal_angle_tags("测试 <#bad_tag> 正文") == "测试 正文"
+
+    r_meme = pre_send_gate("早安呀 <#meme:微笑>", {}, channel="main")
+    assert r_meme.decision is GateDecision.ALLOW and r_meme.send_text == "早安呀 <meme:微笑>"
+
+    # 动态校验本轮暴露工具名 -> defer_ooc(tool_name_leak)，且提醒文案可被 is_ooc_judge_feedback 识别
+    from gsuid_core.ai_core.output_gate import is_ooc_judge_feedback
+    from gsuid_core.ai_core.control.outbound_detectors import build_ooc_warning
+
+    extra_tools: dict[str, object] = {EXPOSED_TOOLS_EXTRA_KEY: ("state_set", "run_code")}
+    r_leak = pre_send_gate("等下我用 state_set 把这个存下来", extra_tools, channel="main")
+    assert r_leak.defer_ooc is True and r_leak.ooc_hit is not None and r_leak.ooc_hit.category == "tool_name_leak"
+    assert is_ooc_judge_feedback(build_ooc_warning(r_leak.ooc_hit)) is True
+
+    # 代码块、行内代码、URL 路径或用户原话提及同一工具名 -> 放行
+    r_code = pre_send_gate("示例代码：\n```python\nstate_set('k', 1)\n```", extra_tools, channel="main")
+    assert r_code.decision is GateDecision.ALLOW and not r_code.defer_ooc
+
+    r_url = pre_send_gate("参考链接 https://github.com/example/repo/blob/main/run_code.py 和 `state_set`", extra_tools)
+    assert r_url.decision is GateDecision.ALLOW and not r_url.defer_ooc
+
+    r_user = pre_send_gate(
+        "关于你问的 state_set，它用于写入任务状态。",
+        extra_tools,
+        channel="main",
+        user_text="请问 state_set 是做什么的？",
+    )
+    assert r_user.decision is GateDecision.ALLOW and not r_user.defer_ooc
+
+
+def test_proactive_speech_context_master_title_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WP3: 定时/主动播报对非主人或公开群发禁称主人称呼，仅显式只面向主人时放行。"""
+    from gsuid_core.config import core_config
+    from gsuid_core.models import Event
+    from gsuid_core.ai_core.output_gate import pre_send_gate
+    from gsuid_core.ai_core.control.directive import GateDecision
+    from gsuid_core.ai_core.proactive.emitter import build_proactive_speech_context
+
+    master_uid = "100000001"
+    non_master_uid = "100000002"
+    orig_get = core_config.get_config
+    monkeypatch.setattr(core_config, "get_config", lambda k: [master_uid] if k == "masters" else orig_get(k))
+
+    ev_group = Event("OneBot", "900000001", "m1", "group", "200000001", non_master_uid, {}, 6, raw_text="")
+    # 1. 群发提及非主人 + 主人称呼 -> REWRITE(master_title)
+    ctx_non = build_proactive_speech_context(
+        ev_group, "<@100000002> 主人，早安提醒到啦", source="scheduled_task", persona_name="测试人格"
+    )
+    res_non = pre_send_gate("<@100000002> 主人，早安提醒到啦", {}, channel="main", speech_ctx=ctx_non)
+    assert res_non.decision is GateDecision.REWRITE and res_non.detail == "master_title"
+
+    # 2. 公开群发无 @ 对象 + 主人称呼（即使任务创建者为主人）-> REWRITE(master_title)
+    ev_group_by_master = Event("OneBot", "900000001", "m1b", "group", "200000001", master_uid, {}, 0, raw_text="")
+    ctx_pub = build_proactive_speech_context(
+        ev_group_by_master, "主人，今天的群提醒到了", source="scheduled_task", persona_name="测试人格"
+    )
+    res_pub = pre_send_gate("主人，今天的群提醒到了", {}, channel="main", speech_ctx=ctx_pub)
+    assert res_pub.decision is GateDecision.REWRITE and res_pub.detail == "master_title"
+
+    # 3. 群内明确仅 @ 主人 / 私聊主人 -> ALLOW
+    ctx_m_grp = build_proactive_speech_context(
+        ev_group, "<@100000001> 主人，你的提醒到了", source="scheduled_task", persona_name="测试人格"
+    )
+    assert (
+        pre_send_gate("<@100000001> 主人，你的提醒到了", {}, channel="main", speech_ctx=ctx_m_grp).decision
+        is GateDecision.ALLOW
+    )
+
+    ev_dm_master = Event("OneBot", "900000001", "m2", "direct", None, master_uid, {}, 0, raw_text="")
+    ctx_dm = build_proactive_speech_context(
+        ev_dm_master, "主人，早上好", source="scheduled_task", persona_name="测试人格"
+    )
+    assert pre_send_gate("主人，早上好", {}, channel="main", speech_ctx=ctx_dm).decision is GateDecision.ALLOW
+
+    # 4. 主动播报命中 defer_ooc（通过动态注册表检出已注册工具名 state_set）必须拦截不发
+    import gsuid_core.ai_core.state_store.tools  # noqa: F401
+    from gsuid_core.bot import Bot, _Bot
+    from gsuid_core.ai_core.proactive import emitter as emitter_mod
+
+    sent_calls: list[tuple[str, bool]] = []
+
+    async def _spy_send(_bot: Bot, msg: str, ooc_check: bool = True, **_kw: object) -> None:
+        sent_calls.append((msg, ooc_check))
+
+    monkeypatch.setattr(emitter_mod, "send_chat_result", _spy_send)
+    bot_stub = Bot(_Bot("test_bot"), ev_dm_master)
+    emitted = asyncio.run(
+        emitter_mod.emit_proactive_message(
+            ev_dm_master,
+            "已调用 state_set 保存基线，待会通知你",
+            source="scheduled_task",
+            trigger_reason="test_ooc",
+            bot=bot_stub,
+            persona_name="测试人格",
+        )
+    )
+    assert emitted is False and sent_calls == []
+
+    # 5. user_text 原话提及同一工具名时 emitter 放行，且不再在 send_chat_result 二次 OOC 拦截
+    import gsuid_core.ai_core.outbound as outbound_mod
+    import gsuid_core.ai_core.persona.settings as persona_settings_mod
+    from gsuid_core.ai_core.proactive.dispatcher import UnifiedProactiveDispatcher
+
+    async def _noop_async(*_args: object, **_kw: object) -> None:
+        return None
+
+    monkeypatch.setattr(emitter_mod, "_sync_to_main_session", _noop_async)
+    monkeypatch.setattr(emitter_mod, "get_dispatcher", lambda: UnifiedProactiveDispatcher())
+    monkeypatch.setattr(outbound_mod, "record_outbound", _noop_async)
+    monkeypatch.setattr(persona_settings_mod, "persona_name_from_event", lambda _ev: "")
+    bot_grp_stub = Bot(_Bot("test_bot"), ev_group)
+    emitted_user_ref = asyncio.run(
+        emitter_mod.emit_proactive_message(
+            ev_group,
+            "你问的 state_set 已核对完成",
+            source="scheduled_task",
+            trigger_reason="test_ooc_user_ref",
+            bot=bot_grp_stub,
+            persona_name="",
+            suppress_when_heartbeat_recent=False,
+            user_text="每天帮我核对 state_set 基线",
+        )
+    )
+    assert emitted_user_ref is True and sent_calls == [("你问的 state_set 已核对完成", False)]
+
+    # 6. _gate_scheduled_output 重写轮必须禁用 dynamic_tools 且 tools=[]，重写仍脏时复检收敛为 <SILENCE>
+    from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
+    from gsuid_core.ai_core.scheduled_task.models import AIScheduledTask
+    from gsuid_core.ai_core.scheduled_task.executor import _gate_scheduled_output
+
+    rewrite_calls: list[tuple[bool | None, object]] = []
+    rewrite_reply = {"text": "<@100000002> 主人，还是喊了主人"}
+
+    async def _fake_sub_run(self: GsCoreAIAgent, *_args: object, **kwargs: object) -> str:
+        rewrite_calls.append((self.dynamic_tools, kwargs["tools"] if "tools" in kwargs else "MISSING"))
+        return rewrite_reply["text"]
+
+    stub_agent = GsCoreAIAgent.__new__(GsCoreAIAgent)
+    stub_agent.dynamic_tools = True
+    stub_agent._last_attempt_tool_calls = []
+    monkeypatch.setattr(GsCoreAIAgent, "run", _fake_sub_run)
+    stub_task = AIScheduledTask(
+        task_id="scheduled_task_test01",
+        bot_id="OneBot",
+        user_id=non_master_uid,
+        group_id="200000001",
+        persona_name="测试人格",
+        task_prompt="早安提醒",
+    )
+    dirty_out = asyncio.run(
+        _gate_scheduled_output(
+            "<@100000002> 主人，早安提醒到啦",
+            task=stub_task,
+            ev=ev_group,
+            sub_agent=stub_agent,
+            bot_instance=None,
+        )
+    )
+    assert dirty_out == "<SILENCE>"
+    assert rewrite_calls == [(False, [])]
+    assert stub_agent.dynamic_tools is True
+
+    rewrite_reply["text"] = "<@100000002> 早安，提醒到啦"
+    clean_out = asyncio.run(
+        _gate_scheduled_output(
+            "<@100000002> 主人，早安提醒到啦",
+            task=stub_task,
+            ev=ev_group,
+            sub_agent=stub_agent,
+            bot_instance=None,
+        )
+    )
+    assert clean_out == "<@100000002> 早安，提醒到啦"
+    assert stub_agent.dynamic_tools is True

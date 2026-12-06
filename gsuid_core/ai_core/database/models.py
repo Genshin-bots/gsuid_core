@@ -1054,6 +1054,35 @@ class AIAutonomyActivity(BaseIDModel, table=True):
 
     @classmethod
     @with_read_session
+    async def group_topic_stats_since(
+        cls,
+        session: AsyncSession,
+        persona_name: str,
+        since: float,
+    ) -> dict[str, tuple[float, int]]:
+        """返回各群在 ``since`` 之后 ``group_topic`` 的 (最近时间戳, 次数)。"""
+        stmt = select(col(cls.target_session_key), col(cls.created_at)).where(
+            col(cls.persona_name) == persona_name,
+            col(cls.drive_kind) == "group_topic",
+            col(cls.created_at) >= since,
+        )
+        stats: dict[str, tuple[float, int]] = {}
+        for raw_key, raw_ts in (await session.execute(stmt)).all():
+            if not isinstance(raw_key, str) or not raw_key.startswith("group:"):
+                continue
+            gid = raw_key[len("group:") :].strip()
+            if not gid or isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+                continue
+            ts = float(raw_ts)
+            if gid in stats:
+                prev_ts, prev_cnt = stats[gid]
+                stats[gid] = (ts if ts > prev_ts else prev_ts, prev_cnt + 1)
+            else:
+                stats[gid] = (ts, 1)
+        return stats
+
+    @classmethod
+    @with_read_session
     async def latest_created_at(
         cls,
         session: AsyncSession,

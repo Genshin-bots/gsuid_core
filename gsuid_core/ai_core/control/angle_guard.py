@@ -64,8 +64,15 @@ _MALFORMED_MEME_CLOSE_RE = re.compile(
 )
 
 
+# 模型偶发在协议标签前多写 `#`（如 <#meme:短语> / <#@123>）
+_HASH_PREFIX_PROTOCOL_TAG_RE = re.compile(
+    r"((?:<|&lt;|&#60;|&#x3c;|＜|\\<)\s*)#(\s*(?:meme|@))",
+    re.IGNORECASE,
+)
+
+
 def fold_protocol_tag_homoglyphs(text: str) -> str:
-    """折叠协议标签名同形字符并修复 XML 闭合式 ``<meme:短语</meme>``，不触碰正文。"""
+    """折叠协议标签名同形字符并修复 ``<#meme:…>`` 与 XML 闭合式 ``<meme:短语</meme>``，不触碰正文。"""
     if not text or ("<" not in text and "＜" not in text and "&lt;" not in text and "&#" not in text):
         return text
 
@@ -75,12 +82,13 @@ def fold_protocol_tag_homoglyphs(text: str) -> str:
             return f"{m.group(1)}{folded}"
         return m.group(0)
 
-    out = _TAG_HEAD_HOMOGLYPH_RE.sub(_fix_head, text)
+    out = _HASH_PREFIX_PROTOCOL_TAG_RE.sub(lambda m: f"{m.group(1)}{m.group(2).lstrip()}", text)
+    out = _TAG_HEAD_HOMOGLYPH_RE.sub(_fix_head, out)
     return _MALFORMED_MEME_CLOSE_RE.sub(lambda m: f"<meme:{m.group(1).strip()}>", out)
 
 
-# 形如标签：以字母开头的名 + 可选属性/自闭合（不含「< 数字」比较）
-_ANGLE_TAG_RE = re.compile(r"</?[A-Za-z][\w:.-]*(?:\s[^<>]*?)?/?>")
+# 形如标签：以字母或 `#字母` 开头的名 + 可选属性/自闭合（不含「< 数字」比较）
+_ANGLE_TAG_RE = re.compile(r"</?#?[A-Za-z][\w:.-]*(?:\s[^<>]*?)?/?>")
 # 模型自造非 ASCII 控制标签（含中文/泰文/西里尔等）：比较符 `1 < 2` 不命中。
 _NON_ASCII_ANGLE_TAG_RE = re.compile(r"</?[^\W\d_A-Za-z][^<>]{0,80}>")
 # 内嵌思考块：出站前连同内部思考正文一并本地剥除，防思考文本泄露到群聊。

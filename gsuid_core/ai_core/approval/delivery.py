@@ -8,6 +8,7 @@ import time
 import asyncio
 from typing import TYPE_CHECKING, Optional
 from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Awaitable
 
 from gsuid_core.bot import Bot, _Bot
 from gsuid_core.i18n import t
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from contextvars import Token
 
     from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
+    from gsuid_core.ai_core.planning.models import AIAgentTask
     from gsuid_core.ai_core.planning.runtime import PlanRunContext
 
 WAITING_GROUP_TEXT = ""
@@ -274,6 +276,25 @@ async def reinject_approved(row: AIApprovalRequest, result_text: str) -> None:
             tools = capability_tools(profile, ev)
     token = await _bind_task(row)
     final_text = ""
+    finalized = False
+
+    async def _finalize_resumed(out_val: str) -> str:
+        nonlocal finalized
+        if finalized or return_mode != "return":
+            return out_val
+        from gsuid_core.ai_core.capability_agents.runner import finalize_capability_turn
+
+        res = await finalize_capability_turn(
+            session_id=sid,
+            agent=agent,
+            ev=ev,
+            bot=bot,
+            query=await _task_query_for(row),
+            result_text=out_val,
+        )
+        finalized = True
+        return res
+
     try:
         try:
             hard_limit: float | None = None
@@ -310,7 +331,14 @@ async def reinject_approved(row: AIApprovalRequest, result_text: str) -> None:
             err_msg = "审批续作被取消"
             final_text = f"{CAPABILITY_AGENT_ERROR_PREFIX}: {err_msg}"
             logger.warning(t("log.ai.approval_resume_fail", p0=row.short_id, e=err_msg))
-            await _fail_task(row, err_msg, notify_delivery=(return_mode == "return"), bot=bot)
+            await _fail_task(
+                row,
+                err_msg,
+                notify_delivery=(return_mode == "return"),
+                bot=bot,
+                finalize_turn=_finalize_resumed if return_mode == "return" else None,
+                finalize_text=final_text,
+            )
             raise
         except Exception as e:
             # 审批行已经落成批准。这里把关联任务标失败，避免停在 running。
@@ -323,22 +351,28 @@ async def reinject_approved(row: AIApprovalRequest, result_text: str) -> None:
                 else f"{type(e).__name__}: {e}"
             )
             final_text = f"{CAPABILITY_AGENT_ERROR_PREFIX}: {err_msg}"
-            await _fail_task(row, err_msg, notify_delivery=(return_mode == "return"), bot=bot)
+            await _fail_task(
+                row,
+                err_msg,
+                notify_delivery=(return_mode == "return"),
+                bot=bot,
+                finalize_turn=_finalize_resumed if return_mode == "return" else None,
+                finalize_text=final_text,
+            )
             return
         if return_mode == "return":
-            await _settle_capability(row, final_text, bot)
+            await _settle_capability(row, final_text, bot, finalize_turn=_finalize_resumed)
     finally:
-        if return_mode == "return":
-            from gsuid_core.ai_core.capability_agents.runner import finalize_capability_turn
+        if return_mode == "return" and not finalized:
+            from gsuid_core.ai_core.approval.models import session_has_pending
+            from gsuid_core.ai_core.session_registry import get_ai_session_registry
 
-            await finalize_capability_turn(
-                session_id=sid,
-                agent=agent,
-                ev=ev,
-                bot=bot,
-                query=await _task_query_for(row),
-                result_text=final_text,
-            )
+            if not session_has_pending(sid):
+                removed = await get_ai_session_registry().aremove_ai_session(sid)
+                if not removed:
+                    await asyncio.to_thread(agent._session_logger.close)
+            else:
+                await asyncio.to_thread(agent._session_logger.flush)
         if token is not None:
             from gsuid_core.ai_core.planning.runtime import reset_plan_context
 
@@ -500,23 +534,49 @@ async def teardown_suspended_capability(row: AIApprovalRequest, reason: str) -> 
             reset_plan_context(token)
 
 
+async def notify_capability_approval_closed(
+    row: AIApprovalRequest,
+    task: "AIAgentTask",
+    reason: str,
+) -> None:
+    """能力代理审批超时或被拒后，向父会话回灌失败收据，避免任务静默失踪。"""
+    from gsuid_core.ai_core.planning.models import AIAgentTask
+    from gsuid_core.ai_core.planning.kanban_executor import _finish_capability_delivery
+
+    ev = _event_for(row)
+    raw_bot = _pick_ws_bot(_payload_str(row.payload_json, "ws_bot_id"), row.bot_id, fallback_any=False)
+    bot = Bot(raw_bot, ev) if raw_bot is not None else None
+    root = (await AIAgentTask.get_by_id(task.root_task_id) if task.root_task_id else task) or task
+    msg = f"权限审批未通过（#{row.short_id}，原因：{reason}），操作未执行，任务已中止"
+    await _finish_capability_delivery(root=root, child=task, raw_result=msg, bot=bot, is_failure=True)
+
+
 async def _fail_task(
     row: AIApprovalRequest,
     reason: str,
     *,
     notify_delivery: bool = False,
     bot: Optional[Bot] = None,
+    finalize_turn: Optional[Callable[[str], Awaitable[str]]] = None,
+    finalize_text: str = "",
 ) -> None:
     linked_id = _linked_task_id(row)
     if not linked_id:
+        if finalize_turn is not None:
+            await finalize_turn(finalize_text or reason)
         return
     from gsuid_core.ai_core.planning import kanban
     from gsuid_core.ai_core.planning.models import AIAgentTask
 
     task = await AIAgentTask.get_by_id(linked_id)
     if task is None or task.status in ("paused", "failed", "completed", "cancelled"):
+        if finalize_turn is not None:
+            await finalize_turn(finalize_text or reason)
         return
     await kanban.mark_subtask_failed(task, reason[:1000])
+    # 与 _settle_capability 对齐：先落终态、再执行 AFTER_RUN 收尾，最后向父会话交付失败回灌
+    if finalize_turn is not None:
+        await finalize_turn(finalize_text or reason)
     if not notify_delivery:
         return
     from gsuid_core.ai_core.planning.kanban_executor import _finish_capability_delivery
@@ -525,9 +585,18 @@ async def _fail_task(
     await _finish_capability_delivery(root=root, child=task, raw_result=reason[:1000], bot=bot, is_failure=True)
 
 
-async def _settle_capability(row: AIApprovalRequest, raw: str, bot: Optional[Bot]) -> None:
+async def _settle_capability(
+    row: AIApprovalRequest,
+    raw: str,
+    bot: Optional[Bot],
+    *,
+    finalize_turn: Optional[Callable[[str], Awaitable[str]]] = None,
+) -> None:
     linked_id = _linked_task_id(row)
+    text = raw.strip()
     if not linked_id:
+        if finalize_turn is not None:
+            await finalize_turn(text)
         return
     from gsuid_core.ai_core.planning import kanban
     from gsuid_core.ai_core.planning.models import AIAgentTask
@@ -535,12 +604,15 @@ async def _settle_capability(row: AIApprovalRequest, raw: str, bot: Optional[Bot
 
     task = await AIAgentTask.get_by_id(linked_id)
     if task is None or task.status in ("paused", "waiting_approval", "failed", "completed", "cancelled"):
+        if finalize_turn is not None:
+            await finalize_turn(text)
         return
-    text = raw.strip()
     if text_is_approval_halt(text) or session_has_pending(row.origin_session_id):
         from .center import hold_kanban_task_waiting
 
         await hold_kanban_task_waiting(task.id, task.root_task_id)
+        if finalize_turn is not None:
+            await finalize_turn(text)
         return
     root = await AIAgentTask.get_by_id(task.root_task_id) if task.root_task_id else task
     if root is None:
@@ -548,7 +620,11 @@ async def _settle_capability(row: AIApprovalRequest, raw: str, bot: Optional[Bot
     if not text or action_failed(text):
         reason = text or "续作没有产出"
         await kanban.mark_subtask_failed(task, reason[:1000])
+        if finalize_turn is not None:
+            reason = await finalize_turn(reason)
         await _finish_capability_delivery(root=root, child=task, raw_result=reason, bot=bot, is_failure=True)
         return
     await kanban.mark_subtask_completed(task)
+    if finalize_turn is not None:
+        text = await finalize_turn(text)
     await _finish_capability_delivery(root=root, child=task, raw_result=text, bot=bot)

@@ -438,6 +438,7 @@ async def run_interactive_turn(
         private=not bool(event.group_id),
         session_id=turn.session_id,
         bot_id=bot_id,
+        group_id=str(event.group_id or ""),
         soft_seqs=turn.soft_seqs,
     )
     hook_ctx.wake_kind = turn.primary.item.kind
@@ -547,6 +548,16 @@ async def run_interactive_turn(
         )
     if not is_error:
         _settle_followup_windows(turn, session)
+        if event.group_id:
+            from gsuid_core.ai_core.peer_bot import note_self_reply, record_agent_engaged
+
+            _gid_pb = str(event.group_id)
+            _uid_pb = str(event.user_id or "")
+            _spoke = session.last_run_sent_visible_reply or (bool(result_text) and not is_silence)
+            if _spoke:
+                note_self_reply(_gid_pb)
+                if _uid_pb:
+                    record_agent_engaged(_gid_pb, _uid_pb)
 
     if settle and session.persona_name:
         hook_ctx.tool_names_called = tuple(session._last_attempt_tool_calls)

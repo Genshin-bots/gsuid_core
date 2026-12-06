@@ -241,6 +241,11 @@ async def execute_script(ctx: RunContext[ToolContext], code: str) -> str:
             if "NameError" in err_msg:
                 avail = ", ".join(sorted(lookup.keys())) if lookup else "无"
                 return f"⚠️ 代码没跑完：{err_msg}。当前可用工具函数：[{avail}]"[:1500]
+            if "gather" in err_msg and ("keyword" in err_msg or "return_exceptions" in err_msg):
+                return (
+                    f"⚠️ 代码没跑完：{err_msg}。"
+                    "提示：沙箱内 asyncio.gather(...) 仅接受位置参数，请去掉 return_exceptions 等关键字参数后重试。"
+                )[:1500]
             return f"⚠️ 代码没跑完：{exc}"[:1500]
         except Exception as exc:
             logger.warning(t("log.monty.script_fail", reason=f"{type(exc).__name__}: {exc}"[:300]))

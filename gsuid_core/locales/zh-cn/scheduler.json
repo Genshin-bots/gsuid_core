@@ -25,5 +25,6 @@
   "log.scheduler.sched_task_result_suppressed_bot": "[ScheduledTask] 任务结果发送被抑制 / Bot 不可用: task_id={task_id}",
   "log.scheduler.sched_task_status_pending_paused": "[ScheduledTask] 任务状态非 pending/paused，跳过执行: task_id={task_id}, status={p0}",
   "log.scheduler.skip_load_task_master_ai_switch": "[ScheduledTask] AI总开关已关闭，跳过定时任务加载",
-  "log.scheduler.skip_task_master_ai_switch_off": "[ScheduledTask] AI总开关已关闭，跳过执行定时任务: {task_id}"
+  "log.scheduler.skip_task_master_ai_switch_off": "[ScheduledTask] AI总开关已关闭，跳过执行定时任务: {task_id}",
+  "log.scheduler.skip_weekend_task": "[ScheduledTask] 仅工作日循环任务落在周末，零消耗跳过: task_id={task_id}, 下次执行: {next_run}"
 }

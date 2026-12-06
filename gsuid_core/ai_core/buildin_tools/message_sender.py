@@ -342,14 +342,17 @@ async def send_message_by_ai(
     valid_file_ids: list[str] = []
 
     async def _claim_res_handle(rid: str, notes: list[str]) -> bool:
-        """res_ 定稿态 + 归属 + 二发占位统一把关；非 res_ 恒放行。"""
+        """res_ 定稿态 + 归属 + 二发占位统一把关；同群已公开交付的产物允许真人显式重发。"""
         if not rid.startswith("res_"):
             return True
+        import time as _time
+
         from gsuid_core.ai_core.outbound import (
             lookup_res_owner,
             res_owner_refusal,
             speaker_may_take_res,
             try_claim_image_delivery,
+            lookup_group_delivery_hit,
         )
 
         looked = await lookup_res_owner(rid)
@@ -359,6 +362,26 @@ async def send_message_by_ai(
         if looked.task_running:
             notes.append(f"⚠️ 句柄 {rid} 所属子任务仍在运行自检尚未定稿，完成后框架会自动交付，请勿提前发送半成品。")
             return False
+
+        # 真人群聊交互轮（非框架回灌、非私聊）且 res_ 已于 ≥120s 前在本群公开交付过 → 允许同群重发。
+        _is_framework_turn = bool(tool_ctx.extra["is_framework"]) if "is_framework" in tool_ctx.extra else False
+        _run_resent_raw = tool_ctx.extra["run_resent_res_ids"] if "run_resent_res_ids" in tool_ctx.extra else None
+        _run_resent: set[str] = _run_resent_raw if isinstance(_run_resent_raw, set) else set()
+        if (
+            not _is_framework_turn
+            and ev is not None
+            and ev.group_id
+            and ev.user_type != "direct"
+            and rid not in _run_resent
+        ):
+            prev_hit = await lookup_group_delivery_hit(ev, rid)
+            if prev_hit is not None and (_time.time() - prev_hit.ts) >= 120:
+                _run_resent.add(rid)
+                tool_ctx.extra["run_resent_res_ids"] = _run_resent
+                if looked.root_task_id:
+                    res_root_map[rid] = looked.root_task_id
+                return True
+
         speaker = str(ev.user_id) if ev is not None and ev.user_id else ""
         if not speaker_may_take_res(looked, speaker):
             logger.warning(
@@ -581,6 +604,7 @@ async def send_message_by_ai(
                     at_user_id=_at_uid,
                     mention_names=_mentions,
                     extra_metadata=_meta,
+                    audit_outbound=False,
                 )
                 if isinstance(_sent_registry, set):
                     _sent_registry.add(text.strip())
@@ -725,14 +749,27 @@ async def send_message_by_ai(
                     topic=_topic,
                     target_user=target_id,
                 )
-            _memo_tail = _iid or text[:20]
-            _memo_ref = f"decision:send:{session_id}:{_iid or 't'}"[:160]
+            from gsuid_core.ai_core.outbound import resolve_artifact_semantic_topic
+
+            _sem_topic = await resolve_artifact_semantic_topic(_iid, _topic)
+            _who_label = _tname or target_id
+            _cap_snippet = " ".join((_entry_text or "").split())[:60]
+            _memo_bits = [f"发给{_who_label}"]
+            if _sem_topic:
+                _memo_bits.append(_sem_topic)
+            if _cap_snippet and _cap_snippet not in _sem_topic:
+                _memo_bits.append(f"配文：{_cap_snippet}")
+            if _iid:
+                _memo_bits.append(f"({_iid})")
+            _memo_ref = f"decision:send:{_group_str or session_id}:{_iid or 't'}"[:160]
             await write_decision_memo(
                 bot_self_id=_bot_self,
-                text=f"已发 {(_topic or '图')[:12]} {_memo_tail}".strip(),
+                text=" | ".join(_memo_bits),
                 ref=_memo_ref,
                 handle=_iid,
-                owner_user_id=target_id,
+                owner_user_id="" if _group_str else target_id,
+                group_id=_group_str,
+                title="群交付备忘" if _group_str else "交付备忘",
             )
 
         res_msg = f"消息已发送给用户 {target_id}"

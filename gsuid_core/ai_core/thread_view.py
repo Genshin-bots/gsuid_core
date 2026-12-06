@@ -76,7 +76,17 @@ def _compact_speaker_label(record: MessageRecord) -> str:
 
 
 def _ctx_speaker(record: MessageRecord, ctx: "_RenderCtx") -> str:
-    return _compact_speaker_label(record) if ctx.compact else _speaker_label(record)
+    base = _compact_speaker_label(record) if ctx.compact else _speaker_label(record)
+    if ctx.compact or not ctx.group_id or record.role != "user":
+        return base
+    from gsuid_core.ai_core.peer_bot import peer_bot_status
+
+    st = peer_bot_status(str(record.user_id or ""), ctx.group_id)
+    if st == "confirmed":
+        return f"{base}[同群外部Bot]"
+    if st == "suspected":
+        return f"{base}[疑似同群Bot]"
+    return base
 
 
 def _one_line(text: str, limit: int) -> str:
@@ -305,6 +315,7 @@ class _RenderCtx:
     persona_name: str | None
     session_id: str = ""
     bot_id: str = ""
+    group_id: str = ""
     compact: bool = False
     pending_seqs: frozenset[int] = frozenset()
     soft_seqs: frozenset[int] = frozenset()
@@ -533,6 +544,7 @@ def render_delta(
     private: bool,
     session_id: str = "",
     bot_id: str = "",
+    group_id: str = "",
     soft_seqs: frozenset[int] | tuple[int, ...] = (),
 ) -> str:
     """B 轨增量块：群聊按统一相关性公式切片；私聊保留线性增量。"""
@@ -566,6 +578,7 @@ def render_delta(
         persona_name=persona_name,
         session_id=session_id or _first_meta_str(linked, "session_id"),
         bot_id=bot_id or _first_meta_str(linked, "bot_id"),
+        group_id=group_id or ("" if private else _first_meta_str(linked, "group_id")),
         pending_seqs=pending,
         soft_seqs=frozenset(soft_seqs),
     )

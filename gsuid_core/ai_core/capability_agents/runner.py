@@ -368,7 +368,7 @@ async def finalize_capability_turn(
     query: str,
     result_text: str,
     persona_name: str = "",
-) -> None:
+) -> str:
     """能力代理单轮收尾：挂起时 flush 保留会话，终态时先异步关日志并移出注册表，再触发 AFTER_RUN。
 
     注意：终态下 AFTER_RUN 触发时该 session_id 已移出 AISessionRegistry（确保日志已落盘、不泄漏），
@@ -400,20 +400,20 @@ async def finalize_capability_turn(
 
     if should_fire(AgentHookPoint.AFTER_RUN):
         eff_persona = persona_name or (agent.persona_name if agent is not None else None) or None
-        await fire_hooks(
-            AgentHookPoint.AFTER_RUN,
-            AgentHookContext(
-                point=AgentHookPoint.AFTER_RUN,
-                ev=ev,
-                bot=bot,
-                session_id=session_id,
-                persona_name=eff_persona,
-                create_by="CapabilityAgent",
-                is_subagent=True,
-                query=query,
-                result_text=result_text,
-            ),
+        hook_ctx = AgentHookContext(
+            point=AgentHookPoint.AFTER_RUN,
+            ev=ev,
+            bot=bot,
+            session_id=session_id,
+            persona_name=eff_persona,
+            create_by="CapabilityAgent",
+            is_subagent=True,
+            query=query,
+            result_text=result_text,
         )
+        await fire_hooks(AgentHookPoint.AFTER_RUN, hook_ctx)
+        return hook_ctx.result_text or result_text
+    return result_text
 
 
 async def run_capability_agent(
@@ -508,41 +508,66 @@ async def run_capability_agent(
             )
         )
         final_out = ""
-        try:
-            result = await agent.run(
-                user_message=task,
-                bot=bot,
-                ev=ev,
-                tools=tools,
-                return_mode="return",
-            )
-            out_str = normalize_capability_error(str(result))
-            if not out_str.lstrip().startswith(CAPABILITY_AGENT_ERROR_PREFIX) and _node_primary_tools_all_failed(
-                node, agent.last_run_tool_outcomes
-            ):
-                has_real_file = False
-                if plan_ctx is not None and plan_ctx.task_id:
-                    from gsuid_core.ai_core.planning.models import AIAgentArtifact
+        finalized = False
 
-                    arts = await AIAgentArtifact.list_for_task(plan_ctx.task_id)
-                    has_real_file = any(bool(a.payload_path) and not (a.mime or "").startswith("text/") for a in arts)
-                if not has_real_file:
-                    summary = " ".join(out_str.split())[:180] or "业务工具调用均报错"
-                    final_out = f"{CAPABILITY_AGENT_ERROR_PREFIX}: {summary}"
-                    return final_out
-            final_out = out_str
-            return final_out
-        except Exception as e:
-            logger.error(i18n_t("log.ai.cap_agent_fail_execution_failed", p0=node.node_id, e=e))
-            final_out = f"{CAPABILITY_AGENT_ERROR_PREFIX}: {e}"
-            return final_out
-        finally:
-            await finalize_capability_turn(
+        async def _finalize_once(out_val: str) -> str:
+            nonlocal finalized
+            if finalized:
+                return out_val
+            res = await finalize_capability_turn(
                 session_id=session_id,
                 agent=agent,
                 ev=ev,
                 bot=bot,
                 query=task,
-                result_text=final_out,
+                result_text=out_val,
                 persona_name=persona_name,
             )
+            finalized = True
+            return res
+
+        try:
+            try:
+                result = await agent.run(
+                    user_message=task,
+                    bot=bot,
+                    ev=ev,
+                    tools=tools,
+                    return_mode="return",
+                )
+                out_str = normalize_capability_error(str(result))
+                if not out_str.lstrip().startswith(CAPABILITY_AGENT_ERROR_PREFIX) and _node_primary_tools_all_failed(
+                    node, agent.last_run_tool_outcomes
+                ):
+                    has_real_file = False
+                    if plan_ctx is not None and plan_ctx.task_id:
+                        from gsuid_core.ai_core.planning.models import AIAgentArtifact
+
+                        arts = await AIAgentArtifact.list_for_task(plan_ctx.task_id)
+                        has_real_file = any(
+                            bool(a.payload_path) and not (a.mime or "").startswith("text/") for a in arts
+                        )
+                    if not has_real_file:
+                        summary = " ".join(out_str.split())[:180] or "业务工具调用均报错"
+                        final_out = f"{CAPABILITY_AGENT_ERROR_PREFIX}: {summary}"
+                    else:
+                        final_out = out_str
+                else:
+                    final_out = out_str
+            except Exception as e:
+                logger.error(i18n_t("log.ai.cap_agent_fail_execution_failed", p0=node.node_id, e=e))
+                final_out = f"{CAPABILITY_AGENT_ERROR_PREFIX}: {e}"
+            # 收尾独立于 agent.run 异常捕获，避免钩子异常覆盖有效结果并丢失会话清理。
+            final_out = await _finalize_once(final_out)
+            return final_out
+        finally:
+            if not finalized:
+                import asyncio
+
+                from gsuid_core.ai_core.approval.models import session_has_pending
+                from gsuid_core.ai_core.session_registry import get_ai_session_registry
+
+                if not session_has_pending(session_id):
+                    removed = await get_ai_session_registry().aremove_ai_session(session_id)
+                    if not removed:
+                        await asyncio.to_thread(agent._session_logger.close)

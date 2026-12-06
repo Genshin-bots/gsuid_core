@@ -171,6 +171,10 @@ class AICogNode(SQLModel, table=True):
             text_parts: List[ColumnElement[bool]] = [title_exact, col(cls.summary).contains(kw)]
             if _is_indexable(norm):
                 text_parts.append(col(cls.title).contains(kw))
+            tokens = [tok for tok in kw.split() if len(tok) >= 2]
+            if len(tokens) >= 2:
+                tok_conds = [or_(col(cls.title).contains(tok), col(cls.summary).contains(tok)) for tok in tokens[:5]]
+                text_parts.append(and_(*tok_conds))
             conds.append(or_(*text_parts))
             exact_rank = case((title_exact, 0), else_=1)
         if kinds:

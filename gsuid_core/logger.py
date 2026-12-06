@@ -726,6 +726,19 @@ class TraceCapableBoundLogger(structlog.stdlib.BoundLogger):
         self._proxy_to_logger("success", event, *args, **kwargs)
 
 
+def _is_windows_proactor_reset(
+    current_exc: BaseException | None,
+    exception_text: str,
+    event_text: str,
+) -> bool:
+    combined = f"{event_text}\n{exception_text}"
+    if "_ProactorBasePipeTransport._call_connection_lost" not in combined:
+        return False
+    if isinstance(current_exc, ConnectionResetError):
+        return True
+    return "ConnectionResetError" in combined or "10054" in combined
+
+
 def save_error_report_processor(logger: WrappedLogger, method_name: str, event_dict: EventDict) -> EventDict:
     """
     自定义处理器：当日志级别为 error/critical/exception 时，
@@ -740,23 +753,30 @@ def save_error_report_processor(logger: WrappedLogger, method_name: str, event_d
         asyncio.CancelledError,
     )
 
-    exc_info = event_dict.get("exc_info")
-    current_exc = None
+    exc_info = event_dict["exc_info"] if "exc_info" in event_dict else None
+    current_exc: BaseException | None = None
 
-    if isinstance(exc_info, tuple):
+    if isinstance(exc_info, tuple) and len(exc_info) >= 2 and isinstance(exc_info[1], BaseException):
         current_exc = exc_info[1]
     elif exc_info is True:
-        _, current_exc, _ = sys.exc_info()
+        _, raw_exc, _ = sys.exc_info()
+        if isinstance(raw_exc, BaseException):
+            current_exc = raw_exc
+    elif isinstance(exc_info, BaseException):
+        current_exc = exc_info
 
     if current_exc and isinstance(current_exc, IGNORED_EXCEPTIONS):
         return event_dict
 
-    exception_text = str(event_dict.get("exception", ""))
+    exception_text = str(event_dict["exception"]) if "exception" in event_dict else ""
     if "KeyboardInterrupt" in exception_text or "CancelledError" in exception_text:
         return event_dict
 
-    event_text = str(event_dict.get("event", ""))
+    event_text = str(event_dict["event"]) if "event" in event_dict else ""
     if "KeyboardInterrupt" in event_text or "CancelledError" in event_text:
+        return event_dict
+
+    if _is_windows_proactor_reset(current_exc, exception_text, event_text):
         return event_dict
 
     try:

@@ -3283,3 +3283,85 @@ def test_phase4_webconsole_curation_and_reconcile_contracts(tmp_path: Path, monk
                 assert any(sql.startswith(f"UPDATE {tbl} SET {col_name} = ") for sql in exec_list)
 
     asyncio.run(scenario())
+
+
+def test_outbound_decision_memo_group_recall_and_multitoken_search(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A3: 群交付备忘写 180 字语义 + group scope，同群其他成员可用多词 AND 搜到且跨群严格隔离。"""
+    from gsuid_core.ai_core.outbound import write_decision_memo
+    from gsuid_core.ai_core.cognition.nodes import AICogNode
+    from gsuid_core.ai_core.cognition.types import CogKind
+
+    async def _scenario() -> None:
+        async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="memo_a3.db"):
+            long_memo = (
+                "已为测试用户A交付月度预算汇总走势表图片与对比结论，包含三季度明细指标和异常波动说明，"
+                "文件已归档供后续同群成员随时复用复查，交付句柄 res_chart_a3_01"
+            )
+            assert len(long_memo) > 65
+            await write_decision_memo(
+                bot_self_id="900000001",
+                text=long_memo,
+                ref="send:res_chart_a3_01",
+                handle="res_chart_a3_01",
+                owner_user_id="100000001",
+                persona_name="测试人格",
+                group_id="200000001",
+                title="月度预算汇总走势表",
+            )
+
+            # 同群另一成员（100000002）使用空白分隔的多词查询可命中且保留 >60 字完整句柄
+            same_group_hits = await AICogNode.search(
+                "预算 走势表",
+                scope_keys=["group:200000001"],
+                owner_user_id="100000002",
+                kinds=[CogKind.SELF_NOTE.value],
+                limit=5,
+            )
+            assert len(same_group_hits) == 1
+            hit = same_group_hits[0]
+            assert hit.scope_key == "group:200000001"
+            assert hit.owner_user_id == ""
+            assert "res_chart_a3_01" in hit.summary and len(hit.summary) > 65
+
+            # 跨群严格隔离：200000009 绝不可检索到 200000001 的群交付备忘
+            cross_group_hits = await AICogNode.search(
+                "预算 走势表",
+                scope_keys=["group:200000009"],
+                owner_user_id="100000002",
+                kinds=[CogKind.SELF_NOTE.value],
+                limit=5,
+            )
+            assert cross_group_hits == []
+
+            # 多词 AND 约束：其中一个词不命中时返回空
+            miss_hits = await AICogNode.search(
+                "预算 不存在的词",
+                scope_keys=["group:200000001"],
+                owner_user_id="100000002",
+                kinds=[CogKind.SELF_NOTE.value],
+                limit=5,
+            )
+            assert miss_hits == []
+
+    asyncio.run(_scenario())
+
+
+def test_window_router_parses_suspected_bots_with_speaker_filter() -> None:
+    """WP2: window_router._parse_output 仅保留本窗实际出现过的 suspected_bots 发言人 UID。"""
+    from gsuid_core.ai_core.memory.ingestion.window_router import _parse_output
+
+    raw = (
+        '{"clusters": [{"lines": [0, 1], "action": "discard", "thread_ref": null, "topic_title": ""}], '
+        '"open_lines": [], "suspected_bots": ["100000099", "999999999", "100000099", ""]}'
+    )
+    parsed = _parse_output(
+        raw,
+        count=2,
+        force_settle=False,
+        allowed_speaker_ids=frozenset({"100000001", "100000099"}),
+    )
+    assert parsed is not None
+    assert "suspected_bots" in parsed and parsed["suspected_bots"] == ["100000099"]

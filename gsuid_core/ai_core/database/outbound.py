@@ -219,6 +219,20 @@ class DeliveryLedger(BaseIDModel, table=True):
                 return None
 
     @classmethod
+    @with_read_session
+    async def find_existing(cls, session: AsyncSession, group_id: str, res_id: str) -> Optional[DeliveryHit]:
+        """只读查询该句柄是否已在本群交付过（用于同群显式重发判定）。"""
+        gid = (group_id or "").strip()
+        rid = (res_id or "").strip()
+        if not gid or not rid:
+            return None
+        stmt = select(cls).where(and_(col(cls.group_id) == gid, col(cls.res_id) == rid))
+        existing = (await session.execute(stmt)).scalar_one_or_none()
+        if existing is None:
+            return None
+        return DeliveryHit(ts=int(existing.ts), session_id=existing.session_id or "")
+
+    @classmethod
     @with_session
     async def release(cls, session: AsyncSession, group_id: str, res_id: str) -> int:
         """发送失败时释放本次占位。"""

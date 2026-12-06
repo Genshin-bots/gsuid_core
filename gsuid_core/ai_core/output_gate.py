@@ -17,6 +17,7 @@ from gsuid_core.ai_core.control.lines import (
     OOC_JUDGE_MARKER,
     FUND_CLAIM_PREFIX,
     GATE_NUDGE_MARKERS as GATE_NUDGE_MARKERS,
+    TOOL_NAME_LEAK_PREFIX,
 )
 from gsuid_core.ai_core.control.directive import GateResult
 from gsuid_core.ai_core.control.policy_ring import (
@@ -138,7 +139,9 @@ def ooc_reminder_delivered(extra: ExtraMap) -> bool:
 
 
 def is_ooc_judge_feedback(text: str) -> bool:
-    return bool(text) and (OOC_JUDGE_MARKER in text or text.startswith(FUND_CLAIM_PREFIX))
+    return bool(text) and (
+        OOC_JUDGE_MARKER in text or text.startswith(FUND_CLAIM_PREFIX) or text.startswith(TOOL_NAME_LEAK_PREFIX)
+    )
 
 
 # ── 收尾规划 ─────────────────────────────────────────────────────────

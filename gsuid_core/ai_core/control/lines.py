@@ -239,7 +239,7 @@ def capability_hit_line(node_id: str) -> str:
 
 def master_title_ban_line(title: str) -> str:
     """本轮说话人不是主人。"""
-    return f"（系统：本轮说话人不是主人，禁止称「{title}」。）"
+    return f"（系统：本轮说话人不是主人，整句禁止出现「{title}」字样——哪怕第三人称提起主人，也改用昵称或「他/对方」。）"
 
 
 def repetition_line(quoted: str) -> str:
@@ -293,7 +293,7 @@ def delivery_at_hint(owner: str) -> str:
 
 def delivery_title_ban_hint(title: str) -> str:
     """非主人发起人的称呼禁令提示。"""
-    return f"发起人不是主人，禁止称「{title}」。"
+    return f"发起人不是主人，整句禁止出现「{title}」字样（第三人称提及时改用昵称或「他/对方」）。"
 
 
 def background_tool_detached_ack() -> str:

@@ -873,14 +873,24 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
                     logger.warning(t("log.handler.ai_init_incomplete"))
                 return
 
-            # 结构唤醒判定：同群外部机器人的发言仅留作历史背景，不入收件箱唤醒本 Bot。
-            from gsuid_core.ai_core.memory.observer import is_external_bot_speaker
-
-            if event.group_id and is_external_bot_speaker(str(event.user_id or "")):
-                return
             link = inbound_record.link if inbound_record is not None else None
             if link is None:
                 return
+            _speaker_uid = str(event.user_id or "")
+            _gid_str = str(event.group_id or "")
+            from gsuid_core.ai_core.peer_bot import is_dyadic_soft_cooled, observe_group_message
+            from gsuid_core.ai_core.memory.observer import is_external_bot_speaker
+
+            if _gid_str:
+                observe_group_message(
+                    _gid_str,
+                    _speaker_uid,
+                    bot_self_id=str(event.bot_self_id or ""),
+                    explicit_at=link.at_self,
+                )
+                # 同群外部机器人发言仅留作短期历史背景，不入收件箱唤醒本 Bot。
+                if is_external_bot_speaker(_speaker_uid, _gid_str):
+                    return
             aliases = core_config.get_config("framework_aliases")
             alias_list = [str(a) for a in aliases] if isinstance(aliases, list) else []
             wake_names = [persona_name, *[str(k) for k in keywords], *alias_list]
@@ -933,6 +943,8 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
                 has_at_others=has_at_others,
             )
             if kind is None:
+                return
+            if _gid_str and kind in ("followup", "quote_self") and is_dyadic_soft_cooled(_gid_str, _speaker_uid):
                 return
             if not (kind == "followup" and in_settle_continuation and not in_followup):
                 statistics_manager.record_trigger(trigger_type=kind)

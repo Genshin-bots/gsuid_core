@@ -82,6 +82,7 @@ exec_list = [
     "CREATE INDEX ix_subscribe_task_name_uid ON Subscribe (task_name, uid);",
     "ALTER TABLE aischeduledtask ADD COLUMN structured_context TEXT DEFAULT NULL;",
     "ALTER TABLE aischeduledtask ADD COLUMN last_result_summary TEXT DEFAULT NULL;",
+    "ALTER TABLE aischeduledtask ADD COLUMN weekdays_only BOOLEAN DEFAULT FALSE;",
     # C1 跨发言者 Edge 归并：旧库 aimemedge 表补齐 mention_count 列（向后兼容）
     "ALTER TABLE aimemedge ADD COLUMN mention_count INTEGER DEFAULT 1;",
     # C11 记忆生命周期：旧库 aimemedge 表补齐时效衰减相关列（向后兼容）

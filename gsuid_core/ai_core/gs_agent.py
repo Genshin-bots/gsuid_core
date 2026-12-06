@@ -1551,7 +1551,9 @@ class GsCoreAIAgent(RunOnceMixin):
             orig_active_cfg = self._active_config_name
             if routed_name and routed_name != self.model_config_name:
                 try:
-                    temp_model = get_model_by_full_name(routed_name)
+                    from gsuid_core.ai_core.configs.task_kinds import is_fast_task_kind
+
+                    temp_model = get_model_by_full_name(routed_name, fast=is_fast_task_kind(self.task_kind))
                     self.model = temp_model
                 except Exception as e:
                     logger.warning(

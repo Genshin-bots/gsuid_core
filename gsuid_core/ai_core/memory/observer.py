@@ -181,14 +181,14 @@ def _is_system_or_error_echo(stripped: str) -> bool:
     )
 
 
-def is_external_bot_speaker(speaker_id: str) -> bool:
-    """检查发言人是否属于配置的同群外部机器人名单。"""
+def is_external_bot_speaker(speaker_id: str, group_id: Optional[str] = None) -> bool:
+    """检查发言人是否属于手动配置或当前群自动确认的外部机器人名单。"""
     sid = (speaker_id or "").strip()
     if not sid:
         return False
-    from gsuid_core.ai_core.memory.config import memory_config
+    from gsuid_core.ai_core.peer_bot import peer_bot_status
 
-    return sid in set(memory_config.external_bot_ids)
+    return peer_bot_status(sid, group_id) == "confirmed"
 
 
 def is_ai_list_allowed(speaker_id: str, group_id: Optional[str]) -> bool:
@@ -219,7 +219,7 @@ def _gate(
     """协议级与生产防污染网关。返回 "HIGH" 或 None。"""
     if not (speaker_id or "").strip() or _is_known_bot_speaker(speaker_id, bot_self_id):
         return None
-    if is_external_bot_speaker(speaker_id):
+    if is_external_bot_speaker(speaker_id, group_id):
         logger.trace(t("log.memory.observer_external_bot_filtered", p0=speaker_id))
         return None
     if group_id and group_id in observer_blacklist:

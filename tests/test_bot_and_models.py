@@ -553,3 +553,193 @@ def test_image_normalization_animation_and_model_adaptation() -> None:
     assert _strip_remote_images_from_history([history_req], include_inline=True) == 1
     assert isinstance(history_req.parts[0], UserPromptPart)
     assert list(history_req.parts[0].content) == ["用户提问", "[图片已失效，无法再显示]"]
+
+
+def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WP1: fast=True 钳位至 low、不抬高 disable/minimal，且不强制改写 usage_stats_mode。"""
+    from gsuid_core.ai_core.configs import models as models_mod
+    from gsuid_core.ai_core.configs.task_kinds import (
+        TASK_CHAT,
+        TASK_TURN_ROUTER,
+        TASK_MEMORY_ALGEBRA,
+        TASK_MEMORY_WINDOW_ROUTER,
+        is_fast_task_kind,
+    )
+    from gsuid_core.ai_core.configs.openai_wire import AutoUsageOpenAIChatModel
+
+    assert is_fast_task_kind(TASK_TURN_ROUTER) is True
+    assert is_fast_task_kind(TASK_MEMORY_WINDOW_ROUTER) is True
+    assert is_fast_task_kind(TASK_MEMORY_ALGEBRA) is True
+    assert is_fast_task_kind(TASK_CHAT) is False
+    assert is_fast_task_kind(None) is False
+
+    assert models_mod._resolve_fast_effort(None) is None
+    assert models_mod._resolve_fast_effort(None, thinking_enabled_by_default=True) == "low"
+    assert models_mod._resolve_fast_effort("high") == "low"
+    assert models_mod._resolve_fast_effort("max") == "low"
+    assert models_mod._resolve_fast_effort("minimal") == "minimal"
+    assert models_mod._resolve_fast_effort(False) is False
+
+    class _CfgItem:
+        def __init__(self, data: object) -> None:
+            self.data = data
+
+    class _StubOpenAICfg:
+        _vals: dict[str, object] = {
+            "send_back_thinking": "on",
+            "video_input_format": "file",
+            "video_fps": 0.0,
+            "video_part_extra": "",
+            "video_inline_max_mb": 12,
+            "video_url_passthrough": "off",
+        }
+
+        def get_config(self, key: str) -> _CfgItem:
+            return _CfgItem(self._vals[key])
+
+    class _StubMgr:
+        def get_config(self, _name: str) -> _StubOpenAICfg:
+            return _StubOpenAICfg()
+
+    monkeypatch.setattr(models_mod, "provider_manager", lambda _p: _StubMgr())
+
+    for model_id, configured, expected in (
+        ("gpt-4o-mini", None, None),
+        ("o3-mini", None, "low"),
+        ("test-reasoner", "high", "low"),
+        ("test-reasoner", False, False),
+        ("test-reasoner", "minimal", "minimal"),
+    ):
+        monkeypatch.setattr(
+            models_mod,
+            "get_openai_config_by_name",
+            lambda _n, _m=model_id, _eff=configured: (
+                "https://api.example.invalid/v1",
+                "sk-test-1234",
+                _m,
+                _eff,
+                "chat_completions",
+                False,
+                "auto",
+            ),
+        )
+        m = models_mod.get_openai_model_by_name("demo", fast=True)
+        assert isinstance(m, AutoUsageOpenAIChatModel)
+        if expected is None:
+            assert m.settings is not None and "thinking" not in m.settings
+            assert not m.profile.get("supports_thinking", False)
+        else:
+            assert m.settings is not None and "thinking" in m.settings and m.settings["thinking"] == expected
+
+    # Anthropic：adaptive 非思考模型绝不强开 thinking；显式 high 钳位为 low
+    monkeypatch.setattr(
+        models_mod,
+        "get_anthropic_config_by_name",
+        lambda _n: ("https://api.anthropic.invalid", "ak-test-1234", "claude-3-5-haiku-20241022", None),
+    )
+    m_haiku = models_mod.get_anthropic_chat_model_by_name("demo", fast=True)
+    assert m_haiku.settings is not None and "thinking" not in m_haiku.settings
+
+    monkeypatch.setattr(
+        models_mod,
+        "get_anthropic_config_by_name",
+        lambda _n: ("https://api.anthropic.invalid", "ak-test-1234", "claude-sonnet-4-5", "high"),
+    )
+    m_anth = models_mod.get_anthropic_chat_model_by_name("demo", fast=True)
+    assert m_anth.settings is not None and "thinking" in m_anth.settings and m_anth.settings["thinking"] == "low"
+
+    # Gemini：2.0-flash（非思考）adaptive 下不发 thinking；2.5-flash（默认思考）钳位至 low
+    monkeypatch.setattr(
+        models_mod,
+        "get_gemini_config_by_name",
+        lambda _n: ("https://api.gemini.invalid", "gk-test-1234", "gemini-2.0-flash", None),
+    )
+    m_gem20 = models_mod.get_gemini_model_by_name("demo", fast=True)
+    assert m_gem20.settings is not None and "thinking" not in m_gem20.settings
+    assert not m_gem20.profile.get("supports_thinking", False)
+
+    monkeypatch.setattr(
+        models_mod,
+        "get_gemini_config_by_name",
+        lambda _n: ("https://api.gemini.invalid", "gk-test-1234", "gemini-2.5-flash", None),
+    )
+    m_gem25 = models_mod.get_gemini_model_by_name("demo", fast=True)
+    assert m_gem25.settings is not None and "thinking" in m_gem25.settings and m_gem25.settings["thinking"] == "low"
+
+
+def test_openai_auto_usage_stream_zero_placeholder_and_cumulative() -> None:
+    """WP1: 忽略全零占位 usage 帧并识别重复 prompt_tokens 为累计语义，不按 chunk 数膨胀。"""
+    from collections.abc import AsyncIterator
+
+    from openai import AsyncStream
+    from pydantic_ai import _utils as pai_utils
+    from pydantic_ai.models import ModelRequestParameters
+    from pydantic_ai.profiles.openai import OpenAIModelProfile
+    from openai.types.completion_usage import CompletionUsage
+    from openai.types.chat.chat_completion_chunk import Choice, ChoiceDelta, ChatCompletionChunk
+
+    from gsuid_core.ai_core.configs.openai_wire import (
+        DETECTED_CUMULATIVE_URLS,
+        _AutoUsageStreamedResponse,
+    )
+
+    class _StubOpenAIStream(AsyncStream[ChatCompletionChunk]):
+        def __init__(self, items: list[ChatCompletionChunk]) -> None:
+            self._items = items
+
+        async def __aiter__(self) -> AsyncIterator[ChatCompletionChunk]:
+            for item in self._items:
+                yield item
+
+    def _chunk(idx: int, prompt: int, comp: int) -> ChatCompletionChunk:
+        return ChatCompletionChunk(
+            id=f"c_{idx}",
+            choices=[Choice(index=0, delta=ChoiceDelta(content="x"))],
+            created=1_700_000_000,
+            model="test-model",
+            object="chat.completion.chunk",
+            usage=CompletionUsage(prompt_tokens=prompt, completion_tokens=comp, total_tokens=prompt + comp),
+        )
+
+    async def _run_stream(chunks: list[ChatCompletionChunk], url: str) -> tuple[int, int]:
+        stream: AsyncStream[ChatCompletionChunk] = _StubOpenAIStream(chunks)
+        resp = _AutoUsageStreamedResponse(
+            model_request_parameters=ModelRequestParameters(),
+            _model_name="test-model",
+            _model_profile=OpenAIModelProfile(),
+            _response=pai_utils.PeekableAsyncStream(stream),
+            _provider_name="openai",
+            _model_id_namespace="openai",
+            _provider_url=url,
+        )
+        async for _ in resp:
+            pass
+        usage = resp.usage
+        return usage.input_tokens, usage.output_tokens
+
+    async def _scenario() -> None:
+        cum_url = "https://cum-probe.example.invalid/v1"
+        inc_url = "https://inc-probe.example.invalid/v1"
+        DETECTED_CUMULATIVE_URLS.discard(cum_url)
+        DETECTED_CUMULATIVE_URLS.discard(inc_url)
+        try:
+            # 含首帧全零占位 + 多帧累计重复 prompt_tokens
+            cum_in, cum_out = await _run_stream(
+                [_chunk(0, 0, 0), _chunk(1, 1200, 10), _chunk(2, 1200, 35), _chunk(3, 1200, 50)],
+                cum_url,
+            )
+            assert (cum_in, cum_out) == (1200, 50)
+            assert cum_url in DETECTED_CUMULATIVE_URLS
+
+            # 真正增量流（仅首帧携带 prompt_tokens）精确累加
+            inc_in, inc_out = await _run_stream(
+                [_chunk(0, 1000, 5), _chunk(1, 0, 10), _chunk(2, 0, 20)],
+                inc_url,
+            )
+            assert (inc_in, inc_out) == (1000, 35)
+            assert inc_url not in DETECTED_CUMULATIVE_URLS
+        finally:
+            DETECTED_CUMULATIVE_URLS.discard(cum_url)
+            DETECTED_CUMULATIVE_URLS.discard(inc_url)
+
+    asyncio.run(_scenario())

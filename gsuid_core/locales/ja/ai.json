@@ -652,5 +652,7 @@
   "log.ai.websearch_tavily_api_key_trying": "[WebSearch][Tavily] api_key ...{p0} が失敗、次を試す",
   "log.ai.websearch_tavily_api_keys": "[WebSearch][Tavily] すべての api_key が失敗",
   "log.ai.websearch_tavily_search_context": "[WebSearch][Tavily] コンテキスト付き検索: {query}、{p0} 件の結果を返した",
+  "log.ai.peer_bot_auto_detected": "[PeerBot] グループ {group_id} で外部ボット {user_id} を自動確定（独立ウィンドウ確認 {hits} 回）",
+  "log.ai.peer_bot_dyadic_cooldown": "[PeerBot] グループ {group_id} で {user_id} と {exchanges} ターン連続往復、非メンション起動を 5 分クールダウン",
   "log.ai.websearch_tavily_search_query": "[WebSearch][Tavily] 検索: {query}、{p0} 件の結果を返した"
 }

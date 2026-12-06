@@ -114,7 +114,8 @@ def master_title_directive(title: str) -> Directive:
         "master_title",
         (
             f"接收人不是主人，上一段含有「{title}」，用户看不到。"
-            "改写成不含这个称呼的一句再发给用户。不要只输出 <SILENCE>。"
+            "改写成整句不含该字样的一句再发给用户（即便是第三人称提及主人，也改用昵称或「他/对方」）。"
+            "不要只输出 <SILENCE>。"
         ),
         must="deliver",
         satisfied_by=("user_visible_sent",),

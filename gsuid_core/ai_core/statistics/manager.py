@@ -1251,26 +1251,30 @@ class StatisticsManager:
         for key in list(self._hourly_perf.keys()):
             entry = self._hourly_perf.pop(key)
             date, hour, provider, model_name = key
-            ok = await AIHourlyPerformance.upsert_performance(
-                date=date,
-                hour=hour,
-                provider=provider,
-                model_name=model_name,
-                request_count=entry.request_count,
-                ttft_min_ms=entry.ttft_ms_min,
-                ttft_max_ms=entry.ttft_ms_max,
-                ttft_sum_ms=entry.ttft_ms_sum,
-                ttft_sample_count=entry.ttft_sample_count,
-                tps_min=entry.tps_min,
-                tps_max=entry.tps_max,
-                tps_sum=entry.tps_sum,
-                tps_sample_count=entry.tps_sample_count,
-                input_tokens=entry.input_tokens,
-                output_tokens=entry.output_tokens,
-                cache_read_tokens=entry.cache_read_tokens,
-                cache_write_tokens=entry.cache_write_tokens,
-                tool_call_count=entry.tool_call_count,
-            )
+            try:
+                ok = await AIHourlyPerformance.upsert_performance(
+                    date=date,
+                    hour=hour,
+                    provider=provider,
+                    model_name=model_name,
+                    request_count=entry.request_count,
+                    ttft_min_ms=entry.ttft_ms_min,
+                    ttft_max_ms=entry.ttft_ms_max,
+                    ttft_sum_ms=entry.ttft_ms_sum,
+                    ttft_sample_count=entry.ttft_sample_count,
+                    tps_min=entry.tps_min,
+                    tps_max=entry.tps_max,
+                    tps_sum=entry.tps_sum,
+                    tps_sample_count=entry.tps_sample_count,
+                    input_tokens=entry.input_tokens,
+                    output_tokens=entry.output_tokens,
+                    cache_read_tokens=entry.cache_read_tokens,
+                    cache_write_tokens=entry.cache_write_tokens,
+                    tool_call_count=entry.tool_call_count,
+                )
+            except Exception as e:
+                ok = False
+                logger.exception(i18n_t("log.ai.aihourlyperformance_update_hourly_performance_fa", e=e))
             if not ok:
                 self._hourly_perf[key].merge(entry)
                 logger.warning(i18n_t("log.ai.statisticsmanager_write_hourly_performance_fail", key=key))

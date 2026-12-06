@@ -17,6 +17,7 @@ from gsuid_core.ai_core.control.lines import (
     MSG_SECTION_MARK,
     OOC_JUDGE_MARKER,
     FUND_CLAIM_PREFIX,
+    TOOL_NAME_LEAK_NUDGE,
 )
 from gsuid_core.ai_core.control.angle_guard import mask_code_spans, strip_protocol_tags
 
@@ -373,6 +374,28 @@ _FUND_NEGATION_RE = re.compile(
 )
 
 
+_SNAKE_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![A-Za-z0-9_])")
+_INLINE_URL_OR_CODE_RE = re.compile(r"https?://\S+|`[^`\n]+`")
+
+
+def match_ooc_tool_name_leak(ctx: OocScanContext) -> list[str] | None:
+    """拦截裸露的已注册/本轮暴露 snake_case 工具名（忽略代码块/行内代码/URL，且用户原话提及时放行）。"""
+    body = _INLINE_URL_OR_CODE_RE.sub(" ", ctx.fence_stripped)
+    if "_" not in body:
+        return None
+    body_idents = _SNAKE_IDENT_RE.findall(body)
+    if not body_idents:
+        return None
+    from gsuid_core.ai_core.register import get_all_tools
+
+    known = {n for n in get_all_tools() if "_" in n} | {n.strip() for n in ctx.exposed_tool_names if "_" in n}
+    if not known:
+        return None
+    user_idents = set(_SNAKE_IDENT_RE.findall(ctx.user_text)) if ctx.user_text else set()
+    hits = list(dict.fromkeys(tok for tok in body_idents if tok in known and tok not in user_idents))[:4]
+    return hits or None
+
+
 def match_ooc_fund_claim(ctx: OocScanContext) -> list[str] | None:
     body = ctx.fence_stripped
     for m in _FUND_CLAIM_RE.finditer(body):
@@ -444,6 +467,14 @@ _OOC_RING: tuple[OocRule, ...] = (
         is_soft_judge=True,
         match=match_ooc_model_identity,
         warning=_warn_soft_judge,
+    ),
+    OocRule(
+        "tool_name_leak",
+        severity="remind_then_release",
+        last_resort_send_original=False,
+        is_soft_judge=True,
+        match=match_ooc_tool_name_leak,
+        warning=TOOL_NAME_LEAK_NUDGE,
     ),
 )
 

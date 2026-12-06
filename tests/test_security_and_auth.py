@@ -1156,6 +1156,22 @@ def test_capability_agent_tool_approval_suspend_resume_and_reject(
                 else:
                     self._session_logger.log_user_input(str(user_message))
             if is_framework_injection:
+                if "CHAIN_SECOND_GATE" in str(user_message) and "第二道审批已生效" not in str(user_message):
+
+                    async def _second_action() -> str:
+                        executed_bodies.append(f"{self.session_id}:step2")
+                        return "✅ 第二道审批已生效"
+
+                    halt2 = await approval_center.tool_call_gate(
+                        ev,
+                        "demo_second_tool",
+                        "master",
+                        "CHAIN_SECOND_GATE_STEP2",
+                        _second_action,
+                        title="申请第二道链式审批",
+                        effect="写入第二阶段配置",
+                    )
+                    return halt2 or "第二阶段无需审批"
                 return "审批动作已生效，子任务执行完毕。"
             if "检查禁止回填" in str(user_message):
                 return "无需审批直接完成"
@@ -1293,6 +1309,80 @@ def test_capability_agent_tool_approval_suspend_resume_and_reject(
                 closed_json = json.loads(log_file_ok.read_text(encoding="utf-8"))
                 assert closed_json["ended_at"] is not None
 
+                # ── 1b) 链式审批重挂起：续作再次撞审批墙时仍必须 flush 日志并触发 AFTER_RUN ──
+                _, chain_children = await create_kanban_tree(
+                    goal="测试链式审批重挂起",
+                    owner_user_id="100000001",
+                    scope_key="user:100000001",
+                    bot_id="console",
+                    persona_name=None,
+                    subtasks=[{"description": "CHAIN_SECOND_GATE 链式子任务", "agent_profile": "test_gate_coder"}],
+                )
+                child_chain = chain_children[0]
+                await AIAgentTask.update_data_by_data(
+                    select_data={"id": child_chain.id},
+                    update_data={"status": "running"},
+                )
+                ws_chain = ws_mod.ensure_workspace(
+                    child_chain.root_task_id or child_chain.id, child_chain.id, agent_profile="test_gate_coder"
+                )
+                ctx_chain = PlanRunContext(
+                    task_id=child_chain.id,
+                    root_task_id=child_chain.root_task_id or child_chain.id,
+                    artifact_workspace=ws_chain,
+                    allowed_write_roots=[ws_chain],
+                    agent_profile="test_gate_coder",
+                )
+                suffix_chain = f"kanban_{child_chain.root_task_id or child_chain.id}_{child_chain.id}"
+                sid_chain = f"capagent_test_gate_coder_{suffix_chain}"
+                tok_chain = bind_plan_context(ctx_chain)
+                try:
+                    out_chain_1 = await run_capability_agent(
+                        "test_gate_coder",
+                        "CHAIN_SECOND_GATE 阶段一",
+                        ev,
+                        session_id_suffix=suffix_chain,
+                    )
+                finally:
+                    reset_plan_context(tok_chain)
+                assert text_is_approval_halt(out_chain_1)
+                chain_agent = get_ai_session_registry().get_ai_session(sid_chain)
+                assert chain_agent is not None and chain_agent._session_logger is not None
+                chain_log_path = chain_agent._session_logger._file_path
+                events_before_rehalt = len(after_run_events)
+
+                resp_chain_1 = await approve_kanban_subtask(
+                    child_chain.id,
+                    SubtaskApproveRequest(approved=True, note="放行第一道"),
+                    _=admin_session,
+                )
+                assert resp_chain_1["status"] == 0
+                await asyncio.gather(*list(ac_mod._BG_RESOLVE_TASKS))
+
+                reheld_chain = await AIAgentTask.get_by_id(child_chain.id)
+                assert reheld_chain is not None and reheld_chain.status == "waiting_approval"
+                assert get_ai_session_registry().has_ai_session(sid_chain)
+                assert len(after_run_events) == events_before_rehalt + 1
+                assert after_run_events[-1][:3] == (sid_chain, child_chain.id, "waiting_approval")
+                rehalt_log = json.loads(chain_log_path.read_text(encoding="utf-8"))
+                assert rehalt_log["ended_at"] is None
+                assert any(
+                    isinstance(e, dict) and "type" in e and e["type"] == "system_injection"
+                    for e in rehalt_log["entries"]
+                )
+
+                resp_chain_2 = await approve_kanban_subtask(
+                    child_chain.id,
+                    SubtaskApproveRequest(approved=True, note="放行第二道"),
+                    _=admin_session,
+                )
+                assert resp_chain_2["status"] == 0
+                await asyncio.gather(*list(ac_mod._BG_RESOLVE_TASKS))
+                done_chain = await AIAgentTask.get_by_id(child_chain.id)
+                assert done_chain is not None and done_chain.status == "completed"
+                assert not get_ai_session_registry().has_ai_session(sid_chain)
+                assert after_run_events[-1][:3] == (sid_chain, child_chain.id, "completed")
+
                 # ── 2) 同任务去重复用 + 兄弟子任务隔离独立票据 + 拒绝带错误前缀回传 AFTER_RUN ──
                 ws_rej = ws_mod.ensure_workspace(root.id, child_rej.id, agent_profile="test_gate_coder")
                 ctx_rej = PlanRunContext(
@@ -1356,13 +1446,28 @@ def test_capability_agent_tool_approval_suspend_resume_and_reject(
                 dup_tickets = await AIApprovalRequest.list_pending_for_task(child_dup.id)
                 assert len(dup_tickets) == 1
 
-                # 拒绝 child_rej → 转为 failed 且 AFTER_RUN 收到错误前缀；child_dup 独立票据保持可用
+                # 拒绝 child_rej → 转为 failed、AFTER_RUN 收到错误前缀，且向父会话回灌失败收据
+                import gsuid_core.ai_core.approval.delivery as _deliv_spy_mod
+
+                closed_deliveries: list[tuple[str, str]] = []
+                _orig_notify_closed = _deliv_spy_mod.notify_capability_approval_closed
+
+                async def _spy_notify_closed(
+                    row_arg: AIApprovalRequest,
+                    task_arg: AIAgentTask,
+                    reason_arg: str,
+                ) -> None:
+                    closed_deliveries.append((task_arg.id, reason_arg))
+
+                monkeypatch.setattr(_deliv_spy_mod, "notify_capability_approval_closed", _spy_notify_closed)
                 resp_rej = await approve_kanban_subtask(
                     child_rej.id,
                     SubtaskApproveRequest(approved=False, note="拒绝该操作"),
                     _=admin_session,
                 )
+                monkeypatch.setattr(_deliv_spy_mod, "notify_capability_approval_closed", _orig_notify_closed)
                 assert resp_rej["status"] == 0
+                assert closed_deliveries == [(child_rej.id, "拒绝该操作")]
                 failed_rej = await AIAgentTask.get_by_id(child_rej.id)
                 assert failed_rej is not None and failed_rej.status == "failed"
                 assert failed_rej.failure_reason is not None and "拒绝该操作" in failed_rej.failure_reason

@@ -6,7 +6,8 @@ from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 
 _BRIEF = (
-    "沙箱执行 Python 批量编排（可 await 已暴露 code_callable=True 工具并 asyncio.gather；"
+    "沙箱执行 Python 批量编排（可 await 已暴露 code_callable=True 工具；"
+    "asyncio.gather(a, b) 仅支持位置参数，禁传 return_exceptions 等关键字参数；"
     "发消息/出图/委派/find_tools 在外调；返回末行表达式与 print）。"
 )
 

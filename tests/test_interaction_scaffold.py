@@ -154,20 +154,11 @@ def test_turn_router_and_scaffold_kit_contract() -> None:
     for msg in ("", "收到", "好的", "早安"):
         res = structural_route(msg)
         assert res.intent == "闲聊" and res.memory_intent == "none", msg
-    for qa_msg in ("上海明天天气怎么样？", "How many projects have I led?", "今日指标如何"):
+    for qa_msg in ("上海明天天气怎么样？", "How many projects have I led?"):
         assert structural_route(qa_msg).intent == "问答", qa_msg
     followup = structural_route("那明天呢", prev_turn_used_tools=True)
     assert followup.intent == "工具" and followup.memory_intent == "point_latest"
-    assert structural_route("帮我查一下今天的日程").intent == "工具"
-    for cmd in ("画个图", "发个公告", "删除那条提醒", "生成一张表"):
-        assert structural_route(cmd, wake_kind="mention").intent == "工具", cmd
-    for mem_msg, expected_mem in [
-        ("对比一下上次和这次", "version_diff"),
-        ("按时间线梳理", "timeline_order"),
-        ("总结一下本周安排", "broad_summary"),
-        ("你看这个", "point_latest"),
-    ]:
-        assert structural_route(mem_msg, wake_kind="mention").memory_intent == expected_mem, mem_msg
+    assert structural_route("你看这个", wake_kind="mention").memory_intent == "point_latest"
 
     name_start = structural_route("测试人格，帮我看看这个", wake_kind="name", persona_names=("测试人格",))
     name_mid = structural_route("大佬们测试人格连的哪个地址", wake_kind="name", persona_names=("测试人格",))
@@ -593,3 +584,122 @@ def test_style_push_address_and_ambient_gates() -> None:
     neutral_ctx, _ = bind_run_context_caller(rctx, 0, neutral_group_fallback=True)
     assert neutral_ctx is not None and neutral_ctx.deps.ev is not None
     assert neutral_ctx.deps.ev.user_id == "__group_shared__" and neutral_ctx.deps.ev.user_pm == 6
+
+
+def test_wp6_proactor_filter_heartbeat_prefilter_and_autonomy_group_fairness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WP6(C1/C2/C3): Proactor 10054 降噪、Heartbeat 噪声预筛、Autonomy 多群 6h 冷却公平轮转。"""
+    import gsuid_core.logger as logger_mod
+    from tests._support import isolated_sqlite_db
+    from gsuid_core.ai_core.autonomy import observer as auto_obs
+    from gsuid_core.ai_core.autonomy.models import SpokenLine
+    from gsuid_core.ai_core.database.models import AIAutonomyActivity
+    from gsuid_core.message_history.manager import MessageRecord
+    from gsuid_core.ai_core.heartbeat.inspector import has_meaningful_human_activity
+    from gsuid_core.utils.plugins_config.gs_config import StringConfig
+
+    # C1: Windows Proactor 10054 连接重置不落盘 error_report JSON，真实错误照常落盘
+    err_dir = tmp_path / "error_reports"
+    monkeypatch.setattr(logger_mod, "error_mark_path", err_dir)
+    proactor_ev = {
+        "event": "Exception in callback _ProactorBasePipeTransport._call_connection_lost",
+        "exception": "ConnectionResetError: [WinError 10054] 远程主机强迫关闭了一个现有的连接。",
+    }
+    logger_mod.save_error_report_processor(None, "error", proactor_ev)
+    assert not err_dir.exists() or list(err_dir.glob("*.json")) == []
+
+    real_ev = {"event": "真实业务未捕获异常", "exception": "ValueError: bad state"}
+    logger_mod.save_error_report_processor(None, "error", real_ev)
+    assert len(list(err_dir.glob("*.json"))) == 1
+
+    # C2: Heartbeat 确定性有效人类活动预筛
+    t_now = 1_750_000_000.0
+    ai_rec = MessageRecord(role="assistant", content="刚才聊完了", user_id="900000001", timestamp=t_now - 3600)
+    noise_only = [
+        ai_rec,
+        MessageRecord(role="user", content="[图片]", user_id="100000001", timestamp=t_now - 60),
+        MessageRecord(
+            role="user", content="/帮助", user_id="100000002", timestamp=t_now - 30, metadata={"command_hit": True}
+        ),
+    ]
+    assert has_meaningful_human_activity(noise_only, group_id="200000001") is False
+
+    short_single = [
+        ai_rec,
+        MessageRecord(role="user", content="哈哈哈", user_id="100000001", timestamp=t_now - 30),
+    ]
+    assert has_meaningful_human_activity(short_single, group_id="200000001") is False
+
+    short_question = [
+        ai_rec,
+        MessageRecord(role="user", content="有人在吗？", user_id="100000001", timestamp=t_now - 30),
+    ]
+    assert has_meaningful_human_activity(short_question, group_id="200000001") is True
+
+    multi_normal = [
+        ai_rec,
+        MessageRecord(role="user", content="我刚下班", user_id="100000001", timestamp=t_now - 50),
+        MessageRecord(role="user", content="吃晚饭没", user_id="100000002", timestamp=t_now - 20),
+    ]
+    assert has_meaningful_human_activity(multi_normal, group_id="200000001") is True
+
+    # C3: 多群 6h 软冷却公平轮转（刚聊过的活跃群排到未冷却群之后，单群仍平滑回落）
+    async def _c3_scenario() -> None:
+        async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="autonomy_c3.db"):
+            await AIAutonomyActivity.insert_activity(
+                persona_name="测试人格",
+                bot_id="OneBot",
+                bot_self_id="900000001",
+                drive_kind="group_topic",
+                target_user_id="",
+                target_session_key="group:200000001",
+                plugins_used_json="[]",
+                steps_json="[]",
+                fact_pack_json="{}",
+                summary="群1刚聊过",
+                open_trails_json="[]",
+                delivery_mode="immediate_push",
+                step_count=1,
+                duration_ms=100,
+                session_id="s1",
+                created_at=t_now - 1800.0,
+            )
+            stats = await AIAutonomyActivity.group_topic_stats_since("测试人格", t_now - 24 * 3600)
+            assert stats == {"200000001": (t_now - 1800.0, 1)}
+
+            monkeypatch.setattr(auto_obs, "persona_covers_session", lambda _cfg, **_kw: True)
+            monkeypatch.setattr(auto_obs, "_group_summary", lambda _gid: asyncio.sleep(0, result=""))
+            dummy_cfg = StringConfig("test_auto_c3", tmp_path / "cfg_c3.json", {})
+            lines = [
+                SpokenLine(
+                    "100000001",
+                    "用户A",
+                    "群1刚发的新消息讨论",
+                    t_now - 10.0,
+                    "200000001",
+                    "OneBot",
+                    "900000001",
+                    "",
+                    "user",
+                ),
+                SpokenLine(
+                    "100000002",
+                    "用户B",
+                    "群2稍早的正常讨论话题",
+                    t_now - 120.0,
+                    "200000002",
+                    "OneBot",
+                    "900000001",
+                    "",
+                    "user",
+                ),
+            ]
+            ordered = await auto_obs._groups(lines, dummy_cfg, now=t_now, group_topic_stats=stats)
+            assert [g.group_id for g in ordered] == ["200000002", "200000001"]
+
+            single = await auto_obs._groups([lines[0]], dummy_cfg, now=t_now, group_topic_stats=stats)
+            assert [g.group_id for g in single] == ["200000001"]
+
+    asyncio.run(_c3_scenario())

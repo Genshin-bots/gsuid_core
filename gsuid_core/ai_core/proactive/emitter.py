@@ -23,6 +23,7 @@ Kanban 子任务转译 / Kanban 失败播报 / 工具主动发送等）。它在
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Dict, List, Literal, Optional
 from pathlib import Path
@@ -44,9 +45,45 @@ from gsuid_core.ai_core.proactive.policy import (
 # 主动消息统一网关（proactive/dispatcher.py），本模块直接复用其单例，
 # 不重复实现"防撞车 + 合并语境"语义。
 from gsuid_core.ai_core.proactive.dispatcher import get_dispatcher, make_target_key
+from gsuid_core.ai_core.agent_run.speech_policy import SpeechContext
 
 # 旧 dispatcher.register_send 兼容字面量集合。
 LegacyDispatcherSource = Literal["heartbeat", "task", "autonomy"]
+
+_ANGLE_AT_UID_RE = re.compile(r"<@([^<>\s]+)>")
+
+
+def build_proactive_speech_context(
+    event: Event,
+    message: str,
+    *,
+    source: str,
+    persona_name: str | None,
+    at_user_id: str | None = None,
+) -> SpeechContext:
+    """为主动/定时播报构造 SpeechContext：目标含非主人或公开群发时禁称主人称呼。"""
+    from gsuid_core.ai_core.utils import _is_master_user
+    from gsuid_core.ai_core.persona.settings import get_master_title
+
+    title = get_master_title(persona_name).strip()
+    if not title:
+        return SpeechContext(policy="free", forbid_title="")
+
+    mentioned: list[str] = [m.group(1).strip() for m in _ANGLE_AT_UID_RE.finditer(message or "") if m.group(1).strip()]
+    if at_user_id and at_user_id.strip():
+        mentioned.append(at_user_id.strip())
+    if mentioned:
+        if any(not _is_master_user(uid) for uid in mentioned):
+            return SpeechContext(policy="free", forbid_title=title)
+        return SpeechContext(policy="free", forbid_title="")
+
+    if not event.group_id:
+        uid = str(event.user_id or "").strip()
+        if not uid or not _is_master_user(uid):
+            return SpeechContext(policy="free", forbid_title=title)
+        return SpeechContext(policy="free", forbid_title="")
+
+    return SpeechContext(policy="free", forbid_title=title)
 
 
 def _channel_of_source(source: ProactiveSource) -> ProactiveChannel:
@@ -184,6 +221,7 @@ async def emit_proactive_message(
     at_user_id: Optional[str] = None,
     persona_name: Optional[str] = None,
     source_group_id: str = "",
+    user_text: str = "",
 ) -> bool:
     """统一主动消息出口（经过主动策略门与防撞车检查；沉默信号或无连接返回 False）。"""
     if not message or not message.strip() or is_silence_marker(message.strip()):
@@ -257,23 +295,31 @@ async def emit_proactive_message(
         _bag: Dict[str, object] = {}
         if pname:
             _bag["persona_name"] = pname
+        _speech_ctx = build_proactive_speech_context(
+            event,
+            out_msg,
+            source=source,
+            persona_name=pname,
+            at_user_id=at_user_id,
+        )
         _gr = pre_send_gate(
             out_msg,
             _bag,
-            user_text="",
+            user_text=user_text,
             channel="main",
             is_group=bool(event.group_id),
+            speech_ctx=_speech_ctx,
         )
         if _gr.decision is GateDecision.FUSE:
             logger.warning(t("log.ai.firewall_result_hit_ooc_red", p0="fuse", p1="proactive"))
             return False
-        if _gr.decision is GateDecision.REWRITE:
+        if _gr.decision is GateDecision.REWRITE or (_gr.defer_ooc and _gr.ooc_hit is not None):
             # 主动播报没有 run 可让人格重说，也不发罐头：不播报（§1.9）
             logger.warning(
                 t(
                     "log.ai.firewall_result_hit_ooc_red",
-                    p0=_gr.policy,
-                    p1=(_gr.ooc_hit.matched if _gr.ooc_hit is not None else ""),
+                    p0=(_gr.ooc_hit.category if _gr.ooc_hit is not None else _gr.policy),
+                    p1=(_gr.ooc_hit.matched if _gr.ooc_hit is not None else _gr.detail),
                 )
             )
             return False
@@ -292,6 +338,7 @@ async def emit_proactive_message(
             out_msg,
             ev=event,
             extra_metadata=extra_metadata,
+            ooc_check=False,
             at_user_id=at_user_id,
         )
     finally:

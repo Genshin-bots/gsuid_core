@@ -174,6 +174,8 @@ _RENDER_BOUNDARY = f"""【交付边界】
   禁止据此补写数字、价格、时间。禁止编造 task / artifact / find_images 之外的图链。
 - 同一任务只交付 **1 张**终稿图（勿将一份资料拆成多张连续出图）；单任务最多可成功渲染 **{MAX_RENDERS_PER_TASK} 次**，
   支持先渲染初版 → `read_image` 检视 → 修正 HTML 后重渲。
+- 仅渲染 HTML 信息图、图表或已有 img_ 原图的无重绘排版/拼图/加字；
+  若任务要求纯 AI 文生图、二次元立绘或插画绘制，直接简短说明本节点不提供绘画生图并返回，勿用 HTML/SVG 强行画人像。
 - 禁止：`send_message_by_ai` 及任何 bot 直发；出站只由主人格完成。
 - 返回值：1～3 句摘要（渲了什么、用了几张配图、缺字段），**只给出最终定稿的 1 个图片 res_ 句柄**（勿附作废草稿句柄）。
 """
@@ -536,7 +538,9 @@ def register_builtin_profiles() -> None:
             display_name="视觉渲染",
             prompt=_RENDER_PROMPT,
             when_to_use=(
-                "把已有事实包、对比表、指标或清单渲成 HTML 信息卡或图表。不接二次元插画、人物立绘或 Diffusion 生图。"
+                "把已有事实包、对比表、指标或清单渲成 HTML 信息卡或图表，"
+                "或对已有 img_ 原图做无重绘精准排版、拼图、水印与加字叠加。"
+                "不接 AI 文生图、重绘、换脸或 Diffusion 风格化生图。"
             ),
             match_keywords=[
                 "出图",
@@ -551,6 +555,10 @@ def register_builtin_profiles() -> None:
                 "render_agent",
                 "信息图",
                 "简报图",
+                "拼图",
+                "拼接",
+                "加字",
+                "水印",
             ],
             tool_packs=[],  # 禁 task_basics，避免 web 回填
             tool_names=[

@@ -99,8 +99,8 @@ def _get_execute_scheduled_task():
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    covers=["定时提醒、一次性提醒、循环提醒、明天叫我、每隔N分钟/每天/每周提醒"],
-    aliases=["定时任务", "设提醒", "闹钟", "循环提醒"],
+    covers=["定时提醒、一次性提醒、循环提醒、明天叫我、每隔N分钟/每天/每周/仅工作日提醒"],
+    aliases=["定时任务", "设提醒", "闹钟", "循环提醒", "工作日提醒"],
     code_callable=False,
 )
 async def schedule_task(
@@ -112,6 +112,7 @@ async def schedule_task(
     interval_value: int = 0,
     interval_type: str = "minutes",
     max_executions: int = 10,
+    weekdays_only: bool = False,
     source_seq: int = 0,
 ) -> str:
     """新建一次性或循环定时提醒（查/改/停先 find_tools；多步周期/复盘/调研走 register_kanban_task，勿塞本工具）。
@@ -125,6 +126,7 @@ async def schedule_task(
         interval_value: interval 间隔值(≥5分钟)
         interval_type: minutes/hours/days
         max_executions: 最大次数(上限150)
+        weekdays_only: interval 仅周一至周五执行（自动跳过周末）
         source_seq: 合批轮必填：触发消息序号
     """
     from gsuid_core.ai_core.buildin_tools.call_tool import bind_run_context_caller
@@ -135,6 +137,12 @@ async def schedule_task(
     ctx = bound_ctx
     kind = (mode or "").strip().lower()
     if kind == "once":
+        if weekdays_only:
+            return (
+                '⚠️ weekdays_only 仅支持循环任务（mode="interval"）。'
+                '若需每个工作日提醒请改用 mode="interval"；'
+                "一次性提醒请直接指定工作日 run_time 且不要开启 weekdays_only。"
+            )
         return await _add_once_task_impl(ctx, run_time=run_time or start_time, task_prompt=task_prompt)
     if kind == "interval":
         return await _add_interval_task_impl(
@@ -144,6 +152,7 @@ async def schedule_task(
             start_time=start_time or run_time,
             interval_type=interval_type,
             max_executions=max_executions,
+            weekdays_only=weekdays_only,
         )
     return "⚠️ mode 仅支持 'once'（一次性）或 'interval'（循环）。"
 
@@ -254,6 +263,7 @@ async def _add_interval_task_impl(
     start_time: str,
     interval_type: str = "minutes",
     max_executions: int = 10,
+    weekdays_only: bool = False,
 ) -> str:
     tool_ctx: ToolContext = ctx.deps
     ev = tool_ctx.ev
@@ -317,20 +327,23 @@ async def _add_interval_task_impl(
         now_shanghai = datetime.now(TZ_SHANGHAI)
 
         # 计算下次执行时间
+        from gsuid_core.ai_core.scheduled_task.executor import next_weekday_dt
+
         if start_datetime_value is not None:
             # 用户指定了开始时间 (YYYY-MM-DD HH:MM:SS 格式)
             # 从指定时间开始按间隔执行
             if start_datetime_value <= now_shanghai:
                 return f"⚠️ 开始时间必须在未来，当前时间: {now_shanghai.strftime('%Y-%m-%d %H:%M:%S')}"
-            next_run = start_datetime_value
+            next_run = next_weekday_dt(start_datetime_value) if weekdays_only else start_datetime_value
             trigger = None
-            start_date_for_interval = start_datetime_value
-            start_time_display = f"从 {start_datetime_value.strftime('%Y-%m-%d %H:%M')} 开始"
+            start_date_for_interval = next_run
+            start_time_display = f"从 {next_run.strftime('%Y-%m-%d %H:%M')} 开始"
         else:
             # 使用 interval trigger，从当前时间开始
-            next_run = now_shanghai + timedelta(seconds=interval_seconds)
+            raw_next = now_shanghai + timedelta(seconds=interval_seconds)
+            next_run = next_weekday_dt(raw_next) if weekdays_only else raw_next
             trigger = None
-            start_date_for_interval = now_shanghai
+            start_date_for_interval = next_run if weekdays_only and next_run != raw_next else now_shanghai
             start_time_display = None
 
         await AIScheduledTask.full_insert_data(
@@ -351,6 +364,7 @@ async def _add_interval_task_impl(
             current_executions=0,
             start_time=now_shanghai,
             next_run_time=next_run,
+            weekdays_only=bool(weekdays_only),
         )
 
         # 添加调度任务
@@ -375,11 +389,12 @@ async def _add_interval_task_impl(
                 replace_existing=True,
             )
 
+        weekday_line = "\n📅 执行日：仅工作日（自动跳过周末）" if weekdays_only else ""
         if start_time_display:
             return (
                 f"✅ 循环任务添加成功！\n"
                 f"📋 任务ID：{task_id}\n"
-                f"⏰ 执行时间：{start_time_display}\n"
+                f"⏰ 执行时间：{start_time_display}{weekday_line}\n"
                 f"🔒 最大执行次数：{max_executions}\n"
                 f"📝 任务内容：{task_prompt}"
             )
@@ -388,7 +403,7 @@ async def _add_interval_task_impl(
             return (
                 f"✅ 循环任务添加成功！\n"
                 f"📋 任务ID：{task_id}\n"
-                f"⏰ 执行间隔：每 {interval_value} {interval_unit}\n"
+                f"⏰ 执行间隔：每 {interval_value} {interval_unit}{weekday_line}\n"
                 f"🔒 最大执行次数：{max_executions}\n"
                 f"📝 任务内容：{task_prompt}"
             )
@@ -428,7 +443,7 @@ def _format_task_entry(task: AIScheduledTask, current_group_id: str) -> list[str
             interval_str = f"{hrs}小时{rem}分钟" if rem > 0 else f"{hrs}小时"
         else:
             interval_str = f"{mins}分钟"
-        lines.append(f"   间隔: 每 {interval_str}")
+        lines.append(f"   间隔: 每 {interval_str}{'（仅工作日）' if task.weekdays_only else ''}")
         if task.next_run_time:
             lines.append(f"   下次执行: {task.next_run_time.strftime('%Y-%m-%d %H:%M:%S')}")
         lines.append(f"   执行: {task.current_executions or 0}/{task.max_executions or MAX_EXECUTION_LIMIT} 次")
@@ -462,8 +477,17 @@ async def _load_mutable_task(ev: Event, task_id: str) -> Tuple[Optional[AISchedu
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    covers=["列出当前说话人的定时提醒清单与本群公开活跃定时任务（不含他人私有提醒）"],
-    aliases=["定时任务·列出", "定时任务·我设了哪些", "定时任务·本群提醒"],
+    covers=[
+        "列出/查看/管理当前说话人的定时任务、定时提醒、循环任务清单与本群活跃公开定时任务",
+    ],
+    aliases=[
+        "定时任务·列出",
+        "定时任务管理",
+        "查看定时任务",
+        "定时任务清单",
+        "定时任务·我设了哪些",
+        "定时任务·本群提醒",
+    ],
 )
 async def list_scheduled_tasks(
     ctx: RunContext[ToolContext],
@@ -536,8 +560,8 @@ async def list_scheduled_tasks(
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    covers=["查看某条提醒详情、这是谁设的"],
-    aliases=["定时任务·查询详情"],
+    covers=["查看某条定时任务或定时提醒的详情、状态、下次执行时间、这是谁设的"],
+    aliases=["定时任务·查询详情", "查看提醒详情", "定时任务详情"],
 )
 async def query_scheduled_task(
     ctx: RunContext[ToolContext],
@@ -596,6 +620,8 @@ async def query_scheduled_task(
     if task.task_type == "interval":
         interval_minutes = (task.interval_seconds or 0) // 60
         lines.append(f"⏰ 执行间隔: {interval_minutes} 分钟")
+        if task.weekdays_only:
+            lines.append("📅 仅工作日: 是（自动跳过周末）")
         lines.append(f"🔒 最大执行次数: {task.max_executions or MAX_EXECUTION_LIMIT}")
         lines.append(f"📈 已执行次数: {task.current_executions or 0}")
         if task.start_time:
@@ -629,8 +655,8 @@ async def query_scheduled_task(
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    covers=["改提醒时间或内容、改成后天、改到几点"],
-    aliases=["定时任务·改时间", "定时任务·修改提醒"],
+    covers=["修改/调整定时任务或提醒的时间、内容、执行次数、仅工作日开关"],
+    aliases=["定时任务·改时间", "定时任务·修改提醒", "修改定时任务", "编辑定时任务"],
     code_callable=False,
 )
 async def modify_scheduled_task(
@@ -639,12 +665,13 @@ async def modify_scheduled_task(
     task_prompt: Optional[str] = None,
     run_time: Optional[str] = None,
     max_executions: Optional[int] = None,
+    weekdays_only: Optional[bool] = None,
 ) -> str:
     """
-    修改一个定时任务（描述 / 执行时间 / 最大执行次数）
+    修改一个定时任务（描述 / 执行时间 / 最大执行次数 / 仅工作日）
 
     当用户想调整已设置的定时任务时调用此工具，触发场景如
-    "把那个任务改成…""定时任务的内容换一下""把时间改到后天""改成明晚8点""把循环次数改成 5 次"。
+    "把那个任务改成…""定时任务的内容换一下""把时间改到后天""改成明晚8点""改成仅工作日执行"。
     只能修改 pending 或 paused 状态的任务。
 
     重要：task_id 不能凭记忆猜测，须来自 list_scheduled_tasks 返回结果或群时间线中明确的
@@ -657,6 +684,7 @@ async def modify_scheduled_task(
         run_time: 新的执行时间，格式 "YYYY-MM-DD HH:MM:SS"，不修改则不传。必须是未来时间。
             一次性任务=新的触发时间；循环任务=下一次执行的时间（执行间隔保持不变）。
         max_executions: 新的最大执行次数，仅循环任务有效，不修改则不传
+        weekdays_only: 是否仅工作日执行（仅循环任务有效），不修改则不传
 
     Returns:
         操作结果信息
@@ -700,6 +728,21 @@ async def modify_scheduled_task(
             return "⚠️ 最大执行次数必须大于 0"
         update_data["max_executions"] = max_executions
 
+    if weekdays_only is not None and task.task_type != "interval":
+        return "⚠️ weekdays_only 仅支持循环任务，一次性任务无法设置仅工作日执行。"
+
+    if task.task_type == "interval":
+        eff_weekdays = bool(weekdays_only) if weekdays_only is not None else bool(task.weekdays_only)
+        if weekdays_only is not None:
+            update_data["weekdays_only"] = eff_weekdays
+        if eff_weekdays:
+            from gsuid_core.ai_core.scheduled_task.executor import _ensure_aware, next_weekday_dt
+
+            base_dt = new_trigger_dt or (_ensure_aware(task.next_run_time) if weekdays_only is not None else None)
+            if base_dt is not None and base_dt.weekday() >= 5:
+                new_trigger_dt = next_weekday_dt(base_dt)
+                update_data["next_run_time"] = new_trigger_dt
+
     if not update_data:
         return "⚠️ 未提供任何需要修改的内容"
 
@@ -709,8 +752,8 @@ async def modify_scheduled_task(
             update_data=update_data,
         )
 
-        # 时间变更需同步重排 APScheduler 调度，否则只改库不改实际触发时间
-        if new_trigger_dt is not None:
+        # 时间变更需同步重排 APScheduler 调度（暂停态仅更新库内计划时间，不复活 job）
+        if new_trigger_dt is not None and task.status == "pending":
             _reschedule_job_run_time(task, new_trigger_dt)
 
         changes = []
@@ -720,6 +763,8 @@ async def modify_scheduled_task(
             changes.append(f"执行时间→{new_trigger_dt.strftime('%Y-%m-%d %H:%M:%S')}")
         if max_executions is not None:
             changes.append(f"最大执行次数→{update_data['max_executions']}")
+        if weekdays_only is not None and task.task_type == "interval":
+            changes.append(f"仅工作日→{'是' if weekdays_only else '否'}")
         return f"✅ 任务已修改！\n📋 任务ID：{task_id}\n📝 更新内容：{', '.join(changes)}"
 
     except Exception as e:
@@ -772,8 +817,8 @@ def _reschedule_job_run_time(task: AIScheduledTask, new_dt: datetime) -> None:
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    covers=["取消/删掉已有提醒"],
-    aliases=["定时任务·取消", "定时任务·删掉提醒"],
+    covers=["取消/删掉/停止已有的定时任务、循环任务或提醒"],
+    aliases=["定时任务·取消", "定时任务·删掉提醒", "取消定时任务", "删除定时任务"],
     code_callable=False,
 )
 async def cancel_scheduled_task(
@@ -830,8 +875,8 @@ async def cancel_scheduled_task(
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    covers=["暂停循环提醒、先别响、别删"],
-    aliases=["定时任务·暂停"],
+    covers=["暂停循环定时任务或提醒、先别响、别删"],
+    aliases=["定时任务·暂停", "暂停定时任务"],
     code_callable=False,
 )
 async def pause_scheduled_task(
@@ -889,8 +934,8 @@ async def pause_scheduled_task(
 @ai_tools(
     category="self",
     capability_domain="定时任务",
-    covers=["恢复已暂停的循环提醒"],
-    aliases=["定时任务·恢复"],
+    covers=["恢复已暂停的循环定时任务或提醒"],
+    aliases=["定时任务·恢复", "恢复定时任务"],
     code_callable=False,
 )
 async def resume_scheduled_task(
@@ -926,8 +971,12 @@ async def resume_scheduled_task(
         return f"⚠️ 任务状态为 {task.status}，无法恢复"
 
     try:
+        from gsuid_core.ai_core.scheduled_task.executor import next_weekday_dt
+
         execute_scheduled_task = _get_execute_scheduled_task()
         next_run = datetime.now(TZ_SHANGHAI) + timedelta(seconds=task.interval_seconds or 0)
+        if task.weekdays_only:
+            next_run = next_weekday_dt(next_run)
 
         if scheduler.get_job(task_id):
             scheduler.remove_job(task_id)

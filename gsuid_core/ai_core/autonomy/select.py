@@ -12,6 +12,7 @@ from gsuid_core.ai_core.autonomy.models import (
 from gsuid_core.ai_core.relationship.zones import Zone, zone_of, is_at_least, zone_level_name
 
 CARE_COOLDOWN_SECONDS = 12 * 3600
+GROUP_TOPIC_COOLDOWN_SECONDS = 6 * 3600
 PRIVATE_LOOKBACK_SECONDS = 24 * 3600
 GROUP_LOOKBACK_SECONDS = 24 * 3600
 BUSY_SECONDS = 60
@@ -327,9 +328,8 @@ def pins_from_digest(digest: ObservationDigest) -> tuple[list[DeliveryPin], list
 
 
 def _is_broadcast_or_other_directed(text: str, user_id: str = "") -> bool:
-    if text.startswith("【") and any(k in text for k in ("7x24", "快讯", "自动签到")):
-        return True
-    if "自动签到已完成" in text:
+    # 仅过滤长段陈述式全角方括号自动播报，放行真人短句标签（如【求助】/【闲聊】/【重要】）与提问。
+    if text.startswith("【") and "】" in text[2:24] and len(text) >= 60 and "?" not in text and "？" not in text:
         return True
     if user_id:
         ats = [m.group(1) for m in re.finditer(r"@(\d+)", text)]

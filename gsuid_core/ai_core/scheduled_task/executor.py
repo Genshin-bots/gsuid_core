@@ -16,10 +16,12 @@ execute_scheduled_task 定时执行器
 - interval: 循环任务，执行后检查是否达到最大执行次数，若未达到则更新下次执行时间
 """
 
+from __future__ import annotations
+
 import json
 import time
 import random
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 from datetime import datetime, timedelta
 
 from pytz import timezone
@@ -34,6 +36,9 @@ from gsuid_core.ai_core.persona_reset.guard import is_persona_frozen
 
 from .models import AIScheduledTask
 from ..base_prompts import join_framework_constraints
+
+if TYPE_CHECKING:
+    from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
 
 TZ_SHANGHAI = timezone("Asia/Shanghai")
 
@@ -57,6 +62,149 @@ def _ensure_aware(dt: datetime | None) -> datetime | None:
     if dt.tzinfo is None:
         return TZ_SHANGHAI.localize(dt)
     return dt.astimezone(TZ_SHANGHAI)
+
+
+def next_weekday_dt(dt: datetime) -> datetime:
+    """若日期落在周六/周日，顺延至下周一同一时刻（保持时分秒不变）。"""
+    wd = dt.weekday()
+    if wd == 5:
+        return dt + timedelta(days=2)
+    if wd == 6:
+        return dt + timedelta(days=1)
+    return dt
+
+
+def advance_interval_run_time(
+    anchor: datetime | None,
+    now: datetime,
+    interval_sec: int,
+    *,
+    weekdays_only: bool = False,
+) -> datetime:
+    """推进循环任务下次触发时刻；`weekdays_only=True` 时自动跳过周末。"""
+    next_run = (anchor or now) + timedelta(seconds=interval_sec)
+    while interval_sec > 0 and next_run <= now:
+        next_run += timedelta(seconds=interval_sec)
+    if weekdays_only:
+        next_run = next_weekday_dt(next_run)
+        while interval_sec > 0 and next_run <= now:
+            next_run = next_weekday_dt(next_run + timedelta(seconds=interval_sec))
+    return next_run
+
+
+def _reschedule_interval_job(task_id: str, interval_sec: int, next_run: datetime) -> None:
+    from gsuid_core.aps import scheduler
+
+    if scheduler.get_job(task_id):
+        scheduler.remove_job(task_id)
+    scheduler.add_job(
+        func=execute_scheduled_task,
+        trigger="interval",
+        seconds=interval_sec,
+        start_date=next_run,
+        args=[task_id],
+        id=task_id,
+        replace_existing=True,
+    )
+
+
+async def _gate_scheduled_output(
+    raw_result: str,
+    *,
+    task: AIScheduledTask,
+    ev: Event,
+    sub_agent: GsCoreAIAgent,
+    bot_instance: Bot | None,
+) -> str:
+    """定时任务关会话前统一过出站闸门；命中 REWRITE/defer_ooc 允许 1 次无工具重写并复检。"""
+    from gsuid_core.ai_core.agent_errors import NO_RESULT_TEXT, ERROR_RESULT_PREFIX
+    from gsuid_core.ai_core.protocol_text import SILENCE_MARKERS, is_silence_marker
+
+    def _is_bypass(text: str) -> bool:
+        return (
+            not text
+            or is_silence_marker(text)
+            or any(m in text for m in SILENCE_MARKERS)
+            or text.startswith(ERROR_RESULT_PREFIX)
+            or text == NO_RESULT_TEXT
+        )
+
+    cand = raw_result.strip()
+    if _is_bypass(cand):
+        return raw_result
+    from gsuid_core.ai_core.outbound import rewrite_cq_at
+    from gsuid_core.ai_core.output_gate import pre_send_gate
+    from gsuid_core.ai_core.control.lines import TOOL_NAME_LEAK_NUDGE
+    from gsuid_core.ai_core.control.directive import GateResult, GateDecision
+    from gsuid_core.ai_core.proactive.emitter import build_proactive_speech_context
+    from gsuid_core.ai_core.control.policy_ring import master_title_directive
+    from gsuid_core.ai_core.agent_run.speech_policy import SpeechContext
+    from gsuid_core.ai_core.control.outbound_detectors import EXPOSED_TOOLS_EXTRA_KEY, build_ooc_warning
+
+    exposed = tuple(dict.fromkeys([*_SCHED_EXEC_TOOL_NAMES, *sub_agent._last_attempt_tool_calls]))
+
+    def _eval(text: str) -> tuple[str, SpeechContext, GateResult]:
+        rewritten_at = rewrite_cq_at(text)
+        speech_ctx = build_proactive_speech_context(
+            ev, rewritten_at, source="scheduled_task", persona_name=task.persona_name
+        )
+        extra: dict[str, object] = {EXPOSED_TOOLS_EXTRA_KEY: exposed}
+        if task.persona_name:
+            extra["persona_name"] = task.persona_name
+        gr = pre_send_gate(
+            rewritten_at,
+            extra,
+            user_text=task.task_prompt or "",
+            channel="main",
+            is_group=bool(ev.group_id),
+            speech_ctx=speech_ctx,
+        )
+        return rewritten_at, speech_ctx, gr
+
+    rewritten_at, speech_ctx, gr = _eval(cand)
+    if gr.decision is GateDecision.FUSE or (gr.decision is GateDecision.FALLBACK and not (gr.send_text or "").strip()):
+        return "<SILENCE>"
+    if gr.decision is GateDecision.REWRITE or (gr.defer_ooc and gr.ooc_hit is not None):
+        if gr.policy == "speech_policy" and gr.detail == "master_title" and speech_ctx.forbid_title:
+            retry_hint = master_title_directive(speech_ctx.forbid_title).observation
+        elif gr.ooc_hit is not None:
+            retry_hint = build_ooc_warning(gr.ooc_hit)
+        else:
+            retry_hint = gr.feedback or TOOL_NAME_LEAK_NUDGE
+        prev_dynamic = sub_agent.dynamic_tools
+        sub_agent.dynamic_tools = False
+        try:
+            rewritten_raw = await sub_agent.run(
+                user_message=retry_hint,
+                bot=bot_instance,
+                ev=ev,
+                tools=[],
+                return_mode="return",
+                budget_gate=True,
+                is_framework_injection=True,
+            )
+        finally:
+            sub_agent.dynamic_tools = prev_dynamic
+        rewritten = str(rewritten_raw).strip() if rewritten_raw else ""
+        if _is_bypass(rewritten):
+            return str(rewritten_raw) if rewritten_raw else "<SILENCE>"
+        rewritten_at2, _, gr2 = _eval(rewritten)
+        if (
+            gr2.decision is GateDecision.FUSE
+            or gr2.decision is GateDecision.REWRITE
+            or (gr2.defer_ooc and gr2.ooc_hit is not None)
+            or (gr2.decision is GateDecision.FALLBACK and not (gr2.send_text or "").strip())
+        ):
+            logger.warning(
+                t(
+                    "log.ai.firewall_result_hit_ooc_red",
+                    p0=(gr2.ooc_hit.category if gr2.ooc_hit is not None else gr2.policy),
+                    p1=(gr2.ooc_hit.matched if gr2.ooc_hit is not None else gr2.detail),
+                )
+            )
+            return "<SILENCE>"
+        return gr2.send_text or rewritten_at2
+    return gr.send_text or rewritten_at
 
 
 # 安全限制：最大循环执行次数
@@ -155,6 +303,23 @@ async def execute_scheduled_task(task_id: str) -> None:
         _schedule_overdue_job(task.task_id, "循环任务" if task.task_type == "interval" else "一次性任务", 0)
         return
 
+    # 仅工作日循环任务落在周末时零消耗跳过，不计入已执行次数并顺延至下个工作日。
+    if task.task_type == "interval" and task.weekdays_only:
+        now_sh = datetime.now(TZ_SHANGHAI)
+        if now_sh.weekday() >= 5:
+            interval_sec = task.interval_seconds or 0
+            next_run = advance_interval_run_time(
+                _ensure_aware(task.next_run_time), now_sh, interval_sec, weekdays_only=True
+            )
+            if task.status == "pending" and interval_sec > 0:
+                _reschedule_interval_job(task_id, interval_sec, next_run)
+            await AIScheduledTask.update_data_by_data(
+                select_data={"task_id": task_id},
+                update_data={"next_run_time": next_run},
+            )
+            logger.info(t("log.scheduler.skip_weekend_task", task_id=task_id, next_run=next_run))
+            return
+
     from gsuid_core.message_history import get_history_manager
     from gsuid_core.ai_core.proactive import resolve_event_session_identity
 
@@ -191,7 +356,7 @@ async def execute_scheduled_task(task_id: str) -> None:
 
     # 4. 派发 SubAgent 执行体完成任务，避免任务指令作为伪 user_input 污染用户主会话。
     try:
-        from gsuid_core.ai_core.gs_agent import GsCoreAIAgent, create_agent
+        from gsuid_core.ai_core.gs_agent import create_agent
         from gsuid_core.ai_core.proactive import emit_proactive_message
         from gsuid_core.ai_core.agent_errors import NO_RESULT_TEXT, ERROR_RESULT_PREFIX
         from gsuid_core.ai_core.protocol_text import SILENCE_MARKERS, is_silence_marker
@@ -244,6 +409,14 @@ async def execute_scheduled_task(task_id: str) -> None:
             "【定时任务执行】请完成以下任务，直接输出结果（不要有多余的解释）："
             f"\n\n任务内容：{task.task_prompt}{context_block}"
         )
+        from gsuid_core.ai_core.control.lines import master_title_ban_line
+        from gsuid_core.ai_core.proactive.emitter import build_proactive_speech_context
+
+        _ban_title = build_proactive_speech_context(
+            ev, "", source="scheduled_task", persona_name=task.persona_name
+        ).forbid_title
+        if _ban_title:
+            task_message += f"\n\n{master_title_ban_line(_ban_title)}"
 
         # 中性执行体：不注入 persona（"发不发"的判定必须在无人格上下文中做，
         # 见 plans/prod_session_review §4）。session_id 独立于真用户 session。
@@ -270,7 +443,7 @@ async def execute_scheduled_task(task_id: str) -> None:
         sub_agent_logger = sub_agent._session_logger
         sub_agent_log_files: list[str] = []
 
-        # 通过 SubAgent 执行任务（return_mode="return" 拿到文本），统一交由 emitter 播报。
+        # 通过 SubAgent 执行任务（return_mode="return" 拿到文本），先过统一闸门并允许 1 次重写。
         # finally 块确保关闭 SubAgent logger。
         try:
             result: str = await sub_agent.run(
@@ -281,6 +454,13 @@ async def execute_scheduled_task(task_id: str) -> None:
                 return_mode="return",
                 # 定时任务亦属自主花费：超额硬拦截（决策：autonomous 硬上限），ev 已带 scope。
                 budget_gate=True,
+            )
+            result = await _gate_scheduled_output(
+                str(result) if result else "",
+                task=task,
+                ev=ev,
+                sub_agent=sub_agent,
+                bot_instance=bot_instance,
             )
         finally:
             if sub_agent_logger is not None:
@@ -338,25 +518,16 @@ async def execute_scheduled_task(task_id: str) -> None:
                 interval_sec = task.interval_seconds or 0
                 now_sh = datetime.now(TZ_SHANGHAI)
                 anchor = _ensure_aware(task.next_run_time)
-                next_run = (anchor or now_sh) + timedelta(seconds=interval_sec)
-                while interval_sec > 0 and next_run <= now_sh:
-                    next_run += timedelta(seconds=interval_sec)
+                next_run = advance_interval_run_time(
+                    anchor,
+                    now_sh,
+                    interval_sec,
+                    weekdays_only=bool(task.weekdays_only),
+                )
 
                 # 如果任务处于 paused 状态，不要重新注册
                 if task.status == "pending":
-                    # 重新注册到调度器
-                    if scheduler.get_job(task_id):
-                        scheduler.remove_job(task_id)
-
-                    scheduler.add_job(
-                        func=execute_scheduled_task,
-                        trigger="interval",
-                        seconds=interval_sec,
-                        start_date=next_run,
-                        args=[task_id],
-                        id=task_id,
-                        replace_existing=True,
-                    )
+                    _reschedule_interval_job(task_id, interval_sec, next_run)
 
                 await AIScheduledTask.update_data_by_data(
                     select_data={"task_id": task_id},
@@ -422,6 +593,8 @@ async def execute_scheduled_task(task_id: str) -> None:
                 generator_log_files=sub_agent_log_files,
                 bot=bot_instance,
                 suppress_when_heartbeat_recent=False,
+                persona_name=task.persona_name,
+                user_text=task.task_prompt or "",
             )
             if sent:
                 logger.info(t("log.scheduler.sched_task_result_pushed_id", task_id=task_id))
@@ -514,12 +687,14 @@ def _register_pending_task(task: AIScheduledTask, schedule_overdue: Callable[[st
 
     if task.task_type == "interval":
         next_run = _ensure_aware(task.next_run_time)
+        if next_run and task.weekdays_only and next_run.weekday() >= 5:
+            next_run = next_weekday_dt(next_run)
         if next_run and next_run > datetime.now(TZ_SHANGHAI):
             scheduler.add_job(
                 func=execute_scheduled_task,
                 trigger="interval",
                 seconds=task.interval_seconds or 0,
-                start_date=task.next_run_time,
+                start_date=next_run,
                 args=[task.task_id],
                 id=task.task_id,
                 replace_existing=True,
@@ -528,7 +703,7 @@ def _register_pending_task(task: AIScheduledTask, schedule_overdue: Callable[[st
                 t(
                     "log.scheduler.sched_reloaded_recurring_task_load",
                     p0=task.task_id,
-                    p1=task.next_run_time,
+                    p1=next_run,
                 )
             )
             return True

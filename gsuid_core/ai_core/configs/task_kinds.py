@@ -52,6 +52,14 @@ def get_ai_task_kind(kind_id: str) -> AITaskKind | None:
     return _REGISTRY[kind_id] if kind_id in _REGISTRY else None
 
 
+def is_fast_task_kind(kind_id: str | None) -> bool:
+    """判断任务类型是否声明为快任务（思考强度自动钳位到 low）。"""
+    if not kind_id:
+        return False
+    spec = get_ai_task_kind(kind_id)
+    return bool(spec.fast) if spec is not None else False
+
+
 def list_ai_task_kinds() -> list[AITaskKind]:
     order = {g: i for i, g in enumerate(TASK_GROUP_ORDER)}
     return sorted(_REGISTRY.values(), key=lambda k: order[k.group])
