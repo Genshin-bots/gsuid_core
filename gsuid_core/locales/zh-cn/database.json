@@ -6,7 +6,7 @@
   "log.database.clean_repeat_user_found_records_total_cleanup": "[clean_repeat_user] 共查询到 {p0} 条记录",
   "log.database.connect_timeout_stop": "[数据库] 连接池耗尽/超时，停止重试: {e}",
   "log.database.create_ok": "[数据库] 核心数据库表创建成功!",
-  "log.database.deleting_historical_statistics_records_delete": "删除历史统计记录...",
+  "log.database.archive_historical_statistics_records": "[数据库] 已归档旧版统计文件 {name} 至 {dest}",
   "log.database.gscore_connection": "[GsCore] [数据库] 连接失败: {e}",
   "log.database.gscore_data_selected": "[GsCore数据库] 选择 {data}",
   "log.database.gscore_db_delete_row_data": "[GsCore数据库] 即将删除{row_data}",

@@ -5,7 +5,7 @@ from datetime import date as ymddate, datetime, timedelta
 from dataclasses import dataclass
 
 from sqlmodel import Field, Index, col, func, delete, select, update
-from sqlalchemy import UniqueConstraint, insert as sa_insert, tuple_, distinct
+from sqlalchemy import UniqueConstraint, tuple_, distinct
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import Select
@@ -49,16 +49,6 @@ class DashboardTypeStats(TypedDict):
 class DataType(enum.Enum):
     GROUP = "group"
     USER = "user"
-
-
-class AnalysisInsertRow(TypedDict):
-    data_type: DataType
-    target_id: str
-    command_name: str
-    command_count: int
-    date: ymddate
-    bot_id: str
-    bot_self_id: str
 
 
 # on_message() 默认 unique_id=uuid4()；落库 command_name 即该串
@@ -468,50 +458,6 @@ class CoreDataAnalysis(BaseIDModel, table=True):
     bot_self_id: str = Field(title="机器人自身ID", index=True, max_length=64)
 
     @classmethod
-    async def replace_day_snapshot(
-        cls,
-        datas: Sequence["CoreDataAnalysis"],
-    ) -> None:
-        """用内存里拼好的当天全量行覆盖对应 (date, bot_id, bot_self_id) 切片。空列表不写库。"""
-        if not datas:
-            return
-        await cls._replace_day_snapshot(datas)
-
-    @classmethod
-    @with_session_budget(_ANALYSIS_SNAPSHOT_BUDGET_S)
-    async def _replace_day_snapshot(
-        cls,
-        session: AsyncSession,
-        datas: Sequence["CoreDataAnalysis"],
-    ) -> None:
-        slices: set[tuple[ymddate, str, str]] = set()
-        payloads: list[AnalysisInsertRow] = []
-        for row in datas:
-            slices.add((row.date, row.bot_id, row.bot_self_id))
-            payloads.append(
-                {
-                    "data_type": row.data_type,
-                    "target_id": row.target_id,
-                    "command_name": row.command_name,
-                    "command_count": row.command_count,
-                    "date": row.date,
-                    "bot_id": row.bot_id,
-                    "bot_self_id": row.bot_self_id,
-                }
-            )
-        for day, bot_id, bot_self_id in slices:
-            await session.execute(
-                delete(cls).where(
-                    col(cls.date) == day,
-                    col(cls.bot_id) == bot_id,
-                    col(cls.bot_self_id) == bot_self_id,
-                )
-            )
-        chunk = _base_models._UPSERT_CHUNK
-        for start in range(0, len(payloads), chunk):
-            await session.execute(sa_insert(cls), payloads[start : start + chunk])
-
-    @classmethod
     async def upsert_command_counts(
         cls,
         datas: Sequence["CoreDataAnalysis"],
@@ -553,70 +499,6 @@ class CoreDataAnalysis(BaseIDModel, table=True):
         query = delete(cls).where(cls.date < days_ago)  # type: ignore
         await session.execute(query)
         await session.commit()
-
-    # TODO
-    # 几个版本之后删除
-    @classmethod
-    @with_session
-    async def update_summary(
-        cls,
-        session: AsyncSession,
-    ):
-        # 查询最近6天内所有记录，统计唯一 target_id 数量
-        recent_days = ymddate.today() - timedelta(days=6)
-        result = (
-            select(
-                col(cls.date),
-                col(cls.bot_id),
-                col(cls.bot_self_id),
-                col(cls.data_type),
-                func.count(distinct(col(cls.target_id))).label("count"),
-            )  # type: ignore
-            .where(cls.date >= recent_days)
-            .group_by(
-                col(cls.date),
-                col(cls.bot_id),
-                col(cls.bot_self_id),
-                col(cls.data_type),
-            )
-        )
-        rows = (await session.execute(result)).all()
-
-        # 聚合数据，按(date, bot_id, bot_self_id)分组
-        summary_map = {}
-        for date, bot_id, bot_self_id, data_type, count in rows:
-            key = (date, bot_id, bot_self_id)
-            if key not in summary_map:
-                summary_map[key] = {
-                    "date": date,
-                    "bot_id": bot_id,
-                    "bot_self_id": bot_self_id,
-                    "user_count": 0,
-                    "group_count": 0,
-                }
-            if data_type == DataType.USER:
-                summary_map[key]["user_count"] = count
-            elif data_type == DataType.GROUP:
-                summary_map[key]["group_count"] = count
-
-        # 构造 CoreDataSummary 实例并批量更新
-        insert_summary = []
-        for v in summary_map.values():
-            insert_summary.append(
-                CoreDataSummary(
-                    date=v["date"],
-                    bot_id=v["bot_id"],
-                    bot_self_id=v["bot_self_id"],
-                    user_count=v["user_count"],
-                    group_count=v["group_count"],
-                )
-            )
-        if insert_summary:
-            await CoreDataSummary.batch_insert_data_with_update(
-                insert_summary,
-                ["user_count", "group_count"],
-                ["date", "bot_id", "bot_self_id"],
-            )
 
     @classmethod
     @with_read_session

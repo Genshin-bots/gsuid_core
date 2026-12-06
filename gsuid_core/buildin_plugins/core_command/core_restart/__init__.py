@@ -7,9 +7,9 @@ from gsuid_core.gss import gss
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.server import core_shutdown_execute
 
 from .restart import restart_message, restart_genshinuid
-from ..core_status.command_global_val import save_global_val
 
 sv_core_config = SV("Core管理", pm=0)
 
@@ -36,5 +36,5 @@ async def send_restart_msg(bot: Bot, ev: Event):
 async def send_shutdown_msg(bot: Bot, ev: Event):
     logger.warning(t("log.core.gscore_shutdown_start"))
     await bot.send(await bot.t("🔔 正在执行[gs关闭Core]..."))
-    await save_global_val()
+    await core_shutdown_execute()
     os._exit(0)

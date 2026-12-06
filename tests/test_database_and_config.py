@@ -6,7 +6,7 @@ import json as _json
 import asyncio
 from types import SimpleNamespace
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 import pytest
 from sqlalchemy import text
@@ -2027,5 +2027,469 @@ def test_ai_statistics_range_and_detail_contracts(tmp_path: Path, monkeypatch: p
             users = await mgr.get_active_users_by_range(day1, day2, limit=10)
             # day1(3, 20) + day2 live(2, 10)，跳过 DB 中 day2(99, 999) 的重复行
             assert users == [{"group_id": "group_1", "user_id": "100000001", "ai_interaction": 5, "message_count": 30}]
+
+    asyncio.run(_scenario())
+
+
+def test_global_val_restart_persistence_and_load_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """核心统计重启回载：无明细 Summary 不归零、三态加载闸门与自愈合并、并发快照、日切与旧文件归档。"""
+    import logging
+    import datetime
+
+    import gsuid_core.global_val as gv
+    import gsuid_core.utils.database.startup as db_startup
+    import gsuid_core.buildin_plugins.core_command.core_status as core_status_mod
+    from gsuid_core.aps import scheduler
+    from gsuid_core.bot import Bot, _Bot
+    from gsuid_core.models import Event, Message
+    from gsuid_core.handler import count_data
+    from gsuid_core.trigger import Trigger
+    from gsuid_core.utils.database.global_val_models import (
+        DataType,
+        CoreTraffic,
+        CoreDataSummary,
+        CoreDataAnalysis,
+    )
+
+    class _CaptureBot(Bot):
+        def __init__(self, ev: Event) -> None:
+            super().__init__(_Bot("onebot"), ev)
+            self.sent: list[str] = []
+
+        async def send(
+            self,
+            message: Message | list[Message] | str | bytes | list[str],
+            at_sender: bool = False,
+            extra_metadata: Mapping[str, object] | None = None,
+            wait_recall: bool = False,
+        ) -> list[str] | None:
+            del at_sender, extra_metadata, wait_recall
+            self.sent.append(str(message))
+            return None
+
+    def _reset_gv_state() -> None:
+        gv.clear_runtime_global_val()
+        gv._load_ok = False
+        gv._traffic_load_ok = False
+        gv._traffic_load_fail_logged = False
+        gv._traffic_skip_warned = False
+        gv._traffic_saved = None
+        gv.bot_traffic.update(gv._empty_bot_traffic())
+
+    async def _scenario() -> None:
+        async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="global-val-persist.db"):
+            today = datetime.date.today()
+            yesterday = today - datetime.timedelta(days=1)
+
+            # 1. Summary 存在但 CoreDataAnalysis 为空（纯聊天/无命令日）：重启回载必须保留计数与用户/群下界
+            _reset_gv_state()
+            await CoreDataSummary.batch_insert_data_with_update(
+                [
+                    CoreDataSummary(
+                        receive=50,
+                        send=20,
+                        command=10,
+                        image=3,
+                        user_count=8,
+                        group_count=2,
+                        date=today,
+                        bot_id="onebot",
+                        bot_self_id="900000001",
+                    )
+                ],
+                ["receive", "send", "command", "image", "user_count", "group_count"],
+                ["date", "bot_id", "bot_self_id"],
+            )
+            assert await gv.load_all_global_val() is True
+            loaded_pv = gv.get_platform_val("onebot", "900000001")
+            assert (loaded_pv["receive"], loaded_pv["send"], loaded_pv["command"], loaded_pv["image"]) == (
+                50,
+                20,
+                10,
+                3,
+            )
+            assert (loaded_pv["user_count"], loaded_pv["group_count"]) == (8, 2)
+
+            sp_only = await gv.get_sp_val("onebot", "900000001", today)
+            assert sp_only["receive"] == 50 and sp_only["user_count"] == 8
+            all_only = await gv.get_global_val(None, None, 0)
+            assert all_only["receive"] == 50 and all_only["group_count"] == 2
+
+            # 触发一次命令后：user_count/group_count 保持下界不倒退，写库后单调增长
+            loaded_pv["receive"] += 1
+            ev = Event("onebot", "900000001", "m1", "group", "group_1", "100000001", {}, 6, real_bot_id="onebot")
+
+            async def _noop_cmd(_bot: Bot, _ev: Event) -> None:
+                return None
+
+            trig = Trigger("command", "测试命令", _noop_cmd)
+            await count_data(ev, trig)
+            await gv.save_all_global_val(0)
+            row = await CoreDataSummary.base_select_data(date=today, bot_id="onebot", bot_self_id="900000001")
+            assert row is not None
+            assert (row.receive, row.send, row.command, row.image, row.user_count, row.group_count) == (
+                51,
+                20,
+                11,
+                3,
+                8,
+                2,
+            )
+
+            # 2. 读库失败时闸门拦截写库（防 0 覆盖）；恢复后自动重试并合并加载前增量
+            _reset_gv_state()
+            orig_summary_select = CoreDataSummary.select_rows
+
+            async def _fail_summary(**_kw: object) -> Sequence[CoreDataSummary]:
+                raise OperationalError("SELECT", {}, Exception("db down"))
+
+            monkeypatch.setattr(CoreDataSummary, "select_rows", classmethod(lambda cls, **kw: _fail_summary(**kw)))
+            assert await gv.load_all_global_val() is False
+            gv.get_platform_val("onebot", "900000001")["receive"] += 3
+            await gv.save_all_global_val(0)
+            monkeypatch.setattr(CoreDataSummary, "select_rows", orig_summary_select)
+
+            still_safe = await CoreDataSummary.base_select_data(date=today, bot_id="onebot", bot_self_id="900000001")
+            assert still_safe is not None and still_safe.receive == 51
+
+            # DB 恢复后再保存：合并 51 + 3 = 54，不丢增量也不归零
+            await gv.save_all_global_val(0)
+            merged_row = await CoreDataSummary.base_select_data(date=today, bot_id="onebot", bot_self_id="900000001")
+            assert merged_row is not None and merged_row.receive == 54
+
+            # 新 Bot 首发写入不受闸门误杀
+            gv.get_platform_val("onebot", "900000002")["receive"] += 7
+            await gv.save_all_global_val(0)
+            new_bot_row = await CoreDataSummary.base_select_data(date=today, bot_id="onebot", bot_self_id="900000002")
+            assert new_bot_row is not None and new_bot_row.receive == 7
+
+            # 3. 单 Bot 明细加载失败只阻塞该 Bot，其余 Bot 照常保存；重复失败降级 debug 不刷屏
+            _reset_gv_state()
+            orig_analysis_select = CoreDataAnalysis.select_rows
+
+            async def _fail_bot1_analysis(distinct: bool = False, **kw: object) -> Sequence[CoreDataAnalysis]:
+                if "bot_self_id" in kw and kw["bot_self_id"] == "900000001":
+                    raise OperationalError("SELECT", {}, Exception("bot1 locked"))
+                return await orig_analysis_select(distinct=distinct, **kw)
+
+            def _info_levels() -> list[str]:
+                return [r.levelname for r in caplog.records if r.name == "GsCore" and r.levelno >= logging.INFO]
+
+            with caplog.at_level(logging.INFO, logger="GsCore"):
+                caplog.clear()
+                monkeypatch.setattr(
+                    CoreDataAnalysis, "select_rows", classmethod(lambda cls, **kw: _fail_bot1_analysis(**kw))
+                )
+                assert await gv.load_all_global_val() is False
+                assert ("onebot", "900000001") in gv.bot_load_failed
+                assert ("onebot", "900000002") in gv.bot_loaded
+                levels_first = _info_levels()
+                assert "ERROR" in levels_first and "SUCCESS" not in levels_first
+
+                gv.get_platform_val("onebot", "900000001")["receive"] += 2
+                gv.get_platform_val("onebot", "900000002")["receive"] += 4
+                caplog.clear()
+                await gv.save_all_global_val(0)
+                # 首次跳过写库打一次 WARNING，之后同 Bot 持续失败全部降级为 DEBUG
+                assert _info_levels() == ["WARNING"]
+
+                caplog.clear()
+                await gv.save_all_global_val(0)
+                assert _info_levels() == []
+
+                b1 = await CoreDataSummary.base_select_data(date=today, bot_id="onebot", bot_self_id="900000001")
+                b2 = await CoreDataSummary.base_select_data(date=today, bot_id="onebot", bot_self_id="900000002")
+                assert b1 is not None and b1.receive == 54
+                assert b2 is not None and b2.receive == 11
+
+                monkeypatch.setattr(CoreDataAnalysis, "select_rows", orig_analysis_select)
+                caplog.clear()
+                await gv.save_all_global_val(0)
+                assert _info_levels() == ["SUCCESS"]
+                b1_recovered = await CoreDataSummary.base_select_data(
+                    date=today, bot_id="onebot", bot_self_id="900000001"
+                )
+                assert b1_recovered is not None and b1_recovered.receive == 56
+
+            # 脏集合写失败回补 + 遍历期间并发新增 Bot 不抛 RuntimeError
+            gv.mark_command_dirty("onebot", "900000001", DataType.USER, "100000001", "测试命令")
+            orig_upsert = CoreDataAnalysis.upsert_command_counts
+
+            async def _fail_upsert(_rows: Sequence[CoreDataAnalysis]) -> None:
+                gv.get_platform_val("onebot", "900000099")["receive"] += 1
+                raise OperationalError("INSERT", {}, Exception("write busy"))
+
+            monkeypatch.setattr(
+                CoreDataAnalysis, "upsert_command_counts", classmethod(lambda cls, rows: _fail_upsert(rows))
+            )
+            await gv.save_all_global_val(0)
+            assert (DataType.USER, "100000001", "测试命令") in gv.bot_dirty["onebot"]["900000001"]
+            monkeypatch.setattr(CoreDataAnalysis, "upsert_command_counts", orig_upsert)
+
+            # 4. CoreTraffic 加载闸门 + 日切写入昨日日期并清空运行态
+            gv._traffic_load_ok = False
+            gv._traffic_saved = None
+            gv.bot_traffic.update(gv._empty_bot_traffic())
+            await CoreTraffic.batch_insert_data_with_update(
+                [CoreTraffic(max_qps=12.5, total_count=40, total_time=8.0, date=today)],
+                ["max_qps", "total_count", "total_time"],
+                ["date"],
+            )
+            assert await gv.load_bot_max_qps() is True
+            gv.bot_traffic["total_count"] += 5
+            await gv.rollover_global_val()
+            assert gv.bot_val == {} and gv.bot_dirty == {} and gv.bot_summary_saved == {}
+            assert gv.bot_loaded == set() and gv.bot_load_failed == set() and gv._load_ok is True
+            assert gv.bot_traffic["total_count"] == 0 and gv._traffic_load_ok is True
+            y_summary = await CoreDataSummary.base_select_data(date=yesterday, bot_id="onebot", bot_self_id="900000001")
+            y_traffic = await CoreTraffic.base_select_data(date=yesterday)
+            assert y_summary is not None and y_summary.receive == 56
+            assert y_traffic is not None and y_traffic.total_count == 45
+
+            # 5. move_database 归档旧版 JSON 而不是删除
+            fake_global_dir = tmp_path / "legacy_global"
+            fake_global_dir.mkdir()
+            legacy_file = fake_global_dir / "old_stats.json"
+            legacy_file.write_text('{"receive": 9}', encoding="utf-8")
+            monkeypatch.setattr(db_startup, "global_val_path", fake_global_dir)
+            monkeypatch.setattr(db_startup, "get_res_path", lambda: tmp_path / "data" / "res")
+            await db_startup.move_database()
+            assert not legacy_file.exists()
+            archived = fake_global_dir / "_legacy_backup" / "old_stats.json"
+            assert archived.is_file() and archived.read_text(encoding="utf-8") == '{"receive": 9}'
+
+            # 6. 定时任务覆盖 0 点（不再 hour=1-23）且按每 2 分钟同步
+            sync_job = next(j for j in scheduler.get_jobs() if j.func is core_status_mod._scheduled_save_global_val_all)
+            fields = {f.name: str(f) for f in sync_job.trigger.fields}
+            assert fields["hour"] == "*" and fields["minute"] == "*/2"
+
+            # 7a. 日切重试合并：昨日加载失败但在 00:00 前恢复的 Bot 与流量可救回全天增量
+            gv.bot_load_failed.add(("onebot", "900000001"))
+            gv.get_platform_val("onebot", "900000001")["receive"] += 9
+            gv._traffic_load_ok = False
+            gv._traffic_saved = None
+            gv.bot_traffic["total_count"] += 100
+            await gv.rollover_global_val()
+            y_summary2 = await CoreDataSummary.base_select_data(
+                date=yesterday, bot_id="onebot", bot_self_id="900000001"
+            )
+            y_traffic2 = await CoreTraffic.base_select_data(date=yesterday)
+            assert y_summary2 is not None and y_summary2.receive == 65
+            assert y_traffic2 is not None and y_traffic2.total_count == 145
+
+            # 7b. 日切时 DB 仍故障：跳过覆盖昨日基线，但仍清理运行态并解锁新日
+            orig_traffic_select = CoreTraffic.select_rows
+
+            async def _fail_traffic(**_kw: object) -> Sequence[CoreTraffic]:
+                raise OperationalError("SELECT", {}, Exception("traffic locked"))
+
+            monkeypatch.setattr(
+                CoreDataAnalysis, "select_rows", classmethod(lambda cls, **kw: _fail_bot1_analysis(**kw))
+            )
+            monkeypatch.setattr(CoreTraffic, "select_rows", classmethod(lambda cls, **kw: _fail_traffic(**kw)))
+            gv.bot_load_failed.add(("onebot", "900000001"))
+            gv.get_platform_val("onebot", "900000001")["receive"] += 3
+            gv._traffic_load_ok = False
+            gv._traffic_saved = None
+            gv.bot_traffic["total_count"] += 7
+            await gv.rollover_global_val()
+            monkeypatch.setattr(CoreDataAnalysis, "select_rows", orig_analysis_select)
+            monkeypatch.setattr(CoreTraffic, "select_rows", orig_traffic_select)
+            y_summary3 = await CoreDataSummary.base_select_data(
+                date=yesterday, bot_id="onebot", bot_self_id="900000001"
+            )
+            y_traffic3 = await CoreTraffic.base_select_data(date=yesterday)
+            assert y_summary3 is not None and y_summary3.receive == 65
+            assert y_traffic3 is not None and y_traffic3.total_count == 145
+            assert gv._load_ok is True and gv._traffic_load_ok is True
+
+            # 8. 状态命令：群聊只统计本群调用（无记录归 0 不串到用户桶），私聊无记录不报错
+            from typing import Literal
+
+            pv_status = gv.get_platform_val("onebot", "900000001")
+            pv_status["group"]["group_1"] = {"cmd_a": 2, "cmd_b": 1}
+            pv_status["group"]["group_2"] = {"cmd_a": 5}
+            pv_status["user"]["100000001"] = {"cmd_a": 8}
+
+            status_cases: tuple[tuple[Literal["group", "direct"], str | None, str, int], ...] = (
+                ("group", "group_1", "100000001", 3),
+                ("group", "group_3", "100000001", 0),
+                ("direct", None, "100000001", 8),
+                ("direct", None, "100000002", 0),
+            )
+            for user_type, group_id, user_id, expected_session_calls in status_cases:
+                status_ev = Event(
+                    "onebot",
+                    "900000001",
+                    "m_status",
+                    user_type,
+                    group_id,
+                    user_id,
+                    {},
+                    0,
+                    real_bot_id="onebot",
+                )
+                cap_bot = _CaptureBot(status_ev)
+                await core_status_mod.send_core_status_msg(cap_bot, status_ev)
+                assert len(cap_bot.sent) == 1
+                assert cap_bot.sent[0].endswith(f"当前会话调用：{expected_session_calls}")
+
+        _reset_gv_state()
+
+    asyncio.run(_scenario())
+
+
+def test_ai_statistics_reload_retry_latency_and_rollover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AI 统计重启保真：延迟加权回载、原子防半截污染、失败重试合并、缺表自愈与日切解锁。"""
+    import datetime
+
+    import gsuid_core.ai_core.statistics.manager as stats_mod
+    from gsuid_core.aps import scheduler
+    from gsuid_core.ai_core.configs.ai_config import ai_config
+    from gsuid_core.ai_core.statistics.models import (
+        AIDailyStatistics,
+        AIHeartbeatMetrics,
+        AIRAGMissStatistics,
+    )
+    from gsuid_core.ai_core.statistics.manager import StatisticsManager
+
+    def _new_mgr(day: str) -> StatisticsManager:
+        mgr = object.__new__(StatisticsManager)
+        mgr._initialized = True
+        mgr._today = day
+        mgr._bot_state = stats_mod.BotState()
+        mgr._rag = {"hit": 0, "miss": 0, "documents": {}}
+        mgr._loaded = False
+        mgr._persist_lock = None
+        mgr._persist_lock_loop = None
+        mgr._hourly_perf = {}
+        return mgr
+
+    async def _scenario() -> None:
+        async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="ai-stats-persist.db") as (test_engine, _maker):
+            # 与 manager 的 _today 同源：未加载时 persist_all_stats 会把 _today 刷成真实当天
+            day = datetime.datetime.now().strftime("%Y-%m-%d")
+            mgr1 = _new_mgr(day)
+            mgr1._loaded = True
+            mgr1.record_token_usage("model-a", "chat", 1000, 200, request_count=20)
+            for _ in range(19):
+                mgr1.record_latency(1.0)
+            mgr1.record_latency(5.0)
+            mgr1.record_rag_hit("doc1", "guide")
+            mgr1.record_rag_miss()
+            assert await mgr1.persist_all_stats() is True
+
+            # 空闲周期（dirty=False）不再重复写 DB
+            write_hits: list[int] = []
+            orig_daily_upsert = AIDailyStatistics.upsert_daily_stats
+
+            async def _spy_upsert(date: str, **kwargs: object) -> bool:
+                write_hits.append(1)
+                return await orig_daily_upsert(date=date, **kwargs)
+
+            monkeypatch.setattr(
+                AIDailyStatistics, "upsert_daily_stats", classmethod(lambda cls, date, **kw: _spy_upsert(date, **kw))
+            )
+            assert await mgr1.persist_all_stats() is True
+            assert write_hits == []
+            monkeypatch.setattr(AIDailyStatistics, "upsert_daily_stats", orig_daily_upsert)
+
+            # 1. 重启回载延迟分布不失真：sample_count=20, avg=1.2, p95=5.0；新加 1 条样本不剧烈偏移
+            mgr2 = _new_mgr(day)
+            assert await mgr2.load_today_data_from_db() is True
+            assert mgr2._bot_state.latencies.count == 20
+            assert mgr2._bot_state.latencies.avg == pytest.approx(1.2)
+            assert mgr2._bot_state.latencies.p95 == pytest.approx(5.0)
+            mgr2.record_latency(3.0)
+            assert mgr2._bot_state.latencies.count == 21
+            assert mgr2._bot_state.latencies.avg == pytest.approx((1.2 * 20 + 3.0) / 21)
+            # 21 样本的 95 分位下标为 19（[1.0]*19 + [3.0, 5.0] -> 3.0）；再加 1 个 20.0 异常值仍保持 5.0
+            assert mgr2._bot_state.latencies.p95 == pytest.approx(3.0)
+            mgr2.record_latency(20.0)
+            assert mgr2._bot_state.latencies.count == 22
+            assert mgr2._bot_state.latencies.p95 == pytest.approx(5.0)
+            # 幂等保护：已加载后再调用 load_today_data_from_db 不重复计数
+            assert await mgr2.load_today_data_from_db() is True
+            assert mgr2._bot_state.total_tokens["input"] == 1000
+
+            # 2. 半截加载失败不污染内存、跳过写库；恢复后重试合并加载前增量且不重复计数
+            mgr3 = _new_mgr(day)
+            orig_hb_get = AIHeartbeatMetrics.get_daily_data
+
+            async def _fail_hb(date: str) -> list[AIHeartbeatMetrics]:
+                del date
+                raise OperationalError("SELECT", {}, Exception("hb table locked"))
+
+            monkeypatch.setattr(AIHeartbeatMetrics, "get_daily_data", classmethod(lambda cls, date: _fail_hb(date)))
+            assert await mgr3.load_today_data_from_db() is False
+            assert mgr3._loaded is False
+            assert mgr3._bot_state.total_tokens["input"] == 0
+
+            mgr3.record_token_usage("model-a", "chat", 250, 50, request_count=1)
+            assert await mgr3.persist_all_stats() is False
+            db_before = await AIDailyStatistics.get_daily_stats(day)
+            assert db_before is not None and db_before.total_input_tokens == 1000
+
+            monkeypatch.setattr(AIHeartbeatMetrics, "get_daily_data", orig_hb_get)
+            # 保持测试日期而非系统当前日期
+            assert await mgr3.load_today_data_from_db(update_today=False) is True
+            assert mgr3._bot_state.total_tokens["input"] == 1250
+            assert mgr3._bot_state.dirty is True
+            assert await mgr3.persist_all_stats() is True
+            db_after = await AIDailyStatistics.get_daily_stats(day)
+            assert db_after is not None and db_after.total_input_tokens == 1250
+
+            # 3. 运行期中途开启 AI 时若表缺失，自动补建表并恢复回载与落库
+            async with test_engine.begin() as conn:
+                await conn.execute(text("DROP TABLE aidailystatistics"))
+
+            import gsuid_core.utils.database.startup as db_startup
+
+            created_calls: list[int] = []
+
+            async def _recreate_tables() -> None:
+                created_calls.append(1)
+                async with test_engine.begin() as conn:
+                    await conn.run_sync(AIDailyStatistics.metadata.create_all)
+
+            monkeypatch.setattr(ai_config.get_config("enable"), "data", True)
+            monkeypatch.setattr(db_startup, "ensure_core_database_tables", _recreate_tables)
+            mgr4 = _new_mgr(day)
+            mgr4.record_token_usage("model-a", "chat", 88, 12, request_count=1)
+            assert await mgr4.load_today_data_from_db(update_today=False) is True
+            assert created_calls == [1] and mgr4._loaded is True
+            assert await mgr4.persist_all_stats() is True
+            recreated = await AIDailyStatistics.get_daily_stats(day)
+            assert recreated is not None and recreated.total_input_tokens == 88
+
+            # 4. 日切：即使前一日未加载也重置每日计数（含 RAG）并解锁新日 _loaded=True
+            mgr5 = _new_mgr(day)
+            mgr5.record_rag_hit("doc1", "guide")
+            mgr5.record_rag_miss()
+            monkeypatch.setattr(AIHeartbeatMetrics, "get_daily_data", classmethod(lambda cls, date: _fail_hb(date)))
+            await mgr5.persist_and_reset_daily()
+            monkeypatch.setattr(AIHeartbeatMetrics, "get_daily_data", orig_hb_get)
+            assert mgr5._loaded is True
+            assert mgr5._rag["hit"] == 0 and mgr5._rag["miss"] == 0
+            rag_still_safe = await AIRAGMissStatistics.get_daily_data(day)
+            assert rag_still_safe is not None and rag_still_safe.hit_count == 1
+
+            # 5. BudgetManager 公开 is_loaded / ensure_loaded 幂等语义 + 定时持久化每 5 分钟
+            from gsuid_core.ai_core.budget.manager import BudgetManager
+
+            bm = object.__new__(BudgetManager)
+            bm._init()
+            assert bm.is_loaded is False
+            assert await bm.ensure_loaded() is True
+            assert bm.is_loaded is True
+            assert await bm.ensure_loaded() is True
+
+            ai_job = next(j for j in scheduler.get_jobs() if j.func is stats_mod._persist_loop)
+            ai_fields = {f.name: str(f) for f in ai_job.trigger.fields}
+            assert ai_fields["minute"] == "*/5"
 
     asyncio.run(_scenario())

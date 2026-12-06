@@ -12,6 +12,8 @@ from datetime import datetime, timedelta
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
+from sqlalchemy.exc import OperationalError, ProgrammingError
+
 from gsuid_core.aps import scheduler
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
@@ -61,6 +63,12 @@ class _TypeUsageRow(TypedDict):
     cache_write_tokens: int
     request_count: int
     total_tokens: NotRequired[int]
+
+
+class _RagState(TypedDict):
+    hit: int
+    miss: int
+    documents: Dict[str, str]
 
 
 class HourlyPerfRangeRow(TypedDict):
@@ -165,6 +173,31 @@ class _DayStatSlice:
 
 def _safe_avg(numerator: float, denominator: int) -> float:
     return round(float(numerator) / float(denominator), 2) if denominator > 0 else 0.0
+
+
+def _is_missing_table_error(err: BaseException) -> bool:
+    """判断异常是否由 AI 表尚未创建引起（如运行期中途开启 AI 总开关）。"""
+    if not isinstance(err, (OperationalError, ProgrammingError)):
+        return False
+    msg = str(err).lower()
+    return "no such table" in msg or "does not exist" in msg or "doesn't exist" in msg
+
+
+async def _try_create_missing_ai_tables() -> bool:
+    """AI 总开关已开且遇缺表异常时补建核心/AI 表，失败返回 False。"""
+    from gsuid_core.ai_core.configs.ai_config import ai_config
+
+    if not ai_config.get_config("enable").data:
+        return False
+    logger.warning(i18n_t("log.ai.statisticsmanager_missing_table_create"))
+    try:
+        from gsuid_core.utils.database.startup import ensure_core_database_tables
+
+        await ensure_core_database_tables()
+        return True
+    except Exception as create_err:
+        logger.exception(i18n_t("log.ai.statisticsmanager_missing_table_create_fail", e=create_err))
+        return False
 
 
 def _errors_from_state(state: BotState) -> dict[str, int]:
@@ -331,7 +364,7 @@ def _slice_from_live_state(
         ),
         latency_avg=b.latencies.avg,
         latency_p95=b.latencies.p95,
-        latency_samples=len(b.latencies.latencies),
+        latency_samples=b.latencies.count,
         errors=_errors_from_state(b),
         intents=(int(b.intents["chat"]), int(b.intents["tool"]), int(b.intents["qa"])),
         triggers=(
@@ -511,20 +544,29 @@ class StatisticsManager:
         self._initialized = True
         self._bot_state: BotState = BotState()  # 全局统计状态
         self._today: str = datetime.now().strftime("%Y-%m-%d")
-        self._rag: Dict[str, Any] = {"hit": 0, "miss": 0, "documents": {}}
-        # Why: 启动期 _persist_loop (cron */30 + misfire补偿) 可能在 _load_today_data_from_db
-        # 完成前抢先 fire, 把空的 _bot_state 写回 DB, 抹掉当日 AIDailyStatistics 的 total_*,
+        self._rag: _RagState = {"hit": 0, "miss": 0, "documents": {}}
+        # Why: 启动期 _persist_loop 可能在 load_today_data_from_db 完成前抢先 fire,
+        # 未加载前必须先完成回载再写库, 避免空状态覆盖当日历史数据。
         self._loaded: bool = False
-        # Why: _persist_loop 与日切 _scheduled_ai_core_reset 在 00:00 会同时触发;
-        # reset 内 "持久化 → 清空 → 切日期" 三步若被并发 persist 切片, 可能把空状态
-        self._persist_lock: asyncio.Lock = asyncio.Lock()
+        # Why: _persist_loop 与日切 _scheduled_ai_core_reset 共享锁并按事件循环懒绑定
+        self._persist_lock: Optional[asyncio.Lock] = None
+        self._persist_lock_loop: Optional[asyncio.AbstractEventLoop] = None
         # 小时级性能统计（内存缓冲, 只保留尚未持久化的增量）
         # key: (date, hour, provider, model_name)
         self._hourly_perf: Dict[HourlyPerfKey, HourlyPerformanceEntry] = defaultdict(HourlyPerformanceEntry)
 
-    def _reset_daily_counters(self):
+    def _get_persist_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._persist_lock is None or self._persist_lock_loop is not loop:
+            self._persist_lock = asyncio.Lock()
+            self._persist_lock_loop = loop
+        return self._persist_lock
+
+    def _reset_daily_counters(self) -> None:
         """重置每日计数器"""
         self._bot_state = BotState()
+        self._rag["hit"] = 0
+        self._rag["miss"] = 0
         # _hourly_perf 不在此清空: key 自带日期维度, persist 成功即出队,
         # 此刻仍残留的只可能是落库失败的增量, 保留到下一轮 persist 重试即可。
 
@@ -631,6 +673,7 @@ class StatisticsManager:
             cache_read=cache_read_tokens,
             cache_write=cache_write_tokens,
         )
+        self._bot_state.dirty = True
 
     def record_agent_run(
         self,
@@ -662,6 +705,7 @@ class StatisticsManager:
         if under_user_turn:
             s.user_turn_agent_run_count += 1
             s.user_turn_tokens.add(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+        s.dirty = True
 
     @staticmethod
     def _safe_avg(numerator: float, denominator: int) -> float:
@@ -678,15 +722,18 @@ class StatisticsManager:
     def record_latency(self, latency: float):
         """记录响应延迟"""
         self._bot_state.latencies.add(latency)
+        self._bot_state.dirty = True
 
     def record_intent(self, intent: str):
         """记录意图"""
-        mapped_intent = self.INTENT_MAP.get(intent, intent)
+        mapped_intent = self.INTENT_MAP[intent] if intent in self.INTENT_MAP else intent
         self._bot_state.intents[mapped_intent] += 1
+        self._bot_state.dirty = True
 
     def record_error(self, error_type: str, message: str = ""):
         """记录错误。message 只进按日事件文件，计数器仍只按类型累加。"""
         self._bot_state.errors[error_type] += 1
+        self._bot_state.dirty = True
         try:
             from gsuid_core.ai_core.statistics.error_events import append_error_event
 
@@ -697,11 +744,13 @@ class StatisticsManager:
     def record_trigger(self, trigger_type: str):
         """记录触发方式"""
         self._bot_state.triggers[trigger_type] += 1
+        self._bot_state.dirty = True
 
     def record_heartbeat_decision(self, group_id: str, should_speak: bool):
         """记录 Heartbeat 决策"""
         key = "should_speak_true" if should_speak else "should_speak_false"
         self._bot_state.heartbeats[group_id][key] += 1
+        self._bot_state.dirty = True
 
     def record_activity(
         self,
@@ -713,49 +762,60 @@ class StatisticsManager:
         """记录用户活动"""
         key = f"{group_id}:{user_id}"
         self._bot_state.activities[key].update(ai_interaction=ai_interaction_count, message=message_count)
+        self._bot_state.dirty = True
 
     def record_rag_hit(self, document_id: str, document_name: str):
         """记录 RAG 命中"""
         self._rag["documents"][document_id] = document_name
         self._rag["hit"] += 1
+        self._bot_state.dirty = True
 
     def record_rag_miss(self):
         """记录 RAG 未命中"""
         self._rag["miss"] += 1
+        self._bot_state.dirty = True
 
     # ==================== 记忆系统统计 ====================
 
     def record_memory_observation(self, count: int = 1):
         """记录记忆观察入队"""
         self._bot_state.memory_observations += count
+        self._bot_state.dirty = True
 
     def record_memory_ingestion(self, count: int = 1):
         """记录记忆摄入完成"""
         self._bot_state.memory_ingestions += count
+        self._bot_state.dirty = True
 
     def record_memory_ingestion_error(self, count: int = 1):
         """记录记忆摄入失败"""
         self._bot_state.memory_ingestion_errors += count
+        self._bot_state.dirty = True
 
     def record_memory_retrieval(self, count: int = 1):
         """记录记忆检索请求"""
         self._bot_state.memory_retrievals += count
+        self._bot_state.dirty = True
 
     def record_memory_entity_created(self, count: int = 1):
         """记录新建 Entity"""
         self._bot_state.memory_entities_created += count
+        self._bot_state.dirty = True
 
     def record_memory_edge_created(self, count: int = 1):
         """记录新建 Edge"""
         self._bot_state.memory_edges_created += count
+        self._bot_state.dirty = True
 
     def record_memory_episode_created(self, count: int = 1):
         """记录新建 Episode"""
         self._bot_state.memory_episodes_created += count
+        self._bot_state.dirty = True
 
     def record_memory_extraction_error(self, count: int = 1):
         """记录记忆提取失败"""
         self._bot_state.memory_extraction_errors += count
+        self._bot_state.dirty = True
 
     # ==================== 数据查询与聚合 ====================
 
@@ -795,8 +855,8 @@ class StatisticsManager:
             )
             for t, u in b.token_by_type.items()
         ]
-        rag_hit = int(self._rag["hit"])
-        rag_miss = int(self._rag["miss"])
+        rag_hit = self._rag["hit"]
+        rag_miss = self._rag["miss"]
 
         return {
             "date": self._today,
@@ -831,28 +891,45 @@ class StatisticsManager:
 
     # ==================== 数据库持久化 ====================
 
-    async def _load_today_data_from_db(self):
-        """从数据库加载今日数据"""
+    async def _load_today_data_unlocked(
+        self,
+        *,
+        update_today: bool = False,
+        allow_create_tables: bool = True,
+    ) -> bool:
+        """原子加载今日统计：全部读入临时对象成功后再合并内存增量并置 _loaded=True。"""
+        if self._loaded:
+            return True
+        if update_today:
+            self._today = datetime.now().strftime("%Y-%m-%d")
+
+        today = self._today
         try:
-            today = self._today
             logger.info(i18n_t("log.ai.statisticsmanager_statistics_today_database_load", today=today))
+            db_state = BotState()
+            db_rag_hit = 0
+            db_rag_miss = 0
 
             # 1. 加载 AIDailyStatistics
             stats = await AIDailyStatistics.get_daily_stats(today)
             if stats:
-                s = self._bot_state
-                s.total_tokens.update(
+                db_state.total_tokens.update(
                     input=stats.total_input_tokens or 0,
                     output=stats.total_output_tokens or 0,
                     cache_read=stats.total_cache_read_tokens or 0,
                     cache_write=stats.total_cache_write_tokens or 0,
                 )
-                if stats.avg_latency:
-                    s.latencies.add(stats.avg_latency)
-                s.intents.update(
-                    chat=stats.intent_chat_count or 0, tool=stats.intent_tool_count or 0, qa=stats.intent_qa_count or 0
+                db_state.latencies.hydrate(
+                    stats.avg_latency or 0.0,
+                    stats.p95_latency or 0.0,
+                    stats.latency_sample_count or 0,
                 )
-                s.errors.update(
+                db_state.intents.update(
+                    chat=stats.intent_chat_count or 0,
+                    tool=stats.intent_tool_count or 0,
+                    qa=stats.intent_qa_count or 0,
+                )
+                db_state.errors.update(
                     timeout=stats.api_timeout_count or 0,
                     rate_limit=stats.api_rate_limit_count or 0,
                     api_529_error=stats.api_529_count or 0,
@@ -860,146 +937,177 @@ class StatisticsManager:
                     usage_limit=stats.api_usage_limit_count or 0,
                     agent_error=stats.api_agent_error_count or 0,
                 )
-                s.triggers.update(
+                db_state.triggers.update(
                     mention=stats.trigger_mention_count or 0,
                     keyword=stats.trigger_keyword_count or 0,
                     heartbeat=stats.trigger_heartbeat_count or 0,
                     scheduled=stats.trigger_scheduled_count or 0,
                 )
-
-                # 加载记忆系统统计
-                s.memory_observations = stats.memory_observations or 0
-                s.memory_ingestions = stats.memory_ingestions or 0
-                s.memory_ingestion_errors = stats.memory_ingestion_errors or 0
-                s.memory_extraction_errors = stats.memory_extraction_errors or 0
-                s.memory_retrievals = stats.memory_retrievals or 0
-                s.memory_entities_created = stats.memory_entities_created or 0
-                s.memory_edges_created = stats.memory_edges_created or 0
-                s.memory_episodes_created = stats.memory_episodes_created or 0
-
-                # 效率：User Turn / Agent Run
-                s.user_turn_count = stats.user_turn_count or 0
-                s.agent_run_count = stats.agent_run_count or 0
-                s.root_agent_run_count = stats.root_agent_run_count or 0
-                s.nested_agent_run_count = stats.nested_agent_run_count or 0
-                s.user_turn_agent_run_count = stats.user_turn_agent_run_count or 0
-                s.user_turn_tokens.add(
+                db_state.memory_observations = stats.memory_observations or 0
+                db_state.memory_ingestions = stats.memory_ingestions or 0
+                db_state.memory_ingestion_errors = stats.memory_ingestion_errors or 0
+                db_state.memory_extraction_errors = stats.memory_extraction_errors or 0
+                db_state.memory_retrievals = stats.memory_retrievals or 0
+                db_state.memory_entities_created = stats.memory_entities_created or 0
+                db_state.memory_edges_created = stats.memory_edges_created or 0
+                db_state.memory_episodes_created = stats.memory_episodes_created or 0
+                db_state.user_turn_count = stats.user_turn_count or 0
+                db_state.agent_run_count = stats.agent_run_count or 0
+                db_state.root_agent_run_count = stats.root_agent_run_count or 0
+                db_state.nested_agent_run_count = stats.nested_agent_run_count or 0
+                db_state.user_turn_agent_run_count = stats.user_turn_agent_run_count or 0
+                db_state.user_turn_tokens.add(
                     stats.user_turn_input_tokens or 0,
                     stats.user_turn_output_tokens or 0,
                     stats.user_turn_cache_read_tokens or 0,
                     stats.user_turn_cache_write_tokens or 0,
                 )
 
-            # 2. 加载 AITokenUsageByModel
-            all_token_use = await AITokenUsageByModel.get_daily_data(date=today)
-            if all_token_use:
-                for stats in all_token_use:
-                    self._bot_state.token_by_model[stats.model_name.lower()].add(
-                        stats.input_tokens or 0,
-                        stats.output_tokens or 0,
-                        stats.cache_read_tokens or 0,
-                        stats.cache_write_tokens or 0,
-                    )
+            # 2. 加载 AITokenUsageByModel / AITokenUsageByType
+            for model_row in await AITokenUsageByModel.get_daily_data(date=today):
+                db_state.token_by_model[model_row.model_name.lower()].add(
+                    model_row.input_tokens or 0,
+                    model_row.output_tokens or 0,
+                    model_row.cache_read_tokens or 0,
+                    model_row.cache_write_tokens or 0,
+                )
 
-            all_token_use_type = await AITokenUsageByType.get_daily_data(date=today)
-            if all_token_use_type:
-                for stats in all_token_use_type:
-                    self._bot_state.token_by_type[stats.chat_type.lower()].add(
-                        stats.input_tokens or 0,
-                        stats.output_tokens or 0,
-                        stats.cache_read_tokens or 0,
-                        stats.cache_write_tokens or 0,
-                        stats.request_count or 0,
-                    )
+            for type_row in await AITokenUsageByType.get_daily_data(date=today):
+                db_state.token_by_type[type_row.chat_type.lower()].add(
+                    type_row.input_tokens or 0,
+                    type_row.output_tokens or 0,
+                    type_row.cache_read_tokens or 0,
+                    type_row.cache_write_tokens or 0,
+                    type_row.request_count or 0,
+                )
 
             # 3. 加载 AIHeartbeatMetrics
-            all_heartbeat = await AIHeartbeatMetrics.get_daily_data(date=today)
-            if all_heartbeat:
-                for stats in all_heartbeat:
-                    self._bot_state.heartbeats[stats.group_id].update(
-                        should_speak_true=stats.should_speak_count or 0,
-                        should_speak_false=stats.should_not_speak_count or 0,
-                    )
+            for hb_row in await AIHeartbeatMetrics.get_daily_data(date=today):
+                db_state.heartbeats[hb_row.group_id].update(
+                    should_speak_true=hb_row.should_speak_count or 0,
+                    should_speak_false=hb_row.should_not_speak_count or 0,
+                )
 
             # 4. 加载 AIGroupUserActivityStats
-            all_activity = await AIGroupUserActivityStats.get_daily_data(date=today)
-            if all_activity:
-                for stats in all_activity:
-                    self._bot_state.activities[f"{stats.group_id}:{stats.user_id}"].update(
-                        ai_interaction=stats.ai_interaction_count or 0, message=stats.message_count or 0
-                    )
+            for act_row in await AIGroupUserActivityStats.get_daily_data(date=today):
+                db_state.activities[f"{act_row.group_id}:{act_row.user_id}"].update(
+                    ai_interaction=act_row.ai_interaction_count or 0,
+                    message=act_row.message_count or 0,
+                )
 
             # 5. 加载 RAG 统计数据
             rag_data = await AIRAGMissStatistics.get_daily_data(today)
             if rag_data:
-                self._rag["hit"] = rag_data.hit_count or 0
-                self._rag["miss"] = rag_data.miss_count or 0
+                db_rag_hit = rag_data.hit_count or 0
+                db_rag_miss = rag_data.miss_count or 0
 
-            # 所有维度都加载完毕才开闸放行 persist; 任一步抛异常会跳过本行,
-            # _loaded 保持 False, 让后续 _persist_loop 主动跳过以保护历史数据。
+            # 全部读库成功后再并入加载前已产生的内存增量，杜绝半截污染与重复计数
+            db_state.merge(self._bot_state)
+            self._bot_state = db_state
+            self._rag["hit"] = db_rag_hit + self._rag["hit"]
+            self._rag["miss"] = db_rag_miss + self._rag["miss"]
             self._loaded = True
             logger.info(i18n_t("log.ai.statisticsmanager_today_statistics"))
+            return True
         except Exception as e:
+            if allow_create_tables and _is_missing_table_error(e):
+                if await _try_create_missing_ai_tables():
+                    return await self._load_today_data_unlocked(update_today=False, allow_create_tables=False)
+                return False
             logger.exception(i18n_t("log.ai.statisticsmanager_load_today_data", e=e))
+            return False
 
-    async def _persist_all_stats_to_db(self):
+    async def load_today_data_from_db(
+        self,
+        *,
+        update_today: bool = False,
+        allow_create_tables: bool = True,
+    ) -> bool:
+        """从数据库加载今日数据（幂等，未成功前不污染内存状态）。"""
+        async with self._get_persist_lock():
+            return await self._load_today_data_unlocked(
+                update_today=update_today,
+                allow_create_tables=allow_create_tables,
+            )
+
+    async def persist_all_stats(self) -> bool:
         """将所有统计数据持久化到数据库。
 
-        - 未完成首次加载前直接返回, 防止空状态覆盖 DB。
-        - 与日切 reset 共用 _persist_lock, 保证原子性。
+        - 未完成首次加载前会先重试回载；仍失败则跳过写入以防 0 值覆盖 DB。
+        - 无新增增量时跳过空闲写库；失败时恢复 dirty 标记待下轮重试。
         """
-        if not self._loaded:
-            logger.warning(i18n_t("log.ai.statisticsmanager_today_data_skipping_ok"))
-            return
-        async with self._persist_lock:
-            await self._persist_stats()
-            # 持久化 RAG 统计（全局数据，只持久化一次）
-            await self._persist_rag_stats()
+        async with self._get_persist_lock():
+            if not self._loaded:
+                # 运行期中途开 AI 需刷新冻结的 _today；00:00 跳过 + 与日切共锁保证不跨日写串
+                if not await self._load_today_data_unlocked(update_today=True):
+                    logger.warning(i18n_t("log.ai.statisticsmanager_today_data_skipping_ok"))
+                    return False
 
-    async def persist_and_reset_daily(self):
-        """日切原子操作: 持久化今日 → 重置内存 → 切换日期。
+            has_daily_delta = self._bot_state.dirty
+            has_hourly_delta = bool(self._hourly_perf)
+            if not has_daily_delta and not has_hourly_delta:
+                return True
 
-        Why: _persist_loop 与本方法同时受 _persist_lock 保护, 避免在 reset 已清空
-             内存但 _today 尚未推进的窗口里, 让 cron persist 把空状态回写到 Day N 行。
-        """
-        async with self._persist_lock:
+            if has_daily_delta:
+                self._bot_state.dirty = False
+                stats_ok = await self._persist_stats()
+                rag_ok = await self._persist_rag_stats()
+                if not (stats_ok and rag_ok):
+                    self._bot_state.dirty = True
+                    return False
+                return True
+
+            await self._persist_hourly_performance()
+            return True
+
+    async def persist_and_reset_daily(self) -> None:
+        """日切原子操作: 持久化今日 → 重置内存 → 切换日期并开启新日基线。"""
+        async with self._get_persist_lock():
+            if not self._loaded:
+                await self._load_today_data_unlocked(update_today=False)
             if self._loaded:
-                await self._persist_stats()
-                await self._persist_rag_stats()
+                if self._bot_state.dirty:
+                    await self._persist_stats()
+                    await self._persist_rag_stats()
+                elif self._hourly_perf:
+                    await self._persist_hourly_performance()
             else:
                 logger.warning(i18n_t("log.ai.statisticsmanager_day_rollover_skipping_ok"))
             self._reset_daily_counters()
             self._today = datetime.now().strftime("%Y-%m-%d")
+            self._loaded = True
 
     def _rag_doc_counter(self) -> Counter[str]:
-        documents = self._rag["documents"] if "documents" in self._rag else {}
-        return Counter(documents.values())
+        return Counter(self._rag["documents"].values())
 
-    async def _persist_rag_stats(self):
+    async def _persist_rag_stats(self) -> bool:
         """持久化 RAG 统计数据到数据库"""
         try:
             today = self._today
-            hit = self._rag["hit"] if "hit" in self._rag else 0
-            miss = self._rag["miss"] if "miss" in self._rag else 0
-            await AIRAGMissStatistics.upsert_rag_stats(today, hit, miss)
+            hit = self._rag["hit"]
+            miss = self._rag["miss"]
+            ok = await AIRAGMissStatistics.upsert_rag_stats(today, hit, miss)
 
             for doc_name, count in self._rag_doc_counter().items():
-                await AIRAGDocumentStatistics.upsert_rag_hit_count(doc_name, count)
+                doc_ok = await AIRAGDocumentStatistics.upsert_rag_hit_count(doc_name, count)
+                ok = ok and doc_ok
+            return ok
         except Exception as e:
             logger.exception(i18n_t("log.ai.statisticsmanager_persist_rag_statistics", e=e))
+            return False
 
     def get_rag_document_stats(self) -> List[Dict[str, Any]]:
         """获取 RAG 文档命中统计"""
         return [{"document_name": name, "hit_count": count} for name, count in self._rag_doc_counter().most_common()]
 
-    async def _persist_stats(self):
+    async def _persist_stats(self) -> bool:
         """持久化全局统计数据"""
         try:
             s = self._bot_state
             today = self._today
 
             # 基础统计
-            await AIDailyStatistics.upsert_daily_stats(
+            daily_ok = await AIDailyStatistics.upsert_daily_stats(
                 date=today,
                 total_input_tokens=s.total_tokens["input"],
                 total_output_tokens=s.total_tokens["output"],
@@ -1008,7 +1116,7 @@ class StatisticsManager:
                 avg_latency=s.latencies.avg,
                 p95_latency=s.latencies.p95,
                 # 样本数一起落库：区间平均延迟按它加权，否则只能拿每日均值取算术平均
-                latency_sample_count=len(s.latencies.latencies),
+                latency_sample_count=s.latencies.count,
                 intent_chat_count=s.intents["chat"],
                 intent_tool_count=s.intents["tool"],
                 intent_qa_count=s.intents["qa"],
@@ -1023,7 +1131,7 @@ class StatisticsManager:
                 trigger_mention_count=s.triggers["mention"],
                 trigger_keyword_count=s.triggers["keyword"],
                 trigger_heartbeat_count=s.triggers["heartbeat"],
-                trigger_scheduled_count=s.triggers.get("scheduled", 0),
+                trigger_scheduled_count=s.triggers["scheduled"],
                 memory_observations=s.memory_observations,
                 memory_ingestions=s.memory_ingestions,
                 memory_ingestion_errors=s.memory_ingestion_errors,
@@ -1110,11 +1218,11 @@ class StatisticsManager:
                 AIHeartbeatMetrics(
                     date=today,
                     group_id=group_id,
-                    should_speak_count=hstats.get("should_speak_true", 0),
-                    should_not_speak_count=hstats.get("should_speak_false", 0),
+                    should_speak_count=hstats["should_speak_true"],
+                    should_not_speak_count=hstats["should_speak_false"],
                 )
                 for group_id, hstats in s.heartbeats.items()
-                if hstats.get("should_speak_true") or hstats.get("should_speak_false")
+                if hstats["should_speak_true"] or hstats["should_speak_false"]
             ]
             if heartbeat_data:
                 await AIHeartbeatMetrics.batch_insert_data_with_update(
@@ -1125,9 +1233,11 @@ class StatisticsManager:
 
             # 小时级性能统计持久化
             await self._persist_hourly_performance()
+            return daily_ok
 
         except Exception as e:
             logger.exception(i18n_t("log.ai.statisticsmanager_persist_statistics", e=e))
+            return False
 
     async def _persist_hourly_performance(self):
         """持久化小时级性能统计到数据库
@@ -1421,8 +1531,8 @@ class StatisticsManager:
             sl = (
                 _slice_from_live_state(
                     self._bot_state,
-                    rag_hit=int(self._rag["hit"]),
-                    rag_miss=int(self._rag["miss"]),
+                    rag_hit=self._rag["hit"],
+                    rag_miss=self._rag["miss"],
                 )
                 if date_str == self._today
                 else _slice_from_db_rows(
@@ -1831,18 +1941,37 @@ def get_statistics_manager() -> StatisticsManager:
 statistics_manager = get_statistics_manager()
 
 
-@scheduler.scheduled_job("cron", minute="*/30")
+async def flush_ai_statistics_and_budget() -> None:
+    """持久化 AI 统计与预算账本；运行期中途开启 AI 时按需补载基线。"""
+    await statistics_manager.persist_all_stats()
+
+    from gsuid_core.ai_core.budget import budget_manager
+
+    if not budget_manager.is_loaded:
+        try:
+            await budget_manager.ensure_loaded()
+        except Exception as e:
+            if not (_is_missing_table_error(e) and await _try_create_missing_ai_tables()):
+                logger.warning(i18n_t("log.ai.statisticsmanager_budget_load_fail", e=e))
+                return
+            try:
+                await budget_manager.ensure_loaded()
+            except Exception as retry_err:
+                logger.warning(i18n_t("log.ai.statisticsmanager_budget_load_fail", e=retry_err))
+                return
+    await budget_manager.flush()
+
+
+@scheduler.scheduled_job("cron", minute="*/5")
 async def _persist_loop():
-    """每30分钟将 AI 统计数据持久化"""
+    """每5分钟将 AI 统计与预算增量持久化，避开 00:00 日切时刻。"""
     from gsuid_core.ai_core.configs.ai_config import ai_config
 
     if not ai_config.get_config("enable").data:
         return
+    now = datetime.now()
+    if now.hour == 0 and now.minute == 0:
+        return
 
-    await statistics_manager._persist_all_stats_to_db()
-
-    # 预算用量内存账本共用本持久化节拍：把内存增量整批落库（闸门/看板读内存，不依赖此次成败）。
-    from gsuid_core.ai_core.budget import budget_manager
-
-    await budget_manager.flush()
-    logger.info(i18n_t("log.ai.statisticsmanager_scheduled_persistence_minutes"))
+    await flush_ai_statistics_and_budget()
+    logger.debug(i18n_t("log.ai.statisticsmanager_scheduled_persistence_minutes"))

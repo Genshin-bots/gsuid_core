@@ -6,7 +6,7 @@
   "log.database.clean_repeat_user_found_records_total_cleanup": "[clean_repeat_user] 合計 {p0} 件のレコードを検出",
   "log.database.connect_timeout_stop": "[データベース] 接続プール枯渇/タイムアウトのためリトライを停止します: {e}",
   "log.database.create_ok": "[データベース] コアデータベーステーブルの作成に成功した！",
-  "log.database.deleting_historical_statistics_records_delete": "過去の統計レコードを削除中...",
+  "log.database.archive_historical_statistics_records": "[データベース] 旧統計ファイル {name} を {dest} にアーカイブした",
   "log.database.gscore_connection": "[GsCore] [データベース] 接続失敗: {e}",
   "log.database.gscore_data_selected": "[GsCore データベース] {data} を選択",
   "log.database.gscore_db_delete_row_data": "[GsCore データベース] {row_data} を削除する",

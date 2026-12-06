@@ -27,27 +27,85 @@ class TokenUsage:
         self.cache_write_tokens += cache_write_tokens
         self.request_count += request_count
 
+    def merge(self, other: "TokenUsage") -> None:
+        self.add(
+            other.input_tokens,
+            other.output_tokens,
+            other.cache_read_tokens,
+            other.cache_write_tokens,
+            other.request_count,
+        )
+
 
 @dataclass
 class LatencyStats:
-    """延迟统计"""
+    """延迟统计（支持保留历史重启前基线，避免重加载将均值压成单样本）。"""
 
     latencies: List[float] = field(default_factory=list)
+    base_avg: float = 0.0
+    base_p95: float = 0.0
+    base_count: int = 0
 
-    def add(self, latency: float):
+    def add(self, latency: float) -> None:
         self.latencies.append(latency)
+
+    def hydrate(self, avg: float, p95: float, count: int) -> None:
+        if count <= 0:
+            if avg > 0.0 or p95 > 0.0:
+                count = 1
+            else:
+                return
+        self.base_avg = avg
+        self.base_p95 = p95 if p95 > 0.0 else avg
+        self.base_count = count
+
+    def merge(self, other: "LatencyStats") -> None:
+        if other.base_count > 0:
+            total = self.base_count + other.base_count
+            self.base_avg = (self.base_avg * self.base_count + other.base_avg * other.base_count) / total
+            self.base_p95 = max(self.base_p95, other.base_p95)
+            self.base_count = total
+        if other.latencies:
+            self.latencies.extend(other.latencies)
+
+    @property
+    def count(self) -> int:
+        return self.base_count + len(self.latencies)
 
     @property
     def avg(self) -> float:
-        return sum(self.latencies) / len(self.latencies) if self.latencies else 0.0
+        total = self.count
+        if total == 0:
+            return 0.0
+        return (self.base_avg * self.base_count + sum(self.latencies)) / total
 
     @property
     def p95(self) -> float:
-        if not self.latencies:
+        total = self.count
+        if total == 0:
             return 0.0
-        sorted_latencies = sorted(self.latencies)
-        index = int(len(sorted_latencies) * 0.95)
-        return sorted_latencies[min(index, len(sorted_latencies) - 1)]
+        if not self.latencies:
+            return self.base_p95
+        if self.base_count == 0:
+            sorted_latencies = sorted(self.latencies)
+            index = int(len(sorted_latencies) * 0.95)
+            return sorted_latencies[min(index, len(sorted_latencies) - 1)]
+        target_rank = min(int(total * 0.95), total - 1)
+        base_tail = max(1, self.base_count - int(self.base_count * 0.95))
+        base_body = self.base_count - base_tail
+        weighted: list[tuple[float, int]] = []
+        if base_body > 0:
+            weighted.append((self.base_avg, base_body))
+        weighted.append((self.base_p95, base_tail))
+        for val in self.latencies:
+            weighted.append((val, 1))
+        weighted.sort(key=lambda item: item[0])
+        seen = 0
+        for value, weight in weighted:
+            seen += weight
+            if seen > target_rank:
+                return value
+        return weighted[-1][0]
 
 
 @dataclass
@@ -88,6 +146,39 @@ class BotState:
     memory_entities_created: int = 0  # 新建 Entity 总数
     memory_edges_created: int = 0  # 新建 Edge 总数
     memory_episodes_created: int = 0  # 新建 Episode 总数
+    dirty: bool = False  # 是否有未落库增量，避免空闲周期空写 DB
+
+    def merge(self, other: "BotState") -> None:
+        """将未持久化内存增量合并到当前基线状态（用于回载重试不丢增量）。"""
+        self.total_tokens.update(other.total_tokens)
+        self.intents.update(other.intents)
+        self.errors.update(other.errors)
+        self.triggers.update(other.triggers)
+        for model, usage in other.token_by_model.items():
+            self.token_by_model[model].merge(usage)
+        for chat_type, usage in other.token_by_type.items():
+            self.token_by_type[chat_type].merge(usage)
+        self.latencies.merge(other.latencies)
+        for group_id, counts in other.heartbeats.items():
+            self.heartbeats[group_id].update(counts)
+        for key, counts in other.activities.items():
+            self.activities[key].update(counts)
+        self.user_turn_count += other.user_turn_count
+        self.agent_run_count += other.agent_run_count
+        self.root_agent_run_count += other.root_agent_run_count
+        self.nested_agent_run_count += other.nested_agent_run_count
+        self.user_turn_agent_run_count += other.user_turn_agent_run_count
+        self.user_turn_tokens.merge(other.user_turn_tokens)
+        self.memory_observations += other.memory_observations
+        self.memory_ingestions += other.memory_ingestions
+        self.memory_ingestion_errors += other.memory_ingestion_errors
+        self.memory_extraction_errors += other.memory_extraction_errors
+        self.memory_retrievals += other.memory_retrievals
+        self.memory_entities_created += other.memory_entities_created
+        self.memory_edges_created += other.memory_edges_created
+        self.memory_episodes_created += other.memory_episodes_created
+        if other.dirty:
+            self.dirty = True
 
 
 @dataclass

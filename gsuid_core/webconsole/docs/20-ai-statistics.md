@@ -300,7 +300,8 @@ GET /api/ai/statistics/token-by-range
   **加权**得出 —— 每日样本量实测能差两个数量级（439 vs 3339），直接取算术平均会被小样本日拉偏；
   `p95` 是区间内各日 P95 的**最大值**，逐日 P95 无法合并成一个真 P95，前端据此标注成「峰值」；
   `samples` 为区间样本数合计，**为 0 表示区间全是加 `latency_sample_count` 这一列之前落的历史行**，
-  此时 `avg` 退化为「各日均值的算术平均」的估算值（比读成 0 可用，但精度较低）
+  此时 `avg` 退化为「各日均值的算术平均」的估算值（比读成 0 可用，但精度较低）；
+  当日读数在重启回载后按「历史 avg 充当主体 + 历史 p95 充当尾部」与新增样本加权，是近似值而非精确分位
 - `errors`: 区间内六类错误计数与 `total` 合计，字段与 `summary.errors` 一致（`timeout` /
   `rate_limit` / `network_error` / `usage_limit` / `agent_error` / `api_529_error`）
 - `days`: `daily` 数组长度（实际聚合天数）

@@ -544,6 +544,18 @@ class BudgetManager:
 
     # ==================== 持久化生命周期（与统计模块共用，见 statistics.startup）====================
 
+    @property
+    def is_loaded(self) -> bool:
+        """内存账本是否已完成首次回载。"""
+        return self._loaded
+
+    async def ensure_loaded(self) -> bool:
+        """确保内存账本已完成首次回载，已加载时直接返回 True。"""
+        if self._loaded:
+            return True
+        await self.load_from_db()
+        return self._loaded
+
     async def load_from_db(self) -> None:
         """启动时把近 `_USAGE_RETENTION_DAYS` 天的流水回载入内存账本，此后只读内存。
 
@@ -583,7 +595,7 @@ class BudgetManager:
     async def flush(self) -> None:
         """把内存中尚未落库（persisted=False）的用量整批写库，并就地淘汰过期行。
 
-        全程持 `_persist_lock`：持久节拍(每30min) / 关停 flush / 管理员 reset 若并发，两个
+        全程持 `_persist_lock`：持久节拍(每5min) / 关停 flush / 管理员 reset 若并发，两个
         flush 可能在各自 await bulk_add 之间快照到同一批 persisted=False 行而重复写库，加锁
         保证「快照→写库→标记 persisted」整体原子。
 

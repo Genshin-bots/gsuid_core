@@ -31,7 +31,7 @@ statistics/
 @on_core_start  async def init_ai_core_statistics():      # 启动：起空闲清理 + 巡检（查总开关）+ 回灌今日
 @on_core_shutdown async def shutdown_ai_core_statistics(): # 关闭：持久化到 DB
 @scheduler.scheduled_job("cron", hour=0, minute=0)  _scheduled_ai_core_reset   # 零点：落盘 + 重置计数器
-@scheduler.scheduled_job("cron", minute="*/30")     _persist_loop              # 每 30 分钟持久化
+@scheduler.scheduled_job("cron", minute="*/5")      _persist_loop              # 每 5 分钟持久化（避开 00:00 日切）
 ```
 
 用法：直接用全局单例 `statistics_manager`，`record_token_usage(model_name, chat_type, ...)` /

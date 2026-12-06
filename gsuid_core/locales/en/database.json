@@ -6,7 +6,7 @@
   "log.database.clean_repeat_user_found_records_total_cleanup": "[clean_repeat_user] Found {p0} records in total",
   "log.database.connect_timeout_stop": "[Database] Connection pool exhausted/timed out; stopping retries: {e}",
   "log.database.create_ok": "[Database] Core database tables created!",
-  "log.database.deleting_historical_statistics_records_delete": "Deleting historical statistics records...",
+  "log.database.archive_historical_statistics_records": "[Database] Archived legacy statistics file {name} to {dest}",
   "log.database.gscore_connection": "[GsCore] [Database] Connection failed: {e}",
   "log.database.gscore_data_selected": "[GsCore DB] Selected {data}",
   "log.database.gscore_db_delete_row_data": "[GsCore DB] About to delete {row_data}",

@@ -275,9 +275,17 @@ async def move_database():
         move(old_path, db_url)
         logger.warning(t("log.database.migrate_done"))
 
-    for i in global_val_path.glob("*.json"):
-        i.unlink()
-        logger.warning(t("log.database.deleting_historical_statistics_records_delete"))
+    legacy = sorted(global_val_path.glob("*.json"))
+    if not legacy:
+        return
+    backup_dir = global_val_path / "_legacy_backup"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    for src in legacy:
+        dest = backup_dir / src.name
+        if dest.exists():
+            dest = backup_dir / f"{src.stem}_{int(time.time())}{src.suffix}"
+        move(str(src), str(dest))
+        logger.warning(t("log.database.archive_historical_statistics_records", name=src.name, dest=dest))
 
 
 @on_core_start_before(priority=-90)

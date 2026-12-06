@@ -1,3 +1,4 @@
+import datetime
 from typing import Sequence
 
 import gsuid_core.global_val as gv
@@ -7,7 +8,6 @@ from gsuid_core.bot import Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
-from gsuid_core.global_val import BotTraffic
 from gsuid_core.status.draw_status import draw_status
 from gsuid_core.utils.database.models import CoreUser, CoreGroup
 
@@ -38,40 +38,24 @@ async def count_group_user() -> None:
 
 @scheduler.scheduled_job("cron", hour="0", minute="0")
 async def _u_clear_and_save_global_val_all():
-    """每天凌晨0点执行，清空全局状态"""
-
-    await gv.save_all_global_val(1)
-    gv.clear_runtime_global_val()
-
-    await gv.save_bot_max_qps()
-
-    new_data: BotTraffic = {
-        "req": 0,
-        "max_qps": 0,
-        "total_count": 0,
-        "total_time": 0.0,
-        "max_time": 0.0,
-        "max_runtime": 0.0,
-        "max_wait_time": 0.0,
-        "max_runtime_func": "",
-    }
-
-    gv.bot_traffic.update(new_data)
-
+    """每天凌晨0点执行，落盘昨日状态并清空运行态"""
+    await gv.rollover_global_val()
     logger.success(t("log.core.gscore_status_cleanup"))
 
     await count_group_user()
     logger.success(t("log.core.gscore_status_saved"))
 
 
-# 每隔10分钟执行一次save_all_global_val，但凌晨0点不执行
-@scheduler.scheduled_job("cron", minute="*/10", hour="1-23")
+@scheduler.scheduled_job("cron", minute="*/2")
 async def _scheduled_save_global_val_all():
-    """每隔10分钟执行一次，同步全局状态"""
+    """全天每2分钟同步一次全局状态，避开 00:00 日切窗口"""
+    now = datetime.datetime.now()
+    if now.hour == 0 and now.minute < 2:
+        return
 
     await gv.save_all_global_val(0)
-    await gv.save_bot_max_qps()
-    logger.success(t("log.core.gscore_status_synced"))
+    await gv.save_bot_max_qps(0)
+    logger.debug(t("log.core.gscore_status_synced"))
 
 
 @sv_core_status.on_fullmatch(
@@ -88,10 +72,7 @@ async def send_core_info_msg(bot: Bot, ev: Event):
 @sv_core_status.on_command(("状态"), block=True)
 async def send_core_status_msg(bot: Bot, ev: Event):
     day = ev.text.strip()
-    if day and day.isdigit():
-        _day = int(day)
-    else:
-        _day = None
+    _day = int(day) if day and day.isdigit() else None
     logger.info(t("log.core.gscore_status_start"))
     local_val = await gv.get_global_val(
         ev.real_bot_id,
@@ -100,47 +81,18 @@ async def send_core_status_msg(bot: Bot, ev: Event):
     )
 
     if ev.group_id:
-        _command = sum([sum(list(local_val["group"][g].values())) for g in local_val["group"]])
+        _command = sum(local_val["group"][ev.group_id].values()) if ev.group_id in local_val["group"] else 0
+    elif ev.user_id in local_val["user"]:
+        _command = sum(local_val["user"][ev.user_id].values())
     else:
-        _command = sum(list(local_val["user"][ev.user_id].values()))
+        _command = 0
 
-    if local_val is not None:
-        await bot.send(
-            template.format(
-                local_val["receive"],
-                local_val["send"],
-                local_val["command"],
-                local_val["image"],
-                _command,
-            )
+    await bot.send(
+        template.format(
+            local_val["receive"],
+            local_val["send"],
+            local_val["command"],
+            local_val["image"],
+            _command,
         )
-    else:
-        await bot.send(await bot.t("暂未存在当天的记录..."))
-
-
-async def get_now_req():
-    return gv.bot_traffic["req"]
-
-
-async def get_max_qps():
-    return gv.bot_traffic["max_qps"]
-
-
-async def get_max_time():
-    max_time = gv.bot_traffic["max_time"]
-    return f"{max_time:.2f}秒"
-
-
-"""
-from gsuid_core.status.plugin_status import register_status
-from ..utils import get_ICON
-register_status(
-    get_ICON(),
-    "Status",
-    {
-        "当前请求量": get_now_req,
-        "最大QPS": get_max_qps,
-        "最大耗时": get_max_time,
-    },
-)
-"""
+    )

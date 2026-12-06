@@ -138,6 +138,6 @@ GET /api/ai/performance/hourly/range?start_date=2026-06-01&end_date=2026-06-09
 3. **TPS**: `本轮响应的 output_tokens / (最后一个 event - 首个 event)`，
    即纯生成阶段的吞吐，使用该轮请求自身的 usage 而非整个 run 的累计值
 4. **数据聚合**: 内存中按 `(date, hour, provider, model)` 维度累加，
-   每30分钟持久化（增量合并进 DB 后立即出队，避免重复累加）
+   每5分钟持久化（增量合并进 DB 后立即出队，避免重复累加）
 5. **查询合并**: 查询时自动合并 DB 基线数据与内存中未持久化的增量，
    重启或持久化周期内的数据均不丢失

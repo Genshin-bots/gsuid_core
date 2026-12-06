@@ -68,7 +68,7 @@ def on_core_shutdown(func=None, /, priority: int = 0): ...      # 关闭
 
 | 钩子 | 模块 | 优先级 | 功能 |
 |------|------|--------|------|
-| `move_database` | `utils/database/startup.py` | -100 | 旧 `GsData.db` 迁移到新路径 + 清 `global_val/*.json` |
+| `move_database` | `utils/database/startup.py` | -100 | 旧 `GsData.db` 迁移到新路径 + 归档 `global_val/*.json` 到 `_legacy_backup/` |
 | `create_core_tables` | `utils/database/startup.py` | -90 | 建核心表（**AI 总开关关闭时跳过 AI 表**） |
 | `trans_adapter` | `utils/database/startup.py` | -80 | 执行 ALTER / CREATE INDEX 等 Schema 升级 |
 | `purge_uuid4_command_stats` | `utils/database/startup.py` | -60 | 删除 `CoreDataAnalysis` 中 on_message uuid4 伪命令并回写 `CoreDataSummary`（须在 load 前） |
