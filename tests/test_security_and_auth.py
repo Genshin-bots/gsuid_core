@@ -852,19 +852,30 @@ def test_workspace_protection_sync_and_plugin_lifecycle(
                 shared_tool_names=["demo_shared_tool"],
                 workspace_writable=True,
                 allow_task_backfill=False,
+                wall_clock_budget=600.0,
+                tool_fold_chars=0,
                 source="user",
             )
         )
         assert "workspace_writable" in dto and dto["workspace_writable"] is True
         assert "allow_task_backfill" in dto and dto["allow_task_backfill"] is False
+        assert "wall_clock_budget" in dto and dto["wall_clock_budget"] == 600.0
+        assert "tool_fold_chars" in dto and dto["tool_fold_chars"] == 0
         assert "shared_tool_names" in dto and dto["shared_tool_names"] == ["demo_shared_tool"]
         restored = _dto_to_node(dict(dto))
         assert (
             restored is not None
             and restored.workspace_writable is True
             and restored.allow_task_backfill is False
+            and restored.wall_clock_budget == 600.0
+            and restored.tool_fold_chars == 0
             and restored.shared_tool_names == ["demo_shared_tool"]
         )
+        for bad_wb in (721.0, float("inf")):
+            bad_dto = dict(dto)
+            bad_dto["wall_clock_budget"] = bad_wb
+            bad_restored = _dto_to_node(bad_dto)
+            assert bad_restored is not None and bad_restored.wall_clock_budget is None
 
         # MCP 节点覆盖层必须保留 workspace_writable / allow_task_backfill 差量并可落盘回读
         from gsuid_core.ai_core.mcp.node_profile import apply_mcp_overlay, compute_mcp_overlay
@@ -874,17 +885,29 @@ def test_workspace_protection_sync_and_plugin_lifecycle(
         mcp_ov = compute_mcp_overlay(
             cap_persist.MCPNodeOverlay(),
             mcp_base,
-            {"workspace_writable": True, "allow_task_backfill": False},
+            {
+                "workspace_writable": True,
+                "allow_task_backfill": False,
+                "wall_clock_budget": 600.0,
+                "tool_fold_chars": 0,
+            },
         )
         cap_persist.save_mcp_overlay("mcp_demo", mcp_ov)
         loaded_ov = cap_persist.load_mcp_overlay("mcp_demo")
         assert "workspace_writable" in loaded_ov and loaded_ov["workspace_writable"] is True
         assert "allow_task_backfill" in loaded_ov and loaded_ov["allow_task_backfill"] is False
+        assert "wall_clock_budget" in loaded_ov and loaded_ov["wall_clock_budget"] == 600.0
+        assert "tool_fold_chars" in loaded_ov and loaded_ov["tool_fold_chars"] == 0
         merged_mcp = apply_mcp_overlay(
             AgentNode(node_id="mcp_demo", display_name="Demo MCP", prompt="p", source="mcp"),
             loaded_ov,
         )
-        assert merged_mcp.workspace_writable is True and merged_mcp.allow_task_backfill is False
+        assert (
+            merged_mcp.workspace_writable is True
+            and merged_mcp.allow_task_backfill is False
+            and merged_mcp.wall_clock_budget == 600.0
+            and merged_mcp.tool_fold_chars == 0
+        )
 
         monkeypatch.setattr(cap_persist, "_PERSIST_DIR", tmp_path / "cap_agents")
         admin_sess = make_session_record("admin")
@@ -896,6 +919,8 @@ def test_workspace_protection_sync_and_plugin_lifecycle(
                     "prompt": "p",
                     "workspace_writable": True,
                     "allow_task_backfill": False,
+                    "wall_clock_budget": 600.0,
+                    "tool_fold_chars": 0,
                 }
             ),
             admin_sess,
@@ -909,6 +934,36 @@ def test_workspace_protection_sync_and_plugin_lifecycle(
         assert patched_res["status"] == 0
         assert patched_res["data"]["workspace_writable"] is True
         assert patched_res["data"]["allow_task_backfill"] is False
+        assert patched_res["data"]["wall_clock_budget"] == 600.0
+        assert patched_res["data"]["tool_fold_chars"] == 0
+        cloned_res = await create_capability_agent(
+            CreateNodeRequest.model_validate(
+                {
+                    "node_id": "tmp_user_cloned_node",
+                    "display_name": "基于模板复制节点",
+                    "prompt": "p2",
+                    "base": "tmp_user_patch_node",
+                }
+            ),
+            admin_sess,
+        )
+        assert cloned_res["status"] == 0
+        assert cloned_res["data"]["wall_clock_budget"] == 600.0
+        assert cloned_res["data"]["tool_fold_chars"] == 0
+        cleared_res = await patch_capability_agent(
+            "tmp_user_patch_node",
+            PatchNodeRequest.model_validate({"wall_clock_budget": None, "tool_fold_chars": None}),
+            admin_sess,
+        )
+        assert cleared_res["status"] == 0
+        assert "wall_clock_budget" not in cleared_res["data"] and "tool_fold_chars" not in cleared_res["data"]
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            CreateNodeRequest.model_validate(
+                {"node_id": "tmp_bad_wb", "display_name": "超限节点", "prompt": "p", "wall_clock_budget": 721.0}
+            )
+        assert (await delete_capability_agent("tmp_user_cloned_node", admin_sess))["status"] == 0
         assert (await delete_capability_agent("tmp_user_patch_node", admin_sess))["status"] == 0
 
         # 6) 插件热重载摘钩匹配 plugins.<Name>.* 与卸载插件 AgentNode 恢复被覆盖内置/用户节点

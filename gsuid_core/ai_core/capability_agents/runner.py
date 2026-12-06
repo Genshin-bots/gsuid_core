@@ -236,6 +236,9 @@ async def _build_capability_session(
     from gsuid_core.ai_core.session_registry import get_ai_session_registry
     from gsuid_core.ai_core.configs.ai_config import ai_config
 
+    eff_budget = (
+        node.wall_clock_budget if (node.wall_clock_budget is not None and node.wall_clock_budget > 0) else 420.0
+    )
     agent = create_agent(
         system_prompt=await task_system_prompt(node, ev, persona_name),
         max_tokens=ai_config.get_config("task_max_tokens").data,
@@ -245,7 +248,7 @@ async def _build_capability_session(
         session_id=session_id,
         is_subagent=True,
         dynamic_tools=True if has_dynamic_pack(node.tool_packs) else None,
-        wall_clock_budget=420.0,
+        wall_clock_budget=eff_budget,
         capability_node_id=node.node_id,
     )
     get_ai_session_registry().set_ai_session(session_id, agent)

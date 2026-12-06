@@ -72,6 +72,15 @@ class CreateNodeRequest(BaseModel):
         None,
         description="仅主人可触发。白名单含高危执行工具时即使用 false 也会被运行时锁成仅主人",
     )
+    wall_clock_budget: Optional[float] = Field(
+        default=None,
+        gt=0,
+        le=720,
+        description="节点墙钟预算（秒，1~720，预留 180s 宽限以低于看板 900s 硬超时）；空走默认 420s",
+    )
+    tool_fold_chars: Optional[int] = Field(
+        default=None, ge=0, description="节点工具返回折叠阈值（字符）；0 表示直通不折叠"
+    )
     base: Optional[str] = Field(None, description="（可选）以哪个已存在节点为模板复制字段，再用本请求覆盖")
 
 
@@ -89,6 +98,8 @@ class PatchNodeRequest(BaseModel):
     workspace_writable: Optional[bool] = None
     allow_task_backfill: Optional[bool] = None
     master_only: Optional[bool] = None
+    wall_clock_budget: Optional[float] = Field(default=None, gt=0, le=720)
+    tool_fold_chars: Optional[int] = Field(default=None, ge=0)
 
 
 # --- Endpoints ---
@@ -172,6 +183,8 @@ async def create_capability_agent(
         if body.allow_task_backfill is not None
         else (base_node.allow_task_backfill if base_node is not None else True)
     )
+    base_wb = base_node.wall_clock_budget if base_node is not None else None
+    base_tf = base_node.tool_fold_chars if base_node is not None else None
     shared_tool_names = list(base_node.shared_tool_names) if base_node is not None and not body.tool_names else []
     node = AgentNode(
         node_id=body.node_id,
@@ -196,6 +209,8 @@ async def create_capability_agent(
         workspace_writable=workspace_writable,
         allow_task_backfill=allow_task_backfill,
         master_only=master_only,
+        wall_clock_budget=body.wall_clock_budget if body.wall_clock_budget is not None else base_wb,
+        tool_fold_chars=body.tool_fold_chars if body.tool_fold_chars is not None else base_tf,
         source="user",
     )
 
@@ -257,6 +272,12 @@ async def patch_capability_agent(
             body.allow_task_backfill if body.allow_task_backfill is not None else existing.allow_task_backfill
         ),
         master_only=body.master_only if body.master_only is not None else existing.master_only,
+        wall_clock_budget=(
+            body.wall_clock_budget if "wall_clock_budget" in body.model_fields_set else existing.wall_clock_budget
+        ),
+        tool_fold_chars=(
+            body.tool_fold_chars if "tool_fold_chars" in body.model_fields_set else existing.tool_fold_chars
+        ),
         source="user",
         plugin=existing.plugin,
     )

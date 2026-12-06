@@ -27,6 +27,7 @@ def ai_tools(
     track_health: bool = True,
     raw_passthrough: bool = False,
     hide_from_main: Optional[bool] = None,
+    skip_persist: bool = False,
     **check_kwargs,
 ) -> Callable[[F], F]: ...
 ```
@@ -47,6 +48,7 @@ def ai_tools(
 | `background_grace` | `float` | `5.0` | `background=True` 时的同步等待宽限秒数。宽限内完成（如参数校验、凭据失效或任务已完成）直接同步返回；超出宽限后不取消协程，转后台跑并立即释放主会话锁 |
 | `approval` | `str` | `None` | **强制审批级别**（`"user"` / `"master"`）。声明后每次调用先过统一审批中心策略门：无有效放行时自动提交审批并拦截，批准后重新调用即执行——不依赖 LLM 自觉。`"user"` 级可被「完全访问」豁免（照常留审计记录）；`"master"` 级永不可豁免。与 `background=True` 组合时，批准后仍走完整的超时/后台执行与回灌链。详见 [§7.10 审批与授权](./07-builtin-tools.md#710-审批与授权统一审批中心) |
 | `code_callable` | `bool` | `True` | 为 True 时，本轮 schema 里已经有的该工具可被 `run_code` 里的 Python `await`。默认打开，插件只读工具不必声明。发消息、写入、委派必须显式 `False`（`background=True` 时框架自动置为 `False`）。打开后多次调用仍走原工具的超时、审批和权限 |
+| `skip_persist` | `bool` | `False` | 为 True 时表示工具返回已有本地真身或属工程瞬时输出，跳过 FileOS 落盘、Qdrant 索引、句柄卡折叠以及认知层短事实回流，防止代码/构建输出污染主人格记忆 |
 | `**check_kwargs` | `Any` | — | 额外传递给 `check_func` 的参数 |
 
 > **超时语义**：外层用 `asyncio.create_task` + `wait_for` 包装。工具内部（如 aiohttp / httpx）抛出的 `TimeoutError`（含 `background=True` 宽限期内）会记为「内部超时」并计入健康度，不会误报成「包装超时超过 N 秒」。

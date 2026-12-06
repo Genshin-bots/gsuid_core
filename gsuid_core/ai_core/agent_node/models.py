@@ -10,10 +10,14 @@ Persona 与能力代理（原 ``CapabilityAgentProfile``）在框架内同构为
 消耗经 gs_agent 的预算 scope 上溯到来源会话记账。
 """
 
-from typing import List, Literal, Callable, Optional
+from typing import TYPE_CHECKING, List, Union, Literal, Callable, Optional
 from dataclasses import field, dataclass
+from collections.abc import Awaitable
 
 from ..base_prompts import join_framework_constraints
+
+if TYPE_CHECKING:
+    from gsuid_core.models import Event
 
 PromptStyle = Literal["roleplay", "plain"]
 NodeSource = Literal["builtin", "plugin", "user", "persona", "mcp"]
@@ -77,6 +81,12 @@ class AgentNode:
     allow_task_backfill: bool = True
     # 非主人不能拉起。白名单含高危执行工具时 tool_risk 也会当成仅主人。
     master_only: bool = False
+    # 节点默认墙钟预算（秒，建议 ≤ 720s 以低于看板 900s 硬超时）；None 走框架默认 420s。
+    wall_clock_budget: Optional[float] = None
+    # 节点工具返回折叠阈值（字符）；None 走框架默认 4000，0 表示不折叠。
+    tool_fold_chars: Optional[int] = None
+    # 超时/达轮数上限兜底的节点状态快照（纯内存可同步，涉 I/O 须用 async def，不序列化）。
+    salvage_context_builder: Optional[Callable[[str, Optional["Event"]], Union[str, Awaitable[str]]]] = None
     # ── interaction（入口模式行为；spoke 时忽略）──
     ai_mode: List[str] = field(default_factory=lambda: ["提及应答"])
     scope: str = "disabled"

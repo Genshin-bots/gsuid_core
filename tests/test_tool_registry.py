@@ -2464,24 +2464,39 @@ def test_session_log_display_names_call_tool_inner() -> None:
 
 
 def test_kanban_wall_clock_routing_artifact_priority_and_stale_guard(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """墙钟门控、折叠阈值、弱匹配防 URL/跨节点误触、产物超限最新优先与过期群聊回灌拦截。"""
+    """墙钟门控、折叠阈值、skip_persist、滚动尾窗、实况挽救、弱匹配与过期群聊回灌拦截。"""
+    import importlib
+
+    from gsuid_core.ai_core import register as tool_reg
+    from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
+    from gsuid_core.ai_core.agent_run import settle as settle_mod
     from gsuid_core.ai_core.agent_node import TASK_BASICS_PACK, AgentNode, registry as node_reg
     from gsuid_core.ai_core.agent_run.support import (
+        RUN_TOOL_OUTPUT_BUDGET,
         _STALE_IMAGE_PRUNE_MARK,
         request_limit_for,
+        record_run_tool_output,
         wall_clock_budget_action,
         prune_stale_capability_images,
         fold_stale_capability_tool_returns,
     )
     from gsuid_core.ai_core.configs.ai_config import ai_config
+    from gsuid_core.ai_core.capability_agents.runner import _build_capability_session
     from gsuid_core.ai_core.planning.kanban_executor import (
         _format_subtask_prompt,
         _format_delivery_for_main_agent,
         stale_interactive_group_minutes,
     )
-    from gsuid_core.ai_core.planning.tool_output_helper import should_fold_for_model
+    from gsuid_core.ai_core.planning.tool_output_helper import (
+        should_fold_for_model,
+        should_persist_tool_return,
+        persist_and_fold_tool_return,
+    )
+
+    monkeypatch.setattr("gsuid_core.ai_core.session_logger.AI_SESSION_LOGS_PATH", tmp_path)
 
     monkeypatch.setattr(ai_config.get_config("multi_agent_lenth"), "data", 15)
     assert request_limit_for("Chat") == 15
@@ -2491,6 +2506,64 @@ def test_kanban_wall_clock_routing_artifact_priority_and_stale_guard(
 
     assert should_fold_for_model("x" * 4500, tool_name="web_search_tool", is_group=True, is_capability=True) is True
     assert should_fold_for_model("x" * 3500, tool_name="web_search_tool", is_group=True, is_capability=True) is False
+    assert (
+        should_fold_for_model(
+            "x" * 25_000, tool_name="web_search_tool", is_group=True, is_capability=True, fold_limit=0
+        )
+        is False
+    )
+    assert (
+        should_fold_for_model("x" * 950, tool_name="web_search_tool", is_group=True, is_capability=False, fold_limit=0)
+        is True
+    )
+
+    @tool_reg.ai_tools(plugin_name="test_skip_plug", category="common", skip_persist=True)
+    async def _demo_skip_persist_tool(path: str) -> str:
+        """读取测试工作区文件片段。"""
+        return path
+
+    try:
+        tb = tool_reg.find_tool_base("_demo_skip_persist_tool")
+        assert tb is not None and tb.skip_persist is True
+        assert should_persist_tool_return("_demo_skip_persist_tool", "C" * 25_000) is False
+        assert (
+            should_fold_for_model("C" * 25_000, tool_name="_demo_skip_persist_tool", is_group=True, is_capability=True)
+            is False
+        )
+
+        remember_calls: list[object] = []
+
+        async def _spy_remember(item: object) -> object:
+            remember_calls.append(item)
+            return item
+
+        remember_mod = importlib.import_module("gsuid_core.ai_core.cognition.remember")
+        monkeypatch.setattr(remember_mod, "remember", _spy_remember)
+        skip_ev = Event(bot_id="b1", user_id="100000001", group_id="group_1")
+        folded_skip = asyncio.run(
+            persist_and_fold_tool_return(
+                "_demo_skip_persist_tool",
+                "short workspace output",
+                skip_ev,
+                "sess_skip_test",
+                create_by="CapabilityAgent",
+            )
+        )
+        assert folded_skip is None and len(remember_calls) == 0
+    finally:
+        tool_reg._TOOL_REGISTRY["common"].pop("_demo_skip_persist_tool", None)
+
+    assert should_persist_tool_return("custom_tool", "A" * 400, min_chars=300) is True
+
+    tail_buf: list[str] = []
+    for i in range(10):
+        record_run_tool_output(tail_buf, f"early_read_{i}", f"EARLY_{i}_" + "E" * 2_500)
+    record_run_tool_output(tail_buf, "late_edit", "FINAL_PATCH_APPLIED")
+    record_run_tool_output(tail_buf, "late_shell", "HEAD_TRACE\n" + ("M" * 4000) + "\n[exit_code: 0]")
+    joined_tail = "\n".join(tail_buf)
+    assert "FINAL_PATCH_APPLIED" in joined_tail and "HEAD_TRACE" in joined_tail and "[exit_code: 0]" in joined_tail
+    assert "EARLY_0_" not in joined_tail
+    assert sum(len(s) for s in tail_buf) <= RUN_TOOL_OUTPUT_BUDGET
 
     for budget, elapsed, reqs, nudged_at, cb, in_tok, out_tok, expected in (
         (None, 9999.0, 5, 0, "Chat", 0, 0, "ok"),
@@ -2745,6 +2818,118 @@ def test_kanban_wall_clock_routing_artifact_priority_and_stale_guard(
         with pytest.raises(UsageLimitExceeded, match="wall_clock_budget_exceeded"):
             await loop_mod._next_stream_event(10.0, st_wall, _StalledStream())
         assert st_wall.wall_timed_out is True
+
+        # 节点自定义墙钟预算 + 异步/限长实况快照 + 等长精确去重 + process_tool_returns 节点折叠阈值透传
+        async def _async_snapshot(sid: str, _ev: Event | None) -> str:
+            return f"dirty=['mod.py'] verified=True sid={sid} " + ("S" * 3000)
+
+        custom_node = AgentNode(
+            node_id="salvage_agent",
+            display_name="自定义长任务代理",
+            prompt="p",
+            wall_clock_budget=600.0,
+            tool_fold_chars=0,
+            salvage_context_builder=_async_snapshot,
+        )
+        fake_nodes["salvage_agent"] = custom_node
+
+        shared_head = "HEADER_" + ("H" * 150) + "_"
+
+        async def _fake_persisted(_sid: str) -> str:
+            return f"[search] {shared_head}OLD_P1\n\nOLD_P2"
+
+        monkeypatch.setattr(settle_mod, "load_session_salvage_material", _fake_persisted)
+        cap_host = GsCoreAIAgent(
+            create_by="CapabilityAgent",
+            session_id="sess_cap_salvage",
+            is_subagent=True,
+            capability_node_id="salvage_agent",
+        )
+        st_salvage = _mk_state(time_mod.time())
+        record_run_tool_output(st_salvage.run_tool_outputs, "search", f"{shared_head}OLD_P1\n\nOLD_P2")
+        record_run_tool_output(st_salvage.run_tool_outputs, "search", f"{shared_head}NEW_RESULT")
+        record_run_tool_output(st_salvage.run_tool_outputs, "edit_file", "APPLIED_DIFF_123")
+        mat = await settle_mod._capability_salvage_material_for(cap_host, st_salvage)
+        snap_section = mat.split("\n\n", 1)[0]
+        assert "当前任务实况快照" in snap_section and "dirty=['mod.py']" in snap_section
+        assert len(snap_section) <= settle_mod._SALVAGE_SNAPSHOT_CAP + 40
+        assert mat.count("OLD_P2") == 1 and "NEW_RESULT" in mat and "APPLIED_DIFF_123" in mat
+
+        def _broken_snapshot(_sid: str, _ev: Event | None) -> str:
+            raise RuntimeError("snapshot broken")
+
+        fake_nodes["salvage_agent"] = AgentNode(
+            node_id="salvage_agent",
+            display_name="异常快照代理",
+            prompt="p",
+            salvage_context_builder=_broken_snapshot,
+        )
+        mat_safe = await settle_mod._capability_salvage_material_for(cap_host, st_salvage)
+        assert "OLD_P2" in mat_safe and "NEW_RESULT" in mat_safe and "APPLIED_DIFF_123" in mat_safe
+        fake_nodes["salvage_agent"] = custom_node
+
+        # 链路级验证：ToolCircuitBreaker.process_tool_returns 将 node.tool_fold_chars 真实透传到折叠层
+        import gsuid_core.ai_core.planning.tool_output_helper as toh_mod
+        from gsuid_core.ai_core.agent_run.guards import ToolCircuitBreaker
+
+        seen_fold_limits: list[tuple[str, int | None]] = []
+
+        async def _spy_fold(
+            tool_name: str,
+            *_a: object,
+            fold_limit: int | None = None,
+            **_kw: object,
+        ) -> str | None:
+            seen_fold_limits.append((tool_name, fold_limit))
+            return None
+
+        monkeypatch.setattr(toh_mod, "persist_and_fold_tool_return", _spy_fold)
+        for node_id in ("salvage_agent", "alpha_agent"):
+            st_cb = _mk_state(time_mod.time())
+            st_cb.tool_names = ["read_handle"]
+            req_cb = ModelRequest(
+                parts=[ToolReturnPart(tool_name="web_search_tool", content="X" * 6000, tool_call_id="tc_fold")]
+            )
+            await ToolCircuitBreaker.process_tool_returns(
+                st_cb,
+                req_cb,
+                create_by="CapabilityAgent",
+                session_id="sess_fold_cb",
+                persona_name=None,
+                session_logger=cap_host._session_logger,
+                emit_trace=lambda _k, _t: None,
+                capability_node_id=node_id,
+            )
+        assert seen_fold_limits == [("web_search_tool", 0), ("web_search_tool", None)]
+
+        from gsuid_core.ai_core.session_registry import get_ai_session_registry
+        from gsuid_core.ai_core.agent_run.support import usage_limit_return_payload
+
+        wall_fail = usage_limit_return_payload(
+            create_by="CapabilityAgent",
+            is_subagent=True,
+            delegated_render=False,
+            image_sent=False,
+            wall_timed_out=True,
+        )
+        tok_fail = usage_limit_return_payload(
+            create_by="CapabilityAgent",
+            is_subagent=True,
+            delegated_render=False,
+            image_sent=False,
+            token_budget_exceeded=True,
+        )
+        assert wall_fail.startswith("⚠️ 能力代理执行失败:") and "执行时长" in wall_fail
+        assert tok_fail.startswith("⚠️ 能力代理执行失败:") and "Token" in tok_fail
+
+        built_custom = await _build_capability_session(custom_node, "sess_cap_budget_custom", None)
+        built_default = await _build_capability_session(fake_nodes["alpha_agent"], "sess_cap_budget_default", None)
+        try:
+            assert built_custom.wall_clock_budget == 600.0 and built_custom.capability_node_id == "salvage_agent"
+            assert built_default.wall_clock_budget == 420.0 and built_default.capability_node_id == "alpha_agent"
+        finally:
+            await get_ai_session_registry().aremove_ai_session("sess_cap_budget_custom")
+            await get_ai_session_registry().aremove_ai_session("sess_cap_budget_default")
 
     asyncio.run(_verify_stream_timeouts())
 

@@ -468,8 +468,13 @@ class ToolCircuitBreaker:
         persona_name: str | None,
         session_logger: AISessionLogger,
         emit_trace: Callable[[TraceKind, str], None],
+        capability_node_id: str = "",
     ) -> ToolReturnSummary:
         """处理当轮 ToolReturnPart：失败计数、RM 注册、FileOS 落盘折叠、回执状态转移。"""
+        from gsuid_core.ai_core.agent_node import get_node
+
+        cap_node = get_node(capability_node_id) if capability_node_id else None
+        node_fold_limit = cap_node.tool_fold_chars if cap_node is not None else None
         has_tool_return = False
         tripped_fail_tool = ""
         tripped_fail_streak = 0
@@ -560,6 +565,7 @@ class ToolCircuitBreaker:
                             root_task_id=rid,
                             is_group=is_group,
                             create_by=create_by,
+                            fold_limit=node_fold_limit,
                         )
                     except Exception as fileos_e:
                         logger.debug(i18n_t("log.ai.tool_output_fold_skip", e=fileos_e))

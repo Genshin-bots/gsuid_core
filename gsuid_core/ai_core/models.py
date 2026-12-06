@@ -196,6 +196,7 @@ class ToolBase:
     hide_from_main: bool  # visible_to_capability_only：主人格花名册/速览不列
     code_callable: bool  # 模型写的 Python 可否按名 await 本工具
     check_in_wrapper: bool  # True 表示 wrapper 内部已执行 check_func，call_tool 无需重复执行
+    skip_persist: bool  # True 表示内容已有本地真身，不落 FileOS、不折叠、不回流认知层
 
     def __init__(
         self,
@@ -213,6 +214,7 @@ class ToolBase:
         hide_from_main: bool = False,
         code_callable: bool = True,
         check_in_wrapper: bool = False,
+        skip_persist: bool = False,
     ):
         self.name = name
         self.description = description
@@ -228,6 +230,7 @@ class ToolBase:
         self.hide_from_main = hide_from_main
         self.code_callable = code_callable
         self.check_in_wrapper = check_in_wrapper
+        self.skip_persist = skip_persist
 
     @property
     def retrieval_text(self) -> str:

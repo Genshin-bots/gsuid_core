@@ -69,6 +69,8 @@ def _tool_return_is_effectual_write(name: str, content: str, *, failed: bool) ->
 
 # 须与 capability_agents.runner.CAPABILITY_AGENT_ERROR_PREFIX 同前缀，供看板认失败。
 _MAX_ITER_INTERNAL = "⚠️ 能力代理执行失败: 已达最大思考轮数，未能在限定步数内完成本任务。已收集的材料不够收成交付。"
+_WALL_CLOCK_INTERNAL = "⚠️ 能力代理执行失败: 已达最大执行时长，未能在限定时间内完成本任务。已收集的材料不够收成交付。"
+_TOKEN_BUDGET_INTERNAL = "⚠️ 能力代理执行失败: 已达累计 Token 预算上限，未能完成本任务。已收集的材料不够收成交付。"
 _MAX_ITER_VISIBLE = (
     "⚠️ 已达最大思考轮数，未能在限定步数内完成本任务。"
     "中间产物（如已写入的文件 / artifact）已留在工作区，未回传以避免刷屏。"
@@ -81,6 +83,8 @@ def usage_limit_return_payload(
     is_subagent: bool,
     delegated_render: bool,
     image_sent: bool,
+    wall_timed_out: bool = False,
+    token_budget_exceeded: bool = False,
 ) -> str:
     """return 模式超轮数回给调用方。评测静音；能力代理必须是可识别失败。"""
     if delegated_render and not image_sent:
@@ -88,6 +92,10 @@ def usage_limit_return_payload(
     if create_by in ("TEST", "EvalJudge"):
         return "<SILENCE>"
     if is_subagent or create_by in ("CapabilityAgent", "AutoPlanner"):
+        if wall_timed_out:
+            return _WALL_CLOCK_INTERNAL
+        if token_budget_exceeded:
+            return _TOKEN_BUDGET_INTERNAL
         return _MAX_ITER_INTERNAL
     return _MAX_ITER_VISIBLE
 
@@ -491,8 +499,8 @@ def turn_reply_metadata(ev: Optional[Event]) -> Dict[str, str]:
 
 
 #: 本轮工具回执正文的取材预算（超轮数兜底总结只拿得到这些 + 既有历史）
-RUN_TOOL_OUTPUT_BUDGET = 4000
-_RUN_TOOL_OUTPUT_ITEM_CAP = 1200
+RUN_TOOL_OUTPUT_BUDGET = 16_000
+_RUN_TOOL_OUTPUT_ITEM_CAP = 2_000
 #: 本轮 thinking 的取材预算。走这条路的按定义是最长那批 run（撞的是
 #: ``multi_agent_lenth`` 上限），裸拼会与完整 message_history 一起撑爆兜底 prompt。
 RUN_THINKING_BUDGET = 2000
@@ -701,7 +709,7 @@ def fold_stale_capability_tool_returns(
     messages: Sequence[ModelMessage],
     *,
     keep_tail: int = 6,
-    trigger_chars: int = 120_000,
+    trigger_chars: int = 160_000,
     item_cap: int = 1200,
 ) -> int:
     """能力代理长跑的 §1.7 显式豁免：仅统计可折叠旧段，达高水位时成批折叠防雪球。
@@ -805,20 +813,33 @@ def record_output_block(st: RunOnceState, logger: AISessionLogger, reason: str, 
     logger.log_output_block(why, body, policy=st.speech_policy)
 
 
-def record_run_tool_output(outputs: List[str], tool_name: str, content: Optional[str]) -> None:
-    """累计本轮真实工具回执正文，供超轮数兜底总结当材料。
+def format_salvage_tool_entry(tool_name: str, body: str, *, cap: int = _RUN_TOOL_OUTPUT_ITEM_CAP) -> str:
+    """格式化挽救材料单条工具回执；超限时保留头尾（保住首错与末尾退出码/汇总）。"""
+    raw = f"[{tool_name}] {body}"
+    if len(raw) <= cap:
+        return raw
+    placeholder_len = len(f"\n…[已省略 {len(raw)} 字符]…\n")
+    budget = max(20, cap - placeholder_len)
+    head_n = budget // 2
+    tail_n = budget - head_n
+    omitted = len(raw) - budget
+    return f"{raw[:head_n]}\n…[已省略 {omitted} 字符]…\n{raw[-tail_n:]}"
 
-    折叠会改写 ``part.content``，所以必须传折叠前那份。工具名证明不了有事实
-    （调了不等于查到），故只收非空正文；总量封顶，别把一整轮长回执塞进总结。
+
+def record_run_tool_output(outputs: List[str], tool_name: str, content: Optional[str]) -> None:
+    """按滚动尾窗累计本轮工具回执，供超轮数兜底总结保住最新写/改/校验事实。
+
+    折叠会改写 ``part.content``，所以必须传折叠前那份；超预算时淘汰最早条目。
     """
     if not content:
         return
     body = content.strip()
     if not body:
         return
-    if sum(len(x) for x in outputs) >= RUN_TOOL_OUTPUT_BUDGET:
-        return
-    outputs.append(f"[{tool_name}] {body}"[:_RUN_TOOL_OUTPUT_ITEM_CAP])
+    outputs.append(format_salvage_tool_entry(tool_name, body, cap=_RUN_TOOL_OUTPUT_ITEM_CAP))
+    total = sum(len(x) for x in outputs)
+    while len(outputs) > 1 and total > RUN_TOOL_OUTPUT_BUDGET:
+        total -= len(outputs.pop(0))
 
 
 def _tool_return_is_async_pending(part: ToolReturnPart) -> bool:

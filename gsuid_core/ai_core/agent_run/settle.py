@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 import asyncio
+import inspect
 from typing import Any, List, Sequence
 from datetime import datetime
 from dataclasses import dataclass
@@ -46,6 +47,7 @@ from gsuid_core.ai_core.agent_run.support import (
     collect_run_thinking,
     prune_stale_chat_images,
     _correction_nudge_markers,
+    format_salvage_tool_entry,
     absorb_run_image_delivered,
     usage_limit_return_payload,
 )
@@ -71,6 +73,8 @@ from gsuid_core.ai_core.control.outbound_detectors import (
 
 # 收口交付的第一行。不以能力代理失败前缀开头，看板才会把这一步标完成。
 _USAGE_LIMIT_SALVAGE_BANNER = "⚠ 思考轮数已到上限。下面是根据已收集材料收口的交付，未继续补查。"
+_WALL_CLOCK_SALVAGE_BANNER = "⚠ 执行时长已到上限。下面是根据已收集材料收口的交付，未继续补查。"
+_TOKEN_BUDGET_SALVAGE_BANNER = "⚠ Token 消耗已到上限。下面是根据已收集材料收口的交付，未继续补查。"
 _SALVAGE_SKIP_TOOLS = frozenset(
     {
         "read_handle",
@@ -81,6 +85,8 @@ _SALVAGE_SKIP_TOOLS = frozenset(
     }
 )
 _SALVAGE_ITEM_CAP = 2000
+_SALVAGE_SNAPSHOT_CAP = 2000
+_SALVAGE_SNAPSHOT_TIMEOUT_SEC = 2.0
 _SALVAGE_TOTAL_CAP = 12000
 _SALVAGE_ROW_LIMIT = 10
 
@@ -229,7 +235,7 @@ async def _read_session_salvage_material(session_id: str) -> str:
         body = text.strip()
         if not body:
             continue
-        block = f"[{rec.tool_name}] {body[:_SALVAGE_ITEM_CAP]}"
+        block = format_salvage_tool_entry(rec.tool_name, body, cap=_SALVAGE_ITEM_CAP)
         if used + len(block) > _SALVAGE_TOTAL_CAP:
             remain = _SALVAGE_TOTAL_CAP - used
             if remain < 200:
@@ -1078,19 +1084,45 @@ async def _note_truncated_usage_for(
         )
 
 
+async def _build_node_salvage_snapshot(host: RunOnceHost, st: RunOnceState) -> str:
+    """受控调用节点级实时快照构造器（支持同步/异步、2s 超时、2K 长度封顶与插件故障隔离）。"""
+    if not host.capability_node_id:
+        return ""
+    from gsuid_core.ai_core.agent_node import get_node
+
+    cap_node = get_node(host.capability_node_id)
+    if cap_node is None or cap_node.salvage_context_builder is None:
+        return ""
+    try:
+        raw = cap_node.salvage_context_builder(host.session_id or "", st.ev)
+        text = await asyncio.wait_for(raw, timeout=_SALVAGE_SNAPSHOT_TIMEOUT_SEC) if inspect.isawaitable(raw) else raw
+    except Exception as exc:
+        # 与 hooks/dispatch.py 一致：隔离插件观测回调异常，避免打断超时收口与 Token 记账
+        logger.warning(i18n_t("log.agent.usage_limit_salvage_sources_fail", e=exc))
+        return ""
+    return text.strip()[:_SALVAGE_SNAPSHOT_CAP] if isinstance(text, str) else ""
+
+
 async def _capability_salvage_material_for(host: RunOnceHost, st: RunOnceState) -> str:
-    """优先用本会话已落盘的检索原文（按新到旧）。没有再退回本轮摘录。"""
+    """聚合节点实况快照 + 落盘检索原文 + 未重复的最新工具尾窗 + 推理线索。"""
+    sections: list[str] = []
+    snapshot = await _build_node_salvage_snapshot(host, st)
+    if snapshot:
+        sections.append(f"【当前任务实况快照（以磁盘/账本真值为准）】\n{snapshot}")
+
     persisted = await load_session_salvage_material(host.session_id or "")
-    thinking = collect_run_thinking(st.thinking_segments)
     if persisted:
-        body = f"【已落盘的检索原文】\n{persisted}"
-    else:
-        tool_outputs = "\n".join(st.run_tool_outputs)
-        body = f"【本轮已查到的内容】\n{tool_outputs}" if tool_outputs else ""
+        sections.append(f"【已落盘的检索原文】\n{persisted}")
+
+    padded = f"\n\n{persisted}\n\n" if persisted else ""
+    tail_items = [x for x in st.run_tool_outputs if not padded or f"\n\n{x.strip()}\n\n" not in padded]
+    if tail_items:
+        sections.append("【本轮最新工具回执】\n" + "\n".join(tail_items))
+
+    thinking = collect_run_thinking(st.thinking_segments)
     if thinking:
-        clue = f"【本轮的推理线索】\n{thinking}"
-        body = f"{body}\n\n{clue}" if body else clue
-    return body
+        sections.append(f"【本轮的推理线索】\n{thinking}")
+    return "\n\n".join(sections)
 
 
 def _build_toolless_fallback_agent(host: RunOnceHost) -> Agent[None, str]:
@@ -1149,12 +1181,17 @@ async def _salvage_capability_delivery_for(host: RunOnceHost, st: RunOnceState) 
     if not material.strip():
         return None
     question = (st.last_user_question or "完成任务描述里的交付")[:2000]
+    banner = (
+        _WALL_CLOCK_SALVAGE_BANNER
+        if st.wall_timed_out
+        else (_TOKEN_BUDGET_SALVAGE_BANNER if st.token_budget_exceeded else _USAGE_LIMIT_SALVAGE_BANNER)
+    )
     prompt = (
         f"【任务】\n{question}\n\n{material}\n\n"
-        "思考轮数已用尽，禁止调用工具。只根据上面的材料写出本任务的交付。"
+        "思考轮数或时长已用尽，禁止调用工具。只根据上面的材料写出本任务的交付。"
         "材料里没有的事实写进缺口，禁止编造。"
         "用条目列出结论、依据和时点。"
-        f"第一行必须是：{_USAGE_LIMIT_SALVAGE_BANNER}"
+        f"第一行必须是：{banner}"
     )
     from pydantic_ai.run import AgentRunResult
 
@@ -1171,7 +1208,7 @@ async def _salvage_capability_delivery_for(host: RunOnceHost, st: RunOnceState) 
     if not text or is_silence_marker(text):
         return None
     if not text.startswith("⚠"):
-        text = f"{_USAGE_LIMIT_SALVAGE_BANNER}\n\n{text}"
+        text = f"{banner}\n\n{text}"
     from gsuid_core.ai_core.buildin_tools.subagent import looks_like_incomplete_subagent_delivery
 
     if looks_like_incomplete_subagent_delivery(text):
@@ -1286,6 +1323,8 @@ class SettlePhase:
                 is_subagent=self.is_subagent,
                 delegated_render=st.delegated_render,
                 image_sent=st.image_sent_this_run,
+                wall_timed_out=st.wall_timed_out,
+                token_budget_exceeded=st.token_budget_exceeded,
             )
 
         if st.delegated_render and not st.image_sent_this_run:

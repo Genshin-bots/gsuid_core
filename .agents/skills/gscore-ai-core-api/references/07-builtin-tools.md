@@ -687,6 +687,9 @@ register_finance_agent()
 | `tool_names` | 业务工具；日期工具注册名多为 `_get_current_date` |
 | `tool_query` | 可选；runner 默认再按 task 回填（`render_agent` 已跳过回填） |
 | `boundary_override` | 空=默认只向主人格交付；渲染节点可放宽「允许 render 工具发图」 |
+| `wall_clock_budget` | 可选，节点墙钟预算（秒，建议 `<= 720`）；`None` 走框架默认 `420s` |
+| `tool_fold_chars` | 可选，节点工具返回折叠阈值（字符）；`None` 走默认 `4000`，`0` 表示直通不折叠 |
+| `salvage_context_builder` | 可选，超时/达上限兜底时注入节点状态快照（纯内存可同步，涉 I/O 须用 `async def`，上限 2000 字符，不序列化） |
 
 > **预算不在节点上**：单次执行的 `max_iterations` / `max_tokens` 统一走 AI 配置的
 > `task_max_iterations` / `task_max_tokens`（全局任务档）。Token 消耗经预算 scope

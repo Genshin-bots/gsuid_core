@@ -56,6 +56,9 @@ register_agent_node(
 | `boundary_override` | 仅特殊通道（如允许渲染工具发图）时覆写 |
 | `workspace_writable` | 节点持有自定义本地工作区写入工具时设 `True`，使 Kanban 注入真实文件 `artifact_put` 契约与工作区边界提示 |
 | `allow_task_backfill` | 默认 `True`；纯封闭白名单节点设 `False` 以跳过运行时 task 向量回填 |
+| `wall_clock_budget` | 可选，节点墙钟预算（秒，建议 `<= 720`）；`None` 走默认 `420s` |
+| `tool_fold_chars` | 可选，节点工具返回折叠阈值（字符）；`None` 走默认 `4000`，`0` 表示直通不折叠 |
+| `salvage_context_builder` | 可选，超时/达上限兜底时注入节点实况快照（纯内存可同步，涉 I/O 须用 `async def`，上限 2000 字符） |
 
 > 旧 `CapabilityAgentProfile` / `register_capability_agent` 仍兼容但已废弃（下个大版本移除）；新代码只用 `AgentNode`。
 > 预算不在节点上：全局 `task_max_iterations` / `task_max_tokens`。

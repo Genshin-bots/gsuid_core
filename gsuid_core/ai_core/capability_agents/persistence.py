@@ -46,6 +46,8 @@ class MCPNodeOverlay(TypedDict, total=False):
     workspace_writable: bool
     allow_task_backfill: bool
     master_only: bool
+    wall_clock_budget: float
+    tool_fold_chars: int
     tool_packs: List[str]
 
 
@@ -66,6 +68,8 @@ class AgentNodeDTO(TypedDict, total=False):
     workspace_writable: bool
     allow_task_backfill: bool
     master_only: bool
+    wall_clock_budget: Optional[float]
+    tool_fold_chars: Optional[int]
     source: ProfileSource
     plugin: str
     version: int
@@ -94,6 +98,10 @@ def _node_to_dto(node: AgentNode) -> AgentNodeDTO:
         plugin=node.plugin or "",
         version=node.version,
     )
+    if node.wall_clock_budget is not None:
+        dto["wall_clock_budget"] = node.wall_clock_budget
+    if node.tool_fold_chars is not None:
+        dto["tool_fold_chars"] = node.tool_fold_chars
     if node.source == "mcp":
         from gsuid_core.ai_core.mcp.node_profile import mcp_desc_origin
 
@@ -112,6 +120,14 @@ def _dto_to_node(dto: Dict[str, Any]) -> Optional[AgentNode]:
         return None
     prompt = dto["prompt"] if "prompt" in dto else (dto["system_prompt"] if "system_prompt" in dto else "")
     style = dto["prompt_style"] if "prompt_style" in dto and dto["prompt_style"] == "roleplay" else "plain"
+    raw_wb = dto["wall_clock_budget"] if "wall_clock_budget" in dto else None
+    wall_clock_budget = (
+        float(raw_wb)
+        if isinstance(raw_wb, (int, float)) and not isinstance(raw_wb, bool) and 0 < float(raw_wb) <= 720.0
+        else None
+    )
+    raw_tf = dto["tool_fold_chars"] if "tool_fold_chars" in dto else None
+    tool_fold_chars = raw_tf if isinstance(raw_tf, int) and not isinstance(raw_tf, bool) and raw_tf >= 0 else None
     return AgentNode(
         node_id=str(node_id),
         display_name=str(dto["display_name"]) if "display_name" in dto else str(node_id),
@@ -129,6 +145,8 @@ def _dto_to_node(dto: Dict[str, Any]) -> Optional[AgentNode]:
         workspace_writable=bool(dto["workspace_writable"]) if "workspace_writable" in dto else False,
         allow_task_backfill=bool(dto["allow_task_backfill"]) if "allow_task_backfill" in dto else True,
         master_only=bool(dto["master_only"]) if "master_only" in dto else False,
+        wall_clock_budget=wall_clock_budget,
+        tool_fold_chars=tool_fold_chars,
         source="user",
         plugin=str(dto["plugin"]) if "plugin" in dto and dto["plugin"] else "",
     )
@@ -177,6 +195,14 @@ def load_mcp_overlay(node_id: str) -> MCPNodeOverlay:
     for bk in bool_keys:
         if bk in raw and isinstance(raw[bk], bool):
             overlay[bk] = raw[bk]
+    if "wall_clock_budget" in raw:
+        wb = raw["wall_clock_budget"]
+        if isinstance(wb, (int, float)) and not isinstance(wb, bool) and 0 < float(wb) <= 720.0:
+            overlay["wall_clock_budget"] = float(wb)
+    if "tool_fold_chars" in raw:
+        tf = raw["tool_fold_chars"]
+        if isinstance(tf, int) and not isinstance(tf, bool) and tf >= 0:
+            overlay["tool_fold_chars"] = tf
     return overlay
 
 

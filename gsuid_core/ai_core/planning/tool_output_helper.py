@@ -88,18 +88,31 @@ def content_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def fold_threshold(*, is_group: bool = False, is_capability: bool = False) -> int:
+def _tool_skips_persist(tool_name: str) -> bool:
+    """内置只读工具或声明 skip_persist=True 的工具，跳过落盘、折叠与认知回流。"""
+    tn = (tool_name or "").strip()
+    if not tn:
+        return False
+    if tn in _SKIP_PERSIST_TOOLS:
+        return True
+    from gsuid_core.ai_core.register import find_tool_base
+
+    tb = find_tool_base(tn)
+    return tb is not None and tb.skip_persist
+
+
+def fold_threshold(*, is_group: bool = False, is_capability: bool = False, fold_limit: int | None = None) -> int:
     if is_capability:
-        return _FOLD_CAPABILITY
+        return fold_limit if fold_limit is not None else _FOLD_CAPABILITY
     return _FOLD_GROUP if is_group else _FOLD_PRIVATE
 
 
-def should_persist_tool_return(tool_name: str, content: str) -> bool:
+def should_persist_tool_return(tool_name: str, content: str, *, min_chars: int = _MIN_PERSIST_CHARS) -> bool:
     """结构门：过短 / 报错回执 / 挂起 ack / 只读回读工具 / 已是句柄卡 不落盘。"""
     from gsuid_core.ai_core.agent_run.support import tool_output_is_error
 
     tn = (tool_name or "").strip()
-    if tn in _SKIP_PERSIST_TOOLS:
+    if _tool_skips_persist(tn):
         return False
     body = (content or "").strip()
     if tool_output_is_error(body) or looks_like_handle_card(body):
@@ -113,7 +126,7 @@ def should_persist_tool_return(tool_name: str, content: str) -> bool:
         if any(body.startswith(p) or lowered.startswith(p.lower()) for p in _SEARCH_ERROR_PREFIXES):
             return False
         return len(body) >= _MIN_SEARCH_PERSIST_CHARS
-    if len(body) < _MIN_PERSIST_CHARS:
+    if len(body) < min_chars:
         return False
     return True
 
@@ -124,15 +137,19 @@ def should_fold_for_model(
     tool_name: str = "",
     is_group: bool = False,
     is_capability: bool = False,
+    fold_limit: int | None = None,
 ) -> bool:
     """折叠门：句柄卡 / 只读工具 / run_code / 过短不折。"""
     tn = (tool_name or "").strip()
-    if tn in _SKIP_PERSIST_TOOLS or tn == "run_code":
+    if _tool_skips_persist(tn) or tn == "run_code":
+        return False
+    threshold = fold_threshold(is_group=is_group, is_capability=is_capability, fold_limit=fold_limit)
+    if threshold <= 0:
         return False
     body = (content or "").strip()
     if looks_like_handle_card(body):
         return False
-    return len(body) >= fold_threshold(is_group=is_group, is_capability=is_capability)
+    return len(body) >= threshold
 
 
 def _scope_from_ev(ev: Optional[Event]) -> tuple[str, str, str]:
@@ -242,8 +259,10 @@ async def persist_tool_return(
     session_id: str,
     task_id: str,
     root_task_id: str,
+    *,
+    min_chars: int = _MIN_PERSIST_CHARS,
 ) -> Optional[PersistedHandleCard]:
-    if not should_persist_tool_return(tool_name, content):
+    if not should_persist_tool_return(tool_name, content, min_chars=min_chars):
         return None
     owner, scope, cog_scope = _scope_from_ev(ev)
     return await _write_record(
@@ -356,7 +375,8 @@ _SKIP_SHORT_FACT_TOOLS = _SKIP_PERSIST_TOOLS | frozenset(
 async def _remember_short_tool_fact(tool_name: str, content: str, ev: Optional[Event], session_id: str) -> None:
     from gsuid_core.ai_core.agent_run.support import tool_output_is_error
 
-    if (tool_name or "").strip() in _SKIP_SHORT_FACT_TOOLS:
+    tn = (tool_name or "").strip()
+    if tn in _SKIP_SHORT_FACT_TOOLS or _tool_skips_persist(tn):
         return
     body = (content or "").strip()
     if not body or tool_output_is_error(body) or looks_like_handle_card(body):
@@ -390,20 +410,26 @@ async def persist_and_fold_tool_return(
     *,
     is_group: bool = False,
     create_by: str = "",
+    fold_limit: int | None = None,
 ) -> Optional[str]:
     """过阈值落盘并返回句柄卡；非主对话通道大阈值且总带 inline_head。"""
-    tn = tool_name or ""
-    if tn == "run_code":
+    tn = (tool_name or "").strip()
+    if tn == "run_code" or _tool_skips_persist(tn):
         return None
     from dataclasses import replace
 
     from gsuid_core.ai_core.agent_run.support import _MAIN_PERSONA_CREATE_BY
 
     is_cap = bool(create_by) and create_by not in _MAIN_PERSONA_CREATE_BY
-    if not should_persist_tool_return(tn, content):
+    eff_min = (
+        min(_MIN_PERSIST_CHARS, fold_limit)
+        if (is_cap and fold_limit is not None and fold_limit > 0)
+        else _MIN_PERSIST_CHARS
+    )
+    if not should_persist_tool_return(tn, content, min_chars=eff_min):
         await _remember_short_tool_fact(tn, content, ev, session_id)
         return None
-    if not should_fold_for_model(content, tool_name=tn, is_group=is_group, is_capability=is_cap):
+    if not should_fold_for_model(content, tool_name=tn, is_group=is_group, is_capability=is_cap, fold_limit=fold_limit):
         if is_searchish_tool(tn):
             await persist_tool_return(
                 tool_name=tn,
@@ -430,6 +456,7 @@ async def persist_and_fold_tool_return(
         session_id=session_id,
         task_id=task_id,
         root_task_id=root_task_id,
+        min_chars=eff_min,
     )
     if card is None:
         return None

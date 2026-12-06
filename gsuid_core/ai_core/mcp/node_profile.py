@@ -316,6 +316,10 @@ def apply_mcp_overlay(node: AgentNode, overlay: MCPNodeOverlay) -> AgentNode:
         node.allow_task_backfill = overlay["allow_task_backfill"]
     if "master_only" in overlay:
         node.master_only = overlay["master_only"]
+    if "wall_clock_budget" in overlay:
+        node.wall_clock_budget = overlay["wall_clock_budget"]
+    if "tool_fold_chars" in overlay:
+        node.tool_fold_chars = overlay["tool_fold_chars"]
     if "tool_packs" in overlay:
         node.tool_packs = list(overlay["tool_packs"])
     return node
@@ -392,6 +396,23 @@ def compute_mcp_overlay(
     _overlay_bool_field(out, "master_only", base.master_only, provided)
     _overlay_bool_field(out, "workspace_writable", base.workspace_writable, provided)
     _overlay_bool_field(out, "allow_task_backfill", base.allow_task_backfill, provided)
+    if "wall_clock_budget" in provided:
+        wb = provided["wall_clock_budget"]
+        if (
+            isinstance(wb, (int, float))
+            and not isinstance(wb, bool)
+            and 0 < float(wb) <= 720.0
+            and float(wb) != base.wall_clock_budget
+        ):
+            out["wall_clock_budget"] = float(wb)
+        elif "wall_clock_budget" in out:
+            del out["wall_clock_budget"]
+    if "tool_fold_chars" in provided:
+        tf = provided["tool_fold_chars"]
+        if isinstance(tf, int) and not isinstance(tf, bool) and tf >= 0 and tf != base.tool_fold_chars:
+            out["tool_fold_chars"] = tf
+        elif "tool_fold_chars" in out:
+            del out["tool_fold_chars"]
     return out
 
 

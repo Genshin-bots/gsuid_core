@@ -385,6 +385,7 @@ def ai_tools(
     track_health: bool = True,
     raw_passthrough: bool = False,
     hide_from_main: Optional[bool] = None,
+    skip_persist: bool = False,
     **check_kwargs,
 ) -> Callable[[F], F]: ...
 
@@ -409,6 +410,7 @@ def ai_tools(
     track_health: bool = True,
     raw_passthrough: bool = False,
     hide_from_main: Optional[bool] = None,
+    skip_persist: bool = False,
     **check_kwargs,
 ) -> Callable[[F], F] | F:
     """
@@ -456,6 +458,8 @@ def ai_tools(
         code_callable: 为 True 时，本轮已经暴露的该工具可被 ``run_code`` 里的
             Python ``await``。默认 True，插件只读工具不必声明。发消息、写入、
             委派必须显式 ``False``。
+        skip_persist: 为 True 时表示工具返回内容已有本地真身或属工程瞬时输出，
+            跳过 FileOS 落盘、Qdrant 索引、句柄卡折叠以及认知层短事实回流。默认 False。
         **check_kwargs: 传递给 check_func 的额外参数
     """
 
@@ -669,6 +673,7 @@ def ai_tools(
             hide_from_main=resolved_hide_from_main,
             code_callable=False if background else code_callable,
             check_in_wrapper=True,
+            skip_persist=skip_persist,
         )
 
         # 根据 category 分类注册工具
