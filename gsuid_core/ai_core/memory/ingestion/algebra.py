@@ -514,6 +514,8 @@ async def apply_algebra_output(
     threads: list[AIMemThread] | None = None,
 ) -> AlgebraStats:
     """确定性执行五态记忆代数落库与全部生产防抖/隔离护栏（无 LLM 依赖，可供离线单测直测）。"""
+    from gsuid_core.utils.database.models import CoreUser
+    from gsuid_core.ai_core.memory.identity import _normalize_surface
     from gsuid_core.ai_core.memory.observer import _is_known_bot_speaker
     from gsuid_core.ai_core.memory.vector.ops import (
         EdgeLifecycleUpdate,
@@ -521,6 +523,7 @@ async def apply_algebra_output(
         upsert_entity_vectors_batch,
         update_edge_lifecycle_payloads,
     )
+    from gsuid_core.ai_core.memory.group_profile import collect_scope_persona_surfaces
 
     thread_list = threads if threads is not None else []
     by_short = {_short_edge(edge.id): edge for edge in known_edges}
@@ -534,6 +537,19 @@ async def apply_algebra_output(
     is_group_scope = scope_key.startswith("group:")
     cluster_recs = [records[i] for i in lines if 0 <= i < len(records)]
     cluster_persona = next((r.persona_name for r in cluster_recs if r.persona_name), "")
+    blocked_surfaces = {
+        _normalize_surface(s) for s in collect_scope_persona_surfaces(scope_key, cluster_persona) if s.strip()
+    }
+    window_msg_ids = {
+        mid for r in cluster_recs for mid in ((r.message_id or "").strip(), (r.reply_to_msg_id or "").strip()) if mid
+    }
+    window_at_uids = {
+        aid.strip()
+        for r in cluster_recs
+        for aid in r.at_targets
+        if aid and is_human_speaker_id(aid) and not _is_known_bot_speaker(aid, "")
+    }
+    known_group_uids: set[str] = set()
     recent_thread_facts: list[str] = []
 
     async with sqlite_write_gate, async_maker() as session:
@@ -545,6 +561,41 @@ async def apply_algebra_output(
             and is_human_speaker_id(r.speaker_id)
             and not _is_known_bot_speaker(r.speaker_id, "")
         }
+        window_valid_uids = window_speaker_ids | window_at_uids
+        if is_group_scope:
+            gid = scope_key[len("group:") :].strip()
+            if gid:
+                cu_rows = (
+                    await session.execute(select(col(CoreUser.user_id)).where(col(CoreUser.group_id) == gid))
+                ).all()
+                for (raw_uid,) in cu_rows:
+                    uid_s = str(raw_uid or "").strip()
+                    if uid_s and is_human_speaker_id(uid_s) and not _is_known_bot_speaker(uid_s, ""):
+                        known_group_uids.add(uid_s)
+            ent_uid_rows = (
+                await session.execute(
+                    select(col(AIMemEntity.user_id)).where(
+                        col(AIMemEntity.scope_key) == scope_key,
+                        col(AIMemEntity.is_speaker).is_(True),
+                        col(AIMemEntity.user_id).is_not(None),
+                    )
+                )
+            ).all()
+            for (raw_uid,) in ent_uid_rows:
+                uid_s = str(raw_uid or "").strip()
+                if uid_s and is_human_speaker_id(uid_s) and not _is_known_bot_speaker(uid_s, ""):
+                    known_group_uids.add(uid_s)
+
+        def _sanitize_extracted_uid(raw_uid: str | None) -> str | None:
+            uid_s = (raw_uid or "").strip()
+            if not uid_s or not is_human_speaker_id(uid_s) or _is_known_bot_speaker(uid_s, ""):
+                return None
+            if uid_s in window_msg_ids:
+                return None
+            if is_group_scope and uid_s not in window_valid_uids and uid_s not in known_group_uids:
+                return None
+            return uid_s
+
         name_to_uid_candidates: dict[str, set[str]] = {}
         for r in cluster_recs:
             if r.speaker_id not in window_speaker_ids:
@@ -557,14 +608,13 @@ async def apply_algebra_output(
 
         entity_data: list[dict[str, object]] = []
         for spec in output["entities"]:
-            uid = spec["user_id"]
-            if uid is not None and (not is_human_speaker_id(uid) or _is_known_bot_speaker(uid, "")):
-                uid = None
-            if uid is None and spec["name"] in name_to_uid and are_entity_kinds_compatible("speaker", spec["kind"]):
+            person_kind = are_entity_kinds_compatible("speaker", spec["kind"])
+            collides_persona = bool(person_kind and _normalize_surface(spec["name"]) in blocked_surfaces)
+            uid = None if collides_persona else _sanitize_extracted_uid(spec["user_id"])
+            if uid is None and not collides_persona and spec["name"] in name_to_uid and person_kind:
                 uid = name_to_uid[spec["name"]]
             # 强护栏：仅当实体为人物类且 uid 在本窗真实人类名册中，才允许标记 is_speaker=True
-            person_kind = are_entity_kinds_compatible("speaker", spec["kind"])
-            is_speaker = bool(person_kind and uid is not None and uid in window_speaker_ids)
+            is_speaker = bool(person_kind and not collides_persona and uid is not None and uid in window_speaker_ids)
             kind: EntityKind = spec["kind"]
             if kind == "speaker" and not is_speaker:
                 kind = "person"
@@ -894,14 +944,19 @@ async def apply_algebra_output(
     if lifecycle_updates:
         await update_edge_lifecycle_payloads(lifecycle_updates)
 
-    # 双轨外号佐证与晋升（后台抽取一律按 caller_pm=6 严防受保护权力称谓提权）
+    # 双轨外号佐证与晋升（后台抽取一律按 caller_pm=6 严防受保护权力称谓提权与假 msg_id 污染）
     win_tag = episode_id or str(int(latest_valid_at.timestamp()))
     for alias_spec in output["aliases"]:
-        if not is_human_speaker_id(alias_spec["user_id"]):
+        alias_uid = (alias_spec["user_id"] or "").strip()
+        if not alias_uid or not is_human_speaker_id(alias_uid) or _is_known_bot_speaker(alias_uid, ""):
+            continue
+        if alias_uid in window_msg_ids:
+            continue
+        if is_group_scope and alias_uid not in window_valid_uids and alias_uid not in known_group_uids:
             continue
         await record_entity_alias(
             scope_key=scope_key,
-            user_id=alias_spec["user_id"],
+            user_id=alias_uid,
             alias=alias_spec["alias"],
             track=alias_spec["evidence"],
             window_id=win_tag,

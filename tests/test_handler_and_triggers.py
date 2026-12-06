@@ -1344,7 +1344,7 @@ def test_reload_plugin_concurrency_cancellation_and_timeouts(
 
 
 def test_extract_update_failure_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """update_from_git_async 重载失败产出失败行且可提取；成功时 ❌ 提交日志不误判。"""
+    """update_from_git_async / git_update 重载失败检测与 uv 延后补装登记行为。"""
     from typing import TypeVar
     from collections.abc import Callable, Coroutine
 
@@ -1398,6 +1398,148 @@ def test_extract_update_failure_detection(tmp_path: Path, monkeypatch: pytest.Mo
         assert plugins_mod.extract_update_failure(ok_logs) is None
 
     asyncio.run(scenario())
+
+    # 3) 装依赖：uv 撞文件锁登记到重启补装；成功退出不误判；非 uv 不登记
+    marked: list[str] = []
+    monkeypatch.setattr(plugins_mod, "mark_pending_dep_sync", marked.append)
+    monkeypatch.setattr(plugins_mod, "check_start_tool", lambda: "uv")
+    locked = plugins_mod.InstallResult(2, "", "error: failed to remove file `_rust.pyd`: 拒绝访问。 (os error 5)")
+    assert plugins_mod.is_locked_install_failure(locked) is True
+    assert "重启" in plugins_mod.handle_install_result(locked)
+    assert marked == ["locked files"]
+    # 成功退出即使 stderr 有告警也不能登记；os error 50 不能被 os error 5 的子串误伤
+    assert plugins_mod.is_locked_install_failure(plugins_mod.InstallResult(0, "", "warn (os error 5)")) is False
+    assert plugins_mod.is_locked_install_failure(plugins_mod.InstallResult(2, "", "x (os error 50)")) is False
+    assert plugins_mod.is_locked_install_failure(plugins_mod.InstallResult(2, "", "x (os error 32)")) is True
+    network = plugins_mod.InstallResult(1, "", "error: Failed to fetch")
+    assert plugins_mod.is_locked_install_failure(network) is False
+    assert plugins_mod.handle_install_result(network) == "更新失败, 错误码1"
+    assert plugins_mod.handle_install_result(plugins_mod.InstallResult(0, "", "")) == "新增/更新依赖成功!"
+    monkeypatch.setattr(plugins_mod, "check_start_tool", lambda: "poetry")
+    assert plugins_mod.handle_install_result(locked) == "更新失败, 错误码2"
+    assert marked == ["locked files"]
+
+    # 4) core 本体更新：uv 只登记待补装依赖、不再运行中 sync；无新提交不登记；非 uv 保持旧的运行中安装
+    fake_plugins_core = tmp_path / "PluginsCoreRepo"
+    fake_plugins_core.mkdir()
+    core_marked: list[str] = []
+    installed: list[str] = []
+    monkeypatch.setattr(plugins_mod, "CORE_PATH", fake_plugins_core)
+    monkeypatch.setattr(plugins_mod, "is_install_dep", True)
+    monkeypatch.setattr(plugins_mod, "mark_pending_dep_sync", core_marked.append)
+    monkeypatch.setattr(plugins_mod, "check_start_tool", lambda: "uv")
+    monkeypatch.setattr(
+        plugins_mod,
+        "run_install",
+        lambda _path=None: (installed.append("run"), plugins_mod.InstallResult(0, "", ""))[1],
+    )
+    monkeypatch.setattr(plugins_mod, "git_reset_hard", _async_const((True, "")))
+    monkeypatch.setattr(plugins_mod, "git_clean_xdf", _async_const((True, "")))
+    monkeypatch.setattr(plugins_mod.plugin_registry, "refresh_one", _async_const(None))
+    monkeypatch.setattr(plugins_mod, "git_diff_commits", _async_const(["feat: 新依赖"]))
+
+    async def core_scenario() -> None:
+        logs = await plugins_mod.update_from_git_async(0)
+        assert core_marked == ["core update"] and installed == []
+        assert any("重启" in line for line in logs)
+
+        core_marked.clear()
+        monkeypatch.setattr(plugins_mod, "git_diff_commits", _async_const([]))
+        logs = await plugins_mod.update_from_git_async(0)
+        assert core_marked == [] and installed == []
+        assert any("本次无更新内容" in line for line in logs)
+
+        logs = await plugins_mod.update_from_git_async(1)
+        assert core_marked == ["core update"] and installed == []
+        assert any("重启" in line for line in logs)
+
+        core_marked.clear()
+        monkeypatch.setattr(plugins_mod, "check_start_tool", lambda: "poetry")
+        monkeypatch.setattr(plugins_mod, "git_diff_commits", _async_const(["feat: 新依赖"]))
+        logs = await plugins_mod.update_from_git_async(0)
+        assert core_marked == [] and installed == ["run"]
+        assert any("新增/更新依赖成功" in line for line in logs)
+
+    asyncio.run(core_scenario())
+
+    # 5) git_update WebConsole 路径：仅 core + uv + AutoInstallDep 且有新提交/强制更新/回退时登记
+    import gsuid_core.utils.plugins_update.git_update as git_update_mod
+
+    fake_core = tmp_path / "CoreRepo"
+    fake_plugin = tmp_path / "OtherPlugin"
+    (fake_core / ".git").mkdir(parents=True)
+    (fake_plugin / ".git").mkdir(parents=True)
+
+    @dataclass(frozen=True)
+    class _CfgBool:
+        data: bool
+
+    class _FakeDepCfg:
+        def __init__(self, enabled: bool) -> None:
+            self.enabled = enabled
+
+        def get_config(self, _key: str) -> _CfgBool:
+            return _CfgBool(self.enabled)
+
+    gu_marked: list[str] = []
+    commit_seq: list[str] = ["aaaaaaa1", "aaaaaaa1", "aaaaaaa1", "aaaaaaa1", "bbbbbbb2"]
+
+    def _make_commit(h: str) -> git_update_mod.CommitInfo:
+        return {
+            "hash": h,
+            "short_hash": h[:7],
+            "author": "tester",
+            "date": "2026-12-07",
+            "message": "chore: test",
+        }
+
+    async def _next_commit(_repo: Path) -> git_update_mod.CommitInfo:
+        return _make_commit(commit_seq.pop(0))
+
+    monkeypatch.setattr(git_update_mod, "CORE_PATH", fake_core)
+    monkeypatch.setattr(git_update_mod, "mark_pending_dep_sync", gu_marked.append)
+    monkeypatch.setattr(git_update_mod, "check_start_tool", lambda: "uv")
+    monkeypatch.setattr(git_update_mod, "core_plugins_config", _FakeDepCfg(True))
+    monkeypatch.setattr(git_update_mod, "git_fetch", _async_const((True, "")))
+    monkeypatch.setattr(git_update_mod, "git_pull", _async_const((True, "")))
+    monkeypatch.setattr(git_update_mod, "git_reset_hard", _async_const((True, "")))
+    monkeypatch.setattr(git_update_mod, "git_get_current_branch", _async_const("main"))
+    monkeypatch.setattr(git_update_mod, "run_git", _async_const((0, "commit", "")))
+    monkeypatch.setattr(git_update_mod, "get_current_commit", _next_commit)
+    monkeypatch.setattr(git_update_mod.plugin_registry, "refresh_one", _async_const(None))
+
+    async def git_update_scenario() -> None:
+        ok, _ = await git_update_mod.update(fake_plugin)
+        assert ok is True and gu_marked == []
+
+        ok, msg_same = await git_update_mod.update(fake_core)
+        assert ok is True and gu_marked == [] and "重启" not in msg_same
+
+        ok, msg_new = await git_update_mod.update(fake_core)
+        assert ok is True and gu_marked == ["core update"] and "重启" in msg_new
+
+        gu_marked.clear()
+        commit_seq.append("bbbbbbb2")
+        ok, msg_force = await git_update_mod.force_update(fake_core)
+        assert ok is True and gu_marked == ["core update"] and "重启" in msg_force
+
+        gu_marked.clear()
+        ok, msg_checkout = await git_update_mod.checkout_commit(fake_core, "1234567")
+        assert ok is True and gu_marked == ["core update"] and "重启" in msg_checkout
+
+        gu_marked.clear()
+        monkeypatch.setattr(git_update_mod, "check_start_tool", lambda: "poetry")
+        commit_seq.append("bbbbbbb2")
+        ok, msg_poetry = await git_update_mod.force_update(fake_core)
+        assert ok is True and gu_marked == [] and "重启" not in msg_poetry
+
+        monkeypatch.setattr(git_update_mod, "check_start_tool", lambda: "uv")
+        monkeypatch.setattr(git_update_mod, "core_plugins_config", _FakeDepCfg(False))
+        commit_seq.append("bbbbbbb2")
+        ok, msg_disabled = await git_update_mod.force_update(fake_core)
+        assert ok is True and gu_marked == [] and "重启" not in msg_disabled
+
+    asyncio.run(git_update_scenario())
 
 
 def test_peer_bot_zero_regex_lifecycle_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:

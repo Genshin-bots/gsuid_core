@@ -82,8 +82,10 @@ _MAX_CACHED_GROUPS: int = 1000
 
 async def _get_group_members(group_id: str) -> Dict[str, str]:
     """获取指定群的成员名与别名映射，带 60 秒内存 TTL 缓存。"""
+    from gsuid_core.ai_core.memory.identity import is_human_speaker_id
+
     now = time.time()
-    cached = _GROUP_MEMBERS_CACHE.get(group_id)
+    cached = _GROUP_MEMBERS_CACHE[group_id] if group_id in _GROUP_MEMBERS_CACHE else None
     if cached is not None and (now - cached[0]) < _CACHE_TTL_SECONDS:
         return cached[1]
 
@@ -94,11 +96,12 @@ async def _get_group_members(group_id: str) -> Dict[str, str]:
                 stmt = select(CoreUser.user_id, CoreUser.user_name).where(col(CoreUser.group_id) == group_id)
                 res = await session.execute(stmt)
                 for uid, name in res.all():
-                    if uid and name:
+                    uid_str = str(uid).strip() if uid else ""
+                    if uid_str and not uid_str.startswith("-") and is_human_speaker_id(uid_str) and name:
                         clean_name = str(name).strip()
                         # 排除 1 字名、纯数字与高频停用词，防止数字与通用词误伤
                         if len(clean_name) >= 2 and not clean_name.isdigit() and clean_name not in _COMMON_STOPWORDS:
-                            members[clean_name] = str(uid)
+                            members[clean_name] = uid_str
         except Exception as e:
             logger.debug(i18n_t("log.memory.resolve_mentioned_users_fail", e=str(e)))
 
@@ -108,7 +111,9 @@ async def _get_group_members(group_id: str) -> Dict[str, str]:
         alias_map = await get_member_aliases(f"group:{group_id}")
         for alias, uids in alias_map.items():
             if alias and len(uids) == 1 and len(alias) >= 2 and alias not in _COMMON_STOPWORDS:
-                target_uid = uids[0]
+                target_uid = uids[0].strip()
+                if not target_uid or target_uid.startswith("-") or not is_human_speaker_id(target_uid):
+                    continue
                 if alias not in members:
                     members[alias] = target_uid
     except Exception as e:
@@ -133,11 +138,12 @@ async def resolve_mentioned_users(
     group_id: Optional[str],
     current_user_id: str = "",
     persona_name: Optional[str] = None,
+    bot_self_id: str = "",
 ) -> str:
     """解析当前群聊消息中提及的群成员。
 
     - 候选：CoreUser 中本群成员昵称及 group_profile 中的称呼映射；
-    - 边界：分词词元精准匹配或长名子串匹配，排除发言者自身与当前人格名；
+    - 边界：分词词元精准匹配或长名子串匹配，排除发言者自身、bot 自身与当前人格全部表面（含唤醒词）；
     - 最多解析 3 人。
     """
     if not group_id or not query:
@@ -151,12 +157,29 @@ async def resolve_mentioned_users(
     if not all_members:
         return ""
 
-    # 排除发言者自身与当前人格名（动态排除，不写死角色，见 §1.9）
+    from gsuid_core.ai_core.memory.observer import _is_known_bot_speaker
+    from gsuid_core.ai_core.memory.group_profile import (
+        _normalize_surface_key,
+        collect_scope_persona_surfaces,
+    )
+
+    blocked_surfaces = {
+        key
+        for surface in collect_scope_persona_surfaces(f"group:{group_id}", persona_name or "")
+        if (key := _normalize_surface_key(surface))
+    }
+    self_uid = str(bot_self_id or "").strip()
+
+    # 排除发言者自身、bot 自身与当前人格名/唤醒词（动态排除，不写死角色，见 §1.9）
     active_candidates: Dict[str, str] = {}
     for name, uid in all_members.items():
         if uid == str(current_user_id):
             continue
-        if persona_name and name == persona_name:
+        if self_uid and uid == self_uid:
+            continue
+        if _is_known_bot_speaker(uid, ""):
+            continue
+        if blocked_surfaces and _normalize_surface_key(name) in blocked_surfaces:
             continue
         active_candidates[name] = uid
 

@@ -300,6 +300,7 @@ async def _populate_tail_blocks(
             group_id=group_id,
             current_user_id=user_id,
             persona_name=persona_name,
+            bot_self_id=str(event.bot_self_id) if event is not None else "",
         )
         if mention_hint:
             ctx.blocks["mention_hint"] = mention_hint

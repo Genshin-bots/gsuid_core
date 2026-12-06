@@ -1171,3 +1171,101 @@ def test_prompt_dedup_self_model_guard_and_proactive_slimming(monkeypatch: pytes
     monkeypatch.setattr("gsuid_core.ai_core.persona.settings.get_master_title", lambda _p: "主人")
     _inject_master_title_hint(mt_ctx)
     assert mt_ctx.blocks["relationship"].startswith("与测试用户A 关系熟悉。\n（系统：")
+
+    # 6) 唤醒词作为稳定自身别称进 system_prompt；撞人设群称呼省略不写「不是你」；提及解析排除唤醒词与 bot 自身
+    import gsuid_core.ai_core.mention_resolver as mention_mod
+    import gsuid_core.ai_core.memory.group_profile as gp_mod
+
+    monkeypatch.setattr(
+        gp_mod,
+        "collect_persona_surfaces",
+        lambda name: ("测试人格", "alpha_nick") if name == "测试人格" else (),
+    )
+    monkeypatch.setattr(
+        gp_mod,
+        "collect_scope_persona_surfaces",
+        lambda _sk="", _p="": ("测试人格", "alpha_nick"),
+    )
+
+    async def _stub_load_persona(_name: str) -> str:
+        return "### [Character: 核心定义]\nName: 测试人格"
+
+    monkeypatch.setattr("gsuid_core.ai_core.persona.processor.load_persona", _stub_load_persona)
+    with_alias_prompt = asyncio.run(build_session_system_prompt(grp_ev, "测试人格"))
+    assert "我的其他称呼：alpha_nick（" in with_alias_prompt and "默认都是在叫你" in with_alias_prompt
+
+    monkeypatch.setattr(gp_mod, "collect_persona_surfaces", lambda name: ("测试人格",) if name == "测试人格" else ())
+    no_alias_prompt = asyncio.run(build_session_system_prompt(grp_ev, "测试人格"))
+    assert "我的其他称呼：" not in no_alias_prompt
+
+    async def _fake_profile_only_colliding(_scope: str) -> gp_mod.GroupProfileData:
+        return gp_mod.GroupProfileData(
+            scope_key="group:group_1",
+            tag_counts={},
+            term_mappings={},
+            pending_terms={},
+            member_alias_ids={"ALPHA_NICK": ["188888888"]},
+            member_aliases={},
+            last_updated="",
+        )
+
+    monkeypatch.setattr(gp_mod, "get_group_profile", _fake_profile_only_colliding)
+    assert (
+        asyncio.run(gp_mod.format_context_injection("group:group_1", persona_surfaces=("测试人格", "alpha_nick"))) == ""
+    )
+
+    async def _fake_profile_mixed(_scope: str) -> gp_mod.GroupProfileData:
+        return gp_mod.GroupProfileData(
+            scope_key="group:group_1",
+            tag_counts={},
+            term_mappings={},
+            pending_terms={},
+            member_alias_ids={"alpha_nick": ["188888888"], "阿明": ["100000002"]},
+            member_aliases={},
+            last_updated="",
+        )
+
+    monkeypatch.setattr(gp_mod, "get_group_profile", _fake_profile_mixed)
+    injected_gp = asyncio.run(
+        gp_mod.format_context_injection("group:group_1", persona_surfaces=("测试人格", "alpha_nick"))
+    )
+    assert "他人称呼" not in injected_gp and "alpha_nick" not in injected_gp and '"阿明" = 用户100000002' in injected_gp
+
+    async def _fake_group_members(_gid: str) -> dict[str, str]:
+        return {"alpha_nick": "188888888", "猫猫账号": "900000001", "阿明": "100000002"}
+
+    monkeypatch.setattr(mention_mod, "_get_group_members", _fake_group_members)
+    assert (
+        asyncio.run(
+            mention_mod.resolve_mentioned_users(
+                "ALPHA_NICK早上好",
+                group_id="group_1",
+                current_user_id="100000001",
+                persona_name="测试人格",
+                bot_self_id="900000001",
+            )
+        )
+        == ""
+    )
+    assert (
+        asyncio.run(
+            mention_mod.resolve_mentioned_users(
+                "猫猫账号在吗",
+                group_id="group_1",
+                current_user_id="100000001",
+                persona_name="测试人格",
+                bot_self_id="900000001",
+            )
+        )
+        == ""
+    )
+    hit_hint = asyncio.run(
+        mention_mod.resolve_mentioned_users(
+            "阿明今天来不来",
+            group_id="group_1",
+            current_user_id="100000001",
+            persona_name="测试人格",
+            bot_self_id="900000001",
+        )
+    )
+    assert "阿明 = 群成员 100000002" in hit_hint

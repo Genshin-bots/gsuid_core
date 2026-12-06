@@ -16,10 +16,13 @@ uv run core / python -m gsuid_core.core → core.main()
 **两个进程**：父进程只用标准库，不加载 uvicorn 和插件。它一直是终端的前台任务，所以
 Ctrl+C 能同时送到父子两个进程。重启时，`restart_genshinuid` 先跑完关机钩子，
 再让子进程以 `RESTART_EXIT_CODE`（51）退出。父进程等 1 秒后用同样的参数再拉起一个子进程。
-环境里有 `UV`（即 `uv run` 启动）时，拉起前先跑 `uv sync --inexact --no-install-project`
-补上新版 core 加的依赖；失败照常拉起。不重装项目本身：Windows 上 `core.exe` 被启动链占用。
-其他退出码由父进程原样透传，父进程随后退出。开了「使用自定义重启命令」时，
-`restart_genshinuid` 仍走旧路径：杀掉当前进程，再执行 `restart_command`。
+环境里有 `UV`（即 `uv run` 启动）或存在 `data/pending_dep_sync.json` 标记（`uv` 用户
+在 `core更新` / WebConsole 更新 / `更新依赖` 撞文件锁时写入）时，父进程先切到仓库根跑
+`uv sync --inexact --no-install-project` 补齐依赖，成功（`0`）才删标记、失败照常拉起
+（通过 `GSUID_CORE_DEP_SYNC_TRIED=1` 避免子进程重复尝试）。不重装项目本身：Windows 上 `core.exe`
+被启动链占用。若未经守护重启直接冷启动，子进程会在 `serve()` 加载重依赖前由
+`_flush_pending_dep_sync()` 消费同一标记。其他退出码由父进程原样透传，父进程随后退出。
+开了「使用自定义重启命令」时，`restart_genshinuid` 仍走旧路径：杀掉当前进程，再执行 `restart_command`。
 
 信号：Windows 的 Ctrl+C / Ctrl+Break 由控制台直接发给父子两个进程，父进程不转发。
 POSIX 上父进程把 SIGTERM 转发给子进程。父进程只转发第二次起的 SIGINT，因为终端已经把

@@ -184,5 +184,7 @@
   "log.memory.v2_1_sql_done": "[Memory] v2.1 nondestructive SQL repair completed ({ms}ms): speakers created={speakers}, demoted={demoted}, threads updated={threads}, stale cog nodes cleaned={cog_cleaned}",
   "log.memory.v2_1_vector_backfill_done": "[Memory] v2.1 background speaker vector backfill completed: {done}",
   "log.memory.v2_1_vector_backfill_fail": "[Memory] v2.1 background speaker vector backfill failed (can retry from console): {e}",
-  "log.memory.v2_1_vector_backfill_start": "[Memory] v2.1 starting low-priority background vector backfill: speakers={count}, payload patches={patches}"
+  "log.memory.v2_1_vector_backfill_start": "[Memory] v2.1 starting low-priority background vector backfill: speakers={count}, payload patches={patches}",
+  "log.memory.alias_cleanup_done": "[Memory] Group alias and fake entity cleanup completed: demoted={demoted}, entity_aliases={entity_aliases}, profile_aliases={profile_aliases}",
+  "log.memory.alias_cleanup_fail": "[Memory] Group alias and fake entity cleanup failed (original DB intact): {e}"
 }

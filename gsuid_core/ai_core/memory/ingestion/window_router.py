@@ -40,10 +40,9 @@ def format_window_line(index: int, record: "ObservationRecord") -> str:
     else:
         name = record.speaker_name or record.speaker_id
         head = f"[#{index} {ts} {name}({record.speaker_id})]"
-    if record.reply_to_msg_id:
-        quote = f" -> 回复{record.reply_to_msg_id}"
-        if record.reply_preview:
-            quote += f": {record.reply_preview}"
+    if record.reply_to_msg_id or record.reply_preview:
+        label = "引用助手前文" if record.reply_to_bot else "引用前文"
+        quote = f" -> {label}「{record.reply_preview}」" if record.reply_preview else f" -> {label}"
         head += quote
     if record.at_targets:
         head += f" @{'、'.join(record.at_targets)}"

@@ -35,6 +35,7 @@ from gsuid_core.utils.database.base_models import async_maker
 from gsuid_core.ai_core.memory.group_profile import (
     _PROFILE_SCOPE,
     _coerce_member_alias_ids,
+    collect_scope_persona_surfaces,
 )
 from gsuid_core.ai_core.memory.database.models import (
     AIMemEdge,
@@ -245,6 +246,7 @@ async def _load_group_anchor_cards(
                 at_targets=at_targets,
                 alias_map=alias_map,
                 exclude_user_id=user_id,
+                blocked_surfaces=collect_scope_persona_surfaces(scope_key),
                 limit=_MAX_MENTIONED_MEMBERS,
             )
             if has_mention_hint

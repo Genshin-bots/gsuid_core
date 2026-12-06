@@ -610,10 +610,13 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
         from gsuid_core.ai_core.hooks import AgentHookPoint, AgentHookContext, fire_hooks, should_fire
 
         if inbound_allowed and should_fire(AgentHookPoint.ON_INBOUND):
+            from gsuid_core.ai_core.persona.settings import persona_name_from_event
+
             inbound_ctx = AgentHookContext(
                 point=AgentHookPoint.ON_INBOUND,
                 ev=event,
                 session_id=event.session_id,
+                persona_name=persona_name_from_event(event),
                 create_by="Chat",
                 inbound_link=inbound_record.link if inbound_record is not None else None,
                 query=event.raw_text or "",

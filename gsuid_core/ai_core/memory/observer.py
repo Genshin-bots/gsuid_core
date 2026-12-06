@@ -403,10 +403,9 @@ def format_pending_line(rec: ObservationRecord) -> str:
     """把未刷盘记录还原成与 Pass 1 输入一致的富结构行。"""
     name = rec.speaker_name or rec.speaker_id
     head = f"{name}({rec.speaker_id})"
-    if rec.reply_to_msg_id:
-        head += f" -> 回复{rec.reply_to_msg_id}"
-        if rec.reply_preview:
-            head += f": {rec.reply_preview}"
+    if rec.reply_to_msg_id or rec.reply_preview:
+        label = "引用助手前文" if rec.reply_to_bot else "引用前文"
+        head += f" -> {label}「{rec.reply_preview}」" if rec.reply_preview else f" -> {label}"
     if rec.at_targets:
         head += f" @{'、'.join(rec.at_targets)}"
     return f"{head}: {rec.raw_content}"

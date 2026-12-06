@@ -3365,3 +3365,214 @@ def test_window_router_parses_suspected_bots_with_speaker_filter() -> None:
     )
     assert parsed is not None
     assert "suspected_bots" in parsed and parsed["suspected_bots"] == ["100000099"]
+
+
+def test_persona_wakeword_and_msgid_isolation_and_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """引用消息号不冒充 user_id、无 persona_name 入站仍拦唤醒词别名，且启动清理幂等无损。"""
+    import gsuid_core.ai_core.memory.identity as identity_mod
+    import gsuid_core.ai_core.memory.group_profile as gp_mod
+    import gsuid_core.ai_core.memory.database.models as mem_models
+    import gsuid_core.ai_core.memory.ingestion.algebra as algebra_mod
+    from tests._support import make_run_ctx
+    from gsuid_core.models import Event
+    from gsuid_core.ai_core.state_store import models as _state_models  # noqa: F401
+    from gsuid_core.utils.database.models import CoreUser
+    from gsuid_core.ai_core.memory.observer import ObservationRecord, format_pending_line
+    from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemEntity, AIMemEpisode
+    from gsuid_core.ai_core.memory.ingestion.algebra import AlgebraExtractOutput, apply_algebra_output
+    from gsuid_core.ai_core.buildin_tools.identity_tools import remember_user_alias
+    from gsuid_core.ai_core.memory.ingestion.window_router import format_window_line
+    from gsuid_core.ai_core.migrations.memory_alias_cleanup_v1 import migrate_memory_alias_cleanup_v1
+
+    now = datetime.now(timezone.utc)
+    rec_reply = ObservationRecord(
+        scope_key="group:200000001",
+        speaker_id="100000001",
+        speaker_name="测试用户A",
+        group_id="200000001",
+        message_type="group_msg",
+        raw_content="alpha_nick 帮我看看行程",
+        timestamp=now,
+        message_id="555000111",
+        reply_to_msg_id="188888888",
+        reply_preview="测试行程文本",
+        reply_to_bot=False,
+        persona_name="",
+    )
+    win_line = format_window_line(1, rec_reply)
+    pend_line = format_pending_line(rec_reply)
+    assert "188888888" not in win_line and "引用前文「测试行程文本」" in win_line
+    assert "188888888" not in pend_line and "引用前文「测试行程文本」" in pend_line
+
+    async def _scenario() -> None:
+        async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="alias_cleanup.db") as (_engine, maker):
+            monkeypatch.setattr(identity_mod, "async_maker", maker)
+            monkeypatch.setattr(mem_models, "async_maker", maker)
+            monkeypatch.setattr(algebra_mod, "async_maker", maker)
+
+            async def _noop_vec(_items: object) -> None:
+                return None
+
+            async def _noop_payload(_eid: str, _patch: dict[str, object]) -> None:
+                return None
+
+            monkeypatch.setattr("gsuid_core.ai_core.memory.vector.ops.upsert_entity_vectors_batch", _noop_vec)
+            monkeypatch.setattr("gsuid_core.ai_core.memory.vector.ops.upsert_edge_vectors_batch", _noop_vec)
+            monkeypatch.setattr("gsuid_core.ai_core.memory.vector.ops.set_entity_payload", _noop_payload)
+            monkeypatch.setattr(
+                gp_mod,
+                "collect_scope_persona_names",
+                lambda _sk="", _p="": ("测试人格",),
+            )
+            monkeypatch.setattr(
+                gp_mod,
+                "collect_scope_persona_surfaces",
+                lambda _sk="", _p="": ("测试人格", "alpha_nick"),
+            )
+
+            async with maker() as session:
+                session.add(
+                    CoreUser(
+                        user_id="100000001",
+                        bot_id="onebot",
+                        group_id="200000001",
+                        user_name="测试用户A",
+                        user_icon="https://example.invalid/a.png",
+                    )
+                )
+                await session.commit()
+
+            # 1) Pass 2 落库护栏：即使 ObservationRecord.persona_name 为空，也拦截 msg_id / 负数 / 幻影 UID 与唤醒词别名
+            bad_out: AlgebraExtractOutput = {
+                "entities": [
+                    {
+                        "name": "测试用户A",
+                        "kind": "speaker",
+                        "user_id": "100000001",
+                        "summary": "发起请求的群友",
+                    },
+                    {
+                        "name": "alpha_nick",
+                        "kind": "person",
+                        "user_id": "188888888",
+                        "summary": "误把引用消息号当成用户",
+                    },
+                    {
+                        "name": "用户-682546844",
+                        "kind": "person",
+                        "user_id": "-682546844",
+                        "summary": "负数消息号假人",
+                    },
+                ],
+                "edges": [],
+                "aliases": [
+                    {"user_id": "188888888", "alias": "alpha_nick", "evidence": "at_mention"},
+                    {"user_id": "100000001", "alias": "alpha_nick", "evidence": "self_claim"},
+                    {"user_id": "-682546844", "alias": "假别名", "evidence": "at_mention"},
+                    {"user_id": "100000001", "alias": "阿测", "evidence": "self_claim"},
+                ],
+                "thread_summary": "",
+                "preferences": [],
+            }
+            await apply_algebra_output(
+                "group:200000001",
+                [rec_reply],
+                [0],
+                bad_out,
+                known_edges=[],
+                thread_ref=None,
+                topic_title="",
+                episode_id="ep_guard",
+                threads=[],
+            )
+
+            gp_after = await gp_mod.get_member_aliases("group:200000001")
+            assert "alpha_nick" not in gp_after and "假别名" not in gp_after
+            assert gp_after == {"阿测": ["100000001"]}
+
+            async with maker() as session:
+                ents = list((await session.execute(select(AIMemEntity))).scalars().all())
+                by_name = {e.name: e for e in ents}
+                assert by_name["alpha_nick"].user_id is None and by_name["alpha_nick"].is_speaker is False
+                assert by_name["用户-682546844"].user_id is None and by_name["用户-682546844"].is_speaker is False
+
+            # 2) remember_user_alias 工具拒绝对机器人自身或唤醒词登记他人称呼
+            ev = Event("onebot", "900000001", "m_alias", "group", "200000001", "100000001", {}, 6)
+            r_ctx = make_run_ctx(ev=ev)
+            assert "冲突" in await remember_user_alias(r_ctx, "ALPHA_NICK", user_id="100000001")
+            assert "不能给机器人" in await remember_user_alias(r_ctx, "合法外号", user_id="900000001")
+
+            # 3) 启动期存量无损清理：清理旧脏数据（撞人设称呼 + -> 回复{msg_id} 假人 + 负数 UID），保留正常成员与边
+            await gp_mod.record_member_alias("group:200000001", "alpha_nick", "188888888")
+            await gp_mod.record_member_alias("group:200000001", "旧假名", "-682546844")
+            async with maker() as session:
+                session.add_all(
+                    [
+                        AIMemEpisode(
+                            id="ep_legacy_reply",
+                            scope_key="group:200000001",
+                            content="测试用户A(100000001) -> 回复188888888: alpha_nick 帮我看看",
+                            speaker_ids=["100000001"],
+                            valid_at=now,
+                            qdrant_id="ep_legacy_reply",
+                        ),
+                        AIMemEntity(
+                            id="ent_dirty_wake",
+                            scope_key="group:200000001",
+                            name="alpha_nick_dirty",
+                            user_id="188888888",
+                            is_speaker=True,
+                            entity_kind="speaker",
+                            tag=["speaker"],
+                            aliases_json='["alpha_nick"]',
+                            qdrant_id="ent_dirty_wake",
+                        ),
+                        AIMemEntity(
+                            id="ent_dirty_neg",
+                            scope_key="group:200000001",
+                            name="负数假人",
+                            user_id="-682546844",
+                            is_speaker=False,
+                            entity_kind="person",
+                            qdrant_id="ent_dirty_neg",
+                        ),
+                        AIMemEdge(
+                            id="edge_keep_01",
+                            scope_key="group:200000001",
+                            fact="测试用户A发起行程规划请求",
+                            source_entity_id="ent_dirty_wake",
+                            target_entity_id="ent_dirty_wake",
+                            qdrant_id="edge_keep_01",
+                        ),
+                    ]
+                )
+                await session.commit()
+
+            rep1 = await migrate_memory_alias_cleanup_v1(force=True)
+            assert rep1["skipped"] is False
+            assert rep1["entities_demoted"] == 2
+            assert rep1["entity_aliases_pruned"] >= 1
+            assert rep1["profile_aliases_pruned"] >= 2
+
+            gp_cleaned = await gp_mod.get_member_aliases("group:200000001")
+            assert gp_cleaned == {"阿测": ["100000001"]}
+            async with maker() as session:
+                dirty_w = await session.get(AIMemEntity, "ent_dirty_wake")
+                dirty_n = await session.get(AIMemEntity, "ent_dirty_neg")
+                kept_edge = await session.get(AIMemEdge, "edge_keep_01")
+                assert dirty_w is not None and dirty_w.user_id is None and dirty_w.is_speaker is False
+                assert dirty_w.get_aliases() == []
+                assert dirty_n is not None and dirty_n.user_id is None
+                assert kept_edge is not None
+
+            # 再次运行命中幂等标记直接跳过
+            monkeypatch.setattr(
+                "gsuid_core.ai_core.configs.ai_config.ai_config.get_config", lambda _k: type("C", (), {"data": True})()
+            )
+            rep2 = await migrate_memory_alias_cleanup_v1()
+            assert rep2["skipped"] is True
+
+    asyncio.run(_scenario())

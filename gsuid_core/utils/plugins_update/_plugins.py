@@ -15,6 +15,7 @@ import aiohttp
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.server import _DefHook, core_start_def, core_shutdown_def
+from gsuid_core.supervisor import mark_pending_dep_sync
 from gsuid_core.utils.zip_safe import (
     MAX_UPLOAD_BYTES,
     AsyncChunkReader,
@@ -373,12 +374,19 @@ def _try_manual_delete(path: Path):
         pass
 
 
+@dataclass(frozen=True)
+class InstallResult:
+    retcode: int
+    stdout: str
+    stderr: str
+
+
 # 传入一个path对象
-def run_install(path: Optional[Path] = None) -> int:
+def run_install(path: Optional[Path] = None) -> InstallResult:
     tools = check_start_tool()
     if tools == "python":
         logger.warning(t("log.plugin.pip_pdm_poetry_install"))
-        return -200
+        return InstallResult(-200, "", "")
 
     if path is None:
         path = CORE_PATH
@@ -418,7 +426,7 @@ def run_install(path: Optional[Path] = None) -> int:
     retcode = -1 if proc.returncode is None else proc.returncode
     if "No dependencies to install or update" in output:
         retcode = 200
-    return retcode
+    return InstallResult(retcode, output, error)
 
 
 def check_retcode(retcode: int) -> str:
@@ -428,6 +436,28 @@ def check_retcode(retcode: int) -> str:
         return "新增/更新依赖成功!"
     else:
         return f"更新失败, 错误码{retcode}"
+
+
+# Rust 的 io::Error 固定带 " (os error N)" 后缀，数字码不随系统语言变化；带括号避免 os error 50 误命中
+_LOCKED_KEYWORDS = ("(os error 5)", "(os error 32)", "access is denied", "拒绝访问", "used by another process")
+
+
+def is_locked_install_failure(result: InstallResult) -> bool:
+    """Windows 上运行中的 core 占着 .pyd/.dll，uv 删不掉；这类失败能延后到重启再装。"""
+    if result.retcode in (0, 200):
+        return False
+    text = result.stderr.lower()
+    return any(keyword in text for keyword in _LOCKED_KEYWORDS)
+
+
+def handle_install_result(result: InstallResult) -> str:
+    """装依赖结果 → 用户文案；只有 uv 用户撞文件锁时登记到重启补装。"""
+    if result.retcode in (0, 200):
+        return check_retcode(result.retcode)
+    if check_start_tool() == "uv" and is_locked_install_failure(result):
+        mark_pending_dep_sync("locked files")
+        return "⏳ 依赖被运行中的 core 占用，已登记，core 重启时自动安装"
+    return check_retcode(result.retcode)
 
 
 async def update_all_plugins(level: int = 0) -> List[str]:
@@ -918,10 +948,14 @@ async def update_from_git_async(
         log_list.append(f"✅插件 {plugin_name} 本次无更新内容！")
 
     if repo_like is None and is_install_dep:
-        # pull 成功后才装依赖，否则 uv sync 读到的是旧 lock。
-        # 安装是长耗时子进程，挪出事件循环，避免整轮 core 无响应。
-        retcode = await asyncio.to_thread(run_install, CORE_PATH)
-        log_list.append(check_retcode(retcode))
+        if await asyncio.to_thread(check_start_tool) != "uv":
+            # poetry / pdm / pip 没有延后补装链路，保持旧的运行中安装，行为不 regress
+            result = await asyncio.to_thread(run_install, CORE_PATH)
+            log_list.append(await asyncio.to_thread(handle_install_result, result))
+        elif commits_diff or level >= 1:
+            # 运行中装依赖必撞 Windows 文件锁，改为登记，重启时由 supervisor / 启动前兜底补装
+            await asyncio.to_thread(mark_pending_dep_sync, "core update")
+            log_list.append("⏳ 依赖已登记，core 重启时自动安装（无需手动操作）")
 
     # 仅在「确实有新提交」或「强制更新(reset --hard 可能改动工作区, 且为显式操作)」时才重载,
     # 避免无更新的插件被无谓重载 —— 尤其凌晨自动更新会遍历全部插件。

@@ -10,8 +10,10 @@
 state_key 为记忆系统的 scope_key（如 "group:929275476"）。
 """
 
+import unicodedata
 from typing import Dict, List, Sequence, TypedDict
 from datetime import datetime
+from collections.abc import Collection
 
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
@@ -352,6 +354,11 @@ def expand_query_with_aliases(query: str, term_mappings: Dict[str, str]) -> str:
     return f"{query} {' '.join(dict.fromkeys(appended))}"
 
 
+def _normalize_surface_key(text: str) -> str:
+    norm = unicodedata.normalize("NFKC", text)
+    return "".join(ch for ch in norm if not unicodedata.category(ch).startswith("C") and not ch.isspace()).casefold()
+
+
 def collect_persona_surfaces(persona_name: str | None) -> tuple[str, ...]:
     """当前人格的自称表面（目录名 + 唤醒词）。空名字返回空。"""
     if not persona_name or not persona_name.strip():
@@ -369,8 +376,39 @@ def collect_persona_surfaces(persona_name: str | None) -> tuple[str, ...]:
     return tuple(out)
 
 
+def collect_scope_persona_names(scope_key: str = "", persona_name: str = "") -> tuple[str, ...]:
+    """收集当前会话关联的人格名：显式人格 + 覆盖该群的启用人格。"""
+    out: list[str] = []
+    explicit = (persona_name or "").strip()
+    if explicit:
+        out.append(explicit)
+    if scope_key.startswith("group:"):
+        gid = scope_key[len("group:") :].strip()
+        if gid:
+            from gsuid_core.ai_core.persona.config import persona_config_manager
+            from gsuid_core.ai_core.persona.config_rules import persona_covers_session
+
+            for pname, cfg in persona_config_manager.get_all_configs().items():
+                if pname not in out and persona_covers_session(cfg, group_id=gid):
+                    out.append(pname)
+    return tuple(out)
+
+
+def collect_scope_persona_surfaces(scope_key: str = "", persona_name: str = "") -> tuple[str, ...]:
+    """收集当前会话关联人格的全部自称表面（人格名 + 唤醒词，去重保序）。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for pname in collect_scope_persona_names(scope_key, persona_name):
+        for surface in collect_persona_surfaces(pname):
+            key = _normalize_surface_key(surface)
+            if key and key not in seen:
+                seen.add(key)
+                out.append(surface)
+    return tuple(out)
+
+
 def _blocked_persona_surfaces(persona_surfaces: Sequence[str]) -> set[str]:
-    return {s.casefold() for s in persona_surfaces if s and s.strip()}
+    return {key for s in persona_surfaces if s and (key := _normalize_surface_key(s))}
 
 
 def _redact_persona_colliding_terms(
@@ -383,8 +421,8 @@ def _redact_persona_colliding_terms(
         return term_mappings
     out: Dict[str, str] = {}
     for alias, formal in term_mappings.items():
-        alias_hit = alias.casefold() in blocked
-        formal_hit = formal.casefold() in blocked
+        alias_hit = _normalize_surface_key(alias) in blocked
+        formal_hit = _normalize_surface_key(formal) in blocked
         if alias_hit or formal_hit:
             continue
         out[alias] = formal
@@ -395,19 +433,60 @@ def _partition_member_aliases(
     alias_ids: Dict[str, List[str]],
     persona_surfaces: Sequence[str],
 ) -> tuple[Dict[str, str], Dict[str, List[str]], List[str]]:
-    """拆成确定 / 歧义 / 撞人设表面。撞名不能写成「这个名字就是那个用户」。"""
+    """拆成确定 / 歧义 / 撞人设表面。撞人设称呼注入时一律省略，避免写成「不是你」。"""
     blocked = _blocked_persona_surfaces(persona_surfaces)
     certain: Dict[str, str] = {}
     conflicting: Dict[str, List[str]] = {}
     colliding: List[str] = []
     for alias, ids in alias_ids.items():
-        if blocked and alias.casefold() in blocked:
+        if blocked and _normalize_surface_key(alias) in blocked:
             colliding.append(alias)
         elif len(ids) == 1:
             certain[alias] = ids[0]
         elif ids:
             conflicting[alias] = ids
     return certain, conflicting, colliding
+
+
+async def prune_member_aliases(
+    scope_key: str,
+    *,
+    blocked_surfaces: Sequence[str] = (),
+    invalid_user_ids: Collection[str] = (),
+) -> int:
+    """从群成员称呼表中清理撞人设表面或绑定非法 UID 的脏条目，返回清理条数。"""
+    if not scope_key:
+        return 0
+    blocked = _blocked_persona_surfaces(blocked_surfaces)
+    bad_uids = {str(uid).strip() for uid in invalid_user_ids if str(uid).strip()}
+    if not blocked and not bad_uids:
+        return 0
+    from gsuid_core.ai_core.state_store import state_mutate
+
+    removed = 0
+
+    def _mutate(current: object) -> GroupProfileData:
+        nonlocal removed
+        profile = _as_profile(current, scope_key)
+        cleaned: Dict[str, List[str]] = {}
+        changed = False
+        for alias, ids in profile["member_alias_ids"].items():
+            if blocked and _normalize_surface_key(alias) in blocked:
+                removed += 1
+                changed = True
+                continue
+            kept = [uid for uid in ids if uid not in bad_uids]
+            if len(kept) != len(ids):
+                removed += len(ids) - len(kept)
+                changed = True
+            if kept:
+                cleaned[alias] = kept
+        if changed:
+            profile["member_alias_ids"] = cleaned
+        return profile
+
+    await state_mutate(_PROFILE_SCOPE, scope_key, _mutate)
+    return removed
 
 
 async def format_group_term_mappings(
@@ -445,9 +524,9 @@ async def format_context_injection(
         _redact_persona_colliding_terms(profile["term_mappings"], persona_surfaces) if include_term_mappings else {}
     )
     alias_ids = profile["member_alias_ids"]
-    certain, conflicting, colliding = _partition_member_aliases(alias_ids, persona_surfaces)
+    certain, conflicting, _colliding = _partition_member_aliases(alias_ids, persona_surfaces)
 
-    if not term_mappings and not certain and not conflicting and not colliding:
+    if not term_mappings and not certain and not conflicting:
         return ""
 
     lines: List[str] = ["【当前群聊语境】"]
@@ -466,12 +545,6 @@ async def format_context_injection(
         lines.append("群成员称呼（同名多人，仅供认人，按上下文判断；最近指定的排在最前。称呼不代表权限）:")
         for alias, ids in list(conflicting.items())[:6]:
             entry = f'  - "{alias}" 可能指: {"、".join("用户" + uid for uid in ids)}'
-            if sum(len(line) for line in lines) + len(entry) > alias_budget:
-                break
-            lines.append(entry)
-    if colliding:
-        for alias in colliding[:12]:
-            entry = f'  - "{alias}" = 他人称呼（不是你）'
             if sum(len(line) for line in lines) + len(entry) > alias_budget:
                 break
             lines.append(entry)

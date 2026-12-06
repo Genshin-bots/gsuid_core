@@ -16,6 +16,7 @@ from pathlib import Path
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.supervisor import mark_pending_dep_sync
 from gsuid_core.plugin_registry import (
     CORE_PLUGIN_NAME,
     LocalPluginMeta,
@@ -23,9 +24,31 @@ from gsuid_core.plugin_registry import (
     probe_plugin_disk,
     resolve_plugin_path_sync,
 )
+from gsuid_core.utils.plugins_config.gs_config import core_plugins_config
 
 from .api import CORE_PATH, PLUGINS_PATH
+from .utils import check_start_tool
 from .git_async import run_git, git_pull, git_fetch, git_reset_hard, git_get_current_branch
+
+
+def _has_git_dir(repo_path: Path) -> bool:
+    return (repo_path / ".git").exists()
+
+
+def _mark_core_dep_sync_sync() -> bool:
+    """core 本体更新成功后登记待补装依赖；只有 uv 用户有延后补装链路。"""
+    if not core_plugins_config.get_config("AutoInstallDep").data:
+        return False
+    if check_start_tool() != "uv":
+        return False
+    mark_pending_dep_sync("core update")
+    return True
+
+
+async def _maybe_mark_core_dep_sync(refresh_name: str, *, changed: bool = True) -> bool:
+    if not changed or refresh_name != CORE_PLUGIN_NAME:
+        return False
+    return await asyncio.to_thread(_mark_core_dep_sync_sync)
 
 
 class CommitInfo(TypedDict):
@@ -89,7 +112,7 @@ async def get_current_commit(repo_path: Path) -> Optional[CommitInfo]:
     Returns:
         CommitInfo 字典，失败返回 None
     """
-    if not (repo_path / ".git").exists():
+    if not await asyncio.to_thread(_has_git_dir, repo_path):
         return None
 
     returncode, stdout, stderr = await run_git(
@@ -228,7 +251,7 @@ async def get_git_status(repo_path: Path) -> Optional[GitStatusInfo]:
     Returns:
         GitStatusInfo 字典，失败返回 None
     """
-    if not (repo_path / ".git").exists():
+    if not await asyncio.to_thread(_has_git_dir, repo_path):
         return None
 
     current_commit = await get_current_commit(repo_path)
@@ -272,7 +295,7 @@ async def checkout_commit(repo_path: Path, commit_hash: str) -> tuple[bool, str]
     Returns:
         (success, message)
     """
-    if not (repo_path / ".git").exists():
+    if not await asyncio.to_thread(_has_git_dir, repo_path):
         return False, "不是有效的 git 仓库"
 
     # 验证 commit hash 是否存在
@@ -296,7 +319,10 @@ async def checkout_commit(repo_path: Path, commit_hash: str) -> tuple[bool, str]
     logger.info(t("log.plugin.git_update_rolled_commit_hash", commit_hash=commit_hash))
     refresh_name = await asyncio.to_thread(_repo_plugin_name, repo_path)
     await plugin_registry.refresh_one(refresh_name, with_commit=True)
-    return True, f"已回退到 commit: {commit_hash[:7]}"
+    message = f"已回退到 commit: {commit_hash[:7]}"
+    if await _maybe_mark_core_dep_sync(refresh_name):
+        message = f"{message}（依赖已登记，core 重启时自动安装）"
+    return True, message
 
 
 async def force_update(repo_path: Path) -> tuple[bool, str]:
@@ -311,7 +337,7 @@ async def force_update(repo_path: Path) -> tuple[bool, str]:
     Returns:
         (success, message)
     """
-    if not (repo_path / ".git").exists():
+    if not await asyncio.to_thread(_has_git_dir, repo_path):
         return False, "不是有效的 git 仓库"
 
     # 获取当前分支
@@ -343,9 +369,11 @@ async def force_update(repo_path: Path) -> tuple[bool, str]:
     else:
         message = "强制更新成功"
 
-    logger.info(t("log.git_update.update_result", message=message))
     refresh_name = await asyncio.to_thread(_repo_plugin_name, repo_path)
     await plugin_registry.refresh_one(refresh_name, with_commit=True)
+    if await _maybe_mark_core_dep_sync(refresh_name):
+        message = f"{message}（依赖已登记，core 重启时自动安装）"
+    logger.info(t("log.git_update.update_result", message=message))
     return True, message
 
 
@@ -362,13 +390,16 @@ async def update(repo_path: Path) -> tuple[bool, str]:
     Returns:
         (success, message)
     """
-    if not (repo_path / ".git").exists():
+    if not await asyncio.to_thread(_has_git_dir, repo_path):
         return False, "不是有效的 git 仓库"
 
     # 先尝试 fetch 获取最新远程信息
     success, message = await git_fetch(repo_path)
     if not success:
         return False, f"git fetch 失败: {message}"
+
+    refresh_name = await asyncio.to_thread(_repo_plugin_name, repo_path)
+    before_commit = await get_current_commit(repo_path) if refresh_name == CORE_PLUGIN_NAME else None
 
     # 执行 git pull
     success, message = await git_pull(repo_path)
@@ -383,9 +414,11 @@ async def update(repo_path: Path) -> tuple[bool, str]:
     else:
         message = "更新成功"
 
-    logger.info(t("log.git_update.update_result", message=message))
-    refresh_name = await asyncio.to_thread(_repo_plugin_name, repo_path)
+    changed = before_commit is None or current_commit is None or before_commit["hash"] != current_commit["hash"]
     await plugin_registry.refresh_one(refresh_name, with_commit=True)
+    if await _maybe_mark_core_dep_sync(refresh_name, changed=changed):
+        message = f"{message}（依赖已登记，core 重启时自动安装）"
+    logger.info(t("log.git_update.update_result", message=message))
     return True, message
 
 

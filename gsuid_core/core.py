@@ -1,14 +1,24 @@
+import os
 import sys
 import signal
 import asyncio
 import secrets
 import argparse
+import subprocess
 from typing import Dict
 from asyncio import CancelledError
 from pathlib import Path
 from dataclasses import dataclass
 
-from gsuid_core.supervisor import is_supervised, run_supervisor
+from gsuid_core.supervisor import (
+    REPO_ROOT,
+    DEP_SYNC_TRIED_ENV_KEY,
+    is_supervised,
+    run_supervisor,
+    has_pending_dep_sync,
+    clear_pending_dep_sync,
+    dependency_sync_command,
+)
 
 sys.path.append(str(Path(__file__).resolve().parent))
 sys.path.append(str(Path(__file__).resolve().parents[1]))
@@ -32,7 +42,29 @@ class IPStatus:
     ban_until: float = 0
 
 
+async def _flush_pending_dep_sync() -> None:
+    """启动前补装上次更新没装上的依赖；此刻本进程还没加载任何第三方 C 扩展。"""
+    if not await asyncio.to_thread(has_pending_dep_sync):
+        return
+    # 守护父进程刚试过：失败就留到下次重启，别在启动里再付一次 uv 开销
+    if os.getenv(DEP_SYNC_TRIED_ENV_KEY) == "1":
+        return
+    if "-h" in sys.argv or "--help" in sys.argv:
+        return
+    command = await asyncio.to_thread(dependency_sync_command, os.environ, force=True)
+    if command is None:
+        print("检测到待补装依赖，但未找到 uv，请手动执行 uv sync", flush=True)
+        return
+    print("检测到待补装依赖，正在补装...", flush=True)
+    # cwd 必须是仓库根，否则 uv 可能找不到项目或同步到当前目录里的别的项目
+    if (await asyncio.to_thread(subprocess.run, command, cwd=str(REPO_ROOT))).returncode == 0:
+        await asyncio.to_thread(clear_pending_dep_sync)
+    else:
+        print("依赖补装失败，标记保留，下次启动重试", flush=True)
+
+
 async def serve():
+    await _flush_pending_dep_sync()
     # 重依赖放到这里导入：守护父进程也会 import 本模块，但它不需要这些
     import uvicorn
     from fastapi import Header, WebSocket, HTTPException, WebSocketDisconnect

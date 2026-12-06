@@ -80,8 +80,8 @@ async def remember_user_alias(
     """
     tool_ctx: ToolContext = ctx.deps
     ev = tool_ctx.ev
-    target_id = user_id or getattr(ev, "user_id", None)
-    group_id = getattr(ev, "group_id", None)
+    target_id = (user_id or (ev.user_id if ev is not None else "") or "").strip()
+    group_id = (ev.group_id if ev is not None else "") or ""
 
     if not target_id:
         return "操作失败：没法确定是指谁"
@@ -92,15 +92,35 @@ async def remember_user_alias(
     if not alias:
         return "操作失败：称呼为空"
 
+    from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
+    from gsuid_core.ai_core.memory.identity import is_human_speaker_id
+    from gsuid_core.ai_core.memory.observer import _is_known_bot_speaker
+    from gsuid_core.ai_core.persona.settings import get_master_title, persona_name_from_event
+    from gsuid_core.ai_core.memory.group_profile import (
+        record_member_alias,
+        collect_scope_persona_names,
+        collect_scope_persona_surfaces,
+    )
+
+    if (
+        not is_human_speaker_id(target_id)
+        or _is_known_bot_speaker(target_id, "")
+        or (ev is not None and ev.bot_self_id and target_id == str(ev.bot_self_id))
+    ):
+        return "操作失败：不能给机器人或无效编号登记群成员称呼"
+
+    scope_key = make_scope_key(ScopeType.GROUP, str(group_id))
+    pname = persona_name_from_event(ev) or ""
+
     # 权限检查：受保护称谓仅允许主人（PM=0）注册，文本经全角规范化后比对。
     caller_pm = ev.user_pm if ev is not None else 6
+    norm_alias = _normalize_alias_for_guard(alias)
     protected = set(_PROTECTED_NORMALIZED)
-    from gsuid_core.ai_core.persona.settings import get_master_title, persona_name_from_event
-
-    custom_title = get_master_title(persona_name_from_event(ev))
-    if custom_title:
-        protected.add(_normalize_alias_for_guard(custom_title))
-    if _normalize_alias_for_guard(alias) in protected and caller_pm != 0:
+    for persona in collect_scope_persona_names(scope_key, pname):
+        custom_title = get_master_title(persona)
+        if custom_title:
+            protected.add(_normalize_alias_for_guard(custom_title))
+    if norm_alias in protected and caller_pm != 0:
         logger.warning(
             t(
                 "log.ai.identity_user_target_id_pm",
@@ -111,18 +131,19 @@ async def remember_user_alias(
         )
         return f"操作失败：称呼「{alias}」为受保护称谓，只有主人（PM=0）才能注册，当前用户权限等级为 {caller_pm}"
 
-    try:
-        from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
-        from gsuid_core.ai_core.memory.identity import sync_group_profile_alias_to_entity
-        from gsuid_core.ai_core.memory.group_profile import record_member_alias
+    blocked_surfaces = {_normalize_alias_for_guard(s) for s in collect_scope_persona_surfaces(scope_key, pname)}
+    if norm_alias in blocked_surfaces:
+        return f"操作失败：称呼「{alias}」与我的称呼冲突，不能登记为其他群成员的称呼"
 
-        scope_key = make_scope_key(ScopeType.GROUP, str(group_id))
-        ids = await record_member_alias(scope_key, alias, str(target_id))
+    try:
+        from gsuid_core.ai_core.memory.identity import sync_group_profile_alias_to_entity
+
+        ids = await record_member_alias(scope_key, alias, target_id)
         await sync_group_profile_alias_to_entity(
             scope_key=scope_key,
             alias=alias,
-            user_id=str(target_id),
-            persona_name=persona_name_from_event(ev) or "",
+            user_id=target_id,
+            persona_name=pname,
             caller_pm=caller_pm,
         )
         logger.info(

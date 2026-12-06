@@ -64,9 +64,11 @@ _PUNCT_ONLY_RE = re.compile(r"^[\W_]+$", re.UNICODE)
 
 
 def is_human_speaker_id(user_id: str | None) -> bool:
-    """判断 speaker_id 是否属于真实人类账号（排除内部助手与系统哨兵）。"""
+    """判断 speaker_id 是否属于真实人类账号（排除内部助手、系统哨兵与负数消息编号）。"""
     uid = (user_id or "").strip()
     if not uid:
+        return False
+    if uid.startswith("-") and uid[1:].isdigit():
         return False
     low = uid.casefold()
     if low.startswith("__assistant_") or low in ("assistant", "system", "bot", "null", "none"):
@@ -98,6 +100,7 @@ def is_protected_or_colliding_alias(
     alias: str,
     *,
     persona_name: str = "",
+    scope_key: str = "",
     caller_pm: int = 6,
 ) -> bool:
     """校验称呼是否撞当前人格唤醒词、泛指代词，或越权冒充受保护权力称谓。"""
@@ -111,7 +114,10 @@ def is_protected_or_colliding_alias(
         return True
 
     from gsuid_core.ai_core.persona.settings import get_master_title
-    from gsuid_core.ai_core.memory.group_profile import collect_persona_surfaces
+    from gsuid_core.ai_core.memory.group_profile import (
+        collect_scope_persona_names,
+        collect_scope_persona_surfaces,
+    )
     from gsuid_core.ai_core.buildin_tools.identity_tools import (
         _PROTECTED_NORMALIZED,
         _normalize_alias_for_guard,
@@ -119,15 +125,15 @@ def is_protected_or_colliding_alias(
 
     guard_norm = _normalize_alias_for_guard(cleaned)
     protected = set(_PROTECTED_NORMALIZED)
-    if persona_name:
-        custom_title = get_master_title(persona_name)
+    for pname in collect_scope_persona_names(scope_key, persona_name):
+        custom_title = get_master_title(pname)
         if custom_title:
             protected.add(_normalize_alias_for_guard(custom_title))
     if guard_norm in protected and caller_pm != 0:
         return True
 
-    if persona_name:
-        surfaces = collect_persona_surfaces(persona_name)
+    surfaces = collect_scope_persona_surfaces(scope_key, persona_name)
+    if surfaces:
         blocked_surfaces = {_normalize_surface(s) for s in surfaces if s.strip()}
         if norm in blocked_surfaces:
             return True
@@ -329,7 +335,9 @@ async def ensure_speaker_entity(
                 name
                 and name != existing.name
                 and name != uid
-                and not is_protected_or_colliding_alias(name, persona_name=persona_name, caller_pm=caller_pm)
+                and not is_protected_or_colliding_alias(
+                    name, persona_name=persona_name, scope_key=scope_key, caller_pm=caller_pm
+                )
             ):
                 safe_name = await _find_available_entity_name(
                     session, scope_key, name, uid, exclude_entity_id=existing.id
@@ -342,7 +350,7 @@ async def ensure_speaker_entity(
                         and old_name != uid
                         and old_name not in aliases
                         and not is_protected_or_colliding_alias(
-                            old_name, persona_name=persona_name, caller_pm=caller_pm
+                            old_name, persona_name=persona_name, scope_key=scope_key, caller_pm=caller_pm
                         )
                     ):
                         aliases.append(old_name)
@@ -452,11 +460,13 @@ async def record_entity_alias(
     sync_group_profile: bool = True,
 ) -> AliasOutcome:
     """双轨外号登记：过防提权与防撞唤醒词守卫后写入实体表，并双向同步 group_profile。"""
+    from gsuid_core.ai_core.memory.observer import _is_known_bot_speaker
+
     uid = (user_id or "").strip()
     cleaned = (alias or "").strip()
-    if async_maker is None or not scope_key or not is_human_speaker_id(uid):
+    if async_maker is None or not scope_key or not is_human_speaker_id(uid) or _is_known_bot_speaker(uid, ""):
         return "blocked"
-    if is_protected_or_colliding_alias(cleaned, persona_name=persona_name, caller_pm=caller_pm):
+    if is_protected_or_colliding_alias(cleaned, persona_name=persona_name, scope_key=scope_key, caller_pm=caller_pm):
         return "blocked"
 
     entity = await ensure_speaker_entity(
@@ -575,6 +585,7 @@ def match_member_entities_from_list(
     at_targets: Sequence[str] = (),
     alias_map: dict[str, list[str]] | None = None,
     exclude_user_id: str = "",
+    blocked_surfaces: Sequence[str] = (),
     limit: int = 4,
 ) -> list[AIMemEntity]:
     """纯内存按 @UID → 群称呼表 → 实体名/别名 优先级匹配群成员（供单会话锚点复用）。"""
@@ -589,6 +600,7 @@ def match_member_entities_from_list(
     picked: list[AIMemEntity] = []
     seen_ids: set[str] = set()
     excl = exclude_user_id.strip()
+    blocked = {_normalize_surface(s) for s in blocked_surfaces if s and s.strip()}
 
     def _add(ent: AIMemEntity) -> None:
         if ent.id in seen_ids:
@@ -616,6 +628,8 @@ def match_member_entities_from_list(
         for alias in sorted(alias_map.keys(), key=len, reverse=True):
             if len(alias) < 2:
                 continue
+            if blocked and _normalize_surface(alias) in blocked:
+                continue
             if alias.casefold() in text_cf:
                 for uid in alias_map[alias]:
                     if uid in by_uid:
@@ -627,9 +641,10 @@ def match_member_entities_from_list(
     surface_pairs: list[tuple[str, AIMemEntity]] = []
     for spk in speakers:
         if spk.name and len(spk.name.strip()) >= 2:
-            surface_pairs.append((spk.name.strip(), spk))
+            if not (blocked and _normalize_surface(spk.name) in blocked):
+                surface_pairs.append((spk.name.strip(), spk))
         for al in spk.get_aliases():
-            if len(al) >= 2:
+            if len(al) >= 2 and not (blocked and _normalize_surface(al) in blocked):
                 surface_pairs.append((al, spk))
     surface_pairs.sort(key=lambda pair: len(pair[0]), reverse=True)
 
@@ -657,10 +672,13 @@ async def resolve_member_entities(
     if not speakers:
         return []
 
+    from gsuid_core.ai_core.memory.group_profile import (
+        get_member_aliases,
+        collect_scope_persona_surfaces,
+    )
+
     alias_map: dict[str, list[str]] | None = None
     if (query_text or "").strip() and scope_key.startswith("group:"):
-        from gsuid_core.ai_core.memory.group_profile import get_member_aliases
-
         alias_map = await get_member_aliases(scope_key)
     return match_member_entities_from_list(
         speakers,
@@ -668,6 +686,7 @@ async def resolve_member_entities(
         at_targets=at_targets,
         alias_map=alias_map,
         exclude_user_id=exclude_user_id,
+        blocked_surfaces=collect_scope_persona_surfaces(scope_key),
         limit=limit,
     )
 
@@ -702,10 +721,16 @@ async def resolve_member_by_query(
 
     gp_uid_hits: set[str] = set()
     if scope_key.startswith("group:"):
-        from gsuid_core.ai_core.memory.group_profile import get_member_aliases
+        from gsuid_core.ai_core.memory.group_profile import (
+            get_member_aliases,
+            collect_scope_persona_surfaces,
+        )
 
+        blocked = {_normalize_surface(s) for s in collect_scope_persona_surfaces(scope_key) if s.strip()}
         alias_map = await get_member_aliases(scope_key)
         for alias, uids in alias_map.items():
+            if blocked and _normalize_surface(alias) in blocked:
+                continue
             al_cf = alias.casefold()
             if al_cf == q_cf or (len(alias) >= 2 and (al_cf in q_cf or q_cf in al_cf)):
                 gp_uid_hits.update(uids)

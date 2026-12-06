@@ -1,5 +1,4 @@
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 
 from gsuid_core.sv import SV
 from gsuid_core.bot import Bot
@@ -14,10 +13,10 @@ from gsuid_core.plugin_registry import (
 from gsuid_core.utils.plugins_update._plugins import (
     is_reload,
     run_install,
-    check_retcode,
     update_plugins,
     update_all_plugins,
     resolve_plugin_name,
+    handle_install_result,
     set_proxy_all_plugins,
     update_from_git_async,
 )
@@ -149,15 +148,8 @@ async def send_core_apply_mirror(bot: Bot, ev: Event):
 @sv_core_config.on_fullmatch(("更新依赖"), block=True)
 async def send_core_poetry_install(bot: Bot, ev: Event):
     logger.info(t("log.core.start_update_2"))
-    if not hasattr(asyncio, "to_thread"):
-        loop = asyncio.get_event_loop()
-        with ThreadPoolExecutor() as executor:
-            retcode = await loop.run_in_executor(executor, run_install)
-    else:
-        retcode = await asyncio.to_thread(run_install)
-
-    im = check_retcode(retcode)
-    await bot.send(im)
+    result = await asyncio.to_thread(run_install)
+    await bot.send(await asyncio.to_thread(handle_install_result, result))
 
 
 @sv_core_config.on_fullmatch(

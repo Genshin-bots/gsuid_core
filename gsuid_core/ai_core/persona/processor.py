@@ -18,6 +18,28 @@ from ..base_prompts import (
 )
 
 
+def _format_persona_aliases_line(char_name: str) -> str:
+    """把人格配置的额外唤醒词作为稳定别称写进 system，避免模型认不出自己。"""
+    from gsuid_core.ai_core.memory.group_profile import (
+        _normalize_surface_key,
+        collect_persona_surfaces,
+    )
+
+    own_key = _normalize_surface_key(char_name)
+    aliases: list[str] = []
+    seen: set[str] = {own_key} if own_key else set()
+    for surface in collect_persona_surfaces(char_name):
+        key = _normalize_surface_key(surface)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        aliases.append(surface)
+    if not aliases:
+        return ""
+    joined = "、".join(aliases)
+    return f"我的其他称呼：{joined}（群聊或私聊中提到或呼喊这些称呼时，默认都是在叫你，不区分大小写）。"
+
+
 def _render_system_constraints(char_name: str) -> str:
     """把主人 ID 列表与口头称呼填进宪法。会话创建时调用一次。"""
     from gsuid_core.config import core_config
@@ -60,6 +82,9 @@ async def build_persona_prompt(
         完整的角色扮演prompt字符串
     """
     persona_content = await load_persona(char_name)
+    aliases_line = _format_persona_aliases_line(char_name)
+    if aliases_line:
+        persona_content += f"\n{aliases_line}"
     from gsuid_core.ai_core.persona.appearance import load_appearance_line
 
     appearance = load_appearance_line(char_name)

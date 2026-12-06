@@ -184,5 +184,7 @@
   "log.memory.v2_1_sql_done": "[Memory] v2.1 無損失 SQL 修復完了（{ms}ms）：話者補完 {speakers}、誤標解除 {demoted}、スレッド更新 {threads}、旧認知索引整理 {cog_cleaned}",
   "log.memory.v2_1_vector_backfill_done": "[Memory] v2.1 バックグラウンド話者ベクトル補完完了: {done} 件",
   "log.memory.v2_1_vector_backfill_fail": "[Memory] v2.1 バックグラウンド話者ベクトル補完に失敗（コンソールから再試行可）: {e}",
-  "log.memory.v2_1_vector_backfill_start": "[Memory] v2.1 低優先バックグラウンドベクトル補完を開始: 話者 {count}、ペイロード更新 {patches}"
+  "log.memory.v2_1_vector_backfill_start": "[Memory] v2.1 低優先バックグラウンドベクトル補完を開始: 話者 {count}、ペイロード更新 {patches}",
+  "log.memory.alias_cleanup_done": "[Memory] グループ別名・偽エンティティ整理完了: 降格 {demoted}、エンティティ別名削除 {entity_aliases}、プロフィール別名削除 {profile_aliases}",
+  "log.memory.alias_cleanup_fail": "[Memory] グループ別名・偽エンティティ整理に失敗（元DBは保持）: {e}"
 }

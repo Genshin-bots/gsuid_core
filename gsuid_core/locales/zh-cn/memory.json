@@ -184,5 +184,7 @@
   "log.memory.v2_1_sql_done": "[Memory] v2.1 无损 SQL 修复完成（耗时 {ms}ms）：补建说话人 {speakers}，去误标 {demoted}，更新故事线 {threads}，清理旧悬空认知索引 {cog_cleaned}",
   "log.memory.v2_1_vector_backfill_done": "[Memory] v2.1 后台低优补刷缺失说话人向量完成: {done} 条",
   "log.memory.v2_1_vector_backfill_fail": "[Memory] v2.1 后台补刷说话人向量异常（不影响检索，可控制台重试）: {e}",
-  "log.memory.v2_1_vector_backfill_start": "[Memory] v2.1 服务就绪，启动后台低优向量补刷: 新说话人 {count}，payload 局部刷新 {patches}"
+  "log.memory.v2_1_vector_backfill_start": "[Memory] v2.1 服务就绪，启动后台低优向量补刷: 新说话人 {count}，payload 局部刷新 {patches}",
+  "log.memory.alias_cleanup_done": "[Memory] 群称呼与假人实体清理完成: 实体降级 {demoted}，实体别名清理 {entity_aliases}，群画像称呼清理 {profile_aliases}",
+  "log.memory.alias_cleanup_fail": "[Memory] 群称呼与假人实体清理失败（原库已保护）: {e}"
 }

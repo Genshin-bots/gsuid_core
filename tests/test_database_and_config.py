@@ -198,21 +198,108 @@ def test_restart_env_guard_and_supervisor(tmp_path: Path, monkeypatch: pytest.Mo
     uv = tmp_path / "uv.exe"
     assert dependency_sync_command({}) is None and dependency_sync_command({"UV": str(uv)}) is None
     uv.write_bytes(b"")
-    assert dependency_sync_command({"UV": str(uv)}) == [str(uv), "sync", "--inexact", "--no-install-project"]
+    sync = [str(uv), "sync", "--inexact", "--no-install-project"]
+    assert dependency_sync_command({"UV": str(uv)}) == sync
+
+    # 待补装依赖标记：有标记才放宽到 PATH 找 uv，sync 成功才清标记
+    marker = tmp_path / "pending_dep_sync.json"
+    monkeypatch.setattr(supervisor_mod, "pending_dep_sync_path", lambda: marker)
+    assert supervisor_mod.has_pending_dep_sync() is False
+    monkeypatch.setattr(supervisor_mod.shutil, "which", lambda _name: None)
+    assert dependency_sync_command({}, force=True) is None
+    monkeypatch.setattr(supervisor_mod.shutil, "which", lambda _name: str(uv))
+    assert dependency_sync_command({}, force=True) == sync
 
     commands: list[list[str]] = []
+    cwds: list[str | None] = []
+    envs: list[dict[str, str]] = []
     codes = iter([RESTART_EXIT_CODE, 1, 0, RESTART_EXIT_CODE, 3])
-    monkeypatch.setattr(
-        supervisor_mod.subprocess,
-        "Popen",
-        lambda command, *, env: (commands.append(command), _FakeChild(next(codes)))[1],
-    )
+
+    def _fake_popen(command: list[str], *, env: dict[str, str], cwd: str | None = None) -> _FakeChild:
+        commands.append(command)
+        cwds.append(cwd)
+        envs.append(dict(env))
+        return _FakeChild(next(codes))
+
+    monkeypatch.setattr(supervisor_mod.subprocess, "Popen", _fake_popen)
     monkeypatch.setattr(supervisor_mod.time, "sleep", lambda _s: None)
-    assert Supervisor(["core"], {}, ["uv", "sync"]).run() == 0
-    assert commands == [["core"], ["uv", "sync"], ["core"]]
+
+    # 标记在构造之后才写下：每次重启都重新判定；sync 失败标记保留，cwd 必须是仓库根
+    supervisor = Supervisor(["core"], {})
+    supervisor_mod.mark_pending_dep_sync("core update")
+    assert supervisor.run() == 0
+    assert commands == [["core"], sync, ["core"]]
+    assert cwds == [None, str(supervisor_mod.REPO_ROOT), None]
+    assert supervisor_mod.has_pending_dep_sync() is True
+    # 子进程被告知父进程已试过，避免启动里再跑一次
+    assert envs[0][supervisor_mod.DEP_SYNC_TRIED_ENV_KEY] == "0"
+    assert envs[2][supervisor_mod.DEP_SYNC_TRIED_ENV_KEY] == "1"
+
+    # 标记已清：无关重启不再跑 sync
+    supervisor_mod.clear_pending_dep_sync()
     commands.clear()
     assert Supervisor(["core"], {}).run() == 3
     assert commands == [["core"], ["core"]]
+
+    # sync 成功：标记清掉
+    supervisor_mod.mark_pending_dep_sync("core update")
+    commands.clear()
+    ok_codes = iter([RESTART_EXIT_CODE, 0, 0])
+    monkeypatch.setattr(
+        supervisor_mod.subprocess,
+        "Popen",
+        lambda command, *, env, cwd=None: (commands.append(command), _FakeChild(next(ok_codes)))[1],
+    )
+    assert Supervisor(["core"], {}).run() == 0
+    assert commands == [["core"], sync, ["core"]]
+    assert supervisor_mod.has_pending_dep_sync() is False
+
+    # 启动前兜底：有标记才补装（cwd 仓库根），父进程试过就跳过
+    import gsuid_core.core as core_mod
+
+    flushed_cmds: list[list[str]] = []
+    flushed_cwds: list[str | None] = []
+    cleared: list[int] = []
+
+    def _fake_run(command: list[str], *, cwd: str | None = None) -> SimpleNamespace:
+        flushed_cmds.append(command)
+        flushed_cwds.append(cwd)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(core_mod, "has_pending_dep_sync", lambda: True)
+    monkeypatch.setattr(core_mod, "dependency_sync_command", lambda _env, *, force=False: ["uv", "sync"])
+    monkeypatch.setattr(core_mod, "clear_pending_dep_sync", lambda: cleared.append(1))
+    monkeypatch.setattr(core_mod.subprocess, "run", _fake_run)
+    monkeypatch.delenv(supervisor_mod.DEP_SYNC_TRIED_ENV_KEY, raising=False)
+    asyncio.run(core_mod._flush_pending_dep_sync())
+    assert flushed_cmds == [["uv", "sync"]] and flushed_cwds == [str(supervisor_mod.REPO_ROOT)]
+    assert cleared == [1]
+
+    monkeypatch.setenv(supervisor_mod.DEP_SYNC_TRIED_ENV_KEY, "1")
+    asyncio.run(core_mod._flush_pending_dep_sync())
+    assert flushed_cmds == [["uv", "sync"]]
+
+    # 补装失败不删标记；找不到 uv 或 --help 均安全跳过
+    sync_rc = 1
+
+    def _failing_run(command: list[str], *, cwd: str | None = None) -> SimpleNamespace:
+        flushed_cmds.append(command)
+        flushed_cwds.append(cwd)
+        return SimpleNamespace(returncode=sync_rc)
+
+    monkeypatch.delenv(supervisor_mod.DEP_SYNC_TRIED_ENV_KEY, raising=False)
+    monkeypatch.setattr(core_mod.subprocess, "run", _failing_run)
+    asyncio.run(core_mod._flush_pending_dep_sync())
+    assert len(flushed_cmds) == 2 and cleared == [1]
+
+    monkeypatch.setattr(core_mod.sys, "argv", ["core", "--help"])
+    asyncio.run(core_mod._flush_pending_dep_sync())
+    assert len(flushed_cmds) == 2
+
+    monkeypatch.setattr(core_mod.sys, "argv", ["core"])
+    monkeypatch.setattr(core_mod, "dependency_sync_command", lambda _env, *, force=False: None)
+    asyncio.run(core_mod._flush_pending_dep_sync())
+    assert len(flushed_cmds) == 2 and cleared == [1]
 
 
 class _StubConfigManager(ConfigSetManager):
