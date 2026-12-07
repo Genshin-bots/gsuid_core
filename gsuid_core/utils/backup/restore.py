@@ -31,7 +31,12 @@ from gsuid_core.utils.backup.zip_manifest import (
     BackupManifest,
     parse_manifest,
 )
-from gsuid_core.utils.database.base_models import DB_PATH, is_sqlite_backend
+from gsuid_core.utils.database.base_models import (
+    DB_PATH,
+    is_live_sqlite,
+    is_sqlite_backend,
+    is_live_sqlite_sidecar,
+)
 
 # 冲突 / 拒绝 / 类型冲突明细各只回前 200 条，数量字段给全量
 LIST_CAP = 200
@@ -51,8 +56,17 @@ def _same_name(a: str, b: str) -> bool:
     return a.casefold() == b.casefold() if os.name == "nt" else a == b
 
 
+def _live_db_target(body: str) -> Path | None:
+    if is_sqlite_backend() and _same_name(body, DB_PATH.name):
+        return DB_PATH
+    target = gs_data_path / Path(body)
+    if is_live_sqlite(target):
+        return target
+    return None
+
+
 def _is_live_db_entry(body: str) -> bool:
-    return is_sqlite_backend() and _same_name(body, DB_PATH.name)
+    return _live_db_target(body) is not None
 
 
 def _is_backup_dir_entry(body: str, backup_dir_name: str) -> bool:
@@ -153,7 +167,9 @@ def _is_skipped_payload(body: str) -> bool:
     if body == BACKUP_MANIFEST_NAME:
         return True
     name = PurePosixPath(body).name
-    return name.casefold() in _DB_SIDECAR_FOLDED if os.name == "nt" else name in _DB_SIDECAR_NAMES
+    if name.casefold() in _DB_SIDECAR_FOLDED if os.name == "nt" else name in _DB_SIDECAR_NAMES:
+        return True
+    return is_live_sqlite_sidecar(gs_data_path / Path(body))
 
 
 def _classify_entries(
@@ -418,8 +434,10 @@ def apply_restore(zip_path: Path, mode: str, digest: str) -> RestoreResult:
                 if exists and mode == "skip":
                     skipped += 1
                     continue
-                if _is_live_db_entry(body):
-                    dest = DB_PATH.with_name(DB_PATH.name + PENDING_DB_SUFFIX)
+                live_target = _live_db_target(body)
+                if live_target is not None:
+                    dest = live_target.with_name(live_target.name + PENDING_DB_SUFFIX)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
                     tmp = dest.with_name("." + dest.name + RESTORE_TMP_SUFFIX)
                     _extract_to(zf, info, tmp, dest)
                     pending_db = True

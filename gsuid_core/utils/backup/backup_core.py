@@ -32,6 +32,7 @@ from gsuid_core.utils.backup.zip_manifest import (
 from gsuid_core.utils.database.base_models import (
     DB_PATH,
     is_live_sqlite,
+    is_live_sqlite_sidecar,
     sqlite_consistent_snapshot,
 )
 from gsuid_core.utils.plugins_config.models import GsListStrConfig
@@ -144,8 +145,8 @@ def _is_sqlite_sidecar(name: str) -> bool:
 
 
 def _write_file_to_zip(zf: zipfile.ZipFile, src: Path, arcname: str, tmp_dir: Path) -> int:
-    """返回写入的原始字节数。活主库走一致快照；symlink / 边车跳过返回 -1。"""
-    if src.is_symlink() or _is_sqlite_sidecar(src.name):
+    """返回写入的原始字节数。活主库或插件独立库走一致快照；symlink / 边车跳过返回 -1。"""
+    if src.is_symlink() or _is_sqlite_sidecar(src.name) or is_live_sqlite_sidecar(src):
         return -1
     if is_live_sqlite(src):
         tmp_dir.mkdir(parents=True, exist_ok=True)

@@ -383,3 +383,39 @@ class MyUserAdmin(GsAdminModel):
 4. **默认值必须提供**：`DEFAULT` 子句是必须的，确保已有数据行的该列有合理的默认值。
 
 5. **`extend_existing: True` 必须**：允许同名表在多次 reload 时重新绑定，避免 SQLAlchemy 报错。
+
+## 5.8 插件独立数据库（`register_plugin_database`）
+
+当插件写入高频或表体积较大、需要与主库 `GsData.db` 物理隔离写锁与存储体积时，可注册独立数据库绑定
+`DatabaseBind`：
+
+```python
+from sqlmodel import Field
+from gsuid_core.data_store import get_res_path
+from gsuid_core.utils.database import register_plugin_database
+from gsuid_core.utils.database.base_models import BaseModel
+
+plugin_db = register_plugin_database(
+    "my_plugin_db",  # 满足 ^[a-z][a-z0-9_-]{1,63}$ 且不为 "core"
+    sqlite_path=get_res_path("MyPlugin") / "my_plugin.db",
+    backup_desc="MyPlugin 独立业务数据",
+)
+
+# 派生独立 MetaData 基类（支持 BaseIDModel / BaseModel / Bind / User / Push / Cache）
+PluginBase = plugin_db.make_base_model(BaseModel)
+
+
+class MyRecord(PluginBase, table=True):
+    item_key: str = Field(unique=True, index=True, title="业务键")
+    payload: str = Field(default="", title="内容")
+
+
+# 独立库增量列迁移（勿往主库 startup.exec_list 追加）
+plugin_db.exec_list.append('ALTER TABLE myrecord ADD COLUMN extra TEXT DEFAULT ""')
+```
+
+**核心特性与红线**：
+- **零侵入复用**：继承 `PluginBase` 的表不会污染主库 `GsData.db`，且自动复用 `BaseIDModel` 全部类方法、`@with_session` / `@with_read_session`、控制台 `@site.register_admin`（含 CSV 导入导出）、WAL 在线热备快照与 `.restore-pending` 延迟还原，热安装/热重载即刻建表生效。
+- **显式会话上下文**：类外短事务可用 `async with plugin_db.write_session(label="...", immediate=True) as session:`（正常退出自动 `commit`，块内仅按需 `flush`，勿手动 `commit`）与 `async with plugin_db.read_session() as session:`。
+- **独占物理文件与同库约束**：禁止指向主库 `GsData.db`，禁止两个不同名称的 `DatabaseBind` 共享同一个 SQLite 文件；存在跨表联动的基类方法（如 `Cache.delete_all_cache(user=...)`）要求关联表位于同一 `DatabaseBind`。
+- **单测隔离**：插件单测可用 `with plugin_db.override_for_test(mem_engine):` 临时切到内存 SQLite 引擎，退出自动还原。

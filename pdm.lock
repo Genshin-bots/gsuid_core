@@ -4,7 +4,7 @@
 [metadata]
 groups = ["default", "dev"]
 strategy = ["inherit_metadata"]
-lock_version = "4.5.1"
+lock_version = "4.6.0"
 content_hash = "sha256:2376ae92c83234ac00df6333a8ca234e21fffc19f48c5548f51e521f2a8dcf80"
 
 [[metadata.targets]]

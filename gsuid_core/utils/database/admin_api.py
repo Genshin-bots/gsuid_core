@@ -9,9 +9,10 @@ import json
 import asyncio
 import inspect
 from types import SimpleNamespace
-from typing import Any, Dict, List, Type, Tuple, Optional
+from typing import Any, Dict, List, Type, Tuple, Optional, Protocol, runtime_checkable
 from datetime import datetime
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from collections.abc import AsyncIterator
 
 from sqlmodel import SQLModel, or_, and_, func, select
@@ -22,7 +23,11 @@ from sqlalchemy.sql.elements import ColumnElement
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.webconsole.mount_app import GsAdminModel, site
-from gsuid_core.utils.database.base_models import async_maker, sqlite_read_semaphore
+from gsuid_core.utils.database.base_models import (
+    async_maker,
+    _resolve_bind,
+    sqlite_read_semaphore,
+)
 
 # 每批行数。encode 丢线程池、批间 sleep(0)，避免全表导出占住 Core 主循环。
 CSV_EXPORT_BATCH = 200
@@ -197,14 +202,65 @@ def _get_plugin_id_from_model(model_class: Type[SQLModel]) -> Tuple[str, str]:
         return "core", "核心功能"
 
 
+@dataclass(frozen=True)
+class _AdminTableCandidate:
+    plugin_id: str
+    model_class: Type[SQLModel]
+    raw_name: str
+    bind_name: str
+    is_core: bool
+    explicit_title: str | None
+
+
+@runtime_checkable
+class _HasLabel(Protocol):
+    label: object
+
+
+def _extract_admin_title(admin_cls: type[GsAdminModel]) -> str | None:
+    page_schema: object = admin_cls.page_schema
+    if isinstance(page_schema, _HasLabel) and isinstance(page_schema.label, str):
+        return page_schema.label
+    return None
+
+
 def _collect_admin_models() -> Dict[str, List[DatabaseTableInfo]]:
     """Collect all registered admin models from site"""
     plugin_tables: Dict[str, List[DatabaseTableInfo]] = {}
-    table_info_cache: Dict[str, DatabaseTableInfo] = {}
+    candidates: list[_AdminTableCandidate] = []
+    seen_bind_tables: set[tuple[str, str]] = set()
+    binds_by_raw_name: dict[str, set[str]] = {}
+
+    def _add_candidate(plugin_id: str, admin_cls: object) -> None:
+        if not isinstance(admin_cls, type) or not issubclass(admin_cls, GsAdminModel):
+            return
+        model_raw: object = admin_cls.model
+        if not isinstance(model_raw, type) or not issubclass(model_raw, SQLModel):
+            return
+        raw_attr: object = model_raw.__tablename__
+        raw_name = raw_attr if isinstance(raw_attr, str) else model_raw.__name__
+        bind = _resolve_bind(model_raw)
+        dedup_key = (bind.name, raw_name)
+        if dedup_key in seen_bind_tables:
+            return
+        seen_bind_tables.add(dedup_key)
+        if raw_name not in binds_by_raw_name:
+            binds_by_raw_name[raw_name] = set()
+        binds_by_raw_name[raw_name].add(bind.name)
+        candidates.append(
+            _AdminTableCandidate(
+                plugin_id=plugin_id,
+                model_class=model_raw,
+                raw_name=raw_name,
+                bind_name=bind.name,
+                is_core=bind.is_core,
+                explicit_title=_extract_admin_title(admin_cls),
+            )
+        )
 
     logger.debug(t("log.db_admin.collect_start"))
 
-    found_admins = []
+    found_admins: list[type[GsAdminModel]] = []
 
     # 尝试从 mount_app.py 模块中查找所有 GsAdminModel 子类
     try:
@@ -213,14 +269,14 @@ def _collect_admin_models() -> Dict[str, List[DatabaseTableInfo]]:
         # 遍历 mount_app 模块的所有成员
         for name, obj in inspect.getmembers(mount_app):
             if inspect.isclass(obj) and issubclass(obj, GsAdminModel) and obj != GsAdminModel:
-                model = getattr(obj, "model", None)
-                if model is not None:
+                model_raw: object = obj.model
+                if isinstance(model_raw, type) and issubclass(model_raw, SQLModel):
                     found_admins.append(obj)
                     logger.trace(
                         t(
                             "log.db_admin.model_found",
                             admin_name=name,
-                            model_name=model.__name__,
+                            model_name=model_raw.__name__,
                         )
                     )
     except Exception as e:
@@ -231,54 +287,12 @@ def _collect_admin_models() -> Dict[str, List[DatabaseTableInfo]]:
 
     logger.debug(t("log.db_admin.admin_count", count=len(found_admins)))
 
-    # 处理找到的每个 admin
     for admin_cls in found_admins:
-        model_class = getattr(admin_cls, "model", None)
-        if model_class is None:
+        model_raw = admin_cls.model
+        if not isinstance(model_raw, type) or not issubclass(model_raw, SQLModel):
             continue
-
-        table_name = getattr(model_class, "__tablename__", model_class.__name__)
-
-        # 如果已经处理过，跳过
-        if table_name in table_info_cache:
-            continue
-
-        # 获取页面标题
-        page_title = table_name
-        page_schema = getattr(admin_cls, "page_schema", None)
-        if page_schema is not None:
-            page_title = getattr(page_schema, "label", page_title)
-
-        # 提取列信息
-        columns = _extract_columns_from_model(model_class)
-
-        # 创建表信息
-        table_info = DatabaseTableInfo(
-            table_name=table_name,
-            table_title=page_title,
-            columns=columns,
-            model_class=model_class,
-        )
-
-        # 缓存表信息
-        table_info_cache[table_name] = table_info
-
-        # 获取插件 ID
-        plugin_id, plugin_name = _get_plugin_id_from_model(model_class)
-
-        logger.trace(
-            t(
-                "log.db_admin.adding_table_name_page_create",
-                table_name=table_name,
-                page_title=page_title,
-                plugin_name=plugin_id,
-            )
-        )
-
-        # 添加到插件表列表
-        if plugin_id not in plugin_tables:
-            plugin_tables[plugin_id] = []
-        plugin_tables[plugin_id].append(table_info)
+        plugin_id, _plugin_name = _get_plugin_id_from_model(model_raw)
+        _add_candidate(plugin_id, admin_cls)
 
     # 也检查 site.plugins_page（用于插件）
     try:
@@ -297,57 +311,33 @@ def _collect_admin_models() -> Dict[str, List[DatabaseTableInfo]]:
                 )
             )
             for admin_cls in admin_list:
-                model_class = getattr(admin_cls, "model", None)
-                if model_class is not None:
-                    table_name = getattr(model_class, "__tablename__", model_class.__name__)
-
-                    if table_name in table_info_cache:
-                        continue
-
-                    # 获取页面标题
-                    page_title = table_name
-                    page_schema = getattr(admin_cls, "page_schema", None)
-                    if page_schema is not None:
-                        page_title = getattr(page_schema, "label", page_title)
-
-                    # 提取列信息
-                    columns = _extract_columns_from_model(model_class)
-
-                    # 创建表信息
-                    table_info = DatabaseTableInfo(
-                        table_name=table_name,
-                        table_title=page_title,
-                        columns=columns,
-                        model_class=model_class,
-                    )
-
-                    # 缓存表信息
-                    table_info_cache[table_name] = table_info
-
-                    logger.trace(
-                        t(
-                            "log.db_admin.adding_table_name_page_create",
-                            table_name=table_name,
-                            page_title=page_title,
-                            plugin_name=plugin_name,
-                        )
-                    )
-
-                    # 添加到插件表列表
-                    if plugin_name not in plugin_tables:
-                        plugin_tables[plugin_name] = []
-                    plugin_tables[plugin_name].append(table_info)
+                _add_candidate(plugin_name, admin_cls)
     except Exception as e:
         logger.error(t("log.db_admin.plugins_page_fail", error=e))
 
-    """
-    logger.debug("🐛 \nFinal collection results:")
-    logger.debug(f"🔌 Collected {len(plugin_tables)} plugins: {list(plugin_tables.keys())}")
-    for pid, tables in plugin_tables.items():
-        logger.debug(f"  🔌 Plugin {pid}: {len(tables)} tables")
-        for table in tables:
-            logger.debug(f"    🐛 - {table.table_title} ({table.table_name})")
-    """
+    # 两遍收敛表键：单库独享拿裸名；跨库同名时主库占裸名，所有非主库表统一带库名前缀。
+    for cand in candidates:
+        collides = len(binds_by_raw_name[cand.raw_name]) > 1
+        table_name = cand.raw_name if (not collides or cand.is_core) else f"{cand.bind_name}:{cand.raw_name}"
+        page_title = cand.explicit_title if cand.explicit_title is not None else table_name
+        columns = _extract_columns_from_model(cand.model_class)
+        table_info = DatabaseTableInfo(
+            table_name=table_name,
+            table_title=page_title,
+            columns=columns,
+            model_class=cand.model_class,
+        )
+        logger.trace(
+            t(
+                "log.db_admin.adding_table_name_page_create",
+                table_name=table_name,
+                page_title=page_title,
+                plugin_name=cand.plugin_id,
+            )
+        )
+        if cand.plugin_id not in plugin_tables:
+            plugin_tables[cand.plugin_id] = []
+        plugin_tables[cand.plugin_id].append(table_info)
 
     return plugin_tables
 
@@ -526,14 +516,44 @@ def _pk_column(model_class: type[SQLModel]) -> ColumnElement[str] | None:
 
 
 @asynccontextmanager
-async def _csv_db_session() -> AsyncIterator[AsyncSession]:
-    sem = sqlite_read_semaphore
-    if sem is not None:
-        async with sem:
-            async with async_maker() as session:
+async def _model_read_session(model_class: object) -> AsyncIterator[AsyncSession]:
+    bind = _resolve_bind(model_class)
+    if bind.is_core:
+        sem = sqlite_read_semaphore
+        if sem is not None:
+            async with sem:
+                async with async_maker() as session:
+                    yield session
+            return
+        async with async_maker() as session:
+            yield session
+        return
+    async with bind.read_session() as session:
+        yield session
+
+
+@asynccontextmanager
+async def _model_write_session(model_class: object, label: str) -> AsyncIterator[AsyncSession]:
+    bind = _resolve_bind(model_class)
+    if bind.is_core:
+        async with async_maker() as session:
+            yield session
+        return
+    maker = bind.async_maker
+    if maker is None:
+        raise RuntimeError(f"DatabaseBind({bind.name}) 尚未初始化")
+    if bind.db_type == "sqlite":
+        async with bind.write_gate.hold(core=False, label=label):
+            async with maker() as session:
                 yield session
         return
-    async with async_maker() as session:
+    async with maker() as session:
+        yield session
+
+
+@asynccontextmanager
+async def _csv_db_session(model_class: object = None) -> AsyncIterator[AsyncSession]:
+    async with _model_read_session(model_class) as session:
         yield session
 
 
@@ -571,7 +591,7 @@ async def iter_table_csv(
     pk_col = _pk_column(model_class) if isinstance(model_class, type) and issubclass(model_class, SQLModel) else None
 
     try:
-        async with _csv_db_session() as session:
+        async with _csv_db_session(model_class) as session:
             last_pk: str | int | None = None
             offset = 0
             while True:
@@ -639,7 +659,7 @@ async def get_table_data(
     )
 
     try:
-        async with async_maker() as session:
+        async with _model_read_session(model_class) as session:
             if where_clause is not None:
                 count_query = select(func.count()).select_from(model_class).where(where_clause)
             else:
@@ -679,7 +699,7 @@ async def create_record(table_name: str, data: Dict[str, Any]) -> Optional[Dict[
     model_class = table_info.model_class
 
     try:
-        async with async_maker() as session:
+        async with _model_write_session(model_class, f"admin.create:{table_name}") as session:
             # 创建新记录
             record = model_class(**data)
             session.add(record)
@@ -722,7 +742,7 @@ async def update_record(
     model_class = table_info.model_class
 
     try:
-        async with async_maker() as session:
+        async with _model_write_session(model_class, f"admin.update:{table_name}") as session:
             # 获取记录
             # 假设主键是 id 字段
             if hasattr(model_class, "id"):
@@ -782,7 +802,7 @@ async def delete_record(table_name: str, record_id: Any) -> bool:
     model_class = table_info.model_class
 
     try:
-        async with async_maker() as session:
+        async with _model_write_session(model_class, f"admin.delete:{table_name}") as session:
             # 获取记录
             if hasattr(model_class, "id"):
                 id_field = getattr(model_class, "id")

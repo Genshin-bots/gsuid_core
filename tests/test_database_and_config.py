@@ -2697,3 +2697,633 @@ def test_scheduled_task_weekdays_only_rollforward_and_skip() -> None:
         )
     )
     assert "weekdays_only 仅支持循环任务" in once_warn
+
+
+def test_plugin_database_bind_isolation_and_base_model_routing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """插件独立 DatabaseBind：路径/DSN 校验、全系基类、热安装/热重载、控制台同名表与 CSV 导入隔离。"""
+    import sys
+
+    from sqlmodel import Field, SQLModel
+    from sqlalchemy import UniqueConstraint
+    from sqlalchemy.pool import StaticPool
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    import gsuid_core.server as server_mod
+    import gsuid_core.utils.database.startup as db_startup
+    import gsuid_core.utils.database.admin_api as admin_api
+    import gsuid_core.utils.database.csv_import as csv_import
+    from gsuid_core.sv import SL
+    from gsuid_core.utils.backup import hints
+    from gsuid_core.utils.database import (
+        core_db,
+        get_database_bind,
+        register_plugin_database,
+        unregister_plugin_database,
+    )
+    from gsuid_core.webconsole.mount_app import PageSchema, GsAdminModel, site
+    from gsuid_core.utils.database.base_models import Bind, Push, User, Cache, BaseModel, BaseIDModel
+    from gsuid_core.utils.plugins_update.reload_plugin import reload_plugin_async
+
+    async def _scenario() -> None:
+        # 校验关停钩子优先级：插件库引擎释放必须排在普通插件关停钩子(0)与 Qdrant(100)之后
+        dispose_hooks = [h for h in server_mod.core_shutdown_def if h.func is db_startup.dispose_plugin_databases]
+        assert len(dispose_hooks) == 1 and dispose_hooks[0].priority > 100
+
+        with pytest.raises(ValueError):
+            register_plugin_database("core", sqlite_path=tmp_path / "bad.db")
+        with pytest.raises(ValueError):
+            register_plugin_database("BadName!", sqlite_path=tmp_path / "bad.db")
+        with pytest.raises(ValueError):
+            register_plugin_database("mem_bad", dsn="sqlite+aiosqlite:///:memory:", register_backup=False)
+        with pytest.raises(ValueError):
+            register_plugin_database(
+                "mem_uri_bad",
+                dsn="sqlite+aiosqlite:///file:memdb1?mode=memory&cache=shared",
+                register_backup=False,
+            )
+        with pytest.raises(ValueError):
+            register_plugin_database(
+                "mem_uri_upper_bad",
+                dsn="sqlite+aiosqlite:///file:memdb2?MODE=MEMORY",
+                register_backup=False,
+            )
+        with pytest.raises(ValueError):
+            register_plugin_database(
+                "file_uri_bad",
+                dsn="sqlite+aiosqlite:///file:relative.db?uri=true",
+                register_backup=False,
+            )
+        with pytest.raises(ValueError):
+            register_plugin_database(
+                "non_sqlite_with_path",
+                sqlite_path=tmp_path / "x.db",
+                dsn="postgresql+asyncpg://u:p@db.example.invalid:5432/prod",
+                register_backup=False,
+            )
+        # 禁止直接绑定主库 DB_PATH
+        with pytest.raises(ValueError):
+            register_plugin_database("hijack_core", sqlite_path=base_models.DB_PATH, register_backup=False)
+        # 禁止 sqlite_path 与 SQLite dsn 指向不同文件
+        with pytest.raises(ValueError):
+            register_plugin_database(
+                "mismatch_paths",
+                sqlite_path=tmp_path / "a.db",
+                dsn=f"sqlite+aiosqlite:///{(tmp_path / 'b.db').as_posix()}",
+                register_backup=False,
+            )
+        # 非法 DSN scheme 报错必须脱敏，严禁泄露明文密码
+        with pytest.raises(ValueError) as bad_dsn_exc:
+            register_plugin_database(
+                "bad_scheme_db",
+                dsn="postgre://db_admin:SuperSecretPwd99@db.example.invalid:5432/prod",
+                register_backup=False,
+            )
+        assert "SuperSecretPwd99" not in str(bad_dsn_exc.value)
+
+        # 仅传 SQLite dsn（不传 sqlite_path）可自动反解 db_path 并成功 init
+        dsn_db_path = tmp_path / "plugin_dsn" / "only_dsn.db"
+        dsn_db = register_plugin_database(
+            "test_plugin_dsn",
+            dsn=f"sqlite+aiosqlite:///{dsn_db_path.as_posix()}",
+            register_backup=False,
+        )
+        assert dsn_db.db_path == dsn_db_path.resolve()
+        # 禁止另一个不同名的插件绑定指向同一个物理 SQLite 文件
+        with pytest.raises(ValueError):
+            register_plugin_database("dup_file_bind", sqlite_path=dsn_db_path, register_backup=False)
+
+        # 构造一个初始化必失败的坏插件库，验证单库异常隔离不会阻断主库或健康插件库
+        broken_db = register_plugin_database(
+            "test_plugin_broken",
+            sqlite_path=tmp_path / "broken" / "broken.db",
+            register_backup=False,
+        )
+        broken_init_calls = 0
+
+        async def _broken_init() -> None:
+            nonlocal broken_init_calls
+            broken_init_calls += 1
+            raise OSError("simulated broken plugin db")
+
+        monkeypatch.setattr(broken_db, "init", _broken_init)
+
+        plugin_path = tmp_path / "PluginCaseDir" / "plugin_a.db"
+        plugin_db = register_plugin_database(
+            "test_plugin_iso",
+            sqlite_path=plugin_path,
+            register_backup=False,
+        )
+        try:
+            # 同名同配置幂等返回（Windows 未建目录大小写不同仍判同路），异配置拒绝覆盖
+            same_path_variant = tmp_path / "plugincasedir" / "plugin_a.db" if sys.platform == "win32" else plugin_path
+            assert (
+                register_plugin_database(
+                    "test_plugin_iso",
+                    sqlite_path=same_path_variant,
+                    register_backup=False,
+                )
+                is plugin_db
+            )
+            with pytest.raises(ValueError):
+                register_plugin_database(
+                    "test_plugin_iso",
+                    sqlite_path=tmp_path / "PluginCaseDir" / "other.db",
+                    register_backup=False,
+                )
+            assert get_database_bind("core") is core_db
+            assert get_database_bind("test_plugin_iso") is plugin_db
+
+            # make_base_model 按基类缓存且支持 BaseIDModel 全系非表基类
+            PluginBase = plugin_db.make_base_model()
+            assert plugin_db.make_base_model() is PluginBase
+            PluginBotBase = plugin_db.make_base_model(BaseModel)
+            assert plugin_db.make_base_model(BaseModel) is PluginBotBase
+            for extra_base in (Bind, User, Push, Cache):
+                derived = plugin_db.make_base_model(extra_base)
+                assert issubclass(derived, extra_base)
+                assert plugin_db.make_base_model(extra_base) is derived
+
+            class PluginIsoItem(PluginBase, table=True):
+                item_key: str = Field(unique=True, index=True)
+                label: str = Field(default="")
+
+            with pytest.raises(TypeError):
+                plugin_db.make_base_model(PluginIsoItem)
+
+            # 同名表带 tuple __table_args__（无显式 extend_existing）重复声明不崩（热重载场景）
+            def _define_reloadable_v1() -> type[BaseModel]:
+                class PluginIsoBotRow(PluginBotBase, table=True):
+                    __table_args__ = (UniqueConstraint("note", name="uq_plugin_bot_note"),)
+                    note: str = Field(default="")
+
+                return PluginIsoBotRow
+
+            def _define_reloadable_v2() -> type[BaseModel]:
+                class PluginIsoBotRow(PluginBotBase, table=True):
+                    __table_args__ = (UniqueConstraint("note", name="uq_plugin_bot_note"),)
+                    note: str = Field(default="")
+                    v2_tag: str = Field(default="v2")
+
+                return PluginIsoBotRow
+
+            _define_reloadable_v1()
+            ReloadedBotRow = _define_reloadable_v2()
+            assert "v2_tag" in plugin_db.metadata.tables["pluginisobotrow"].c
+            assert ReloadedBotRow.__db_bind__ is plugin_db
+
+            # 元数据严格隔离：绝不注册进全局 SQLModel.metadata
+            assert "pluginisoitem" in plugin_db.metadata.tables
+            assert "pluginisobotrow" in plugin_db.metadata.tables
+            assert "pluginisoitem" not in SQLModel.metadata.tables
+            assert "pluginisobotrow" not in SQLModel.metadata.tables
+
+            plugin_db.exec_list.append("ALTER TABLE pluginisoitem ADD COLUMN extra TEXT DEFAULT ''")
+
+            async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="core-iso.db", tables=()) as (
+                core_engine,
+                core_maker,
+            ):
+                await db_startup.init_plugin_databases()
+                assert broken_db.initialized is False
+                assert dsn_db.initialized is True
+                assert plugin_db.initialized is True
+                await plugin_db.create_tables()
+                await plugin_db.run_migrations()
+
+                # 主库没有插件表，插件库有表且已跑完迁移列
+                async with core_maker() as cs:
+                    core_tables = (
+                        (await cs.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))).scalars().all()
+                    )
+                assert "pluginisoitem" not in core_tables
+
+                async with plugin_db.read_session() as ps:
+                    cols = (await ps.execute(text("PRAGMA table_info(pluginisoitem)"))).all()
+                    assert "extra" in {str(r[1]) for r in cols}
+                    with pytest.raises(OperationalError):
+                        await ps.execute(text("INSERT INTO pluginisoitem (item_key, label) VALUES ('ro', 'x')"))
+
+                # BaseIDModel 全部常用基类方法自动路由到插件库
+                assert await PluginIsoItem.full_insert_data(item_key="k1", label="v1") == 0
+                await PluginIsoItem.batch_insert_data([PluginIsoItem(item_key="k2", label="v2")])
+                await PluginIsoItem.batch_insert_data_with_update(
+                    [PluginIsoItem(item_key="k1", label="v1_upd")],
+                    update_key=["label"],
+                    index_elements=["item_key"],
+                )
+                rows = await PluginIsoItem.select_rows(item_key="k1")
+                assert len(rows) == 1 and rows[0].label == "v1_upd"
+                assert await PluginIsoItem.update_data_by_data({"item_key": "k2"}, {"label": "v2_upd"}) == 0
+                assert await PluginIsoItem.delete_row(item_key="k2") == 1
+                assert len(await PluginIsoItem.select_rows()) == 1
+
+                # 双库写闸门隔离 + write_session 自动 commit（无需手动 commit）
+                async with base_models.sqlite_write_gate.hold(core=True, label="core_busy"):
+                    async with plugin_db.write_session(label="plugin_imm", immediate=True) as ws:
+                        await ws.execute(text("INSERT INTO pluginisoitem (item_key, label) VALUES ('k3', 'v3')"))
+                assert len(await PluginIsoItem.select_rows(item_key="k3")) == 1
+
+                # 同库嵌套 write_session 自动释放 savepoint；外层抛错时内外层一同回滚
+                with pytest.raises(RuntimeError, match="outer_abort"):
+                    async with plugin_db.write_session(label="outer_ws") as ows:
+                        await ows.execute(text("INSERT INTO pluginisoitem (item_key, label) VALUES ('k_out', 'o')"))
+                        async with plugin_db.write_session(label="inner_ws") as iws:
+                            await iws.execute(text("INSERT INTO pluginisoitem (item_key, label) VALUES ('k_in', 'i')"))
+                            await iws.flush()
+                        raise RuntimeError("outer_abort")
+                assert len(await PluginIsoItem.select_rows(item_key="k_out")) == 0
+                assert len(await PluginIsoItem.select_rows(item_key="k_in")) == 0
+
+                # 跨库嵌套不串会话：外层主库写事务回滚，不影响内层已提交的插件库写事务
+                async with core_maker() as init_cs:
+                    await init_cs.execute(text("CREATE TABLE core_probe (v TEXT)"))
+                    await init_cs.commit()
+
+                class CoreProbe:
+                    @classmethod
+                    @with_session
+                    async def write_and_fail(cls, session: AsyncSession) -> None:
+                        await session.execute(text("INSERT INTO core_probe (v) VALUES ('rolled_back')"))
+                        assert await PluginIsoItem.full_insert_data(item_key="k4", label="kept") == 0
+                        raise RuntimeError("core_boom")
+
+                with pytest.raises(RuntimeError, match="core_boom"):
+                    await CoreProbe.write_and_fail()
+                async with core_maker() as verify_cs:
+                    core_cnt = (await verify_cs.execute(text("SELECT COUNT(*) FROM core_probe"))).scalar_one()
+                assert int(core_cnt) == 0
+                assert len(await PluginIsoItem.select_rows(item_key="k4")) == 1
+
+                # 真实 site.plugins_page + _collect_admin_models + CSV 导入隔离：
+                # 故意让插件独立库同名表排在主库同名表之前，验证主库仍拿裸名、插件库拿前缀名，且覆盖导入不伤主库
+                def _make_plugin_same_table() -> type[BaseIDModel]:
+                    class SameCollisionRow(PluginBase, table=True):
+                        code: str = Field(default="")
+
+                    return SameCollisionRow
+
+                def _make_core_same_table() -> type[BaseIDModel]:
+                    class SameCollisionRow(BaseIDModel, table=True):
+                        code: str = Field(default="")
+
+                    return SameCollisionRow
+
+                PluginSameRow = _make_plugin_same_table()
+                CoreSameRow = _make_core_same_table()
+                try:
+                    await plugin_db.create_tables()
+                    async with core_engine.begin() as cconn:
+                        await cconn.run_sync(
+                            SQLModel.metadata.create_all,
+                            tables=[SQLModel.metadata.tables["samecollisionrow"]],
+                        )
+                    assert await CoreSameRow.full_insert_data(code="core_safe") == 0
+                    assert await PluginSameRow.full_insert_data(code="plugin_old") == 0
+
+                    class PluginIsoItemAdmin(GsAdminModel):
+                        pk_name = "id"
+                        page_schema = PageSchema(label="插件隔离项", icon="fa fa-table")
+                        model = PluginIsoItem
+
+                    class PluginSameAdmin(GsAdminModel):
+                        pk_name = "id"
+                        model = PluginSameRow
+
+                    class CoreSameAdmin(GsAdminModel):
+                        pk_name = "id"
+                        model = CoreSameRow
+
+                    DsnBase = dsn_db.make_base_model()
+
+                    def _make_dual_row(base_cls: type[BaseIDModel]) -> type[BaseIDModel]:
+                        class DualPluginRow(base_cls, table=True):
+                            tag: str = Field(default="")
+
+                        return DualPluginRow
+
+                    PluginIsoDualRow = _make_dual_row(PluginBase)
+                    PluginDsnDualRow = _make_dual_row(DsnBase)
+
+                    class PluginIsoDualAdmin(GsAdminModel):
+                        pk_name = "id"
+                        model = PluginIsoDualRow
+
+                    class PluginDsnDualAdmin(GsAdminModel):
+                        pk_name = "id"
+                        model = PluginDsnDualRow
+
+                    saved_pages = dict(site.plugins_page)
+                    site.plugins_page = {
+                        "00_first_plugin_bind": [PluginSameAdmin, PluginIsoItemAdmin, PluginIsoDualAdmin],
+                        "50_second_plugin_bind": [PluginDsnDualAdmin],
+                        "99_later_core_plugin": [CoreSameAdmin],
+                    }
+                    try:
+                        core_tinfo = admin_api.get_table_info("samecollisionrow")
+                        plg_tinfo = admin_api.get_table_info("test_plugin_iso:samecollisionrow")
+                        assert core_tinfo is not None and core_tinfo.model_class is CoreSameRow
+                        assert plg_tinfo is not None and plg_tinfo.model_class is PluginSameRow
+
+                        # 双插件独立库同名表（无主库冲突）：无论遍历先后均统一带库名前缀
+                        for page_order in (
+                            {
+                                "00_first_plugin_bind": [PluginSameAdmin, PluginIsoItemAdmin, PluginIsoDualAdmin],
+                                "50_second_plugin_bind": [PluginDsnDualAdmin],
+                                "99_later_core_plugin": [CoreSameAdmin],
+                            },
+                            {
+                                "50_second_plugin_bind": [PluginDsnDualAdmin],
+                                "00_first_plugin_bind": [PluginSameAdmin, PluginIsoItemAdmin, PluginIsoDualAdmin],
+                                "99_later_core_plugin": [CoreSameAdmin],
+                            },
+                        ):
+                            site.plugins_page = page_order
+                            assert admin_api.get_table_info("dualpluginrow") is None
+                            iso_dual = admin_api.get_table_info("test_plugin_iso:dualpluginrow")
+                            dsn_dual = admin_api.get_table_info("test_plugin_dsn:dualpluginrow")
+                            assert iso_dual is not None and iso_dual.model_class is PluginIsoDualRow
+                            assert dsn_dual is not None and dsn_dual.model_class is PluginDsnDualRow
+
+                        created = await admin_api.create_record(
+                            "pluginisoitem", {"item_key": "adm1", "label": "from_admin"}
+                        )
+                        assert created is not None and created["item_key"] == "adm1"
+                        page = await admin_api.get_table_data("pluginisoitem", page=1, per_page=20)
+                        assert page.total == 4
+                        csv_chunks = [chunk async for chunk in admin_api.iter_table_csv("pluginisoitem")]
+                        assert "from_admin" in b"".join(csv_chunks).decode("utf-8-sig")
+                        assert await admin_api.delete_record("pluginisoitem", created["id"]) is True
+
+                        # 对插件独立库同名表执行 replace CSV 导入，严禁清空主库同名表
+                        replace_csv = "id,code\n10,plugin_from_csv\n".encode("utf-8")
+                        imp_counts = await csv_import.import_table_csv(
+                            "test_plugin_iso:samecollisionrow",
+                            replace_csv,
+                            "replace",
+                            "test_plugin_iso:samecollisionrow",
+                        )
+                        assert imp_counts.inserted == 1 and imp_counts.deleted == 1
+                        core_after = await CoreSameRow.select_rows()
+                        plg_after = await PluginSameRow.select_rows()
+                        assert len(core_after) == 1 and core_after[0].code == "core_safe"
+                        assert len(plg_after) == 1 and plg_after[0].code == "plugin_from_csv"
+                    finally:
+                        site.plugins_page = saved_pages
+                finally:
+                    if "samecollisionrow" in SQLModel.metadata.tables:
+                        SQLModel.metadata.remove(SQLModel.metadata.tables["samecollisionrow"])
+
+                # 运行期热安装与热重载闭环：半导入失败回滚 -> 首次热安装即初始化 -> 热更列迁移与 backup hint 保活
+                fake_data = tmp_path / "hot_data"
+                fake_plugins = tmp_path / "hot_plugins"
+                fake_data.mkdir(parents=True, exist_ok=True)
+                fake_plugins.mkdir(parents=True, exist_ok=True)
+                saved_hints = dict(hints._HINTS)
+                monkeypatch.setattr(hints, "gs_data_path", fake_data)
+                monkeypatch.setattr(server_mod, "PLUGIN_PATH", fake_plugins)
+                monkeypatch.setattr(sys, "dont_write_bytecode", True)
+                hot_file = fake_plugins / "hotdb_plg.py"
+                hot_db_file = fake_data / "hotdb_plg" / "hot.db"
+                try:
+                    # 0) 半导入异常时自动回滚未初始化的 DatabaseBind 与 backup hint
+                    hot_file.write_text(
+                        "from pathlib import Path\n"
+                        "from gsuid_core.utils.database import register_plugin_database\n"
+                        f"register_plugin_database('hotdb_plg_db', sqlite_path=Path({str(hot_db_file)!r}))\n"
+                        "raise RuntimeError('half_import_boom')\n",
+                        encoding="utf-8",
+                    )
+                    assert (await reload_plugin_async("hotdb_plg")).startswith("❌")
+                    assert get_database_bind("hotdb_plg_db") is None
+                    assert hints.hint_for("hotdb_plg/hot.db") is None
+
+                    # 1) 首次在线热安装（库名与插件名不同）立即可读写
+                    hot_file.write_text(
+                        "from pathlib import Path\n"
+                        "from sqlmodel import Field\n"
+                        "from sqlalchemy import UniqueConstraint\n"
+                        "from gsuid_core.sv import SV\n"
+                        "from gsuid_core.utils.database import register_plugin_database\n"
+                        "sv = SV('hotdb_plg_sv')\n"
+                        f"hot_db = register_plugin_database('hotdb_plg_db', sqlite_path=Path({str(hot_db_file)!r}))\n"
+                        "HotBase = hot_db.make_base_model()\n"
+                        "class HotEntry(HotBase, table=True):\n"
+                        "    __table_args__ = (UniqueConstraint('slug', name='uq_hot_slug'),)\n"
+                        "    slug: str = Field(default='')\n"
+                        "hot_db.exec_list.append(\"ALTER TABLE hotentry ADD COLUMN v1_note TEXT DEFAULT 'n1'\")\n",
+                        encoding="utf-8",
+                    )
+                    assert (await reload_plugin_async("hotdb_plg")).startswith("✨")
+                    hot_bind = get_database_bind("hotdb_plg_db")
+                    assert hot_bind is not None and hot_bind.initialized is True
+                    assert hints.hint_for("hotdb_plg/hot.db") is not None
+
+                    # 2) 热重载新增表字段与迁移 SQL（验证异名库 hint 保活、去重与坏库隔离）
+                    hot_file.write_text(
+                        "from pathlib import Path\n"
+                        "from sqlmodel import Field\n"
+                        "from sqlalchemy import UniqueConstraint\n"
+                        "from gsuid_core.sv import SV\n"
+                        "from gsuid_core.utils.database import register_plugin_database\n"
+                        "sv = SV('hotdb_plg_sv')\n"
+                        f"hot_db = register_plugin_database('hotdb_plg_db', sqlite_path=Path({str(hot_db_file)!r}))\n"
+                        "HotBase = hot_db.make_base_model()\n"
+                        "class HotEntry(HotBase, table=True):\n"
+                        "    __table_args__ = (UniqueConstraint('slug', name='uq_hot_slug'),)\n"
+                        "    slug: str = Field(default='')\n"
+                        "    v2_score: int = Field(default=9)\n"
+                        "hot_db.exec_list.append(\"ALTER TABLE hotentry ADD COLUMN v1_note TEXT DEFAULT 'n1'\")\n"
+                        'hot_db.exec_list.append("ALTER TABLE hotentry ADD COLUMN v2_score INTEGER DEFAULT 9")\n',
+                        encoding="utf-8",
+                    )
+                    assert (await reload_plugin_async("hotdb_plg")).startswith("✨")
+                    assert hints.hint_for("hotdb_plg/hot.db") is not None
+                    assert len(hot_bind.exec_list) == 2
+                    async with hot_bind.read_session() as hs:
+                        hcols = {str(r[1]) for r in (await hs.execute(text("PRAGMA table_info(hotentry)"))).all()}
+                    assert {"v1_note", "v2_score"}.issubset(hcols)
+                    # 重载无关插件绝不重复触发其他坏库的 init 重试
+                    assert broken_init_calls == 1
+
+                    # 3) 幂等重注册把 register_backup 改为 False 时自动注销旧 backup hint
+                    assert (
+                        register_plugin_database(
+                            "hotdb_plg_db",
+                            sqlite_path=hot_db_file,
+                            register_backup=False,
+                        )
+                        is hot_bind
+                    )
+                    assert hints.hint_for("hotdb_plg/hot.db") is None
+                finally:
+                    hot_bind_cleanup = get_database_bind("hotdb_plg_db")
+                    if hot_bind_cleanup is not None:
+                        await hot_bind_cleanup.dispose()
+                    unregister_plugin_database("hotdb_plg_db")
+                    sv_obj = SL.lst.pop("hotdb_plg_sv", None)
+                    if sv_obj is not None:
+                        SL.detail_lst.pop(sv_obj.plugins, None)
+                    SL.plugins.pop("hotdb_plg", None)
+                    for mod_key in [k for k in sys.modules if "hotdb_plg" in k]:
+                        sys.modules.pop(mod_key, None)
+                    for cache_key in [k for k in list(server_mod._module_cache) if "hotdb_plg" in k]:
+                        server_mod._module_cache.pop(cache_key, None)
+                    server_mod._import_memory_mb.pop("hotdb_plg", None)
+                    server_mod._added_paths.discard(str(fake_plugins))
+                    while str(fake_plugins) in sys.path:
+                        sys.path.remove(str(fake_plugins))
+                    hints._HINTS.clear()
+                    hints._HINTS.update(saved_hints)
+
+                # override_for_test 仅切插件库（及 core_db）到内存引擎，退出后完整还原
+                assert core_db.exec_list is db_startup.exec_list
+                mem_engine = create_async_engine(
+                    "sqlite+aiosqlite://",
+                    connect_args={"check_same_thread": False},
+                    poolclass=StaticPool,
+                )
+                core_mem_engine = create_async_engine(
+                    "sqlite+aiosqlite://",
+                    connect_args={"check_same_thread": False},
+                    poolclass=StaticPool,
+                )
+                try:
+                    with plugin_db.override_for_test(mem_engine):
+                        await plugin_db.create_tables()
+                        assert await PluginIsoItem.full_insert_data(item_key="mem1", label="m") == 0
+                        assert len(await PluginIsoItem.select_rows()) == 1
+                    with core_db.override_for_test(core_mem_engine):
+                        assert core_db.engine is core_mem_engine
+                finally:
+                    await mem_engine.dispose()
+                    await core_mem_engine.dispose()
+                assert len(await PluginIsoItem.select_rows(item_key="mem1")) == 0
+                assert len(await PluginIsoItem.select_rows(item_key="k1")) == 1
+                assert core_engine is base_models.engine
+        finally:
+            await db_startup.dispose_plugin_databases()
+            unregister_plugin_database("test_plugin_iso")
+            unregister_plugin_database("test_plugin_dsn")
+            unregister_plugin_database("test_plugin_broken")
+
+    asyncio.run(_scenario())
+
+
+def test_plugin_database_write_session_timeout_releases_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DatabaseBind.write_session 在真实慢 SQL 与协程阻塞下均可靠中断并释放独立写闸门。"""
+    import time
+    from collections.abc import Coroutine
+
+    from gsuid_core.utils.database import register_plugin_database, unregister_plugin_database
+    from gsuid_core.utils.database.base_models import DatabaseWriteTimeout
+
+    async def _scenario() -> None:
+        plugin_db = register_plugin_database(
+            "test_plugin_to",
+            sqlite_path=tmp_path / "to.db",
+            register_backup=False,
+        )
+        try:
+            await plugin_db.init()
+            async with plugin_db.write_session(label="init_to_tbl") as session:
+                await session.execute(text("CREATE TABLE to_probe (v INT)"))
+
+            # 1) 真实 SQLite C 线程慢查询阻塞：watchdog 先 driver.interrupt() 立即打断，不挂死 close
+            t0 = time.monotonic()
+            with pytest.raises(DatabaseWriteTimeout):
+                async with plugin_db.write_session(label="slow_sql", budget_s=0.05) as session:
+                    await session.execute(
+                        text(
+                            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000) "
+                            "SELECT SUM(x) FROM cnt"
+                        )
+                    )
+            assert time.monotonic() - t0 < 2.0
+
+            # 2) Python 协程阻塞同样触发 DatabaseWriteTimeout
+            with pytest.raises(DatabaseWriteTimeout):
+                async with plugin_db.write_session(label="slow_sleep", budget_s=0.05) as session:
+                    await session.execute(text("SELECT 1"))
+                    await asyncio.sleep(0.25)
+
+            # 3) 外部任务主动取消时必须透传 CancelledError（不被吞成 DatabaseWriteTimeout）且正常释放写闸门
+            entered = asyncio.Event()
+
+            async def _external_cancel_victim() -> None:
+                async with plugin_db.write_session(label="ext_cancel", budget_s=0.05) as session:
+                    await session.execute(text("SELECT 1"))
+                    entered.set()
+                    await asyncio.sleep(5.0)
+
+            victim_task = asyncio.create_task(_external_cancel_victim())
+            await entered.wait()
+            victim_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await victim_task
+
+            # 4) 超时后块内清理抛出真实业务异常时不得被吞成 DatabaseWriteTimeout，且回滚已写行
+            with pytest.raises(ValueError, match="real_biz_err"):
+                async with plugin_db.write_session(label="biz_after_to", budget_s=0.05) as session:
+                    await session.execute(text("INSERT INTO to_probe (v) VALUES (7)"))
+                    try:
+                        await asyncio.sleep(0.25)
+                    except asyncio.CancelledError:
+                        raise ValueError("real_biz_err") from None
+            async with plugin_db.read_session() as rs:
+                assert (await rs.execute(text("SELECT v FROM to_probe"))).scalars().all() == []
+
+            # 5) interrupt 仍挂起时禁止对同一连接追加 close/rollback
+            orig_run_driver_op = base_models._run_driver_op
+            close_or_rollback_seen: list[str] = []
+            release_hung = asyncio.Event()
+            hung_tasks: list[asyncio.Task[None]] = []
+            leaked_sessions: list[AsyncSession] = []
+
+            async def _fake_run_driver_op(
+                label: str,
+                op: Coroutine[object, object, None],
+            ) -> asyncio.Task[None] | None:
+                if label == "interrupt":
+                    op.close()
+
+                    async def _hung() -> None:
+                        await release_hung.wait()
+
+                    task = asyncio.create_task(_hung())
+                    hung_tasks.append(task)
+                    return task
+                if label in ("close", "rollback"):
+                    close_or_rollback_seen.append(label)
+                return await orig_run_driver_op(label, op)
+
+            monkeypatch.setattr(base_models, "_run_driver_op", _fake_run_driver_op)
+            try:
+                with pytest.raises(DatabaseWriteTimeout):
+                    async with plugin_db.write_session(label="hung_int", budget_s=0.05) as session:
+                        leaked_sessions.append(session)
+                        await session.execute(text("SELECT 1"))
+                        await asyncio.sleep(0.25)
+                assert close_or_rollback_seen == []
+            finally:
+                release_hung.set()
+                if hung_tasks:
+                    await asyncio.gather(*hung_tasks, return_exceptions=True)
+                monkeypatch.setattr(base_models, "_run_driver_op", orig_run_driver_op)
+                for s in leaked_sessions:
+                    await s.close()
+
+            # 异常退出后独立写闸门均已释放，下一笔写入正常成功
+            async with plugin_db.write_session(label="after_to", budget_s=2.0) as session:
+                val = (await session.execute(text("SELECT 42"))).scalar_one()
+            assert int(val) == 42
+        finally:
+            await plugin_db.dispose()
+            unregister_plugin_database("test_plugin_to")
+
+    asyncio.run(_scenario())

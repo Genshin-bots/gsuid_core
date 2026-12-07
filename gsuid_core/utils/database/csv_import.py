@@ -20,9 +20,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from gsuid_core.i18n import t
+from gsuid_core.utils.database.bind import DatabaseBind
 from gsuid_core.utils.database.admin_api import ColumnInfo, DatabaseTableInfo, _sa_table, get_table_info
 from gsuid_core.utils.database.write_gate import sqlite_write_gate
-from gsuid_core.utils.database.base_models import engine, _db_type, async_maker
+from gsuid_core.utils.database.base_models import engine, _db_type, async_maker, _resolve_bind
 
 CSV_IMPORT_BATCH = 200
 CSV_IMPORT_MAX_ROWS = 50_000
@@ -618,20 +619,26 @@ async def apply_import_rows(
     )
 
 
-def _server_engine() -> AsyncEngine | None:
-    candidate: object = engine
-    if isinstance(candidate, AsyncEngine):
-        return candidate
-    return None
+def _server_engine(bind: DatabaseBind) -> AsyncEngine | None:
+    if bind.is_core:
+        candidate: object = engine
+        if isinstance(candidate, AsyncEngine):
+            return candidate
+        return None
+    return bind.engine
 
 
 async def _commit_in_session(
+    bind: DatabaseBind,
     model_class: type[SQLModel],
     fields: list[ImportField],
     prepared: list[PreparedRow],
     mode: ImportMode,
 ) -> ImportCounts:
-    async with async_maker() as session:
+    maker = async_maker if bind.is_core else bind.async_maker
+    if maker is None:
+        raise RuntimeError(f"DatabaseBind({bind.name}) 尚未初始化")
+    async with maker() as session:
         async with session.begin():
             return await apply_import_rows(session, model_class, fields, prepared, mode)
 
@@ -642,13 +649,17 @@ async def _commit_import(
     prepared: list[PreparedRow],
     mode: ImportMode,
 ) -> ImportCounts:
-    if _db_type == "sqlite":
-        async with sqlite_write_gate.hold(core=True, label="csv_import.commit"):
-            return await _commit_in_session(model_class, fields, prepared, mode)
-    # 非 SQLite 引擎默认 AUTOCOMMIT，覆盖导入的删除和插入要进同一事务。
-    server = _server_engine()
+    bind = _resolve_bind(model_class)
+    target_db_type = _db_type if bind.is_core else bind.db_type
+    if target_db_type == "sqlite":
+        gate = sqlite_write_gate if bind.is_core else bind.write_gate
+        label = "csv_import.commit" if bind.is_core else f"csv_import.commit:{bind.name}"
+        async with gate.hold(core=bind.is_core, label=label):
+            return await _commit_in_session(bind, model_class, fields, prepared, mode)
+    # 非 SQLite 引擎若处于 AUTOCOMMIT，覆盖导入的删除和插入要进同一显式事务。
+    server = _server_engine(bind)
     if server is None:
-        return await _commit_in_session(model_class, fields, prepared, mode)
+        return await _commit_in_session(bind, model_class, fields, prepared, mode)
     bound = server.execution_options(isolation_level="READ COMMITTED")
     async with bound.connect() as conn:
         async with conn.begin():

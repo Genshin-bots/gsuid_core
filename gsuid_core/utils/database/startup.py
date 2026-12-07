@@ -4,15 +4,14 @@ from shutil import move
 from typing import List
 
 from sqlmodel import SQLModel
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.sql import text
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
-from gsuid_core.server import on_core_start_before
+from gsuid_core.server import on_core_shutdown, on_core_start_before
 from gsuid_core.data_store import get_res_path
 from gsuid_core.global_val import global_val_path
 
+from .bind import DatabaseBind, iter_database_binds, run_migration_statements
 from .base_models import DB_PATH, db_url, engine, async_maker
 
 CORE_DATABASE_MODEL_MODULES = (
@@ -265,6 +264,13 @@ async def ensure_core_database_tables() -> None:
     import_database_models()
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
+    for bind in iter_database_binds(include_core=False):
+        if not bind.initialized:
+            continue
+        try:
+            await bind.create_tables()
+        except Exception as exc:
+            logger.error(t("log.database.plugin_db_create_fail", name=bind.name, e=exc))
     logger.info(t("log.database.create_ok"))
 
 
@@ -289,47 +295,74 @@ async def move_database():
         logger.warning(t("log.database.archive_historical_statistics_records", name=src.name, dest=dest))
 
 
+@on_core_start_before(priority=-95)
+async def init_plugin_databases() -> None:
+    """初始化所有由插件在 load_gss 阶段注册的独立数据库（单库异常隔离）。"""
+    for bind in iter_database_binds(include_core=False):
+        try:
+            await bind.init()
+        except Exception as exc:
+            logger.error(t("log.database.plugin_db_init_fail", name=bind.name, e=exc))
+
+
 @on_core_start_before(priority=-90)
 async def create_core_tables():
     await ensure_core_database_tables()
 
 
-_SLOW_MIGRATION_WARN_SECONDS: float = 0.5
+def _target_plugin_binds(plugin_name: str | None) -> tuple[DatabaseBind, ...]:
+    binds = iter_database_binds(include_core=False)
+    if plugin_name is None:
+        return binds
+    return tuple(bind for bind in binds if bind.belongs_to_plugin(plugin_name))
+
+
+def has_pending_plugin_databases(plugin_name: str | None = None) -> bool:
+    """是否存在需要在运行期热安装/热重载阶段补初始化、建表或迁移的插件独立数据库。"""
+    return any(bind.needs_setup() for bind in _target_plugin_binds(plugin_name))
+
+
+async def prepare_registered_plugin_databases(plugin_name: str | None = None) -> None:
+    """幂等补齐运行期热安装或热重载新增的插件独立数据库初始化、建表与增量迁移。"""
+    for bind in _target_plugin_binds(plugin_name):
+        if not bind.initialized:
+            try:
+                await bind.init()
+            except Exception as exc:
+                logger.error(t("log.database.plugin_db_init_fail", name=bind.name, e=exc))
+                continue
+        if bind.has_pending_tables():
+            try:
+                await bind.create_tables()
+            except Exception as exc:
+                logger.error(t("log.database.plugin_db_create_fail", name=bind.name, e=exc))
+        if bind.has_pending_migrations():
+            try:
+                await bind.run_migrations()
+            except Exception as exc:
+                logger.error(t("log.database.plugin_db_migrate_fail", name=bind.name, e=exc))
 
 
 @on_core_start_before(priority=-80)
 async def trans_adapter() -> None:
-    started_all = time.perf_counter()
-    slow_count = 0
-    async with async_maker() as session:
-        for _t in exec_list:
-            started = time.perf_counter()
-            try:
-                await session.execute(text(_t))
-                await session.commit()
-            except SQLAlchemyError:
-                await session.rollback()
-            elapsed = time.perf_counter() - started
-            if elapsed >= _SLOW_MIGRATION_WARN_SECONDS:
-                slow_count += 1
-                sql_preview = " ".join(_t.split())[:120]
-                logger.warning(
-                    t(
-                        "log.database.slow_migration_sql",
-                        elapsed=f"{elapsed:.2f}",
-                        sql=sql_preview,
-                    )
-                )
-    total_elapsed = time.perf_counter() - started_all
-    if total_elapsed >= _SLOW_MIGRATION_WARN_SECONDS:
-        logger.warning(
-            t(
-                "log.database.trans_adapter_slow",
-                elapsed=f"{total_elapsed:.2f}",
-                count=len(exec_list),
-                slow_count=slow_count,
-            )
-        )
+    await run_migration_statements(async_maker, exec_list)
+    for bind in iter_database_binds(include_core=False):
+        if not bind.initialized:
+            continue
+        try:
+            await bind.run_migrations()
+        except Exception as exc:
+            logger.error(t("log.database.plugin_db_migrate_fail", name=bind.name, e=exc))
+
+
+@on_core_shutdown(priority=105)
+async def dispose_plugin_databases() -> None:
+    """在常规插件与 AI 关停落盘钩子全部完成后，优雅释放所有插件独立数据库引擎。"""
+    for bind in iter_database_binds(include_core=False):
+        try:
+            await bind.dispose()
+        except Exception as exc:
+            logger.error(t("log.database.plugin_db_dispose_fail", name=bind.name, e=exc))
 
 
 @on_core_start_before(priority=-60)

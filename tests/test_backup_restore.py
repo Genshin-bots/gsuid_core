@@ -271,3 +271,145 @@ def test_backup_dir_unresolved_data_root_and_restore_edge_cases(
     res = restore.apply_restore(odd_zip, "skip", "")
     assert res["written"] == 1
     assert (data / "odd.txt").read_bytes() == b"ok"
+
+
+def test_plugin_sqlite_live_backup_restore_and_hint(
+    backup_env: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """已注册插件独立 SQLite 库自动接入 backup hint、WAL 一致快照、边车跳过与 .restore-pending 还原。"""
+    import sqlite3
+
+    from sqlalchemy import text
+
+    import gsuid_core.utils.database.startup as db_startup
+    from gsuid_core.utils.backup import hints
+    from gsuid_core.utils.database import register_plugin_database, unregister_plugin_database
+
+    data, backup = backup_env
+    saved_hints = dict(hints._HINTS)
+    monkeypatch.setattr(hints, "gs_data_path", data)
+    monkeypatch.setattr(base_models, "backup_path", backup)
+
+    plugin_dir = data / "sample_plugin"
+    plugin_db_path = plugin_dir / "sample.db"
+    plugin_db = register_plugin_database(
+        "sample_plugin_db",
+        sqlite_path=plugin_db_path,
+        backup_desc="测试插件独立库",
+    )
+    try:
+        # 1) 自动登记 backup hint，且在热重载清理后幂等重注册可自动恢复
+        hint = hints.hint_for("sample_plugin/sample.db")
+        assert hint is not None
+        assert hint.kind == "user_data"
+        assert hint.default_selected is True
+        hints.unregister_backup_paths("sample_plugin_db")
+        assert hints.hint_for("sample_plugin/sample.db") is None
+        assert (
+            register_plugin_database(
+                "sample_plugin_db",
+                sqlite_path=plugin_db_path,
+                backup_desc="测试插件独立库",
+            )
+            is plugin_db
+        )
+        assert hints.hint_for("sample_plugin/sample.db") is not None
+
+        # 2) 初始化为 WAL 并写入数据（write_session 退出自动 commit），验证活库与边车精确识别
+        async def _seed() -> None:
+            await db_startup.init_plugin_databases()
+            async with plugin_db.write_session(label="seed_wal") as session:
+                await session.execute(text("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)"))
+                await session.execute(text("INSERT INTO kv (k, v) VALUES ('alpha', 'wal_live_value')"))
+
+        asyncio.run(_seed())
+        assert base_models.is_live_sqlite(plugin_db_path) is True
+        assert base_models.is_live_sqlite_sidecar(plugin_dir / "sample.db-wal") is True
+        assert base_models.is_live_sqlite_sidecar(data / "keep" / "sample.db-wal") is False
+
+        # 3) 打包目录：走 sqlite_consistent_snapshot，跳过 -wal/-shm，且快照可读到 WAL 数据
+        code = backup_core.copy_and_rebase_paths([plugin_dir], file_id="PLG")
+        assert code == 0
+        zpath = backup / f"PLG-{_today()}.zip"
+        with zipfile.ZipFile(zpath) as zf:
+            names = zf.namelist()
+            assert "sample_plugin/sample.db" in names
+            assert "sample_plugin/sample.db-wal" not in names
+            assert "sample_plugin/sample.db-shm" not in names
+            snap_out = backup / "extracted_sample.db"
+            snap_out.write_bytes(zf.read("sample_plugin/sample.db"))
+        conn = sqlite3.connect(str(snap_out))
+        try:
+            row = conn.execute("SELECT v FROM kv WHERE k='alpha'").fetchone()
+            assert row == ("wal_live_value",)
+        finally:
+            conn.close()
+
+        # 4) 还原包含插件活库的 zip：写入 .restore-pending，不覆盖活库；重启 init_plugin_databases 原子生效
+        restored_zip = _make_zip(
+            backup / "restore_plg.zip",
+            {
+                "sample_plugin/sample.db": snap_out.read_bytes(),
+                "sample_plugin/sample.db-wal": b"stale-wal",
+            },
+        )
+        preview = restore.preview_restore(restored_zip)
+        assert preview["pending_db"] is True
+        assert preview["total_files"] == 1
+
+        async def _mutate_live() -> None:
+            async with plugin_db.write_session(label="mutate_live") as session:
+                await session.execute(text("UPDATE kv SET v='mutated_live' WHERE k='alpha'"))
+
+        asyncio.run(_mutate_live())
+        res = restore.apply_restore(restored_zip, "overwrite", preview["digest"])
+        assert res["pending_db"] is True
+        pending_file = plugin_dir / "sample.db.restore-pending"
+        assert pending_file.is_file()
+
+        # 模拟重启：dispose 后再次 init_plugin_databases，原子换入快照并归档旧库（按 bind.name 命名防同秒冲突）
+        async def _restart_and_verify() -> str:
+            await plugin_db.dispose()
+            await db_startup.init_plugin_databases()
+            async with plugin_db.read_session() as session:
+                return str((await session.execute(text("SELECT v FROM kv WHERE k='alpha'"))).scalar_one())
+
+        assert asyncio.run(_restart_and_verify()) == "wal_live_value"
+        assert not pending_file.exists()
+        assert list(backup.glob("pre-restore-db-sample_plugin_db-*"))
+
+        # 5) 两个插件同名 data.db 同秒还原，按各自 bind.name 独立归档且一并归档 -journal，绝不互相覆盖
+        plg_a_db = data / "plg_a" / "data.db"
+        plg_b_db = data / "plg_b" / "data.db"
+        plg_a_db.parent.mkdir(parents=True)
+        plg_b_db.parent.mkdir(parents=True)
+        plg_a_db.write_bytes(b"old-a")
+        (plg_a_db.parent / "data.db-journal").write_bytes(b"j-a")
+        (plg_a_db.parent / "data.db.restore-pending").write_bytes(snap_out.read_bytes())
+        plg_b_db.write_bytes(b"old-b")
+        (plg_b_db.parent / "data.db-journal").write_bytes(b"j-b")
+        (plg_b_db.parent / "data.db.restore-pending").write_bytes(snap_out.read_bytes())
+        bind_a = register_plugin_database("plg_same_a", sqlite_path=plg_a_db, register_backup=False)
+        bind_b = register_plugin_database("plg_same_b", sqlite_path=plg_b_db, register_backup=False)
+        try:
+            asyncio.run(db_startup.init_plugin_databases())
+            arch_a = list(backup.glob("pre-restore-db-plg_same_a-*"))
+            arch_b = list(backup.glob("pre-restore-db-plg_same_b-*"))
+            assert len(arch_a) == 1 and len(arch_b) == 1
+            assert (arch_a[0] / "data.db").read_bytes() == b"old-a"
+            assert (arch_a[0] / "data.db-journal").read_bytes() == b"j-a"
+            assert (arch_b[0] / "data.db").read_bytes() == b"old-b"
+            assert (arch_b[0] / "data.db-journal").read_bytes() == b"j-b"
+        finally:
+            asyncio.run(bind_a.dispose())
+            asyncio.run(bind_b.dispose())
+            unregister_plugin_database("plg_same_a")
+            unregister_plugin_database("plg_same_b")
+    finally:
+        asyncio.run(plugin_db.dispose())
+        unregister_plugin_database("sample_plugin_db")
+        # unregister_plugin_database 自动清理已登记的 backup hint
+        assert hints.hint_for("sample_plugin/sample.db") is None
+        hints._HINTS.clear()
+        hints._HINTS.update(saved_hints)

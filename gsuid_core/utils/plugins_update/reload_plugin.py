@@ -681,17 +681,24 @@ async def _drain_pending_shutdown_task(plugin_name: str) -> None:
 def _schedule_plugin_start_hooks(
     plugin_name: str,
     prev_start_task: asyncio.Task[None] | None = None,
+    *,
+    prepare_db: bool = True,
 ) -> bool:
     """后台调度新插件的 @on_ai_register 与 @on_core_start 钩子。"""
     try:
         from gsuid_core.server import core_start_def
         from gsuid_core.ai_core.register import run_ai_register_hooks, has_pending_ai_register_hooks
+        from gsuid_core.utils.database.startup import (
+            has_pending_plugin_databases,
+            prepare_registered_plugin_databases,
+        )
 
         plugin_hooks = sorted(
             h for h in core_start_def if _belongs_to_plugin(_resolve_func_module(h.func), plugin_name)
         )
         has_ai_hooks = has_pending_ai_register_hooks(plugin_name)
-        if not plugin_hooks and not has_ai_hooks:
+        has_db_work = prepare_db and has_pending_plugin_databases(plugin_name)
+        if not plugin_hooks and not has_ai_hooks and not has_db_work:
             logger.debug(i18n_t("log.plugin.gscore_name_core_start", plugin_name=plugin_name))
             return False
 
@@ -708,6 +715,8 @@ def _schedule_plugin_start_hooks(
             await asyncio.sleep(0)
             await _await_previous_task(plugin_name, prev_start_task)
             await _drain_pending_shutdown_task(plugin_name)
+            if prepare_db and has_pending_plugin_databases(plugin_name):
+                await prepare_registered_plugin_databases(plugin_name)
             if has_ai_hooks:
                 await run_ai_register_hooks(plugin_name)
             if not plugin_hooks:
@@ -816,6 +825,11 @@ def _detach_plugin_registrations(plugin_name: str) -> tuple[Optional[int], list[
         if plugins.name:
             unregister_backup_paths(plugins.name)
     unregister_backup_paths(plugin_name)
+    from gsuid_core.utils.database.bind import iter_database_binds
+
+    for bind in iter_database_binds(include_core=False):
+        if bind.belongs_to_plugin(plugin_name):
+            bind.unregister_backup_hint()
 
     route_anchor = _snapshot_plugin_route_anchor(plugin_name)
     shutdown_hooks = _clean_plugin_global_state(plugin_name)
@@ -863,7 +877,12 @@ def _import_plugin_modules(
             break
 
     if import_error is not None:
-        # 回滚本次半导入已注册的 SV / Hook / 路由 / 管理模型与子模块，避免残留半残态
+        # 回滚本次半导入已注册的 SV / Hook / 路由 / 管理模型 / 未初始化独立库与子模块
+        from gsuid_core.utils.database.bind import iter_database_binds, unregister_plugin_database
+
+        for bind in iter_database_binds(include_core=False):
+            if not bind.initialized and bind.belongs_to_plugin(plugin_name):
+                unregister_plugin_database(bind.name)
         _detach_plugin_registrations(plugin_name)
         _purge_plugin_modules(plugin_name)
         return import_error
@@ -900,8 +919,16 @@ async def _reload_plugin_locked(plugin_name: str) -> str:
             plugin_registry.mark_load_result(plugin_name, "failed", import_error)
             return import_error
 
+        from gsuid_core.utils.database.startup import (
+            has_pending_plugin_databases,
+            prepare_registered_plugin_databases,
+        )
+
+        if has_pending_plugin_databases(plugin_name):
+            await prepare_registered_plugin_databases(plugin_name)
+
         plugin_registry.mark_load_result(plugin_name, "loaded")
-        _schedule_plugin_start_hooks(plugin_name)
+        _schedule_plugin_start_hooks(plugin_name, prepare_db=False)
 
         logger.success(i18n_t("log.plugin.plugin_name", plugin_name=plugin_name))
         return f"✨ 已重载插件 {plugin_name}!"
