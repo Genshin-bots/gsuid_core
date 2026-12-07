@@ -558,12 +558,17 @@ def pack_order_dialogue(episodes: list[Episode], query: str, cap: int) -> list[E
     return out[:cap]
 
 
-def _order_stamps(episodes: list[Episode]) -> list[str]:
+def _order_stamps(
+    episodes: list[Episode],
+    *,
+    now: datetime | None = None,
+    localize: bool = False,
+) -> list[str]:
     """排序骨架每行的时点标签（优先真实发生日期）。
 
     同一天内多条事件补当天累计序号，保证同日各行标签唯一且单调。
     """
-    days = [effective_event_at(ep)[:10] for ep in episodes]
+    days = [effective_event_at(ep, display_now=now, localize=localize)[:10] for ep in episodes]
     need_finer = len(set(days)) < len(days)
     stamps: list[str] = []
     day_seq: dict[str, int] = {}
@@ -586,11 +591,13 @@ def format_order_skeleton(
     *,
     query: str = "",
     line_chars: int = 88,
+    now: datetime | None = None,
+    localize: bool = False,
 ) -> list[str]:
     """把 first-mention 序列写成 ``1. YYYY-MM-DD · 主题``，生成前保序。"""
     clean_eps = [ep for ep in episodes if not is_fact_sheet(ep)]
     lines: list[str] = []
-    stamps = _order_stamps(clean_eps)
+    stamps = _order_stamps(clean_eps, now=now, localize=localize)
     for i, (ep, stamp) in enumerate(zip(clean_eps, stamps), 1):
         phrase = _order_topic_phrase(ep["content"] or "", query=query, line_chars=line_chars)
         if not phrase:

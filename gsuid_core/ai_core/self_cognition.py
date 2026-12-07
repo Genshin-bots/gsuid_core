@@ -729,9 +729,9 @@ def build_relationship_context(rel: "RelationshipView") -> str:
     群聊共享 session 下必须每轮按当前对话者单独给出——括号包裹暗示是背景感知。
     文案不再自划档：唯一来源是 ``relationship.zones``（见 ``RelationshipView.line``）。
     """
-    body = f"（{rel.line}）"
+    parts = [f"（{rel.line}）"]
     if rel.vibe:
-        body += f"（你们平时：{rel.vibe}）"
+        parts.append(f"（你们平时：{rel.vibe}）")
     if rel.callbacks:
-        body += f"（你们的老梗：{'；'.join(rel.callbacks)}）"
-    return body
+        parts.append(f"（你们的老梗：{'；'.join(rel.callbacks)}）")
+    return "\n".join(parts)

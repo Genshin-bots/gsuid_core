@@ -1050,6 +1050,17 @@ def test_prompt_dedup_self_model_guard_and_proactive_slimming(monkeypatch: pytes
     )
     sc_long_rel = asyncio.run(sc_mod.build_self_cognition_context("b1", "测试人格", rel=long_rel))
     assert len(sc_long_rel) <= 600
+    rel_multiline = sc_mod.build_relationship_context(
+        RelationshipView(
+            score=80,
+            zone=Zone.CLOSE,
+            is_master=True,
+            line="测试关系线",
+            vibe="测试相处方式",
+            callbacks=("测试老梗A", "测试老梗B"),
+        )
+    )
+    assert rel_multiline == "（测试关系线）\n（你们平时：测试相处方式）\n（你们的老梗：测试老梗A；测试老梗B）"
 
     # 3) 定时任务固定状态键与装配隔离（保留显式专用核，不混入 Chat 社交核）
     from gsuid_core.ai_core.gs_agent import create_agent

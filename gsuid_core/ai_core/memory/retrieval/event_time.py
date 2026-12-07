@@ -241,23 +241,33 @@ def event_times_in_text(text: str, said_at: datetime) -> list[datetime]:
     return out
 
 
-def effective_event_at(ep: "Episode") -> str:
-    """Episode 真实发生时间排序键（优先显式 event_at，再按原文相对/显式日期折算）。"""
+def effective_event_at(
+    ep: "Episode",
+    *,
+    display_now: datetime | None = None,
+    localize: bool = False,
+) -> str:
+    """Episode 真实发生时间排序键（优先显式日历 event_at，再按原文相对/显式日期折算）。"""
     if "event_at" in ep and ep["event_at"].strip():
         return ep["event_at"].strip().replace("T", " ")[:19]
     valid_raw = (ep["valid_at"] if "valid_at" in ep else "").strip()
     if not valid_raw:
         return ""
-    norm = valid_raw.replace("T", " ")[:19]
-    said: datetime | None = None
-    for fmt, slen in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16), ("%Y-%m-%d", 10)):
-        if len(norm) < slen:
-            continue
-        try:
-            said = datetime.strptime(norm[:slen], fmt)
-            break
-        except ValueError:
-            continue
+    if localize:
+        from gsuid_core.ai_core.memory.retrieval.prompt_render import format_episode_display_time
+
+        norm, said = format_episode_display_time(valid_raw, now=display_now)
+    else:
+        norm = valid_raw.replace("T", " ")[:19]
+        said = None
+        for fmt, slen in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16), ("%Y-%m-%d", 10)):
+            if len(norm) < slen:
+                continue
+            try:
+                said = datetime.strptime(norm[:slen], fmt)
+                break
+            except ValueError:
+                continue
     if said is None:
         return norm
     ev = event_at_from_text(ep["content"] if "content" in ep else "", said)

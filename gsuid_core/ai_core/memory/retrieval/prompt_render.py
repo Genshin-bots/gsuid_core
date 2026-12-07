@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 import time
 from typing import Optional, Sequence, TypedDict
-from datetime import datetime
+from datetime import datetime, timezone
 from dataclasses import field, dataclass
 
 from gsuid_core.ai_core.content_guard import wrap_untrusted
@@ -144,6 +144,44 @@ def _ts_to_dt(ts: float | int | None) -> datetime | None:
     if not isinstance(ts, (int, float)) or ts <= 0 or ts > _TS_MAX:
         return None
     return datetime.fromtimestamp(float(ts))
+
+
+def clock_utc_ts(now: datetime | None = None) -> float:
+    """将可选检索/评测时钟折算为 UTC Unix 时间戳，缺省回落真实墙钟。"""
+    if now is None:
+        return time.time()
+    utc_dt = now.astimezone(timezone.utc) if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    return utc_dt.timestamp()
+
+
+def _is_calendar_date_stamp(raw: str) -> bool:
+    """识别纯日期或由日历日期序列化出的零点 naive 串，避免负时区偏移前一天。"""
+    if "T" not in raw and " " not in raw and ":" not in raw:
+        return True
+    if len(raw) == 19 and raw.endswith("00:00:00") and raw[10] in (" ", "T"):
+        return True
+    return False
+
+
+def format_episode_display_time(raw: str, *, now: datetime | None = None) -> tuple[str, datetime | None]:
+    """把存储为 UTC 的 Episode valid_at 转为展示时间戳；纯日期或合成时钟不做偏移。"""
+    from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import parse_episode_valid_at
+
+    body = (raw or "").strip()
+    if not body:
+        return "", None
+    parsed = parse_episode_valid_at(body)
+    if parsed is None:
+        return body[:19].replace("T", " "), None
+    if _is_calendar_date_stamp(body):
+        return parsed.strftime("%Y-%m-%d"), parsed
+    if now is None:
+        display_dt = parsed.replace(tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
+    elif now.tzinfo is not None:
+        display_dt = parsed.replace(tzinfo=timezone.utc).astimezone(now.tzinfo).replace(tzinfo=None)
+    else:
+        display_dt = parsed
+    return display_dt.strftime("%Y-%m-%d %H:%M:%S"), display_dt
 
 
 def _edge_date_prefix(e: Edge) -> str:
@@ -649,6 +687,7 @@ class MemoryContext:
         current_speaker_ids: Optional[set[str] | set[object]],
         query: str,
         *,
+        now: datetime | None = None,
         exclude_edge_ids: frozenset[str] = frozenset(),
         exclude_fact_sigs: frozenset[str] = frozenset(),
         relevance_floor: float | None = None,
@@ -682,10 +721,10 @@ class MemoryContext:
             or looks_like_count_query(query)
             or looks_like_sum_query(query, memory_intent=intent)
         )
-        now_ts = time.time()
+        now_ts = clock_utc_ts(now)
         extra_sensitive = _get_sensitive_extra_terms()
 
-        # 收集矛盾边及其配对边 ID：豁免 0.35 裁切并强制成对相邻渲染。
+        # 收集矛盾边及其配对边 ID：仅当矛盾对中至少一条与本轮相关时成对保留。
         partner_map: dict[str, str] = {}
         contradicted_ids: set[str] = set()
         for e in edges:
@@ -701,6 +740,51 @@ class MemoryContext:
                         partner_map[eid] = cid
                         partner_map.setdefault(cid, eid)
 
+        def _edge_is_relevant(edge: Edge, fact_text: str) -> bool:
+            edge_rerank = float(edge["rerank_score"]) if "rerank_score" in edge else None
+            if "dense_score" in edge:
+                edge_dense: float | None = float(edge["dense_score"])
+            elif "score" in edge and float(edge["score"]) > 0.0:
+                edge_dense = float(edge["score"])
+            else:
+                edge_dense = None
+            s_name = str(edge["source_name"] or "") if "source_name" in edge else ""
+            t_name = str(edge["target_name"] or "") if "target_name" in edge else ""
+            edge_blob = f"{s_name} {t_name} {fact_text}".strip()
+            return is_relevant(
+                query=query,
+                text=edge_blob,
+                dense_score=edge_dense,
+                rerank_score=edge_rerank,
+                floor=relevance_floor,
+                speaker_names=speaker_names,
+                persona_surfaces=persona_surfaces,
+            )
+
+        has_query = bool(query.strip())
+        relevant_conflict_ids: set[str] = set()
+        if has_query and contradicted_ids:
+            for e in edges:
+                eid = e["id"]
+                state = e["resolution_state"] if "resolution_state" in e else "active"
+                if not ((eid and eid in contradicted_ids) or state == "contradicted"):
+                    continue
+                if state == "retracted" and not keep_versions:
+                    continue
+                invalid_at = e["invalid_at_ts"]
+                if invalid_at and invalid_at < now_ts and not keep_versions:
+                    continue
+                expired_at = e["expired_at_ts"] if "expired_at_ts" in e else None
+                if expired_at and expired_at < now_ts and not keep_versions:
+                    continue
+                fact_text = _complete_fact_subject(e["fact"], e["source_name"])
+                if not fact_text or _DANGLING_FACT_RE.search(fact_text):
+                    continue
+                if _edge_is_relevant(e, fact_text) and eid:
+                    relevant_conflict_ids.add(eid)
+                    if eid in partner_map:
+                        relevant_conflict_ids.add(partner_map[eid])
+
         eligible: list[tuple[Edge, str]] = []
         eligible_by_id: dict[str, tuple[Edge, str]] = {}
         seen_facts: set[str] = set()
@@ -713,6 +797,9 @@ class MemoryContext:
             invalid_at = e["invalid_at_ts"]
             if invalid_at and invalid_at < now_ts and not keep_versions:
                 continue
+            expired_at = e["expired_at_ts"] if "expired_at_ts" in e else None
+            if expired_at and expired_at < now_ts and not keep_versions:
+                continue
             is_conflict_member = bool(eid and eid in contradicted_ids) or state == "contradicted"
             if not is_conflict_member and eid and eid in exclude_edge_ids:
                 continue
@@ -721,26 +808,14 @@ class MemoryContext:
             fact = _complete_fact_subject(e["fact"], e["source_name"])
             if not fact or _DANGLING_FACT_RE.search(fact):
                 continue
-            if query.strip() and not is_conflict_member:
-                edge_rerank = float(e["rerank_score"]) if "rerank_score" in e else None
-                if "dense_score" in e:
-                    edge_dense: float | None = float(e["dense_score"])
-                elif "score" in e and float(e["score"]) > 0.0:
-                    edge_dense = float(e["score"])
-                else:
-                    edge_dense = None
-                s_name = str(e["source_name"] or "") if "source_name" in e else ""
-                t_name = str(e["target_name"] or "") if "target_name" in e else ""
-                edge_blob = f"{s_name} {t_name} {fact}".strip()
-                if not is_relevant(
-                    query=query,
-                    text=edge_blob,
-                    dense_score=edge_dense,
-                    rerank_score=edge_rerank,
-                    floor=relevance_floor,
-                    speaker_names=speaker_names,
-                    persona_surfaces=persona_surfaces,
-                ):
+            if has_query:
+                if is_conflict_member:
+                    if eid:
+                        if eid not in relevant_conflict_ids:
+                            continue
+                    elif not _edge_is_relevant(e, fact):
+                        continue
+                elif not _edge_is_relevant(e, fact):
                     continue
             if _sensitive_fact_hit(fact, extra_sensitive) and not (
                 current_speaker_ids and _fact_mentions_speaker(e, current_speaker_ids)
@@ -838,6 +913,7 @@ class MemoryContext:
         doc_cap: int,
         query: str,
         intent: str,
+        now: datetime | None = None,
         speaker_anchors: frozenset[str] = frozenset(),
         fact_anchors: frozenset[str] = frozenset(),
     ) -> list[str]:
@@ -855,7 +931,8 @@ class MemoryContext:
             if self_mark:
                 ep_ts = parse_episode_valid_at(ep["valid_at"] or "")
                 if ep_ts is not None and any(
-                    svc in raw and ep_ts.timestamp() < changed for svc, changed in service_changed_at.items()
+                    svc in raw and ep_ts.replace(tzinfo=timezone.utc).timestamp() < changed
+                    for svc, changed in service_changed_at.items()
                 ):
                     continue
             if "[决策结论]" in raw or "决策：走 " in raw:
@@ -900,10 +977,9 @@ class MemoryContext:
 
                 shown = excerpt_around_tokens(raw, query, 480) or shown
             retract_prefix = ep["retraction_note"] if "retraction_note" in ep and ep["retraction_note"] else ""
-            ts = (ep["valid_at"] or "").strip()[:19].replace("T", " ")
+            ts, said = format_episode_display_time(ep["valid_at"] or "", now=now)
             if ts:
                 stamp = f"[{ts}] "
-                said = parse_episode_valid_at(ep["valid_at"] or "")
                 if said is not None:
                     ev = event_at_from_text(raw, said)
                     if ev.date() != said.date():
@@ -916,9 +992,10 @@ class MemoryContext:
     def _split_episode_buckets(
         self,
         query: str,
-        clock: datetime,
+        now: datetime | None,
     ) -> tuple[list[Episode], list[Episode], list[Episode]]:
         from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens, token_in_text
+        from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import parse_episode_valid_at
 
         eps = list(self.episodes)
         q_toks = query_tokens(query) if query else []
@@ -930,19 +1007,26 @@ class MemoryContext:
         ]
         other_eps = [e for e in eps if not (e["scope_key"] or "").startswith("self:")]
 
+        # 生产（now=None）与 aware 时钟统一折成 UTC 对减；合成 naive 时钟直接对减 UTC。
+        if now is None:
+            clock_utc: datetime | None = datetime.now(timezone.utc)
+        elif now.tzinfo is not None:
+            clock_utc = now.astimezone(timezone.utc)
+        else:
+            clock_utc = None
+
         recent_self: list[Episode] = []
         old_self: list[Episode] = []
         for ep in self_eps:
-            ts_raw = (ep["valid_at"] or "").strip()[:19].replace("T", " ")
+            ep_utc = parse_episode_valid_at(ep["valid_at"] or "")
             recent = False
-            if ts_raw:
-                for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
-                    try:
-                        ts = datetime.strptime(ts_raw, fmt)
-                        recent = 0 <= (clock - ts).total_seconds() <= 2 * 3600
-                        break
-                    except ValueError:
-                        pass
+            if ep_utc is not None:
+                if clock_utc is not None:
+                    delta_s = (clock_utc - ep_utc.replace(tzinfo=timezone.utc)).total_seconds()
+                else:
+                    assert now is not None
+                    delta_s = (now - ep_utc).total_seconds()
+                recent = 0 <= delta_s <= 2 * 3600
             if recent:
                 recent_self.append(ep)
             else:
@@ -978,15 +1062,14 @@ class MemoryContext:
             looks_like_count_query,
             wants_parallel_document_coverage,
         )
-        from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import is_fact_sheet, parse_episode_valid_at
+        from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import is_fact_sheet
 
         cross_session = (
             intent in ("timeline_order", "broad_summary")
             or looks_like_count_query(query)
             or looks_like_sum_query(query, memory_intent=intent)
         )
-        clock = now if now is not None else datetime.now()
-        other_eps, recent_self, old_self = self._split_episode_buckets(query, clock)
+        other_eps, recent_self, old_self = self._split_episode_buckets(query, now)
 
         self_budget = 0 if (cross_session or not old_self) else min(int(max_chars * 0.10), max(0, ep_budget // 5))
         recent_budget = 0 if (cross_session or not recent_self) else min(int(ep_budget * 0.25), 400)
@@ -1000,10 +1083,12 @@ class MemoryContext:
         )
 
         if self.temporal_mode and self.time_range is not None:
-            t0, t1 = self.time_range
+            t0_raw, t1_raw = self.time_range
+            t0 = t0_raw.replace(tzinfo=None) if t0_raw.tzinfo is not None else t0_raw
+            t1 = t1_raw.replace(tzinfo=None) if t1_raw.tzinfo is not None else t1_raw
 
             def _in_win(ep: Episode) -> bool:
-                dt = parse_episode_valid_at(ep["valid_at"] or "")
+                _, dt = format_episode_display_time(ep["valid_at"] or "", now=now)
                 return dt is not None and t0 <= dt < t1
 
             # 窗内优先前置，窗外后置保底，避免时间窗预估偏差导致证据硬丢失
@@ -1038,7 +1123,7 @@ class MemoryContext:
         if intent in ("timeline_order", "broad_summary"):
             sheet_tail = [e for e in packed if is_fact_sheet(e)]
             core_packed = [e for e in packed if not is_fact_sheet(e)]
-            core_packed.sort(key=effective_event_at)
+            core_packed.sort(key=lambda ep: effective_event_at(ep, display_now=now, localize=True))
             packed = core_packed + sheet_tail
 
         skeleton_block: str | None = None
@@ -1049,7 +1134,7 @@ class MemoryContext:
                 if self.order_stages and len(self.order_stages) >= len(non_sheet_packed)
                 else non_sheet_packed
             )
-            skel = format_order_skeleton(stage_eps, query=query)
+            skel = format_order_skeleton(stage_eps, query=query, now=now, localize=True)
             self.skeleton_ids = [e["id"] for e in stage_eps if "id" in e]
             if skel:
                 skeleton_block = (
@@ -1084,7 +1169,7 @@ class MemoryContext:
             from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import render_value_timeline
 
             reserve_budget = min(3600, max(0, other_budget // 2))
-            reserved_block = render_value_timeline(self.reserved_episodes, query, reserve_budget)
+            reserved_block = render_value_timeline(self.reserved_episodes, query, reserve_budget, now=now)
             if reserved_block:
                 reserved_block_out = reserved_block
                 other_budget = max(0, other_budget - len(reserved_block) - 2)
@@ -1099,6 +1184,7 @@ class MemoryContext:
                 doc_cap=doc_cap,
                 query=query,
                 intent=intent,
+                now=now,
                 speaker_anchors=speaker_anchors,
                 fact_anchors=fact_anchors,
             )
@@ -1232,6 +1318,7 @@ class MemoryContext:
             priority_speakers,
             current_speaker_ids,
             query,
+            now=now,
             exclude_edge_ids=exclude_edge_ids,
             exclude_fact_sigs=exclude_fact_sigs,
             relevance_floor=relevance_floor,

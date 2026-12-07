@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 import asyncio
 from typing import TYPE_CHECKING, Set, Dict, List, Tuple, Mapping, TypeVar, Callable, Sequence, Coroutine, FrozenSet
-from datetime import datetime
+from datetime import datetime, timezone
 from dataclasses import field, replace, dataclass
 
 from gsuid_core.i18n import t
@@ -647,6 +647,11 @@ def _append_episode_hits(
             ep_score = _EPISODE_WEAK_ANCHOR_SCORE
         ep_sk = ep["scope_key"] if "scope_key" in ep else ""
         retract_prefix = ep["retraction_note"] if "retraction_note" in ep and ep["retraction_note"] else ""
+        from gsuid_core.ai_core.memory.retrieval.prompt_render import format_episode_display_time
+
+        ep_as_of = (
+            format_episode_display_time(str(ep["valid_at"]), now=scope.clock_at)[0][:16] if "valid_at" in ep else ""
+        )
         bag.add(
             CognitiveHit(
                 kind=CogKind.EPISODE,
@@ -654,7 +659,7 @@ def _append_episode_hits(
                 title="",
                 summary=f"{retract_prefix}{_render_scoped_text(scope, ep_sk, content)}",
                 score=ep_score,
-                as_of=str(ep["valid_at"])[:16] if "valid_at" in ep else "",
+                as_of=ep_as_of,
                 source="memory",
             )
         )
@@ -715,8 +720,16 @@ async def _append_member_dossier_hits(
             )
 
     if CogKind.FACT in kinds:
+        from sqlalchemy import or_
+
         member_ids = [m.id for m in members]
         member_by_id = {m.id: m for m in members}
+        if scope.clock_at is None:
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        elif scope.clock_at.tzinfo is not None:
+            now_utc = scope.clock_at.astimezone(timezone.utc).replace(tzinfo=None)
+        else:
+            now_utc = scope.clock_at
         async with async_maker() as session:
             edge_rows = list(
                 (
@@ -726,6 +739,7 @@ async def _append_member_dossier_hits(
                             col(AIMemEdge.scope_key) == scope_key,
                             col(AIMemEdge.source_entity_id).in_(member_ids),
                             col(AIMemEdge.invalid_at).is_(None),
+                            or_(col(AIMemEdge.expired_at).is_(None), col(AIMemEdge.expired_at) > now_utc),
                             col(AIMemEdge.resolution_state).in_(["active", "staging", "contradicted"]),
                         )
                         .order_by(desc(col(AIMemEdge.mention_count)), desc(col(AIMemEdge.valid_at)))
@@ -819,18 +833,33 @@ async def _append_thread_hits(
         )
 
 
-def _append_edge_hits(bag: _HitBag, edges: Sequence[Edge], scope: CogScope, speaker_ids: set[str]) -> None:
+def _append_edge_hits(
+    bag: _HitBag,
+    edges: Sequence[Edge],
+    scope: CogScope,
+    speaker_ids: set[str],
+    *,
+    keep_versions: bool = False,
+) -> None:
     from gsuid_core.ai_core.control.lines import (
         MEMORY_RUMOR_DENIED_TAG,
         MEMORY_RUMOR_UNCONFIRMED_TAG,
     )
     from gsuid_core.ai_core.memory.ingestion.algebra import _DANGLING_FACT_RE
     from gsuid_core.ai_core.memory.retrieval.dual_route import _fact_mentions_speaker
+    from gsuid_core.ai_core.memory.retrieval.prompt_render import clock_utc_ts
 
-    # 点名说话人时只把「身上」的事实提前，不丢其它 S1 命中。
-    valid_edges = [
-        e for e in edges if (fact := str(e["fact"]) if "fact" in e else "") and not _DANGLING_FACT_RE.search(fact)
-    ]
+    now_ts = clock_utc_ts(scope.clock_at)
+    # 点名说话人时只把「身上」的事实提前，不丢其它 S1 命中；同时过滤已到期短期边。
+    valid_edges: list[Edge] = []
+    for e in edges:
+        fact = str(e["fact"]) if "fact" in e else ""
+        if not fact or _DANGLING_FACT_RE.search(fact):
+            continue
+        expired_at = e["expired_at_ts"] if "expired_at_ts" in e else None
+        if expired_at and expired_at < now_ts and not keep_versions:
+            continue
+        valid_edges.append(e)
     ordered = (
         _prioritize_by_speaker(valid_edges, lambda e: _fact_mentions_speaker(e, speaker_ids))
         if speaker_ids
@@ -951,7 +980,7 @@ async def _search_memory(
             speaker_names=speaker_names,
         )
     if CogKind.FACT in kinds:
-        _append_edge_hits(bag, ctx.edges, scope, speaker_ids)
+        _append_edge_hits(bag, ctx.edges, scope, speaker_ids, keep_versions=memory_intent == "version_diff")
     if CogKind.ENTITY in kinds:
         _append_entity_hits(bag, ctx.entities, scope, speaker_ids)
     return bag.result(limit * 2)

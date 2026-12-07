@@ -526,17 +526,25 @@ def spread_value_episodes(episodes: list[Episode], cap: int = 8) -> list[Episode
     return [uniq[i] for i in idxs]
 
 
-def render_value_timeline(episodes: list[Episode], query: str, budget: int) -> str:
+def render_value_timeline(
+    episodes: list[Episode],
+    query: str,
+    budget: int,
+    *,
+    now: datetime | None = None,
+) -> str:
     """赋值原句整段放进预算。缩行宽，不把较晚的那次截掉。"""
     if not episodes or budget < 80:
         return ""
+    from gsuid_core.ai_core.memory.retrieval.prompt_render import format_episode_display_time
+
     header = "【该事项的原话】"
     for width in (480, 280, 160):
         lines: list[str] = []
         for ep in episodes:
             raw = _speaker_stripped(ep["content"] or "")
             body = excerpt_around_tokens(raw, query, width)
-            ts = str(ep["valid_at"] if "valid_at" in ep else "")[:19].replace("T", " ")
+            ts, _ = format_episode_display_time(str(ep["valid_at"] if "valid_at" in ep else ""), now=now)
             stamp = f"[{ts}] " if ts else ""
             lines.append(f"{stamp}{body}")
         block = header + "\n" + "\n".join(lines)

@@ -423,6 +423,14 @@ def test_four_state_algebra_and_memory_intents(tmp_path: Path, monkeypatch: pyte
             assert "预算 200" in facts and "预算 100" not in facts and "预算 500 传闻" not in facts
             assert "测试用户A爱吃花生" in facts and "测试用户A花生过敏" in facts
             assert MEMORY_CONFLICT_NOTE in latest.to_prompt_text(4000, memory_intent="point_latest")
+            unrelated_txt = latest.to_prompt_text(
+                4000, query="今天天气怎么样", memory_intent="point_latest", wrap_recall=False
+            )
+            assert "花生" not in unrelated_txt and MEMORY_CONFLICT_NOTE not in unrelated_txt
+            related_txt = latest.to_prompt_text(
+                4000, query="测试用户A对花生过敏吗", memory_intent="point_latest", wrap_recall=False
+            )
+            assert "爱吃花生" in related_txt and "花生过敏" in related_txt and MEMORY_CONFLICT_NOTE in related_txt
 
             diff = await _retrieve("version_diff")
             assert {"预算 100", "预算 200"}.issubset({e["fact"] for e in diff.edges})
@@ -756,6 +764,12 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
     edge_real["fact"] = "测试用户A 正在调试 AlphaBox 设备固件。"
     edge_real["valid_at_ts"] = ts_new
     edge_real["score"] = 0.88
+    edge_expired = _mk_edge("e_expired", "group:group_1")
+    edge_expired["source_name"] = "测试用户A"
+    edge_expired["fact"] = "测试用户A 正在测试已过期临时状态。"
+    edge_expired["valid_at_ts"] = ts_old
+    edge_expired["expired_at_ts"] = ts_old
+    edge_expired["score"] = 0.92
 
     chat_lines = [f"测试用户B(100000002): 闲聊铺垫行 {idx} 随便说说日常" for idx in range(12)]
     chat_lines[6] = "测试用户A(100000001): AlphaBox 固件昨天升级后重启变快了"
@@ -763,7 +777,15 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
     long_ep = _episode("ep_long", "\n".join(chat_lines), "group:group_1", score=0.9)
 
     pruned_txt = MemoryContext(
-        edges=[edge_tpl_old, edge_tpl_new, edge_other_spk, edge_same_tpl_other, edge_anchor_dup, edge_real],
+        edges=[
+            edge_tpl_old,
+            edge_tpl_new,
+            edge_other_spk,
+            edge_same_tpl_other,
+            edge_anchor_dup,
+            edge_real,
+            edge_expired,
+        ],
         episodes=[long_ep],
     ).to_prompt_text(
         2000,
@@ -771,11 +793,78 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
         wrap_recall=False,
         exclude_edge_ids=frozenset({"e_anchor_dup"}),
     )
-    assert "三花猫" not in pruned_txt
+    assert "三花猫" not in pruned_txt and "已过期临时状态" not in pruned_txt
     assert "2025年11月25日" in pruned_txt and "2025年11月9日" not in pruned_txt
     assert "测试用户B买了2张演唱会门票" in pruned_txt and "测试用户C买了3张演唱会门票" in pruned_txt
     assert "[2025-11-25] [2025-11-25]" not in pruned_txt
     assert "AlphaBox 固件昨天升级后重启变快了" in pruned_txt and "闲聊铺垫行 0" not in pruned_txt
+
+    # UTC Episode 展示转本地时钟 + recent_self 2h 窗口不因时区偏移失效 + 合成 naive 时钟保持原样
+    tz_plus8 = timezone(timedelta(hours=8))
+    ep_utc = _episode(
+        "ep_utc_loc",
+        "测试用户A(100000001): 早晨出门去项目现场",
+        "group:group_1",
+        valid_at="2026-12-06T20:59:48+00:00",
+        score=0.9,
+    )
+    ep_self_recent = _episode(
+        "ep_self_2h",
+        "刚才记下了项目现场进度",
+        "self:b1:persona1",
+        valid_at="2026-12-06T21:30:00+00:00",
+        score=0.9,
+    )
+    now_plus8 = datetime(2026, 12, 7, 6, 8, 0, tzinfo=tz_plus8)
+    tz_rendered = MemoryContext(episodes=[ep_utc]).to_prompt_text(
+        2000, query="项目现场", now=now_plus8, wrap_recall=False
+    )
+    assert "[2026-12-07 04:59:48]" in tz_rendered and "[2026-12-06 20:59:48]" not in tz_rendered
+    _, recent_self_eps, old_self_eps = MemoryContext(episodes=[ep_self_recent])._split_episode_buckets(
+        "项目现场", now_plus8
+    )
+    assert len(recent_self_eps) == 1 and not old_self_eps
+    eval_rendered = MemoryContext(episodes=[ep_utc]).to_prompt_text(
+        2000, query="项目现场", now=datetime(2026, 12, 7, 6, 8, 0), wrap_recall=False
+    )
+    assert "[2026-12-06 20:59:48]" in eval_rendered
+    # timeline_order 骨架与 version_diff 原话同步使用展示时钟，且零点日历日期在负时区不偏移
+    tl_ep_txt = MemoryContext(episodes=[ep_utc]).to_prompt_text(
+        2000, query="项目现场顺序", memory_intent="timeline_order", now=now_plus8, wrap_recall=False
+    )
+    assert "1. 2026-12-07" in tl_ep_txt and "[2026-12-07 04:59:48]" in tl_ep_txt
+    assert "1. 2026-12-06" not in tl_ep_txt
+    vd_ep_txt = MemoryContext(episodes=[ep_utc], reserved_episodes=[ep_utc]).to_prompt_text(
+        2000, query="项目现场", memory_intent="version_diff", now=now_plus8, wrap_recall=False
+    )
+    assert "【该事项的原话】" in vd_ep_txt and "[2026-12-07 04:59:48]" in vd_ep_txt
+    assert "[2026-12-06 20:59:48]" not in vd_ep_txt
+    ep_cal = _episode(
+        "ep_cal_mid",
+        "测试用户A(100000001): 项目启动日确定",
+        "group:group_1",
+        valid_at="2026-12-06 00:00:00",
+        score=0.9,
+    )
+    tz_minus5 = timezone(timedelta(hours=-5))
+    cal_txt = MemoryContext(episodes=[ep_cal]).to_prompt_text(
+        2000,
+        query="项目启动日",
+        now=datetime(2026, 12, 7, 10, 0, 0, tzinfo=tz_minus5),
+        wrap_recall=False,
+    )
+    assert "[2026-12-06]" in cal_txt and "2026-12-05" not in cal_txt
+    # 历史评测时钟下未到期的短期边应保留，过期后才过滤
+    past_clock = datetime(2025, 11, 1, 0, 0, 0, tzinfo=timezone.utc)
+    past_txt = MemoryContext(edges=[edge_expired]).to_prompt_text(
+        2000, query="临时状态", now=past_clock, wrap_recall=False
+    )
+    assert "已过期临时状态" in past_txt
+    later_clock = datetime(2025, 11, 25, 0, 0, 0, tzinfo=timezone.utc)
+    later_txt = MemoryContext(edges=[edge_expired]).to_prompt_text(
+        2000, query="临时状态", now=later_clock, wrap_recall=False
+    )
+    assert "已过期临时状态" not in later_txt
 
     # timeline_order 与计数查询不折叠同模板事件，保完整时间线与次数统计
     tl_txt = MemoryContext(edges=[edge_tpl_old, edge_tpl_new]).to_prompt_text(
@@ -1409,7 +1498,7 @@ def test_read_chat_history_and_record_filtering() -> None:
     assert "无权读取" in read_chat_history_text(hm, ev_gb, "group:group_a", query="秘密", is_master=True)
     assert "项目A秘密" in read_chat_history_text(hm, ev_dm_a, "group:group_a", query="项目A", is_master=False)
     dm_other = read_chat_history_text(hm, ev_dm_a, "group:group_a", query="财务", is_master=True)
-    assert "没有命中" in dm_other and "私密财务" not in dm_other
+    assert "没有命中" in dm_other and "search_cognition" in dm_other and "私密财务" not in dm_other
     assert "无权读取" in read_chat_history_text(hm, ev_dm_a, "private:100000002", query="绝密", is_master=True)
 
     recs = [
@@ -2588,6 +2677,12 @@ def test_phase3_anchor_lore_retrieval_time_ordering_and_dossier_privacy(
 
     ev_tl = Event(bot_id="b1", bot_self_id="s1", user_id="100000001", group_id="200000001", text="帮我梳理时间线")
     assert visible_when_timeline_query(make_run_ctx(ev=ev_tl)) is True
+    ev_annual = Event(
+        bot_id="b1", bot_self_id="s1", user_id="100000001", group_id="200000001", text="帮我做个今年群聊的年度总结"
+    )
+    assert visible_when_timeline_query(make_run_ctx(ev=ev_annual)) is True
+    ev_recap = Event(bot_id="b1", bot_self_id="s1", user_id="100000001", group_id="200000001", text="我们之前聊过什么")
+    assert visible_when_timeline_query(make_run_ctx(ev=ev_recap)) is True
     ev_plain = Event(bot_id="b1", bot_self_id="s1", user_id="100000001", group_id="200000001", text="随便聊聊")
     ctx_plain = make_run_ctx(ev=ev_plain)
     assert visible_when_timeline_query(ctx_plain) is False

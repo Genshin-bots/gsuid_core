@@ -323,7 +323,6 @@ async def recall_span_threads(
         for th in matched[:6]:
             milestones = await AIMemEdge.list_thread_milestones(th.scope_key, th.id, limit=120, ascending=True)
             for edge in milestones:
-                stamp = edge.event_at or edge.valid_at
                 cues.append(
                     {
                         "summary": edge.fact,
@@ -341,18 +340,19 @@ async def recall_span_threads(
                     continue
                 row = await AIMemEpisode.get_one(edge.source_episode_id)
                 if row is not None:
-                    episodes.append(
-                        {
-                            "id": row.id,
-                            "content": row.content,
-                            "valid_at": str(stamp or row.valid_at),
-                            "scope_key": row.scope_key,
-                            "embedding": [],
-                            "session_id": row.session_id or "",
-                            "thread_id": row.thread_id or "",
-                            "turn_index": row.turn_index,
-                        }
-                    )
+                    ep_item: Episode = {
+                        "id": row.id,
+                        "content": row.content,
+                        "valid_at": str(row.valid_at),
+                        "scope_key": row.scope_key,
+                        "embedding": [],
+                        "session_id": row.session_id or "",
+                        "thread_id": row.thread_id or "",
+                        "turn_index": row.turn_index,
+                    }
+                    if edge.event_at is not None:
+                        ep_item["event_at"] = edge.event_at.strftime("%Y-%m-%d")
+                    episodes.append(ep_item)
     sample = await recall_thread_candidates(query, scope_keys)
     if sample:
         seen = {e["id"] for e in episodes if "id" in e}
