@@ -5,6 +5,7 @@ import inspect
 from typing import Any, Optional, Protocol, runtime_checkable
 from pathlib import Path
 from datetime import datetime, timezone
+from collections.abc import Mapping, Sequence
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
@@ -338,9 +339,11 @@ async def ensure_vector_on_disk(collection_name: str, vector_name: Optional[str]
 
 async def ensure_payload_indexes(
     collection_name: str,
-    keyword_fields: list[str],
+    keyword_fields: Sequence[str],
+    *,
+    field_schemas: Mapping[str, PayloadSchemaType] | None = None,
 ) -> None:
-    """确保指定 Collection 上的关键字段已创建 keyword 类型的 payload 索引。
+    """确保指定 Collection 上的关键字段已创建对应类型的 payload 索引（默认 keyword）。
 
     远程 Qdrant 服务在使用 Filter 按 payload 字段过滤时，要求该字段必须存在对应类型的
     索引。远程索引检查/创建失败时必须中断初始化，避免后续查询阶段才抛出 400；本地嵌入式
@@ -364,13 +367,21 @@ async def ensure_payload_indexes(
         raise RuntimeError(message) from e
 
     for field in keyword_fields:
+        schema = (
+            field_schemas[field] if field_schemas is not None and field in field_schemas else PayloadSchemaType.KEYWORD
+        )
+        mismatched = False
         if field in existing_indexes:
-            continue
+            if existing_indexes[field].data_type.lower() == schema.value:
+                continue
+            mismatched = True
         try:
+            if mismatched:
+                await client.delete_payload_index(collection_name=collection_name, field_name=field)
             await client.create_payload_index(
                 collection_name=collection_name,
                 field_name=field,
-                field_schema=PayloadSchemaType.KEYWORD,
+                field_schema=schema,
             )
             logger.info(
                 t(

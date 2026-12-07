@@ -234,6 +234,13 @@ class QdrantSession(Protocol):
         field_schema: PayloadSchemaType | str,
     ) -> None: ...
 
+    async def delete_payload_index(
+        self,
+        *,
+        collection_name: str,
+        field_name: str,
+    ) -> None: ...
+
     async def upsert(
         self,
         *,

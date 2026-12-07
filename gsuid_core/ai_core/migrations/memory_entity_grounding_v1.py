@@ -13,6 +13,7 @@ import asyncio
 from typing import Mapping, Callable, Protocol, Sequence, TypedDict
 from pathlib import Path
 from datetime import datetime, timezone
+from dataclasses import field, dataclass
 
 from httpx import HTTPError as HttpxError
 from openai import OpenAIError
@@ -327,7 +328,7 @@ async def _load_migration_candidates(
                 ent.is_speaker
                 or ent.id in enriched_skip
                 or enr_fails >= _MAX_LLM_RETRIES
-                or rich_entity_tags(ent.tag if isinstance(ent.tag, list) else [])
+                or rich_entity_tags(_entity_tags_list(ent))
             ):
                 continue
             enrich_pool.append(ent)
@@ -400,8 +401,7 @@ def _plan_compress_update(ent: AIMemEntity, item: dict[str, object]) -> tuple[st
     compressed = raw_s[:cap]
     if compressed == ent.summary:
         return None
-    tags = [str(x) for x in ent.tag if isinstance(x, str)] if isinstance(ent.tag, list) else []
-    return compressed, tags
+    return compressed, _entity_tags_list(ent)
 
 
 def _plan_enrich_update(ent: AIMemEntity, item: dict[str, object]) -> tuple[str, list[str]] | None:
@@ -438,6 +438,153 @@ def _row_diverged(row: AIMemEntity, snap: AIMemEntity) -> bool:
     )
 
 
+@dataclass(slots=True)
+class _PlannedEntityUpdate:
+    orig: AIMemEntity
+    fresh: AIMemEntity
+    item: dict[str, object]
+    summary: str
+    tags: list[str]
+
+
+@dataclass(slots=True)
+class _EntityBatchRun:
+    state: GroundingMigrationState
+    is_compress: bool
+    plan_update: Callable[[AIMemEntity, dict[str, object]], tuple[str, list[str]] | None]
+    enriched_skip: set[str] | None
+    concurrent_retries: dict[str, int] = field(default_factory=dict)
+
+
+def _sync_entity_snap(dst: AIMemEntity, *, summary: str, tags: list[str], updated_at: datetime) -> None:
+    dst.summary = summary
+    dst.tag = tags
+    dst.updated_at = updated_at
+
+
+def _handle_diverged_compress(
+    run: _EntityBatchRun,
+    orig: AIMemEntity,
+    current: AIMemEntity,
+    next_pending: list[AIMemEntity],
+    missed: list[AIMemEntity],
+) -> None:
+    _sync_entity_snap(orig, summary=current.summary, tags=_entity_tags_list(current), updated_at=current.updated_at)
+    if len((current.summary or "").strip()) <= _BLOAT_THRESHOLD:
+        run.state["failed_compress_counts"].pop(orig.id, None)
+        return
+    seen_c = run.concurrent_retries[orig.id] if orig.id in run.concurrent_retries else 0
+    if seen_c < 2:
+        run.concurrent_retries[orig.id] = seen_c + 1
+        next_pending.append(orig)
+    else:
+        missed.append(orig)
+
+
+def _plan_entity_batch(
+    run: _EntityBatchRun,
+    batch: Sequence[AIMemEntity],
+    fresh_by_id: Mapping[str, AIMemEntity],
+    parsed_by_id: Mapping[str, dict[str, object]],
+    next_pending: list[AIMemEntity],
+) -> tuple[list[_PlannedEntityUpdate], list[str], list[AIMemEntity]]:
+    """基于最新 SQL 快照规划单批写入项，避免覆盖 LLM 期间并发摄入的数据。"""
+    planned: list[_PlannedEntityUpdate] = []
+    returned_ids: list[str] = []
+    missed: list[AIMemEntity] = []
+    for ent in batch:
+        if ent.id not in parsed_by_id:
+            missed.append(ent)
+            continue
+        if ent.id not in fresh_by_id:
+            if not run.is_compress:
+                returned_ids.append(ent.id)
+            continue
+        fresh = fresh_by_id[ent.id]
+        item = parsed_by_id[ent.id]
+        if run.is_compress:
+            if _row_diverged(fresh, ent):
+                _handle_diverged_compress(run, ent, fresh, next_pending, missed)
+                continue
+            upd = run.plan_update(fresh, item)
+            if upd is None:
+                missed.append(fresh)
+                continue
+            planned.append(_PlannedEntityUpdate(ent, fresh, item, upd[0], upd[1]))
+        else:
+            if not _has_usable_enrich_output(item):
+                missed.append(fresh)
+                continue
+            upd = run.plan_update(fresh, item)
+            returned_ids.append(fresh.id)
+            if upd is not None:
+                planned.append(_PlannedEntityUpdate(ent, fresh, item, upd[0], upd[1]))
+    return planned, returned_ids, missed
+
+
+def _apply_entity_write(
+    row: AIMemEntity,
+    *,
+    summary: str,
+    tags: list[str],
+    run: _EntityBatchRun,
+) -> None:
+    row.summary = summary
+    row.tag = tags
+    row.updated_at = datetime.now(timezone.utc)
+    if run.is_compress:
+        run.state["entities_compressed"] += 1
+        run.state["failed_compress_counts"].pop(row.id, None)
+    else:
+        run.state["entities_enriched"] += 1
+        run.state["failed_enrich_counts"].pop(row.id, None)
+
+
+async def _commit_entity_batch(
+    run: _EntityBatchRun,
+    planned: Sequence[_PlannedEntityUpdate],
+    returned_ids: Sequence[str],
+    next_pending: list[AIMemEntity],
+    missed: list[AIMemEntity],
+) -> tuple[list[str], list[dict[str, object]]]:
+    """持 SQLite 写闸门做乐观并发校验与落盘，返回需清理/回刷的 Qdrant 补偿项。"""
+    deleted_qids: list[str] = []
+    resync_payloads: list[dict[str, object]] = []
+    async with sqlite_write_gate, base_models.async_maker() as session:
+        for plan in planned:
+            row = await session.get(AIMemEntity, plan.fresh.id)
+            if row is None:
+                deleted_qids.append(plan.fresh.qdrant_id or plan.fresh.id)
+                continue
+            if _row_diverged(row, plan.fresh):
+                if run.is_compress:
+                    # 写向量期间并发变更：放弃覆盖并回刷最新行到 Qdrant，仍膨胀则下一轮重试。
+                    resync_payloads.append(
+                        _entity_vector_payload(row, summary=row.summary, tags=_entity_tags_list(row))
+                    )
+                    _handle_diverged_compress(run, plan.orig, row, next_pending, missed)
+                    continue
+                re_upd = run.plan_update(row, plan.item)
+                if re_upd is not None:
+                    _apply_entity_write(row, summary=re_upd[0], tags=re_upd[1], run=run)
+                    session.add(row)
+                final_tags = _entity_tags_list(row)
+                resync_payloads.append(_entity_vector_payload(row, summary=row.summary, tags=final_tags))
+                _sync_entity_snap(plan.orig, summary=row.summary, tags=final_tags, updated_at=row.updated_at)
+                continue
+            _apply_entity_write(row, summary=plan.summary, tags=plan.tags, run=run)
+            session.add(row)
+            _sync_entity_snap(plan.orig, summary=plan.summary, tags=list(plan.tags), updated_at=row.updated_at)
+        if run.enriched_skip is not None:
+            for rid in returned_ids:
+                run.state["failed_enrich_counts"].pop(rid, None)
+                if rid not in run.enriched_skip:
+                    run.enriched_skip.add(rid)
+                    run.state["processed_entity_ids"].append(rid)
+        await session.commit()
+    return deleted_qids, resync_payloads
+
+
 async def _run_entity_llm_batches(
     targets: Sequence[AIMemEntity],
     *,
@@ -446,15 +593,18 @@ async def _run_entity_llm_batches(
     format_line: Callable[[AIMemEntity], str],
     plan_update: Callable[[AIMemEntity, dict[str, object]], tuple[str, list[str]] | None],
     state: GroundingMigrationState,
-    counter_key: str,
     caller: _LlmCaller,
     batch_sleep: float,
     enriched_skip: set[str] | None = None,
     stop_when_disabled: bool = False,
 ) -> bool:
-    is_compress = enriched_skip is None
+    run = _EntityBatchRun(
+        state=state,
+        is_compress=enriched_skip is None,
+        plan_update=plan_update,
+        enriched_skip=enriched_skip,
+    )
     pending: list[AIMemEntity] = list(targets)
-    concurrent_retries: dict[str, int] = {}
 
     while pending:
         next_pending: list[AIMemEntity] = []
@@ -476,129 +626,33 @@ async def _run_entity_llm_batches(
                 logger.warning(t("log.memory.grounding_migration_fail", e="empty JSON batch"))
                 return False
 
-            # 写向量前重读当前 SQL 行，基于最新数据合并 tags 或跳过并发变更行，防覆盖摄入新数据。
-            batch_ids = [e.id for e in batch]
             async with base_models.async_maker() as read_session:
                 fresh_rows = list(
-                    (await read_session.execute(select(AIMemEntity).where(col(AIMemEntity.id).in_(batch_ids))))
+                    (
+                        await read_session.execute(
+                            select(AIMemEntity).where(col(AIMemEntity.id).in_([e.id for e in batch]))
+                        )
+                    )
                     .scalars()
                     .all()
                 )
-            fresh_by_id: dict[str, AIMemEntity] = {r.id: r for r in fresh_rows}
-
-            planned: list[tuple[AIMemEntity, AIMemEntity, dict[str, object], str, list[str]]] = []
-            returned_ids: list[str] = []
-            missed_ents: list[AIMemEntity] = []
-            for ent in batch:
-                if ent.id not in parsed_by_id:
-                    missed_ents.append(ent)
-                    continue
-                if ent.id not in fresh_by_id:
-                    if not is_compress:
-                        returned_ids.append(ent.id)
-                    continue
-                fresh = fresh_by_id[ent.id]
-                item = parsed_by_id[ent.id]
-                if is_compress:
-                    if _row_diverged(fresh, ent):
-                        ent.summary = fresh.summary
-                        ent.tag = _entity_tags_list(fresh)
-                        ent.updated_at = fresh.updated_at
-                        if len((fresh.summary or "").strip()) <= _BLOAT_THRESHOLD:
-                            state["failed_compress_counts"].pop(ent.id, None)
-                            continue
-                        seen_c = concurrent_retries[ent.id] if ent.id in concurrent_retries else 0
-                        if seen_c < 2:
-                            concurrent_retries[ent.id] = seen_c + 1
-                            next_pending.append(ent)
-                        else:
-                            missed_ents.append(ent)
-                        continue
-                    upd = plan_update(fresh, item)
-                    if upd is None:
-                        missed_ents.append(fresh)
-                        continue
-                    planned.append((ent, fresh, item, upd[0], upd[1]))
-                else:
-                    if not _has_usable_enrich_output(item):
-                        missed_ents.append(fresh)
-                        continue
-                    upd = plan_update(fresh, item)
-                    returned_ids.append(fresh.id)
-                    if upd is not None:
-                        planned.append((ent, fresh, item, upd[0], upd[1]))
+            planned, returned_ids, missed_ents = _plan_entity_batch(
+                run, batch, {r.id: r for r in fresh_rows}, parsed_by_id, next_pending
+            )
 
             # 锁外按最新快照幂等写 Qdrant，再持 SQLite 写闸门做乐观并发校验与落盘。
             if planned:
                 try:
                     await upsert_entity_vectors_batch(
-                        [_entity_vector_payload(fresh, summary=s, tags=tags) for _, fresh, _, s, tags in planned]
+                        [_entity_vector_payload(p.fresh, summary=p.summary, tags=p.tags) for p in planned]
                     )
                 except _MIGRATION_IO_ERRORS as e:
                     logger.warning(t("log.memory.grounding_migration_fail", e=e))
                     return False
 
-            deleted_qids: list[str] = []
-            resync_payloads: list[dict[str, object]] = []
-            async with sqlite_write_gate, base_models.async_maker() as session:
-                for orig_ent, fresh, item, new_s, new_tags in planned:
-                    row = await session.get(AIMemEntity, fresh.id)
-                    if row is None:
-                        deleted_qids.append(fresh.qdrant_id or fresh.id)
-                        continue
-                    if _row_diverged(row, fresh):
-                        if is_compress:
-                            # 写向量期间并发变更：放弃覆盖并回刷最新行到 Qdrant，仍膨胀则下一轮重试。
-                            row_tags = _entity_tags_list(row)
-                            resync_payloads.append(_entity_vector_payload(row, summary=row.summary, tags=row_tags))
-                            orig_ent.summary = row.summary
-                            orig_ent.tag = row_tags
-                            orig_ent.updated_at = row.updated_at
-                            if len((row.summary or "").strip()) > _BLOAT_THRESHOLD:
-                                seen_c = concurrent_retries[row.id] if row.id in concurrent_retries else 0
-                                if seen_c < 2:
-                                    concurrent_retries[row.id] = seen_c + 1
-                                    next_pending.append(orig_ent)
-                                else:
-                                    missed_ents.append(orig_ent)
-                            else:
-                                state["failed_compress_counts"].pop(row.id, None)
-                            continue
-                        re_upd = plan_update(row, item)
-                        if re_upd is not None:
-                            row.summary = re_upd[0]
-                            row.tag = re_upd[1]
-                            row.updated_at = datetime.now(timezone.utc)
-                            session.add(row)
-                            state["entities_enriched"] += 1
-                            state["failed_enrich_counts"].pop(row.id, None)
-                        final_tags = _entity_tags_list(row)
-                        resync_payloads.append(_entity_vector_payload(row, summary=row.summary, tags=final_tags))
-                        orig_ent.summary = row.summary
-                        orig_ent.tag = final_tags
-                        orig_ent.updated_at = row.updated_at
-                        continue
-                    row.summary = new_s
-                    row.tag = new_tags
-                    row.updated_at = datetime.now(timezone.utc)
-                    session.add(row)
-                    orig_ent.summary = new_s
-                    orig_ent.tag = list(new_tags)
-                    orig_ent.updated_at = row.updated_at
-                    if counter_key == "entities_compressed":
-                        state["entities_compressed"] += 1
-                        state["failed_compress_counts"].pop(row.id, None)
-                    else:
-                        state["entities_enriched"] += 1
-                        state["failed_enrich_counts"].pop(row.id, None)
-                if enriched_skip is not None:
-                    for rid in returned_ids:
-                        state["failed_enrich_counts"].pop(rid, None)
-                        if rid not in enriched_skip:
-                            enriched_skip.add(rid)
-                            state["processed_entity_ids"].append(rid)
-                await session.commit()
-
+            deleted_qids, resync_payloads = await _commit_entity_batch(
+                run, planned, returned_ids, next_pending, missed_ents
+            )
             if deleted_qids:
                 try:
                     await delete_points_by_ids(MEMORY_ENTITIES_COLLECTION, deleted_qids)
@@ -612,7 +666,7 @@ async def _run_entity_llm_batches(
 
             # 单实体漏返在当轮内重试直至达到 3 次上限后跳过，避免卡死后续边重嵌到下次重启。
             if missed_ents:
-                fail_map = state["failed_compress_counts"] if is_compress else state["failed_enrich_counts"]
+                fail_map = state["failed_compress_counts"] if run.is_compress else state["failed_enrich_counts"]
                 for ment in missed_ents:
                     mid = ment.id
                     fail_map[mid] = (fail_map[mid] if mid in fail_map else 0) + 1
@@ -746,7 +800,6 @@ async def _run_grounding_migration(
         ),
         plan_update=_plan_compress_update,
         state=state,
-        counter_key="entities_compressed",
         caller=caller,
         batch_sleep=batch_sleep,
         stop_when_disabled=stop_when_disabled,
@@ -763,7 +816,6 @@ async def _run_grounding_migration(
         ),
         plan_update=_plan_enrich_update,
         state=state,
-        counter_key="entities_enriched",
         caller=caller,
         batch_sleep=batch_sleep,
         enriched_skip=enriched_skip,

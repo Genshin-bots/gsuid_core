@@ -1068,6 +1068,7 @@ class AIMemEntity(SQLModel, table=True):
         Index("ix_mem_entity_scope_speaker", "scope_key", "is_speaker"),
         Index("ix_mem_entity_scope_user", "scope_key", "user_id"),
         Index("ix_mem_entity_scope_id", "scope_key", "id"),
+        Index("ix_mem_entity_scope_kind", "scope_key", "entity_kind", "updated_at"),
         Index("ix_mem_entity_updated_at", "updated_at"),
     )
 
@@ -1692,6 +1693,7 @@ class AIMemEdge(SQLModel, table=True):
         Index("ix_mem_edge_scope_src_slot", "scope_key", "source_entity_id", "slot_key"),
         Index("ix_mem_edge_scope_thread_time", "scope_key", "thread_id", "valid_at", "turn_index"),
         Index("ix_mem_edge_scope_state", "scope_key", "resolution_state"),
+        Index("ix_mem_edge_scope_id", "scope_key", "id"),
         Index("ix_mem_edge_valid_at", "valid_at"),
     )
 

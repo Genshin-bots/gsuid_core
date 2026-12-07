@@ -420,6 +420,19 @@ class LocalQdrant:
             )
         )
 
+    async def delete_payload_index(
+        self,
+        *,
+        collection_name: str,
+        field_name: str,
+    ) -> None:
+        await self._run(
+            self._inner.delete_payload_index(
+                collection_name=collection_name,
+                field_name=field_name,
+            )
+        )
+
     async def upsert(
         self,
         *,

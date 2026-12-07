@@ -48,7 +48,9 @@ _LEGACY_TABLES = (
 _QUERY_INDEXES = (
     ("aimemepisode", "ix_mem_episode_valid_at"),
     ("aimementity", "ix_mem_entity_updated_at"),
+    ("aimementity", "ix_mem_entity_scope_kind"),
     ("aimemedge", "ix_mem_edge_valid_at"),
+    ("aimemedge", "ix_mem_edge_scope_id"),
     ("aimemthread", "ix_mem_thread_last_at"),
 )
 

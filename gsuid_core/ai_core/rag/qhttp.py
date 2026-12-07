@@ -493,6 +493,20 @@ class HttpQdrant:
             body={"field_name": field_name, "field_schema": _schema_text(field_schema)},
         )
 
+    async def delete_payload_index(
+        self,
+        *,
+        collection_name: str,
+        field_name: str,
+    ) -> None:
+        from urllib.parse import quote
+
+        await self._request(
+            "DELETE",
+            f"/collections/{collection_name}/index/{quote(field_name, safe='')}",
+            params={"wait": "true"},
+        )
+
     async def upsert(
         self,
         *,

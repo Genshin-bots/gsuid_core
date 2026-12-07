@@ -8,7 +8,12 @@
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 
-from .ops import MEMORY_COLLECTIONS, MEMORY_EDGES_COLLECTION, MEMORY_ENTITIES_COLLECTION
+from .ops import (
+    MEMORY_COLLECTIONS,
+    MEMORY_EDGES_COLLECTION,
+    MEMORY_ENTITIES_COLLECTION,
+    MEMORY_EPISODES_COLLECTION,
+)
 
 
 def _vector_names_for_collection(collection_name: str) -> tuple[str, ...]:
@@ -18,10 +23,12 @@ def _vector_names_for_collection(collection_name: str) -> tuple[str, ...]:
 
 
 def _extra_keyword_indexes(collection_name: str) -> tuple[str, ...]:
+    if collection_name == MEMORY_EPISODES_COLLECTION:
+        return ("speaker_ids", "session_id")
     if collection_name == MEMORY_ENTITIES_COLLECTION:
         return ("entity_kind",)
     if collection_name == MEMORY_EDGES_COLLECTION:
-        return ("target_entity_kind",)
+        return ("target_entity_kind", "source_entity_id", "target_entity_id")
     return ()
 
 
@@ -79,6 +86,11 @@ async def ensure_memory_collections() -> None:
                     )
                     need_create = True
 
+            index_schemas: dict[str, PayloadSchemaType] = {
+                "scope_key": PayloadSchemaType.KEYWORD,
+                "valid_at_ts": PayloadSchemaType.FLOAT,
+                **{field: PayloadSchemaType.KEYWORD for field in _extra_keyword_indexes(name)},
+            }
             if need_create:
                 await force_recreate_collection(
                     collection_name=name,
@@ -90,11 +102,7 @@ async def ensure_memory_collections() -> None:
 
                 if refreshed_client is None:
                     raise RuntimeError(t("log.meme.qdrant_client"))
-                for field_name, schema in (
-                    ("scope_key", PayloadSchemaType.KEYWORD),
-                    ("valid_at_ts", PayloadSchemaType.FLOAT),
-                    *((field, PayloadSchemaType.KEYWORD) for field in _extra_keyword_indexes(name)),
-                ):
+                for field_name, schema in index_schemas.items():
                     await refreshed_client.create_payload_index(
                         collection_name=name,
                         field_name=field_name,
@@ -104,7 +112,7 @@ async def ensure_memory_collections() -> None:
             else:
                 for vector_name in _vector_names_for_collection(name):
                     await ensure_vector_on_disk(name, vector_name)
-                await ensure_payload_indexes(name, ["scope_key", "valid_at_ts", *_extra_keyword_indexes(name)])
+                await ensure_payload_indexes(name, list(index_schemas), field_schemas=index_schemas)
                 logger.debug(t("log.memory.qdrant_collection_exists_configured", name=name))
         except Exception as e:
             if isinstance(e, RuntimeError):
