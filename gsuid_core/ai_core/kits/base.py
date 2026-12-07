@@ -29,7 +29,6 @@ CONTEXT_BLOCK_ORDER: Tuple[str, ...] = (
     "evidence",
     "plugin_hints",
     "speaker_preference",
-    "anchor_lore",
     "alias_binding",
     "mention_hint",
 )
@@ -52,7 +51,6 @@ BLOCK_CHAR_BUDGET: Mapping[str, int] = {
     "evidence": 400,
     "plugin_hints": 150,
     "speaker_preference": 600,
-    "anchor_lore": 420,
     "alias_binding": 280,
     "mention_hint": 240,
 }

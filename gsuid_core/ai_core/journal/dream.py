@@ -152,6 +152,7 @@ class GroundTruthDigest:
     in_flight: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
     autonomy_facts: tuple[str, ...] = ()
+    memory_highlights: tuple[str, ...] = ()
 
     def to_prompt_block(self) -> str:
         parts: list[str] = []
@@ -165,6 +166,8 @@ class GroundTruthDigest:
             parts.append(f"- 已终止/失败项：{'；'.join(self.failed[:4])}")
         if self.autonomy_facts:
             parts.append(f"- 近期自主核实记录：{'；'.join(self.autonomy_facts[:6])}")
+        if self.memory_highlights:
+            parts.append(f"- 近期记忆主线/里程碑（可择要融入当月或昨日手账）：{'；'.join(self.memory_highlights[:6])}")
         return "\n".join(parts)
 
 
@@ -281,11 +284,83 @@ async def collect_ground_truth(
                 if s_txt and s_txt not in auto_facts:
                     auto_facts.append(truncate_at_boundary(s_txt, max_chars=70))
 
+        memory_highlights: list[str] = []
+        mem_scope = ""
+        if _is_user_shard(shard_id):
+            uid_only = shard_id[len("user:") :].strip()
+            mem_scope = f"user_global:{uid_only}" if uid_only else ""
+        elif shard_id != "__self__":
+            mem_scope = f"group:{shard_id}"
+        if mem_scope:
+            from datetime import timezone as _tz
+
+            from sqlalchemy import or_ as _or
+
+            from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemThread
+            from gsuid_core.ai_core.memory.retrieval.prompt_render import (
+                _sensitive_fact_hit,
+                _get_sensitive_extra_terms,
+            )
+
+            is_group_mem = not _is_user_shard(shard_id)
+            extra_sensitive = _get_sensitive_extra_terms() if is_group_mem else []
+            now_utc = datetime.fromtimestamp(now_ts, tz=_tz.utc).replace(tzinfo=None)
+            cutoff_utc = now_utc - timedelta(hours=48)
+            th_rows = (
+                (
+                    await session.execute(
+                        select(AIMemThread)
+                        .where(
+                            col(AIMemThread.scope_key) == mem_scope,
+                            col(AIMemThread.last_at) >= cutoff_utc,
+                        )
+                        .order_by(col(AIMemThread.last_at).desc())
+                        .limit(3)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for th in th_rows:
+                body = f"{th.title}：{th.summary}" if (th.title and th.summary) else (th.title or th.summary)
+                if is_group_mem and _sensitive_fact_hit(body, extra_sensitive):
+                    continue
+                line = truncate_at_boundary(body.strip(), max_chars=70)
+                if line and line not in memory_highlights:
+                    memory_highlights.append(line)
+            ms_rows = (
+                (
+                    await session.execute(
+                        select(col(AIMemEdge.fact))
+                        .where(
+                            col(AIMemEdge.scope_key) == mem_scope,
+                            col(AIMemEdge.edge_kind) == "milestone",
+                            col(AIMemEdge.invalid_at).is_(None),
+                            _or(col(AIMemEdge.expired_at).is_(None), col(AIMemEdge.expired_at) > now_utc),
+                            col(AIMemEdge.resolution_state) == "active",
+                            col(AIMemEdge.valid_at) >= cutoff_utc,
+                        )
+                        .order_by(col(AIMemEdge.valid_at).desc())
+                        .limit(4)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for raw_fact in ms_rows:
+                fact_txt = str(raw_fact or "").strip()
+                if is_group_mem and _sensitive_fact_hit(fact_txt, extra_sensitive):
+                    continue
+                line = truncate_at_boundary(fact_txt, max_chars=70)
+                if line and line not in memory_highlights:
+                    memory_highlights.append(line)
+
     return GroundTruthDigest(
         completed=tuple(completed),
         in_flight=tuple(in_flight),
         failed=tuple(failed),
         autonomy_facts=tuple(auto_facts),
+        memory_highlights=tuple(memory_highlights[:6]),
     )
 
 
@@ -554,7 +629,13 @@ def rule_rollover_shard(
 
     for item in substantive_bodies[:2]:
         yest.append(item)
-    remaining = len(doc.timeline) - len(yest)
+    for hl in ground_truth.memory_highlights:
+        if len(yest) >= 3:
+            break
+        clean_hl = truncate_at_boundary(hl.strip(), max_chars=65)
+        if clean_hl and not any(clean_hl in existing or existing in clean_hl for existing in yest):
+            yest.append(clean_hl)
+    remaining = len(doc.timeline) - len(substantive_bodies[:2])
     if remaining > 0 or not yest:
         uniq_tags = list(dict.fromkeys(tags))[:4]
         tag_desc = f"（含 {', '.join(uniq_tags)} 等）" if uniq_tags else ""

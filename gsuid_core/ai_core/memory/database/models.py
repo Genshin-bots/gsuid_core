@@ -78,6 +78,68 @@ class PendingAliasEntry(TypedDict):
 
 
 _PERSON_ENTITY_KINDS: frozenset[str] = frozenset({"speaker", "person"})
+ENTITY_KIND_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"speaker", "person", "project", "item", "location", "org", "concept", "event", "topic"}
+)
+MAX_SPEAKER_SUMMARY_CHARS = 80
+MAX_ENTITY_SUMMARY_CHARS = 120
+MAX_ENTITY_TAGS = 8
+
+
+def merge_entity_tags(
+    existing_tags: Sequence[object],
+    new_tags: Sequence[object],
+    *,
+    is_speaker: bool,
+    entity_kind: str,
+) -> list[str]:
+    """去重合并实体开放标签并封顶；有富标签时自动剥离纯类型占位词。"""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in (*existing_tags, *new_tags):
+        if not isinstance(raw, str):
+            continue
+        val = raw.strip()[:24]
+        key = val.casefold()
+        if not val or key in seen:
+            continue
+        seen.add(key)
+        ordered.append(val)
+    if is_speaker:
+        if "speaker" not in seen:
+            ordered.insert(0, "speaker")
+        return ordered[:MAX_ENTITY_TAGS]
+    rich = [t for t in ordered if t.casefold() not in ENTITY_KIND_PLACEHOLDERS]
+    if rich:
+        return rich[:MAX_ENTITY_TAGS]
+    fallback = entity_kind.strip() or "person"
+    return [fallback]
+
+
+def merge_entity_summary(existing_summary: str, new_summary: str, *, is_speaker: bool) -> str:
+    """实体摘要防膨胀更新：无有效新值时原样保留旧摘要（严禁提前硬截断存量待迁摘要）。"""
+    cur = (existing_summary or "").strip()
+    inc = (new_summary or "").strip().replace("\n", " ")
+    if not inc:
+        return cur
+    cap = MAX_SPEAKER_SUMMARY_CHARS if is_speaker else MAX_ENTITY_SUMMARY_CHARS
+    inc_capped = inc[:cap]
+    if not cur:
+        return inc_capped
+    is_bloated = len(cur) > cap or cur.count("\n") >= 2
+    if is_speaker:
+        if is_bloated and len(inc_capped) >= 12:
+            return inc_capped
+        if len(cur) < 12 and len(inc_capped) > len(cur):
+            return inc_capped
+        return cur
+    if is_bloated and len(inc_capped) >= 10:
+        return inc_capped
+    if len(cur) < 30 and len(inc_capped) > len(cur):
+        return inc_capped
+    return cur
+
+
 _COMPATIBLE_ENTITY_KIND_GROUPS: tuple[frozenset[str], ...] = (
     _PERSON_ENTITY_KINDS,
     frozenset({"item", "concept"}),
@@ -876,25 +938,6 @@ class AIMemEpisode(SQLModel, table=True):
 
     @classmethod
     @with_read_session
-    async def last_in_scope(cls, session: AsyncSession, scope_key: str) -> Optional["AIMemEpisode"]:
-        if not scope_key:
-            return None
-        stmt = select(cls).where(col(cls.scope_key) == scope_key).order_by(col(cls.valid_at).desc()).limit(1)
-        return (await session.execute(stmt)).scalar_one_or_none()
-
-    @classmethod
-    @with_read_session
-    async def recent_ids(cls, session: AsyncSession, scope_key: str, limit: int = 8) -> list[str]:
-        if not scope_key or limit <= 0:
-            return []
-        stmt = (
-            select(col(cls.id)).where(col(cls.scope_key) == scope_key).order_by(col(cls.valid_at).desc()).limit(limit)
-        )
-        result = await session.execute(stmt)
-        return [str(eid) for (eid,) in result.all() if isinstance(eid, str)]
-
-    @classmethod
-    @with_read_session
     async def get_session(cls, session: AsyncSession, session_id: str) -> list["AIMemEpisode"]:
         if not session_id:
             return []
@@ -902,31 +945,6 @@ class AIMemEpisode(SQLModel, table=True):
             select(cls)
             .where(col(cls.session_id) == session_id)
             .order_by(col(cls.turn_index).asc(), col(cls.valid_at).asc())
-        )
-        return list((await session.execute(stmt)).scalars().all())
-
-    @classmethod
-    @with_read_session
-    async def get_session_around(
-        cls,
-        session: AsyncSession,
-        session_id: str,
-        turn_index: int,
-        radius: int = 12,
-        seed_id: str = "",
-    ) -> list["AIMemEpisode"]:
-        if not session_id or radius < 0:
-            return []
-        window: ColumnElement[bool] = and_(
-            col(cls.turn_index) >= turn_index - radius,
-            col(cls.turn_index) <= turn_index + radius,
-        )
-        span = or_(window, col(cls.id) == seed_id) if seed_id else window
-        stmt = (
-            select(cls)
-            .where(col(cls.session_id) == session_id, span)
-            .order_by(col(cls.turn_index).asc(), col(cls.valid_at).asc())
-            .limit(radius * 2 + 8)
         )
         return list((await session.execute(stmt)).scalars().all())
 
@@ -1016,18 +1034,6 @@ class AIMemEpisode(SQLModel, table=True):
         await delete_episode_ids(session, episode_ids)
         await session.execute(delete(cls).where(col(cls.id).in_(episode_ids)))
         return len(episode_ids)
-
-    @classmethod
-    @with_read_session
-    async def get_mentioned_entity_ids(cls, session: AsyncSession, episode_ids: list[str]) -> list[str]:
-        if not episode_ids:
-            return []
-        result = await session.execute(
-            select(mem_episode_entity_mentions.c.entity_id)
-            .where(mem_episode_entity_mentions.c.episode_id.in_(episode_ids))
-            .distinct()
-        )
-        return [row[0] for row in result.all()]
 
 
 def _session_gap_seconds() -> int:
@@ -1218,12 +1224,6 @@ class AIMemEntity(SQLModel, table=True):
         return {uname: cids for uname, cids in search_results if cids}
 
     @classmethod
-    async def _hybrid_match_names(cls, scope_key: str, names: Sequence[str]) -> list[tuple[str, str]]:
-        """按纯稠密余弦匹配未命中精确名称的实体，返回 ``(name, top_candidate_id)``。"""
-        cand_map = await cls._dense_match_candidates(scope_key, names)
-        return [(uname, cids[0]) for uname, cids in cand_map.items() if cids]
-
-    @classmethod
     async def prefetch_hybrid_name_ids(
         cls,
         scope_key: str,
@@ -1333,7 +1333,6 @@ class AIMemEntity(SQLModel, table=True):
                             existing_map[uname] = by_id[sid]
                             break
 
-        _MAX_SUMMARY_CHARS = 2000
         speaker_id_set = {s for s in speaker_ids if s}
         for entity_data in entities_data:
             name = _dict_str(entity_data, "name").strip()
@@ -1363,28 +1362,33 @@ class AIMemEntity(SQLModel, table=True):
                     existing.entity_kind = "speaker"
                 if uid and not existing.user_id and person_compat:
                     existing.user_id = uid
-                if summary_piece and summary_piece not in existing.summary:
-                    combined = f"{existing.summary}\n{summary_piece}".strip()
-                    if len(combined) > _MAX_SUMMARY_CHARS:
-                        combined = combined[:_MAX_SUMMARY_CHARS] + "\n[...早期记忆已截断...]"
-                    existing.summary = combined
+                existing.summary = merge_entity_summary(
+                    existing.summary,
+                    summary_piece,
+                    is_speaker=existing.is_speaker,
+                )
                 existing_tags = existing.tag if isinstance(existing.tag, list) else []
-                merged_tags = list(set(existing_tags) | set(tag_list))
-                if existing.is_speaker and "speaker" not in merged_tags:
-                    merged_tags.append("speaker")
+                merged_tags = merge_entity_tags(
+                    existing_tags,
+                    tag_list,
+                    is_speaker=existing.is_speaker,
+                    entity_kind=existing.entity_kind,
+                )
                 existing.tag = merged_tags
                 existing.updated_at = datetime.now(timezone.utc)
                 target_entity = existing
-                payload_tags: list[object] = merged_tags
+                payload_tags: list[object] = list(merged_tags)
             else:
                 entity_id = str(uuid.uuid4())
                 new_entity_count += 1
+                clean_tags = merge_entity_tags([], tag_list, is_speaker=is_spk, entity_kind=kind)
+                clean_summary = merge_entity_summary("", summary_piece, is_speaker=is_spk)
                 target_entity = cls(
                     id=entity_id,
                     scope_key=scope_key,
                     name=name,
-                    summary=summary_piece,
-                    tag=tag_list,
+                    summary=clean_summary,
+                    tag=clean_tags,
                     is_speaker=is_spk,
                     entity_kind=kind,
                     user_id=uid,
@@ -1393,8 +1397,16 @@ class AIMemEntity(SQLModel, table=True):
                 existing_map[name] = target_entity
                 if uid is not None:
                     existing_by_uid[uid] = target_entity
-                payload_tags = tag_list
+                payload_tags = list(clean_tags)
             session.add(target_entity)
+            ent_created = target_entity.created_at
+            created_ts = (
+                (
+                    ent_created if ent_created.tzinfo is not None else ent_created.replace(tzinfo=timezone.utc)
+                ).timestamp()
+                if ent_created is not None
+                else None
+            )
             vector_payloads.append(
                 {
                     "entity_id": target_entity.id,
@@ -1407,6 +1419,7 @@ class AIMemEntity(SQLModel, table=True):
                     "aliases": target_entity.get_aliases(),
                     "entity_kind": target_entity.entity_kind,
                     "avatar_url": target_entity.avatar_url,
+                    "created_at_ts": created_ts,
                 }
             )
             name_to_id[name] = target_entity.id
@@ -1668,31 +1681,6 @@ class AIMemThread(SQLModel, table=True):
         )
         return list((await session.execute(stmt)).scalars().all())
 
-    @classmethod
-    @with_read_session
-    async def list_by_title_source(cls, session: AsyncSession, source: str, limit: int = 8) -> list["AIMemThread"]:
-        if not source or limit <= 0:
-            return []
-        stmt = select(cls).where(col(cls.title_source) == source).order_by(col(cls.last_at).desc()).limit(limit)
-        return list((await session.execute(stmt)).scalars().all())
-
-    @classmethod
-    @with_session
-    async def apply_llm_title(
-        cls,
-        session: AsyncSession,
-        thread_id: str,
-        title: str,
-        aliases: list[str],
-    ) -> None:
-        if not thread_id or not title:
-            return
-        await session.execute(
-            update(cls)
-            .where(col(cls.id) == thread_id)
-            .values(title=title[:240], aliases=aliases[:8], title_source="llm")
-        )
-
 
 class AIMemEdge(SQLModel, table=True):
     """一条可验证事实边。``resolution_state`` 承载五态代数（active/staging/superseded/contradicted/retracted）。"""
@@ -1798,30 +1786,6 @@ class AIMemEdge(SQLModel, table=True):
             if len(kept) >= limit:
                 break
         return kept
-
-    @classmethod
-    @with_read_session
-    async def list_slot_versions(
-        cls,
-        session: AsyncSession,
-        scope_key: str,
-        source_entity_ids: list[str],
-        slot_keys: list[str],
-        limit: int = 40,
-    ) -> list["AIMemEdge"]:
-        if not scope_key or not source_entity_ids or not slot_keys:
-            return []
-        stmt = (
-            select(cls)
-            .where(
-                col(cls.scope_key) == scope_key,
-                col(cls.source_entity_id).in_(source_entity_ids),
-                col(cls.slot_key).in_(slot_keys),
-            )
-            .order_by(col(cls.valid_at).asc())
-            .limit(limit)
-        )
-        return list((await session.execute(stmt)).scalars().all())
 
     @classmethod
     @with_read_session

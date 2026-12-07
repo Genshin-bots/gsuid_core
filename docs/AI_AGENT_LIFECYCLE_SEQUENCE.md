@@ -275,7 +275,7 @@ sequenceDiagram
         end
 
         Note over HandleAI: 正文=线程视图增量（↩#n 出处行）<br/>+ prepare_media_payload 媒体段RKER
-        HandleAI->>DualRoute: dual_route_retrieve（非寒暄）
+        HandleAI->>DualRoute: dual_route_retrieve（非纯寒暄，H05 仅查事实边）
         DualRoute-->>HandleAI: memory_context_text
         HandleAI->>CtxAsm: assemble_dynamic_context
         CtxAsm-->>HandleAI: full_context + has_actionable
@@ -513,16 +513,12 @@ sequenceDiagram
     Note over Payload: 图 / 音频 / 文件段 → payload；正文来自线程视图 render_delta
 
     alt enable_memory 且 enable_retrieval
-        alt 寒暄门控命中（短+闲聊+无实体…）
+        alt 纯寒暄白名单短路 is_pure_chitchat_query()
             HandleAI->>HandleAI: 跳过检索
         else
-            HandleAI->>DualRoute: dual_route_retrieve(...)
-            DualRoute->>Pref: 偏好（纠错+general；工具轮可加域）
-            par System-1 / System-2
-                DualRoute->>Qdrant: 向量/混合召回
-                DualRoute->>SQL: Episode / Entity / Edge
-            end
-            DualRoute-->>HandleAI: MemoryContext → to_prompt_text
+            HandleAI->>DualRoute: dual_route_retrieve(..., include_episodes=False, include_entities=False, inject_preferences=False)
+            DualRoute->>Qdrant: 仅查结构化事实边（富化索引）
+            DualRoute-->>HandleAI: format_retrieved_memory（≤5 条高置信线索，深查走 search_cognition）
         end
     end
 
@@ -549,7 +545,7 @@ sequenceDiagram
 > web 搜索/抓取 ≥40 字同步落 FileOS（当轮可回想）；`search_cognition` 补 History A /
 > record / 图片 / 表情，产物走 SQL+向量。⑧ 每轮自动注入仍只打记忆+偏好。
 > 公共概念的**路径卡 + 选定全文**只出现在工具 `search_cognition` 的回执里，不灌闲聊。
-> 门面 `cognition.facade.search_cognition` 签名不变；展开在 `cognition.hub.expand_hub`
+> 门面 `cognition.facade.search_cognition` 支持可选 `entity_kind` 按实体大类跨期检索（不混入非记忆与无关偏好）；展开在 `cognition.hub.expand_hub`
 > （失败 fail-open，独立 i18n `cognition_expand_fail`，不挡联邦命中列表）。
 > 只问正式名不附全文（枢纽名本身不是点名）；同 slot 两篇也不附。
 > 选定全文只 inline `kb_plugin:` / `kb_kbdoc:`；`to_` 留在路径卡，走 `read_handle` ACL。
@@ -1130,7 +1126,7 @@ registry.get_ai_session(session_id)
 | find_tools 渐进暴露 | **否**（常挂） |
 | 连续无工具强制提醒豁免 | **是**（闲聊豁免计数/注入） |
 | user 侧极短风格提示 | **是**（且上轮工具/有任务时不压短） |
-| 记忆寒暄门 | **部分**（短+闲聊+无实体可跳过检索） |
+| 记忆纯寒暄短路 | **是**（`is_pure_chitchat_query` 仅零问号纯寒暄跳过） |
 
 ### 7.3 写
 
@@ -1219,11 +1215,9 @@ user_message = 线程视图增量（render_delta：#seq / ↩#n(出处) / →@ /
 fire_hooks(RETRIEVE_CONTEXT, ctx)        # 内核唯一动作
 └─ gscore.memory.retrieve（H05，唯一允许的 15s 长超时）
    ├─ enable_memory / enable_retrieval 检查
-   ├─ 寒暄门控 should_retrieve()（短+闲聊+无实体/情绪/回指 → 跳过；主人恒检索）
-   ├─ 偏好能力域过滤（闲聊轮传**空 list**，不是 None）
-   ├─ cognition.inject_memory_slice(kinds={memory,preference})
-   │     → dual_route_retrieve(..., enable_system2=<配置>)   # 必填，不吃函数默认值
-   │     → to_prompt_text(预算五配额位 + priority_speakers + 第三方隐私门)
+   ├─ 纯寒暄白名单短路 is_pure_chitchat_query()（零问号纯寒暄/应答直接跳过）
+   ├─ dual_route_retrieve(..., include_episodes=False, include_entities=False, inject_preferences=False)
+   │     → format_retrieved_memory（≤5 条高置信结构化事实，无 Reranker 时启用纯稠密 0.55 地板）
    └─ 可选：探针预取全联邦（`cognition_prefetch_enable`，**默认关**）
 ```
 
@@ -1233,7 +1227,7 @@ fire_hooks(RETRIEVE_CONTEXT, ctx)        # 内核唯一动作
 `priority_speakers` = masters ∪ 本 scope 内 `close` 用户（由
 `relationship.collect_priority_speakers` 算出，高好感只是回忆时少被裁掉，不等于主人）。
 
-日志：`命中寒暄门控` / `检索到记忆上下文 (N 字符)` / `[Cognition] 命中 N 条` / warning 失败。
+日志：`检索到记忆上下文 (N 字符)` / `[Cognition] 命中 N 条` / warning 失败（纯寒暄白名单短路静默跳过）。
 
 ### 9.3 群消息历史渲染（读 A 轨）
 
@@ -1262,14 +1256,14 @@ fire_hooks(RETRIEVE_CONTEXT, ctx)        # 内核唯一动作
 | 4 | `identity` | `gscore.identity`（**密封槽**，关不掉）——**仅私聊** user 侧再钉一次；群聊身份只留 system，避免双写 |
 | 5 | `inbox_pending` | **内核**（`inbox/blocks.py`（待你回应）块；HistoryManager 是消息基础设施） |
 | 6 | `group_context` | `gscore.group_profile`（群词汇映射；成员称呼仍在 system 稳定块） |
-| 7 | `memory` | `gscore.memory`（H05 检索 → H06 注入；预算 `memory_inject_max_chars`=800 + 梗预注入） |
+| 7 | `memory` | `gscore.memory`（H05 极简检索 → H06 注入 ≤5 条高置信事实；深度回想由 `search_cognition` 承担） |
 | 8 | `task` | `gscore.planning_context`（顺带写 `has_actionable`） |
 | 9 | `plan_hint` | `gscore.planning_context`（袖珍规划前置，条件触发） |
 | 10 | `chitchat_style` | `gscore.scaffold`（仅 intent=闲聊且无上轮工具且无活跃任务） |
 | 11 | `report_titles` | `gscore.scaffold`（上一轮资料图标题） |
 | 12 | `inbox_pending` / `evidence` | `gscore.inbox`（按需补充回执/滞后/出窗引用事实）+ `gscore.evidence`（MCP 凭据状态） |
 | 13 | `plugin_hints` | 第三方 H07 `append_user_hint` 汇入 |
-| 14 | `speaker_preference` / `anchor_lore` / `alias_binding` / `mention_hint` | 内核单源命名尾块（单说话人偏好、人物锚点、实体别名、群提及消解） |
+| 14 | `speaker_preference` / `alias_binding` / `mention_hint` | 内核单源命名尾块（单说话人偏好、实体别名、群提及消解） |
 
 > 历史注意：本节旧版写的顺序是「历史对话 → 情绪 → …」，与代码不符（代码里情绪在最前），
 > 已按实际 append 顺序更正。记忆块曾在配置预算之外再被一个 **1200 字面量**硬截一刀，
@@ -1956,7 +1950,7 @@ hook 总线在整个启动窗口内空转：那段时间里所有请求**零工�
 | statistics | 是 | trigger/intent/activity |
 | budget | 是 | 前置闸 |
 | memory.observe | 条件 | 被动/主动模式 |
-| dual_route_retrieve | 条件 | 非寒暄跳过 |
+| dual_route_retrieve | 条件 | 纯寒暄白名单跳过；H05 仅注 ≤5 条事实，且仅对实际入 Prompt 边刷 `last_accessed` |
 | TurnGraph / 开口门 | 是 | Session 后立刻；结构性静音不结算 |
 | 群策略门 | 是 | CLASSIFY 后一次裁决；lurk / quiet_zone 未点名才硬静 |
 | TurnRouter | 按需 | 显式 `@Bot` 直通跳过；其余群聊轮由轻量模型裁决 |

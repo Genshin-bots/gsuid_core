@@ -193,12 +193,24 @@ def _backup_sqlite_atomic(src_path: Path, dst_path: Path) -> str:
         return str(dst_path)
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dst_path.with_suffix(".db.bak.tmp")
-    src_conn = sqlite3.connect(str(src_path))
-    dst_conn = sqlite3.connect(str(tmp_path))
+    if tmp_path.exists():
+        tmp_path.unlink()
+    src_conn = sqlite3.connect(str(src_path), timeout=base_models._SQLITE_TIMEOUT_S)
+    dst_conn: sqlite3.Connection | None = None
     try:
+        src_conn.execute(f"PRAGMA busy_timeout={base_models._SQLITE_BUSY_MS}")
+        dst_conn = sqlite3.connect(str(tmp_path))
         src_conn.backup(dst_conn)
+    except Exception:
+        if dst_conn is not None:
+            dst_conn.close()
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    else:
+        if dst_conn is not None:
+            dst_conn.close()
     finally:
-        dst_conn.close()
         src_conn.close()
     tmp_path.replace(dst_path)
     return str(dst_path)
@@ -380,6 +392,28 @@ def _spawn_backfill_task(
     if _backfill_task is not None and not _backfill_task.done():
         return
     _backfill_task = asyncio.create_task(_run_vector_backfill_background(entity_ids, patch_entity_ids))
+
+
+async def await_v2_1_backfill() -> None:
+    """供后续迁移等待 v2.1 后台向量回刷完成，避免并发写 memory_entities 互相覆盖。"""
+    task = _backfill_task
+    if task is None or task.done():
+        return
+    await asyncio.shield(task)
+
+
+async def stop_v2_1_backfill() -> None:
+    """关机时取消并等待 v2.1 后台回刷任务，避免 DB engine dispose 后继续读写。"""
+    global _backfill_task
+    task = _backfill_task
+    _backfill_task = None
+    if task is None or task.done():
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
 
 
 async def migrate_memory_nondestructive_v2_1(

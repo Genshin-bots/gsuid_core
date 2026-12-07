@@ -42,7 +42,6 @@ from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import (
     merge_episode_lists,
     merge_strided_groups,
     spread_value_episodes,
-    parse_episode_valid_at,
     sentence_has_extra_name,
     episode_mentions_speaker,
 )
@@ -158,45 +157,6 @@ def _recall_db_failed(exc: BaseException, backend: str) -> bool:
         return False
     logger.debug(t("log.ai.cognition_backend_fail", backend=backend, e=exc))
     return True
-
-
-async def expand_episode_neighbors(
-    episodes: list[Episode],
-    *,
-    seed: int = 8,
-    before: int = 3,
-    after: int = 3,
-    cap: int = 72,
-) -> list[Episode]:
-    """命中后再取同 scope 前后轮次，补足同会话指代但不挤占主召回预算。"""
-    from gsuid_core.ai_core.memory.database.models import AIMemEpisode
-
-    if not episodes or (before <= 0 and after <= 0):
-        return episodes
-    extra: list[Episode] = []
-    seen = {str(ep["id"]) for ep in episodes if "id" in ep}
-    for ep in list(episodes)[: max(1, seed)]:
-        dt = parse_episode_valid_at(str(ep["valid_at"]) if "valid_at" in ep else "")
-        scope_key = str(ep["scope_key"]) if "scope_key" in ep else ""
-        if dt is None or not scope_key:
-            continue
-        from sqlalchemy.exc import SQLAlchemyError
-
-        try:
-            ep_id = str(ep["id"]) if "id" in ep else None
-            rows = await AIMemEpisode.neighbors_by_time(scope_key, dt, before=before, after=after, episode_id=ep_id)
-        except (OSError, SQLAlchemyError, TypeError) as e:
-            if not _recall_db_failed(e, "neighbors"):
-                raise
-            return episodes
-        for row in rows:
-            if row.id in seen:
-                continue
-            seen.add(row.id)
-            extra.append(_episode_from_orm(row))
-    if not extra:
-        return episodes
-    return merge_episode_lists(list(episodes), extra, prefer_extras=True, limit=cap)
 
 
 def turn_near_seed(seed_turn: int | None, row_turn: int | None, radius: int = 12) -> bool:

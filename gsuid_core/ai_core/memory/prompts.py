@@ -41,8 +41,10 @@ WINDOW_ROUTE_USER = """[已有故事线]
 ALGEBRA_SYSTEM = """你是记忆五态代数抽取器。只输出一行 JSON，不要解释、不要 markdown。
 
 从一段群聊话题中抽取：
-1) entities：具名实体。每条含 n(名称)、u(user_id 或 null)、s(<=50字摘要)、\
-   k(仅当该人真实发言填 speaker；仅被提及的人填 person；其余严格区分 project|item|location|org)。
+1) entities：具名实体。每条含 n(名称)、u(user_id 或 null)、\
+   s(说话人仅写<=40字稳定身份简述；非说话人写<=60字简明定义并尽量含上位分类或地理归属)、\
+   k(仅当该人真实发言填 speaker；仅被提及的人填 person；其余严格区分 project|item|location|org|concept|event)、\
+   tags(可选，非说话人填 1~4 个上位词/归属地/领域短词，如 ["浙江","杭州","湖泊","景区"]，勿重复 k；说话人可省略)。
 2) edges：事实边。每条含：
    op: ADD | MERGE | SUPERSEDE | CONTRADICT | RETRACT
    target: MERGE/SUPERSEDE/CONTRADICT/RETRACT 时优先填预取列表中的 E 编号；
@@ -65,7 +67,8 @@ ALGEBRA_SYSTEM = """你是记忆五态代数抽取器。只输出一行 JSON，�
    禁止笼统归入 "general"）/ rule（精炼陈述，禁止附「（原话：…）」括注）/ polarity（"do"|"dont"）/ correction（bool）。
 
 硬约束与五态规则：
-- 严禁从标有「助手上下文(禁抽事实)」或 __assistant_ 的行抽取任何实体或事实边；助手发言仅作理解人类短接话的参照。
+- 严禁把标有「助手上下文(禁抽事实)」或 __assistant_ 的行中的信息抽成用户的行为、主张或事实边；
+  但允许参考助手上下文与常识补全非说话人实体的上位分类与地理归属（写进 entities 的 s 与 tags）。
 - 身份ID约束：entities.u 与 aliases.user_id 只能取自窗口中真实发言人括号内的 user_id 或显式 @ 后的数字 ID；
   严禁把消息编号、引用数字或未知编号当成 user_id，严禁为当前助手或其常用称呼建群友实体或别名。
 - 第三方自动化输出忽略：忽略同群第三方机器人或自动化脚本发出的模板化回执、播报、榜单、状态通知或娱乐指令输出，

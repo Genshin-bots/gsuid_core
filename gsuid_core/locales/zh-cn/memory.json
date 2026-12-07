@@ -186,5 +186,8 @@
   "log.memory.v2_1_vector_backfill_fail": "[Memory] v2.1 后台补刷说话人向量异常（不影响检索，可控制台重试）: {e}",
   "log.memory.v2_1_vector_backfill_start": "[Memory] v2.1 服务就绪，启动后台低优向量补刷: 新说话人 {count}，payload 局部刷新 {patches}",
   "log.memory.alias_cleanup_done": "[Memory] 群称呼与假人实体清理完成: 实体降级 {demoted}，实体别名清理 {entity_aliases}，群画像称呼清理 {profile_aliases}",
-  "log.memory.alias_cleanup_fail": "[Memory] 群称呼与假人实体清理失败（原库已保护）: {e}"
+  "log.memory.alias_cleanup_fail": "[Memory] 群称呼与假人实体清理失败（原库已保护）: {e}",
+  "log.memory.grounding_migration_start": "[Memory] 存量实体接地迁移开始: 待补标签 {enrich}，待压缩膨胀摘要 {compress}",
+  "log.memory.grounding_migration_done": "[Memory] 存量实体接地迁移完成: 补全实体 {enriched}，压缩膨胀摘要 {compressed}，重嵌富化边 {edges}",
+  "log.memory.grounding_migration_fail": "[Memory] 存量实体接地迁移暂停（已保存断点，下次启动续跑）: {e}"
 }

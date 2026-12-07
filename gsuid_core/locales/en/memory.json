@@ -186,5 +186,8 @@
   "log.memory.v2_1_vector_backfill_fail": "[Memory] v2.1 background speaker vector backfill failed (can retry from console): {e}",
   "log.memory.v2_1_vector_backfill_start": "[Memory] v2.1 starting low-priority background vector backfill: speakers={count}, payload patches={patches}",
   "log.memory.alias_cleanup_done": "[Memory] Group alias and fake entity cleanup completed: demoted={demoted}, entity_aliases={entity_aliases}, profile_aliases={profile_aliases}",
-  "log.memory.alias_cleanup_fail": "[Memory] Group alias and fake entity cleanup failed (original DB intact): {e}"
+  "log.memory.alias_cleanup_fail": "[Memory] Group alias and fake entity cleanup failed (original DB intact): {e}",
+  "log.memory.grounding_migration_start": "[Memory] Entity grounding migration started: to_enrich={enrich}, to_compress={compress}",
+  "log.memory.grounding_migration_done": "[Memory] Entity grounding migration completed: enriched={enriched}, compressed={compressed}, edges_reembedded={edges}",
+  "log.memory.grounding_migration_fail": "[Memory] Entity grounding migration paused (checkpoint saved for resume): {e}"
 }

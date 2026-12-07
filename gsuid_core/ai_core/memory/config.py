@@ -118,11 +118,6 @@ class MemoryConfig:
         return float(mrc.get_config("memory_relevance_floor").data)
 
     @property
-    def evidence_mode(self) -> bool:
-        """记忆证据优先模式：默认关闭；开启后跳过目录卡，在 memory_inject_max_chars 预算内直接注入证据正文。"""
-        return bool(mrc.get_config("evidence_mode").data)
-
-    @property
     def session_gap_seconds(self) -> int:
         """相邻 Episode 超过此时长则切新 session（秒）。"""
         return mrc.get_config("session_gap_seconds").data
@@ -134,7 +129,7 @@ class MemoryConfig:
 
     @property
     def fact_max_inject(self) -> int:
-        """单次注入的核心事实条数上限（与字符预算双限取严）。"""
+        """核心事实条数上限（H05 自动注入另按 5 条封顶取严，并与字符预算双限取严）。"""
         return mrc.get_config("fact_max_inject").data
 
     @property

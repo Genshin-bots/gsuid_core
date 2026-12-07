@@ -150,54 +150,6 @@ def _as_profile(current: object, scope_key: str) -> GroupProfileData:
     return profile
 
 
-async def record_term_mappings(scope_key: str, mappings: Dict[str, str], batch_id: str = "") -> None:
-    """记录一批别名 → 正式名称的映射到群组画像。
-
-    通过 state_store 的 state_mutate 乐观锁完成读-改-写，避免并发摄入时
-    多个 worker 同时读到旧画像、各自写回导致互相覆盖。
-
-    Args:
-        scope_key: 记忆系统的 scope_key
-        mappings: {别名: 正式名称}
-    """
-    if not mappings:
-        return
-    from gsuid_core.ai_core.state_store import state_mutate
-
-    def _mutate(current: object) -> GroupProfileData:
-        profile = _as_profile(current, scope_key)
-        term_mappings: Dict[str, str] = dict(profile["term_mappings"])
-        pending_terms: Dict[str, PendingTerm] = dict(profile["pending_terms"])
-        for alias, formal in mappings.items():
-            if not alias or not formal:
-                continue
-            if alias in term_mappings and term_mappings[alias] == formal:
-                continue
-            if alias in pending_terms and pending_terms[alias]["formal"] == formal:
-                pending = pending_terms[alias]
-                if batch_id and pending["last_batch_id"] != batch_id:
-                    pending["hits"] += 1
-                    pending["last_batch_id"] = batch_id
-                elif not batch_id:
-                    pending["hits"] += 1
-                if pending["hits"] >= 2:
-                    term_mappings[alias] = formal
-                    pending_terms.pop(alias, None)
-            else:
-                pending_terms[alias] = PendingTerm(formal=formal, hits=1, last_batch_id=batch_id)
-        # 容量控制：超限时丢弃最早写入的映射
-        if len(term_mappings) > _MAX_TERM_MAPPINGS:
-            term_mappings = dict(list(term_mappings.items())[-_MAX_TERM_MAPPINGS:])
-        if len(pending_terms) > _MAX_TERM_MAPPINGS:
-            pending_terms = dict(list(pending_terms.items())[-_MAX_TERM_MAPPINGS:])
-        profile["term_mappings"] = term_mappings
-        profile["pending_terms"] = pending_terms
-        return profile
-
-    await state_mutate(_PROFILE_SCOPE, scope_key, _mutate)
-    logger.debug(i18n_t("log.memory.groupprofile_scope_key_vocabulary_update", scope_key=scope_key, mappings=mappings))
-
-
 async def get_term_mappings(scope_key: str) -> Dict[str, str]:
     """获取群组的词汇映射表。"""
     profile = await get_group_profile(scope_key)

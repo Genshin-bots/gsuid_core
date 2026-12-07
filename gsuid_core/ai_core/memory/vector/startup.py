@@ -1,19 +1,28 @@
 """schema_v2 记忆 Qdrant 集合初始化。
 
 三个活跃集合：``memory_episodes / memory_entities / memory_edges``。
-统一建立 ``scope_key``（KEYWORD）与 ``valid_at_ts``（FLOAT）Payload 索引。
+统一建立 ``scope_key``（KEYWORD）与 ``valid_at_ts``（FLOAT）Payload 索引，
+并按集合补齐 ``entity_kind`` / ``target_entity_kind`` 过滤索引。
 """
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 
-from .ops import MEMORY_COLLECTIONS, MEMORY_ENTITIES_COLLECTION
+from .ops import MEMORY_COLLECTIONS, MEMORY_EDGES_COLLECTION, MEMORY_ENTITIES_COLLECTION
 
 
 def _vector_names_for_collection(collection_name: str) -> tuple[str, ...]:
     if collection_name == MEMORY_ENTITIES_COLLECTION:
         return ("name_dense", "summary_dense")
     return ("dense",)
+
+
+def _extra_keyword_indexes(collection_name: str) -> tuple[str, ...]:
+    if collection_name == MEMORY_ENTITIES_COLLECTION:
+        return ("entity_kind",)
+    if collection_name == MEMORY_EDGES_COLLECTION:
+        return ("target_entity_kind",)
+    return ()
 
 
 async def ensure_memory_collections() -> None:
@@ -84,6 +93,7 @@ async def ensure_memory_collections() -> None:
                 for field_name, schema in (
                     ("scope_key", PayloadSchemaType.KEYWORD),
                     ("valid_at_ts", PayloadSchemaType.FLOAT),
+                    *((field, PayloadSchemaType.KEYWORD) for field in _extra_keyword_indexes(name)),
                 ):
                     await refreshed_client.create_payload_index(
                         collection_name=name,
@@ -94,7 +104,7 @@ async def ensure_memory_collections() -> None:
             else:
                 for vector_name in _vector_names_for_collection(name):
                     await ensure_vector_on_disk(name, vector_name)
-                await ensure_payload_indexes(name, ["scope_key", "valid_at_ts"])
+                await ensure_payload_indexes(name, ["scope_key", "valid_at_ts", *_extra_keyword_indexes(name)])
                 logger.debug(t("log.memory.qdrant_collection_exists_configured", name=name))
         except Exception as e:
             if isinstance(e, RuntimeError):

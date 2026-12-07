@@ -85,6 +85,15 @@ async def init_memory_system():
     except Exception as e:
         logger.warning(t("log.memory.alias_cleanup_fail", e=e))
 
+    # 2.7 存量实体开放标签接地、膨胀摘要压缩与边向量富化（仅开启记忆时后台限速执行，零阻塞）
+    if ai_config.get_config("enable_memory").data:
+        try:
+            from gsuid_core.ai_core.migrations.memory_entity_grounding_v1 import migrate_memory_entity_grounding_v1
+
+            await migrate_memory_entity_grounding_v1(spawn_background=True)
+        except Exception as e:
+            logger.warning(t("log.memory.grounding_migration_fail", e=e))
+
     # 3. 启动 IngestionWorker 后台任务（主事件循环上的 task，LLM 调用为
     # await 网络 I/O 不阻塞循环；独立线程双循环架构曾因跨循环取消击穿主循环，已废弃）
     global _ingestion_worker
@@ -155,10 +164,23 @@ def peek_ingestion_buffers(scope_keys: Collection[str]) -> list["ObservationReco
 
 @on_core_shutdown(priority=20)
 async def shutdown_memory_system():
-    """关闭记忆系统后台摄入任务。
+    """关闭记忆系统后台摄入与迁移任务。
 
-    priority=20 保证在数据库引擎 dispose 之前完成关闭前的最后一次 flush。
+    priority=20 保证在数据库引擎 dispose 之前完成取消/flush。
     """
+    try:
+        from gsuid_core.ai_core.migrations.memory_entity_grounding_v1 import stop_grounding_migration
+
+        await stop_grounding_migration()
+    except Exception as e:
+        logger.warning(t("log.memory.grounding_migration_fail", e=e))
+    try:
+        from gsuid_core.ai_core.migrations.memory_nondestructive_v2_1 import stop_v2_1_backfill
+
+        await stop_v2_1_backfill()
+    except Exception as e:
+        logger.warning(t("log.memory.v2_1_vector_backfill_fail", e=e))
+
     global _ingestion_worker
     if _ingestion_worker is None:
         return

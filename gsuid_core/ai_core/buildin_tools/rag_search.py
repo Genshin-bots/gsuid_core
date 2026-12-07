@@ -291,10 +291,15 @@ def _deps_memory_intent(ctx: RunContext[ToolContext]) -> str:
     return value if isinstance(value, str) and value else "point_latest"
 
 
-def _query_key(query: str, kinds: FrozenSet[CogKind], memory_intent: str = "point_latest") -> str:
-    """归一化后的 query + kinds + 记忆模态作为去重键。"""
+def _query_key(
+    query: str,
+    kinds: FrozenSet[CogKind],
+    memory_intent: str = "point_latest",
+    entity_kind: str = "",
+) -> str:
+    """归一化后的 query + kinds + 记忆模态 + 实体类别作为去重键。"""
     normalized = "".join(query.split()).lower()
-    return f"{normalized}|{','.join(sorted(k.value for k in kinds))}|{memory_intent}"
+    return f"{normalized}|{','.join(sorted(k.value for k in kinds))}|{memory_intent}|{entity_kind}"
 
 
 def _page_key(
@@ -302,10 +307,11 @@ def _page_key(
     kinds: FrozenSet[CogKind],
     offset: int,
     memory_intent: str = "point_latest",
+    entity_kind: str = "",
 ) -> str:
     """同一问法的不同页不是同一次调用。同一页重调才短路。"""
     start = offset if offset > 0 else 0
-    return f"{_query_key(query, kinds, memory_intent)}@{start}"
+    return f"{_query_key(query, kinds, memory_intent, entity_kind)}@{start}"
 
 
 def _cached_pool(extra: object, pool_key: str) -> list[CognitiveHit] | None:
@@ -395,22 +401,28 @@ def _scope_from_ctx(ctx: RunContext[ToolContext]) -> CogScope:
 )
 async def search_cognition(
     ctx: RunContext[ToolContext],
-    query: str,
+    query: str = "",
     kinds: Optional[str | list[str]] = None,
     limit: int = 64,
     offset: int = 0,
     intent: Optional[str] = None,
+    entity_kind: Optional[str] = None,
     source_seq: int = 0,
 ) -> str:
-    """回想记忆、偏好、知识库与落盘产物（不查外网；知识库全文用 read_handle；填槽查「用户ID+槽位」）。
+    """回想过往记忆、故事线、手账归档、偏好、知识库与落盘产物（不查外网；知识库全文用 read_handle）。
+
+    遇到隐含/指代/猜谜式问句时，先把 query 改写成声明式检索词（对象/地点/事件/类别）再查；
+    需要按类别跨时间排查（无论几天前还是一年前）可填 entity_kind（location/person/project/item/org/concept/event）；
+    跨月或年度回顾填 intent="broad_summary"。
 
     Args:
         ctx: 上下文
-        query: 关键词（保留专名/数字）
+        query: 声明式关键词（保留专名/数字；传 entity_kind 时可简短或留空）
         kinds: 类型过滤（逗号分隔串或列表），留空查全部
         limit: 候选深度(≤48)
         offset: 翻页偏移
         intent: point_latest/version_diff/timeline_order/broad_summary
+        entity_kind: 按实体大类跨时间检索（location/person/project/item/org/concept/event）
         source_seq: 合批轮按说话人查时填消息序号
     """
     from gsuid_core.ai_core.buildin_tools.call_tool import bind_run_context_caller
@@ -422,6 +434,21 @@ async def search_cognition(
     scope = _scope_from_ctx(ctx)
     if not scope.user_id:
         return "⚠️ 无用户上下文，拒绝检索（防跨用户泄漏）。"
+    from gsuid_core.ai_core.cognition.facade import normalize_entity_kind_filter
+
+    norm_kind = normalize_entity_kind_filter(entity_kind)
+    raw_kind = (entity_kind or "").strip()
+    if raw_kind and not norm_kind:
+        return (
+            f"⚠️ 不支持的 entity_kind={raw_kind!r}，"
+            "可选值：location/person/project/item/org/concept/event（不需要按类过滤请留空）。"
+        )
+    query = query.strip()
+    if not query and not norm_kind:
+        return (
+            "⚠️ 请至少提供 query 检索词，或通过 entity_kind 指定实体大类"
+            "（location/person/project/item/org/concept/event）。"
+        )
     raw_kind_names: set[str] = set()
     if isinstance(kinds, str):
         raw_kind_names = {part.strip() for part in kinds.split(",") if part.strip()}
@@ -436,7 +463,7 @@ async def search_cognition(
     seen = _seen_queries(ctx)
     start = offset if offset > 0 else 0
     page_intent = intent or _deps_memory_intent(ctx)
-    key = _page_key(query, selected, start, page_intent)
+    key = _page_key(query, selected, start, page_intent, norm_kind)
     if key in seen:
         prev = seen[key]
         same = f"结果同上：{prev}" if prev != _NO_MATERIAL else "仍无可用材料"
@@ -463,7 +490,7 @@ async def search_cognition(
     search_q = strip_trigger_words(search_q, persona_name or None)
     search_q = _append_alias_canonicals(search_q)
 
-    pool_key = _query_key(search_q, selected, page_intent)
+    pool_key = _query_key(search_q, selected, page_intent, norm_kind)
     hits = _cached_pool(ctx.deps.extra, pool_key)
     if hits is None:
         # limit 不再决定页宽。池子只为后面的 offset 留高命中，不整页交出去。
@@ -476,6 +503,7 @@ async def search_cognition(
             memory_intent=page_intent,
             speaker_names=speaker_names,
             member_query=strip_clock_lines(query) or query,
+            entity_kind=norm_kind,
         )
         _store_pool(ctx.deps.extra, pool_key, hits)
     page, next_offset = page_at(line_pages(hits), start)
@@ -483,16 +511,19 @@ async def search_cognition(
 
     # 路径卡和知识目录只跟第一页。后面的页再挂全文，主会话会被同一篇占满。
     rows = knowledge_catalog(hits) if start == 0 and CogKind.KNOWLEDGE in selected else []
-    if start == 0 and CogKind.KNOWLEDGE in selected:
+    if start == 0 and CogKind.KNOWLEDGE in selected and search_q:
         expansion = await expand_hub(search_q, hits, scope=scope)
     else:
         expansion = None
     from gsuid_core.ai_core.content_guard import wrap_untrusted
 
+    display_q = query.strip() or f"entity_kind={norm_kind}"
     trusted = [h for h in page if h.kind is CogKind.OUTBOUND]
     others = [h for h in page if h.kind is not CogKind.OUTBOUND]
-    trusted_block = render_cognition_block(query, trusted, header="出站（可信）") if trusted else ""
-    hits_block = render_cognition_block(query, others, hint_query=search_q, coverage_note=True)
+    trusted_block = render_cognition_block(display_q, trusted, header="出站（可信）") if trusted else ""
+    hits_block = render_cognition_block(
+        display_q, others, hint_query=search_q or display_q, coverage_note=bool(search_q)
+    )
     card = render_expand_result(query, expansion) if expansion is not None else ""
     catalog = await _render_catalog(rows)
     if not page and not card and not catalog:

@@ -31,7 +31,6 @@ from .types import (
     Edge,
     Entity,
     Episode,
-    Category,
     RetrievalMeta,
     ThreadSummary,
     MemoryEventCue,
@@ -113,7 +112,7 @@ def _sensitive_fact_hit(fact: str, extra_terms: Sequence[str] = ()) -> bool:
 
 
 def fact_dedup_sig(fact: str) -> str:
-    """规范化事实前 24 字指纹，供长期记忆块与人物锚点块共用去重。"""
+    """规范化事实前 24 字指纹，供长期记忆块去重。"""
     return fact.strip().lower().replace(" ", "")[:24]
 
 
@@ -570,7 +569,6 @@ class MemoryContext:
     entities: list[Entity] = field(default_factory=list)
     edges: list[Edge] = field(default_factory=list)
     events: list[MemoryEventCue] = field(default_factory=list)
-    categories: list[Category] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
     preferences: list[PreferencePrompt] = field(default_factory=list)
     retrieval_meta: RetrievalMeta = field(
@@ -586,6 +584,7 @@ class MemoryContext:
     order_stages: list[Episode] = field(default_factory=list)
     pool_ids: list[str] = field(default_factory=list)
     inject_ids: list[str] = field(default_factory=list)
+    injected_edge_ids: list[str] = field(default_factory=list)
     skeleton_ids: list[str] = field(default_factory=list)
     covered: bool = False
     cover_ids: frozenset[str] = field(default_factory=frozenset)
@@ -688,9 +687,10 @@ class MemoryContext:
         query: str,
         *,
         now: datetime | None = None,
-        exclude_edge_ids: frozenset[str] = frozenset(),
-        exclude_fact_sigs: frozenset[str] = frozenset(),
         relevance_floor: float | None = None,
+        dense_only_floor: float | None = None,
+        max_facts: int | None = None,
+        facts_header: str | None = None,
         speaker_names: Sequence[str] = (),
         persona_surfaces: Sequence[str] = (),
     ) -> tuple[str | None, frozenset[str]]:
@@ -757,6 +757,7 @@ class MemoryContext:
                 dense_score=edge_dense,
                 rerank_score=edge_rerank,
                 floor=relevance_floor,
+                dense_only_floor=dense_only_floor,
                 speaker_names=speaker_names,
                 persona_surfaces=persona_surfaces,
             )
@@ -801,8 +802,6 @@ class MemoryContext:
             if expired_at and expired_at < now_ts and not keep_versions:
                 continue
             is_conflict_member = bool(eid and eid in contradicted_ids) or state == "contradicted"
-            if not is_conflict_member and eid and eid in exclude_edge_ids:
-                continue
             if e["weight"] < memory_config.min_edge_weight and not is_conflict_member:
                 continue
             fact = _complete_fact_subject(e["fact"], e["source_name"])
@@ -822,7 +821,7 @@ class MemoryContext:
             ):
                 continue
             sig = fact_dedup_sig(fact)
-            if not is_conflict_member and (sig in seen_facts or sig in exclude_fact_sigs):
+            if not is_conflict_member and sig in seen_facts:
                 continue
             if not is_conflict_member and allow_template_fold:
                 ts_cur = coalesce_ts(e)
@@ -845,7 +844,7 @@ class MemoryContext:
 
         ordered_pairs: list[tuple[Edge, str]] = []
         emitted_ids: set[str] = set()
-        max_inject = memory_config.fact_max_inject
+        max_inject = max_facts if max_facts is not None else memory_config.fact_max_inject
         for e, fact in eligible:
             eid = e["id"]
             if eid and eid in emitted_ids:
@@ -894,8 +893,9 @@ class MemoryContext:
         if not taken:
             return None, frozenset()
         emitted_pairs = ordered_pairs[: len(taken)]
+        self.injected_edge_ids = [e["id"] for e, _ in emitted_pairs if e["id"]]
         fact_anchors = _extract_fact_anchors(emitted_pairs)
-        header = "【核心事实 - 与当前问题相关】"
+        header = facts_header or "【核心事实 - 与当前问题相关】"
         if intent == "timeline_order":
             header += MEMORY_TIMELINE_ORDER_NOTE
         if has_conflict:
@@ -1281,16 +1281,19 @@ class MemoryContext:
         wrap_recall: bool = True,
         now: datetime | None = None,
         memory_intent: str | None = None,
-        exclude_edge_ids: frozenset[str] = frozenset(),
-        exclude_fact_sigs: frozenset[str] = frozenset(),
         recent_thread_text: str = "",
         speaker_names: Sequence[str] = (),
         persona_surfaces: Sequence[str] = (),
         relevance_floor: float | None = None,
+        dense_only_floor: float | None = None,
+        max_facts: int | None = None,
+        facts_header: str | None = None,
+        include_episodes: bool = True,
     ) -> str:
         intent = memory_intent or self.memory_intent
         parts: list[str] = []
         self.inject_ids = []
+        self.injected_edge_ids = []
         self.skeleton_ids = []
 
         if self.low_evidence:
@@ -1319,9 +1322,10 @@ class MemoryContext:
             current_speaker_ids,
             query,
             now=now,
-            exclude_edge_ids=exclude_edge_ids,
-            exclude_fact_sigs=exclude_fact_sigs,
             relevance_floor=relevance_floor,
+            dense_only_floor=dense_only_floor,
+            max_facts=max_facts,
+            facts_header=facts_header,
             speaker_names=speaker_names,
             persona_surfaces=persona_surfaces,
         )
@@ -1334,17 +1338,7 @@ class MemoryContext:
             if taken:
                 parts.append(f"【陈述不一致】{MEMORY_CONFLICT_NOTE}\n" + "\n".join(taken))
 
-        if self.categories:
-            cats = [c for c in self.categories if (not query or (c["name"] and c["name"] in query))]
-            if cats:
-                cat_budget = int(max_chars * 0.15)
-                sorted_cats = sorted(cats, key=lambda c: c["layer"], reverse=True)
-                cat_lines = [f"• [L{c['layer']}] {c['name']}: {(c['summary'] or '')[:100]}" for c in sorted_cats[:6]]
-                taken = _take_lines(cat_lines, cat_budget)
-                if taken:
-                    parts.append("【语义类目摘要】\n" + "\n".join(taken))
-
-        if self.episodes:
+        if include_episodes and self.episodes:
             pref_used = (len(pref_block) + 2) if pref_block else 0
             used = sum(len(p) for p in parts) + 2 * len(parts) + pref_used + _UNTRUSTED_WRAP_OVERHEAD
             ep_budget = max_chars - used
@@ -1383,6 +1377,7 @@ class MemoryContext:
             budget = max_chars - (len(pref_block) + 2 if pref_block else 0) - _UNTRUSTED_WRAP_OVERHEAD
             if budget <= len(marker):
                 recall_text = ""
+                self.injected_edge_ids = []
             elif len(recall_text) > budget:
                 recall_text = recall_text[: budget - len(marker)] + marker
             if recall_text:

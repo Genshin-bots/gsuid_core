@@ -66,7 +66,7 @@ async def _rerank_edges(
     rr = reranker_factory() if reranker_factory is not None else get_reranker()
     if rr is None:
         return items[:top_k]
-    texts = [item["fact"] for item in items]
+    texts = [item["index_text"] if ("index_text" in item and item["index_text"]) else item["fact"] for item in items]
     scores = list(await _run_sync_rerank(rr, query, texts))
     if len(scores) != len(items):
         return items[:top_k]

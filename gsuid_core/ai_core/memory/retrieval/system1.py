@@ -66,29 +66,44 @@ async def system1_search(
     *,
     dm_user_id: str = "",
     dm_user_entity_ids: Sequence[str] = (),
+    include_episodes: bool = True,
+    include_entities: bool = True,
+    entity_kinds: Sequence[str] | None = None,
 ) -> System1Result:
     """对 scope_keys 中所有 Scope 执行向量检索（私聊跨群自动下推属主过滤）。"""
     uid = dm_user_id.strip()
     group_scopes = [sk for sk in scope_keys if sk.startswith("group:")]
     personal_scopes = [sk for sk in scope_keys if not sk.startswith("group:")]
+    ek_filter = [k for k in entity_kinds if k] if entity_kinds else None
 
     if uid and group_scopes:
         ep_tasks = []
-        if personal_scopes:
-            ep_tasks.append(search_episodes(query, personal_scopes, top_k=top_k))
-        ep_tasks.append(search_episodes(query, group_scopes, top_k=top_k, speaker_id=uid))
+        if include_episodes:
+            if personal_scopes:
+                ep_tasks.append(search_episodes(query, personal_scopes, top_k=top_k))
+            ep_tasks.append(search_episodes(query, group_scopes, top_k=top_k, speaker_id=uid))
 
         edge_tasks = []
         if personal_scopes:
-            edge_tasks.append(search_edges(query, personal_scopes, top_k=top_k * 2))
+            edge_tasks.append(search_edges(query, personal_scopes, top_k=top_k * 2, target_entity_kinds=ek_filter))
         if dm_user_entity_ids:
             edge_tasks.append(
-                search_edges(query, group_scopes, top_k=top_k * 2, entity_ids_any=list(dm_user_entity_ids))
+                search_edges(
+                    query,
+                    group_scopes,
+                    top_k=top_k * 2,
+                    entity_ids_any=list(dm_user_entity_ids),
+                    target_entity_kinds=ek_filter,
+                )
             )
 
-        ent_task = search_entities(query, personal_scopes, top_k=top_k * 2) if personal_scopes else None
+        ent_task = (
+            search_entities(query, personal_scopes, top_k=top_k * 2, entity_kinds=ek_filter)
+            if (include_entities and personal_scopes)
+            else None
+        )
 
-        ep_batches = await asyncio.gather(*ep_tasks)
+        ep_batches = await asyncio.gather(*ep_tasks) if ep_tasks else []
         edge_batches = await asyncio.gather(*edge_tasks) if edge_tasks else []
         entities = await ent_task if ent_task is not None else []
 
@@ -98,11 +113,34 @@ async def system1_search(
         edges: list[Edge] = []
         for batch in edge_batches:
             edges = _merge_edges_by_score(edges, batch, top_k * 2)
-    else:
+    elif include_episodes and include_entities:
         episodes, entities, edges = await asyncio.gather(
             search_episodes(query, scope_keys, top_k=top_k),
-            search_entities(query, scope_keys, top_k=top_k * 2),
-            search_edges(query, scope_keys, top_k=top_k * 2),
+            search_entities(query, scope_keys, top_k=top_k * 2, entity_kinds=ek_filter),
+            search_edges(query, scope_keys, top_k=top_k * 2, target_entity_kinds=ek_filter),
+        )
+    elif include_episodes:
+        entities = []
+        episodes, edges = await asyncio.gather(
+            search_episodes(query, scope_keys, top_k=top_k),
+            search_edges(query, scope_keys, top_k=top_k * 2, target_entity_kinds=ek_filter),
+        )
+    elif include_entities:
+        episodes = []
+        entities, edges = await asyncio.gather(
+            search_entities(query, scope_keys, top_k=top_k * 2, entity_kinds=ek_filter),
+            search_edges(query, scope_keys, top_k=top_k * 2, target_entity_kinds=ek_filter),
+        )
+    else:
+        episodes = []
+        entities = []
+        edges = await search_edges(query, scope_keys, top_k=top_k * 2, target_entity_kinds=ek_filter)
+
+    if not include_entities:
+        return System1Result(
+            episodes=episodes[:top_k],
+            entities=[],
+            edges=edges[: top_k * 2],
         )
 
     entity_ids_from_search: set[str] = {e["id"] for e in entities}

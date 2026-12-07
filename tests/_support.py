@@ -49,6 +49,8 @@ async def isolated_sqlite_db(
         connect_args={"check_same_thread": False, "timeout": 5.0},
     )
     maker = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    monkeypatch.setattr(base_models, "DB_PATH", db_path)
+    monkeypatch.setattr(base_models, "db_url", str(db_path))
     monkeypatch.setattr(base_models, "engine", engine)
     monkeypatch.setattr(base_models, "async_maker", maker)
     if patch_is_sqlite:

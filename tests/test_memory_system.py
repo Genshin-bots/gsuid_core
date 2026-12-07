@@ -587,10 +587,8 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
     assert mem_kit.should_prefetch_memory(dm_ctx) is True
     assert mem_kit.should_prefetch_memory(grp_lurk_ctx) is False
     assert mem_kit.should_prefetch_memory(grp_call_ctx) is True
-
-    normal_cap = inject_memory_cap()
-    monkeypatch.setattr(MemoryConfig, "evidence_mode", property(lambda _self: True))
-    assert inject_memory_cap() == normal_cap
+    assert inject_memory_cap() >= 200
+    assert not hasattr(MemoryConfig, "evidence_mode")
 
     # is_relevant 三路判定：单项有 rerank_score 时以精排为准；无 rerank_score 时回退 dense_score；最后看词面命中
     assert is_relevant(query="你好", text="完全无关旧事", dense_score=0.90, rerank_score=0.10, floor=0.45) is False
@@ -755,10 +753,6 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
     edge_same_tpl_other["fact"] = "买了3张演唱会门票。"
     edge_same_tpl_other["valid_at_ts"] = ts_new
     edge_same_tpl_other["score"] = 0.86
-    edge_anchor_dup = _mk_edge("e_anchor_dup", "group:group_1")
-    edge_anchor_dup["fact"] = "测试用户A 养了一只三花猫。"
-    edge_anchor_dup["valid_at_ts"] = ts_new
-    edge_anchor_dup["score"] = 0.90
     edge_real = _mk_edge("e_real", "group:group_1")
     edge_real["source_name"] = "测试用户A"
     edge_real["fact"] = "测试用户A 正在调试 AlphaBox 设备固件。"
@@ -782,7 +776,6 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
             edge_tpl_new,
             edge_other_spk,
             edge_same_tpl_other,
-            edge_anchor_dup,
             edge_real,
             edge_expired,
         ],
@@ -791,9 +784,8 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
         2000,
         query="那个设备怎么样了",
         wrap_recall=False,
-        exclude_edge_ids=frozenset({"e_anchor_dup"}),
     )
-    assert "三花猫" not in pruned_txt and "已过期临时状态" not in pruned_txt
+    assert "已过期临时状态" not in pruned_txt
     assert "2025年11月25日" in pruned_txt and "2025年11月9日" not in pruned_txt
     assert "测试用户B买了2张演唱会门票" in pruned_txt and "测试用户C买了3张演唱会门票" in pruned_txt
     assert "[2025-11-25] [2025-11-25]" not in pruned_txt
@@ -2618,34 +2610,42 @@ def test_phase2_anti_pollution_five_state_algebra_and_lossless_lifecycle(
     asyncio.run(scenario())
 
 
-def test_phase3_anchor_lore_retrieval_time_ordering_and_dossier_privacy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """人物锚点直注隔离、中英文事件时间解析、全跨度均匀采样、撤回标注、单出口偏好与 lookup_person_memory 隐私。"""
+def test_phase3_memory_cognition_grounding_and_dossier_privacy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1~P3 统一记忆架构：实体接地防膨胀、极简 H05、跨类/故事线/手账检索隐私、手账融合与存量断点迁移。"""
     import gsuid_core.ai_core.memory.identity as identity_mod
     import gsuid_core.ai_core.memory.database.models as mem_models
     import gsuid_core.ai_core.buildin_tools.memory_dossier as dossier_mod
-    import gsuid_core.ai_core.memory.retrieval.anchor_lore as anchor_mod
     from gsuid_core.ai_core.control.lines import (
-        ANCHOR_LORE_HEADER,
+        MEMORY_H05_FACTS_HEADER,
         MEMORY_RUMOR_UNCONFIRMED_TAG,
         MEMORY_RETRACTED_EPISODE_PREFIX,
     )
     from gsuid_core.ai_core.memory.privacy import parse_iso_ts
     from gsuid_core.ai_core.self_cognition import load_speaker_preference_tail
-    from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemEntity, AIMemThread
+    from gsuid_core.ai_core.memory.vector.ops import resolve_edge_anchor, build_edge_index_text
+    from gsuid_core.ai_core.memory.database.models import (
+        AIMemEdge,
+        AIMemEntity,
+        AIMemThread,
+        merge_entity_tags,
+        merge_entity_summary,
+    )
     from gsuid_core.ai_core.buildin_tools.visibility import (
         mark_find_tools_recalled,
         visible_when_timeline_query,
     )
     from gsuid_core.ai_core.memory.database.preference import AIMemPreference
+    from gsuid_core.ai_core.memory.retrieval.relevance import (
+        is_pure_chitchat_query,
+        extract_query_content_tokens,
+    )
     from gsuid_core.ai_core.memory.retrieval.event_time import effective_event_at, event_at_from_text
     from gsuid_core.ai_core.memory.retrieval.prompt_render import (
         MemoryContext,
         _take_uniform_span_lines,
     )
 
-    # 1) 中英文事件时间解析 + effective_event_at 标准时间戳解析 + 全跨度均匀采样 + 撤回片段标注 + 时间线工具可见性
+    # 1) 中英文事件时间解析 + P1 实体封顶/标签归一化/富化索引 + P2 纯寒暄短路与极简 H05
     ref = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
     d_ago = event_at_from_text("2个月前去杭州玩过", ref)
     d_ymd = event_at_from_text("2025年3月5日正式入职", ref)
@@ -2663,6 +2663,116 @@ def test_phase3_anchor_lore_retrieval_time_ordering_and_dossier_privacy(
         _episode("ep_ts_10", "测试用户A(1): 我昨天买了咖啡", "group:200000001", valid_at="2026-11-27")
     ).startswith("2026-11-26")
     assert parse_iso_ts("2026-11-27 12:34:56 UTC") > 0.0
+
+    assert (
+        merge_entity_summary("原始身份说明超过十二个字", "新聊的一次性流水", is_speaker=True)
+        == "原始身份说明超过十二个字"
+    )
+    assert merge_entity_summary("群友", "测试群活跃成员，负责开发", is_speaker=True) == "测试群活跃成员，负责开发"
+    assert len(merge_entity_summary("", "甲" * 200, is_speaker=True)) == 80
+    assert merge_entity_summary("短定义", "更完整的上位归属定义", is_speaker=False) == "更完整的上位归属定义"
+    assert (
+        merge_entity_summary("旧行一\n旧行二\n" + "废" * 130, "位于测试省的生态湿地景区", is_speaker=False)
+        == "位于测试省的生态湿地景区"
+    )
+    established_def = "位于测试省测试市的生态湿地自然保护景区，支持木栈道与环湖慢游。"
+    assert merge_entity_summary(established_def, "一" * 100, is_speaker=False) == established_def
+    # 迁移前无新摘要或过短片段严禁覆写存量膨胀摘要；双行非膨胀摘要不被覆写；超长新定义截断后允许升级短定义。
+    legacy_bloat = "存量长摘要" * 40
+    assert merge_entity_summary(legacy_bloat, "", is_speaker=True) == legacy_bloat
+    assert merge_entity_summary(legacy_bloat, "", is_speaker=False) == legacy_bloat
+    assert merge_entity_summary(legacy_bloat, "六字短句哦哦", is_speaker=True) == legacy_bloat
+    assert (
+        merge_entity_summary("测试省湿地景区\n木栈道很美", "一个景点名哦", is_speaker=False)
+        == "测试省湿地景区\n木栈道很美"
+    )
+    valid_95 = "测试省测试市生态景区：" + "优" * 84
+    assert merge_entity_summary("短定义", valid_95, is_speaker=False) == valid_95
+    assert len(merge_entity_summary("短定义", "丙" * 150, is_speaker=False)) == 120
+    assert len(merge_entity_summary("", "乙" * 200, is_speaker=False)) == 120
+    merged_t = merge_entity_tags(
+        ["location"],
+        ["测试省", "测试市", "景区", "湿地", "A", "B", "C", "D", "E"],
+        is_speaker=False,
+        entity_kind="location",
+    )
+    assert "location" not in merged_t and len(merged_t) == 8 and merged_t[0] == "测试省"
+    idx_txt = build_edge_index_text(
+        "测试用户A规划去测试湿地游玩",
+        target_kind="location",
+        target_tags=["location", "测试省", "景区"],
+        target_summary="位于测试省的生态湿地",
+    )
+    assert "测试省" in idx_txt and "生态湿地" in idx_txt
+    assert build_edge_index_text("测试用户A说了话", target_kind="speaker", target_tags=["speaker"]) == "测试用户A说了话"
+    # 目标为普通 person 且 fact 提及非人物实体（如地点）时，应优先锚定非人物实体补充上位标签。
+    e_person = AIMemEntity(
+        id="p1", qdrant_id="p1", scope_key="g", name="助手甲", summary="", tag=["person"], entity_kind="person"
+    )
+    e_loc = AIMemEntity(
+        id="l1",
+        qdrant_id="l1",
+        scope_key="g",
+        name="测试湿地",
+        summary="生态湿地景区",
+        tag=["测试省", "湿地"],
+        entity_kind="location",
+    )
+    akind, aidx = resolve_edge_anchor(
+        "测试用户A请助手甲规划测试湿地游玩方案", "spk1", "p1", {"p1": e_person, "l1": e_loc}, [e_person, e_loc]
+    )
+    assert akind == "location" and "测试省" in aidx and "生态湿地景区" in aidx
+
+    assert is_pure_chitchat_query("早上好") is True
+    assert is_pure_chitchat_query("哈哈哈哈收到") is True
+    assert is_pure_chitchat_query("测试人格早安", persona_surfaces=("测试人格",)) is True
+    assert is_pure_chitchat_query("测试人格早", persona_surfaces=("测试人格",)) is True
+    assert is_pure_chitchat_query("测试人格嗨", persona_surfaces=("测试人格",)) is True
+    assert is_pure_chitchat_query("测试人格", persona_surfaces=("测试人格",)) is True
+    assert is_pure_chitchat_query("测试人格！", persona_surfaces=("测试人格",)) is True
+    assert is_pure_chitchat_query("？") is False
+    assert is_pure_chitchat_query("测试人格？", persona_surfaces=("测试人格",)) is False
+    assert is_pure_chitchat_query("测试人格猫", persona_surfaces=("测试人格",)) is False
+    assert is_pure_chitchat_query("今天项目进度怎么样") is False
+    # 真实短问句/单字实词/双字母缩写严禁被误判为纯寒暄；混合大小写词不被拆碎。
+    for real_q in (
+        "我叫什么",
+        "我是谁",
+        "我的猫呢",
+        "我去了哪里",
+        "最近有什么事情",
+        "我的PR怎么样了",
+        "记得我吗",
+        "收到？",
+    ):
+        assert is_pure_chitchat_query(real_q) is False, real_q
+    mixed_toks = extract_query_content_tokens("我的PR和ABCdef怎么样了")
+    assert "PR" in mixed_toks and "ABCdef" in mixed_toks
+
+    h05_edges = []
+    for i in range(7):
+        ed = _mk_edge(f"h05_e{i}", "group:200000001")
+        ed["fact"] = f"测试用户A记录了第{i}条高置信事实"
+        ed["score"] = 0.60 - i * 0.005
+        ed["dense_score"] = 0.60 - i * 0.005
+        h05_edges.append(ed)
+    ed_mid = _mk_edge("h05_mid", "group:200000001")
+    ed_mid["fact"] = "测试用户A无关中等余弦噪声"
+    ed_mid["score"] = 0.50
+    ed_mid["dense_score"] = 0.50
+    h05_ep = _episode("h05_ep", "测试用户A: 很长的对话原文不应出现在极简H05", "group:200000001", score=0.95)
+    h05_txt = MemoryContext(edges=[*h05_edges, ed_mid], episodes=[h05_ep]).to_prompt_text(
+        2000,
+        query="看看情况",
+        wrap_recall=False,
+        dense_only_floor=0.55,
+        max_facts=5,
+        facts_header=MEMORY_H05_FACTS_HEADER,
+        include_episodes=False,
+    )
+    assert MEMORY_H05_FACTS_HEADER in h05_txt
+    assert "很长的对话原文" not in h05_txt and "无关中等余弦噪声" not in h05_txt
+    assert h05_txt.count("[记录 #") == 5
 
     lines_10 = [f"事件行{i:02d}" for i in range(10)]
     sampled = _take_uniform_span_lines(lines_10, budget=25)
@@ -2689,24 +2799,47 @@ def test_phase3_anchor_lore_retrieval_time_ordering_and_dossier_privacy(
     mark_find_tools_recalled(ctx_plain.deps, "read_session")
     assert visible_when_timeline_query(ctx_plain) is True
 
-    # 2) Anchor Lore 群隔离 + 私聊本人单向汇聚 + lookup_person_memory + 单出口偏好上限
-    async def scenario() -> None:
+    # 2) 收口后的成员档案/跨类图谱/手账隔离 + lookup_person_memory + 单出口偏好 + 手账融合 + P3 断点迁移
+    async def scenario() -> str:
+        from gsuid_core.ai_core.database.models import AIAutonomyActivity
+        from gsuid_core.ai_core.planning.models import AIAgentTask
+
+        del AIAutonomyActivity, AIAgentTask
         async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="phase3_anchor.db") as (_engine, maker):
+            import gsuid_core.ai_core.journal.dream as dream_mod
+            import gsuid_core.ai_core.journal.storage as j_storage
+            import gsuid_core.ai_core.state_store.store as state_store_mod
+            import gsuid_core.ai_core.memory.database.bulk_ops as bulk_ops_mod
+            import gsuid_core.ai_core.migrations.memory_entity_grounding_v1 as gm_mod
+            from gsuid_core.ai_core.cognition.types import CogKind, CogScope
+            from gsuid_core.ai_core.cognition.facade import (
+                _HitBag,
+                _append_thread_hits,
+                _append_preference_hits,
+                _append_entity_kind_hits,
+                _collect_journal_hits_sync,
+                _append_member_dossier_hits,
+                normalize_entity_kind_filter,
+            )
+
             monkeypatch.setattr(identity_mod, "async_maker", maker)
             monkeypatch.setattr(mem_models, "async_maker", maker)
-            monkeypatch.setattr(anchor_mod, "async_maker", maker)
             monkeypatch.setattr(dossier_mod, "async_maker", maker)
+            monkeypatch.setattr(state_store_mod, "_table_ensured", False)
 
             async def _fake_user_groups(_uid: str, **_kw: object) -> list[str]:
                 return ["group:200000001", "group:200000002"]
 
             monkeypatch.setattr(dossier_mod, "resolve_user_group_scopes", _fake_user_groups)
+            monkeypatch.setattr("gsuid_core.ai_core.memory.privacy.resolve_user_group_scopes", _fake_user_groups)
 
             now = datetime.now(timezone.utc)
+            one_year_ago = now - timedelta(days=365)
             ent_a_g1 = AIMemEntity(
                 id="a_g1",
                 scope_key="group:200000001",
                 name="测试用户A",
+                summary="冗长测试档案" * 40,
                 user_id="100000001",
                 is_speaker=True,
                 entity_kind="speaker",
@@ -2741,6 +2874,27 @@ def test_phase3_anchor_lore_retrieval_time_ordering_and_dossier_privacy(
                 entity_kind="speaker",
                 qdrant_id="c_g2",
             )
+            ent_loc_old = AIMemEntity(
+                id="loc_old",
+                scope_key="group:200000001",
+                name="测试湿地",
+                summary="游玩目的地",
+                tag=["location"],
+                is_speaker=False,
+                entity_kind="location",
+                qdrant_id="qid_loc_old",
+                updated_at=one_year_ago,
+            )
+            ent_loc_other = AIMemEntity(
+                id="loc_other_g2",
+                scope_key="group:200000002",
+                name="测试海岛",
+                summary="某海岛景点",
+                tag=["海岛"],
+                is_speaker=False,
+                entity_kind="location",
+                qdrant_id="loc_other_g2",
+            )
             async with maker() as session:
                 session.add_all(
                     [
@@ -2748,6 +2902,8 @@ def test_phase3_anchor_lore_retrieval_time_ordering_and_dossier_privacy(
                         ent_b_g1,
                         ent_a_g2,
                         ent_c_g2,
+                        ent_loc_old,
+                        ent_loc_other,
                         AIMemEdge(
                             id="e_a_g1",
                             scope_key="group:200000001",
@@ -2757,6 +2913,50 @@ def test_phase3_anchor_lore_retrieval_time_ordering_and_dossier_privacy(
                             resolution_state="active",
                             valid_at=now,
                             qdrant_id="e_a_g1",
+                        ),
+                        AIMemEdge(
+                            id="e_a_old_loc",
+                            scope_key="group:200000001",
+                            fact="测试用户A一年前规划去测试湿地游玩",
+                            source_entity_id="a_g1",
+                            target_entity_id="a_g1",
+                            edge_kind="milestone",
+                            resolution_state="active",
+                            valid_at=one_year_ago,
+                            qdrant_id="e_a_old_loc",
+                        ),
+                        AIMemEdge(
+                            id="e_b_old_loc",
+                            scope_key="group:200000001",
+                            fact="测试用户B一年前也规划去测试湿地游玩",
+                            source_entity_id="b_g1",
+                            target_entity_id="b_g1",
+                            edge_kind="milestone",
+                            resolution_state="active",
+                            valid_at=one_year_ago,
+                            qdrant_id="e_b_old_loc",
+                        ),
+                        AIMemEdge(
+                            id="e_b_sens_loc",
+                            scope_key="group:200000001",
+                            fact="测试用户B在测试湿地生病住院确诊",
+                            source_entity_id="b_g1",
+                            target_entity_id="b_g1",
+                            edge_kind="milestone",
+                            resolution_state="active",
+                            valid_at=now - timedelta(hours=2),
+                            qdrant_id="e_b_sens_loc",
+                        ),
+                        AIMemEdge(
+                            id="e_a_recent_ms",
+                            scope_key="group:200000001",
+                            fact="测试用户A刚完成版本发布",
+                            source_entity_id="a_g1",
+                            target_entity_id="a_g1",
+                            edge_kind="milestone",
+                            resolution_state="active",
+                            valid_at=now - timedelta(hours=3),
+                            qdrant_id="e_a_recent_ms",
                         ),
                         AIMemEdge(
                             id="e_a_expired",
@@ -2792,9 +2992,9 @@ def test_phase3_anchor_lore_retrieval_time_ordering_and_dossier_privacy(
                         AIMemEdge(
                             id="e_c_g2",
                             scope_key="group:200000002",
-                            fact="测试用户C买了新相机",
+                            fact="测试用户C去了测试海岛拍风景",
                             source_entity_id="c_g2",
-                            target_entity_id="c_g2",
+                            target_entity_id="loc_other_g2",
                             resolution_state="active",
                             valid_at=now,
                             qdrant_id="e_c_g2",
@@ -2806,8 +3006,28 @@ def test_phase3_anchor_lore_retrieval_time_ordering_and_dossier_privacy(
                             summary="商量周六营地",
                             status="active",
                             participant_uids_json='["100000001","100000002"]',
-                            first_at=now,
-                            last_at=now,
+                            first_at=now - timedelta(hours=5),
+                            last_at=now - timedelta(hours=2),
+                        ),
+                        AIMemThread(
+                            id="th_g1_sens",
+                            scope_key="group:200000001",
+                            title="薪资与房贷压力",
+                            summary="讨论月薪和房贷还款",
+                            status="active",
+                            participant_uids_json='["100000002"]',
+                            first_at=now - timedelta(hours=4),
+                            last_at=now - timedelta(hours=1),
+                        ),
+                        AIMemThread(
+                            id="th_g1_year_old",
+                            scope_key="group:200000001",
+                            title="去年测试湿地行程",
+                            summary="讨论生态湿地路线",
+                            status="archived",
+                            participant_uids_json='["100000001"]',
+                            first_at=one_year_ago,
+                            last_at=one_year_ago,
                         ),
                     ]
                 )
@@ -2853,78 +3073,681 @@ def test_phase3_anchor_lore_retrieval_time_ordering_and_dossier_privacy(
                 )
                 await session.commit()
 
-            # 群聊直注：命中本群当前说话人 + 外号点名成员，严禁串入 B 群事实，且已到期短期边立即可见性失效
-            grp_anchor = await anchor_mod.build_anchor_lore_block("100000001", "200000001", "老B最近忙啥呢")
-            assert ANCHOR_LORE_HEADER in grp_anchor and "橘猫" in grp_anchor
-            assert "临时出差已过期" not in grp_anchor
-            assert f"{MEMORY_RUMOR_UNCONFIRMED_TAG}测试用户B准备去日本旅游" in grp_anchor
-            assert "学吉他" not in grp_anchor and "新相机" not in grp_anchor
+            # 收口后的 member_dossier：本群外号命中 + 过期短期边过滤 + 严禁串入他群
+            bag_member = _HitBag()
+            grp_scope = CogScope(user_id="100000001", group_id="200000001", persona_name="测试人格")
+            await _append_member_dossier_hits(
+                bag_member,
+                scope=grp_scope,
+                search_q="老B和阿A最近忙啥",
+                kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+            )
+            member_titles = "\n".join(h.title for h in bag_member.hits.values())
+            assert "橘猫" in member_titles and f"{MEMORY_RUMOR_UNCONFIRMED_TAG}测试用户B准备去日本旅游" in member_titles
+            assert "临时出差已过期" not in member_titles and "学吉他" not in member_titles
 
-            # Anchor Lore 装配镜像 MemoryKit 开关闸门：skip_memory / enable_memory=False / enable_retrieval=False 均禁注
+            # 跨时间 entity_kind 图谱检索：1年前地点 + 他人自环正文提及兜底 + 敏感事实过滤 + 私聊不泄露他人
+            assert normalize_entity_kind_filter("地点") == "location"
+            bag_loc = _HitBag()
+            await _append_entity_kind_hits(
+                bag_loc,
+                scope=grp_scope,
+                entity_kind="location",
+                search_q="",
+                kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+            )
+            loc_blob = "\n".join(f"{h.title} {h.summary}" for h in bag_loc.hits.values())
+            assert "测试湿地" in loc_blob and "测试用户A一年前规划去测试湿地游玩" in loc_blob
+            assert "测试用户B一年前也规划去测试湿地游玩" in loc_blob
+            assert "住院确诊" not in loc_blob and "测试海岛" not in loc_blob
+            assert bag_loc.ids[0].startswith("kind_edge_")
+            # 跨子路同底层边去重：edge_e_a_old_loc 不得再重复入袋
+            from gsuid_core.ai_core.cognition.types import CognitiveHit
+
+            before_cnt = len(bag_loc.ids)
+            bag_loc.add(
+                CognitiveHit(kind=CogKind.FACT, id="edge_e_a_old_loc", title="重复边", summary="", score=0.9),
+                dedup_key="edge:e_a_old_loc",
+            )
+            assert len(bag_loc.ids) == before_cnt
+
+            bag_dm_loc = _HitBag()
+            dm_scope = CogScope(user_id="100000001", group_id=None, persona_name="测试人格")
+            await _append_entity_kind_hits(
+                bag_dm_loc,
+                scope=dm_scope,
+                entity_kind="location",
+                search_q="",
+                kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+            )
+            dm_loc_blob = "\n".join(h.title for h in bag_dm_loc.hits.values())
+            assert "测试用户A一年前规划去测试湿地游玩" in dm_loc_blob
+            assert "测试用户B一年前也规划去测试湿地游玩" not in dm_loc_blob and "测试海岛" not in dm_loc_blob
+
+            # P0 隐私锁：私聊 entity_kind="person" 即使存在本人连向同群群友的边，严禁泄露他人 person/speaker 实体卡片。
+            async with maker() as session:
+                session.add(
+                    AIMemEdge(
+                        id="e_a_b_rel",
+                        scope_key="group:200000001",
+                        fact="测试用户A与测试用户B合作过开源项目",
+                        source_entity_id="a_g1",
+                        target_entity_id="b_g1",
+                        resolution_state="active",
+                        valid_at=now,
+                        qdrant_id="e_a_b_rel",
+                    )
+                )
+                await session.commit()
+            bag_dm_person = _HitBag()
+            await _append_entity_kind_hits(
+                bag_dm_person,
+                scope=dm_scope,
+                entity_kind="person",
+                search_q="",
+                kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+            )
+            dm_person_ent_titles = [h.title for h in bag_dm_person.hits.values() if h.kind is CogKind.ENTITY]
+            assert all("测试用户B" not in t for t in dm_person_ent_titles)
+            assert any("测试用户A" in t for t in dm_person_ent_titles)
+            # 非空 query 搭配非法 entity_kind 必须显式报错，不可静默忽略过滤条件。
+            from gsuid_core.ai_core.buildin_tools.rag_search import search_cognition as tool_search_cognition
+
+            ev_bad_kind = Event(
+                bot_id="b1", bot_self_id="s1", user_id="100000001", group_id="200000001", user_type="group"
+            )
+            bad_kind_res = await tool_search_cognition(make_run_ctx(ev=ev_bad_kind), query="猫", entity_kind="pet")
+            assert "不支持的 entity_kind" in bad_kind_res
+            # 写入端 _as_entity_kind 与检索端 7 类枚举一致（concept/event 不被吞成 person）
+            from gsuid_core.ai_core.memory.vector.ops import normalize_entity_vector_summary
+            from gsuid_core.ai_core.memory.ingestion.algebra import _as_entity_kind
+
+            assert _as_entity_kind("concept") == "concept" and _as_entity_kind("event") == "event"
+            assert len(normalize_entity_vector_summary("甲" * 200, is_speaker=True)) == 80
+            assert len(normalize_entity_vector_summary("乙" * 200, is_speaker=False)) == 120
+            # 生产偏好命中独立 source 且按 (source, kind) 分桶：偏好(1.0)与片段(0.9)同场不压死 RRF 边(~0.03)。
+            import gsuid_core.ai_core.cognition.facade as _fac_mod
+
+            pref_bag = _HitBag()
+            _append_preference_hits(
+                pref_bag,
+                [
+                    {
+                        "id": "p1",
+                        "target_context": "general",
+                        "preference_rule": "测试湿地回复要简短",
+                        "polarity": "do",
+                        "is_correction": False,
+                    }
+                ],
+                "测试湿地",
+            )
+            assert "pref_p1" in pref_bag.hits and pref_bag.hits["pref_p1"].source == "preference"
+
+            async def _fake_mem_backend(*_a: object, **_kw: object) -> tuple[list[str], dict[str, CognitiveHit]]:
+                p_hit = pref_bag.hits["pref_p1"]
+                ep_hit = CognitiveHit(
+                    kind=CogKind.EPISODE, id="ep1", title="", summary="测试湿地对话片段", score=0.90, source="memory"
+                )
+                e_hit = CognitiveHit(
+                    kind=CogKind.FACT, id="f1", title="测试湿地事实", summary="", score=0.032, source="memory"
+                )
+                return ["pref_p1", "ep1", "f1"], {"pref_p1": p_hit, "ep1": ep_hit, "f1": e_hit}
+
+            with monkeypatch.context() as mp_scale:
+                mp_scale.setattr(_fac_mod, "_search_memory", _fake_mem_backend)
+                scaled_hits = await _fac_mod.search_cognition(
+                    "测试湿地",
+                    kinds=frozenset({CogKind.PREFERENCE, CogKind.EPISODE, CogKind.FACT}),
+                    scope=grp_scope,
+                    limit=10,
+                )
+            fact_scaled = [h for h in scaled_hits if h.id == "f1"]
+            assert fact_scaled and fact_scaled[0].high_confidence is True
+
+            # 富化边 index_text 透传进 _rerank_edges：精排器可读上位词/地域而非裸 fact。
+            from gsuid_core.ai_core.memory.retrieval.route_helpers import _rerank_edges
+
+            class _FakeTagReranker:
+                def rerank(self, query: str, documents: list[str]) -> list[float]:
+                    del query
+                    return [0.92 if "测试省" in doc else 0.05 for doc in documents]
+
+            rr_edge = _mk_edge("rr_e1", "group:200000001")
+            rr_edge["fact"] = "测试用户A去测试湿地玩过"
+            rr_edge["index_text"] = "测试用户A去测试湿地玩过（测试省 湿地）"
+            rr_kept = await _rerank_edges("测试省景点", [rr_edge], 5, reranker_factory=lambda: _FakeTagReranker())
+            assert len(rr_kept) == 1 and rr_kept[0]["id"] == "rr_e1" and rr_kept[0]["fact"] == "测试用户A去测试湿地玩过"
+
+            # MemoryKit.retrieve H05 端到端：纯寒暄跳过检索；实义问句走极简 Edge 路径并注入线索头。
             from gsuid_core.ai_core.hooks import AgentHookPoint, AgentHookContext
+            from gsuid_core.ai_core.kits.memory import KIT as h05_kit, MemoryKit
             from gsuid_core.ai_core.memory.config import MemoryConfig
-            from gsuid_core.ai_core.context_assembly import assemble_dynamic_context
+            from gsuid_core.ai_core.memory.retrieval import dual_route as _dr_mod
 
-            async def _noop_pref_tail(*_a: object, **_kw: object) -> str:
-                return ""
+            assert isinstance(h05_kit, MemoryKit)
+            dr_calls: list[dict[str, object]] = []
 
-            monkeypatch.setattr("gsuid_core.ai_core.self_cognition.load_speaker_preference_tail", _noop_pref_tail)
-            ctx_skip = AgentHookContext(point=AgentHookPoint.COMPOSE_CONTEXT, skip_memory=True)
-            txt_skip, _ = await assemble_dynamic_context(
-                query="老B最近忙啥呢",
-                user_id="100000001",
-                bot_id="b1",
-                persona_name="default",
-                mood_key="calm",
+            async def _fake_h05_dual_route(q: str, uid: str, **kw: object) -> MemoryContext:
+                dr_calls.append({"query": q, "uid": uid, **kw})
+                ed_keep = _mk_edge("h05_live_e1", "group:200000001")
+                ed_keep["fact"] = "测试用户A去年去测试湿地玩过"
+                ed_keep["score"] = 0.72
+                ed_keep["dense_score"] = 0.72
+                ed_drop = _mk_edge("h05_drop_e2", "group:200000001")
+                ed_drop["fact"] = "测试用户A无关低分噪音"
+                ed_drop["score"] = 0.48
+                ed_drop["dense_score"] = 0.48
+                return MemoryContext(edges=[ed_keep, ed_drop])
+
+            touched_batches: list[list[str]] = []
+            mp_h05_touched: list[str] = []
+            with monkeypatch.context() as mp_h05:
+                mp_h05.setattr(_dr_mod, "dual_route_retrieve", _fake_h05_dual_route)
+                mp_h05.setattr(
+                    _dr_mod,
+                    "schedule_touch_edges_accessed",
+                    lambda ids: touched_batches.append(list(ids)),
+                )
+                mp_h05.setattr(MemoryConfig, "enable_retrieval", property(lambda _s: True))
+                mp_h05.setattr(MemoryConfig, "fact_max_inject", property(lambda _s: 3))
+                from gsuid_core.ai_core.configs.ai_config import ai_config as _ai_cfg
+
+                _orig_cfg = _ai_cfg.get_config
+
+                class _CfgBox:
+                    def __init__(self, data: object) -> None:
+                        self.data = data
+
+                mp_h05.setattr(
+                    _ai_cfg,
+                    "get_config",
+                    lambda k: (
+                        _CfgBox(True)
+                        if k == "enable_memory"
+                        else (_CfgBox(False) if k == "cognition_prefetch_enable" else _orig_cfg(k))
+                    ),
+                )
+                ctx_chat = AgentHookContext(
+                    point=AgentHookPoint.RETRIEVE_CONTEXT,
+                    ev=ev_bad_kind,
+                    query="早上好",
+                    persona_name="测试人格",
+                )
+                await h05_kit.retrieve(ctx_chat)
+                assert not dr_calls and "memory" not in ctx_chat.retrieved and not touched_batches
+                ctx_real = AgentHookContext(
+                    point=AgentHookPoint.RETRIEVE_CONTEXT,
+                    ev=ev_bad_kind,
+                    query="测试湿地怎么样",
+                    persona_name="测试人格",
+                )
+                await h05_kit.retrieve(ctx_real)
+                assert len(dr_calls) == 1
+                assert dr_calls[0]["include_episodes"] is False and dr_calls[0]["include_entities"] is False
+                assert MEMORY_H05_FACTS_HEADER in ctx_real.retrieved["memory"]
+                assert "测试湿地" in ctx_real.retrieved["memory"]
+                assert "无关低分噪音" not in ctx_real.retrieved["memory"]
+                assert touched_batches == [["h05_live_e1"]]
+                mp_h05_touched.extend(touched_batches[0])
+            assert mp_h05_touched == ["h05_live_e1"]
+
+            # broad_summary 放开 archived 历史故事线
+            bag_th = _HitBag()
+            await _append_thread_hits(
+                bag_th,
+                scope=grp_scope,
+                search_q="年度总结",
+                matched_member_uids=set(),
+                memory_intent="broad_summary",
+            )
+            th_blob = "\n".join(h.title for h in bag_th.hits.values())
+            assert "去年测试湿地行程" in th_blob and "周末露营" in th_blob
+
+            assert normalize_entity_kind_filter("concept") == "concept"
+            assert normalize_entity_kind_filter("事件") == "event"
+            # CogKind.JOURNAL 严格群/私聊隔离（含月度归档、跳过静默巡检占位行、去重前缀横线与公开入口融合）
+            j_root = tmp_path / "journals"
+            monkeypatch.setattr(j_storage, "JOURNAL_DIR", j_root)
+            doc_g1 = j_storage._load_shard_sync("测试人格", "200000001", create_if_missing=True)
+            assert doc_g1 is not None
+            doc_g1.monthly = ["- 本群讨论湿地路线"]
+            doc_g1.timeline = ["- [09:00 | 静默巡检] 看了眼群里没事就安静歇着了"]
+            j_storage._save_shard_sync("测试人格", doc_g1, ts_val=now.timestamp())
+            doc_g2 = j_storage._load_shard_sync("测试人格", "200000002", create_if_missing=True)
+            assert doc_g2 is not None
+            doc_g2.monthly = ["B群秘密计划"]
+            j_storage._save_shard_sync("测试人格", doc_g2, ts_val=now.timestamp())
+            doc_u1 = j_storage._load_shard_sync("测试人格", "user:100000001", create_if_missing=True)
+            assert doc_u1 is not None
+            doc_u1.monthly = ["私聊个人复盘"]
+            j_storage._save_shard_sync("测试人格", doc_u1, ts_val=now.timestamp())
+            # 构造 >12 份归档 + 1 份 legacy_v1 归档，验证始终优先扫描最新 12 份常规归档而非最旧归档
+            for yr_m in (
+                "2025-01",
+                "2025-02",
+                "2025-03",
+                "2025-04",
+                "2025-05",
+                "2025-06",
+                "2025-07",
+                "2025-08",
+                "2025-09",
+                "2025-10",
+                "2025-11",
+                "2025-12",
+                "2026-01",
+                "2026-02",
+            ):
+                await dream_mod.archive_shard_entries(
+                    j_storage._archives_dir("测试人格"),
+                    date_str=yr_m,
+                    shard_id="200000001",
+                    kind="monthly_rollup",
+                    entries=[f"{yr_m}归档：完成里程碑_{yr_m}"],
+                    now_ts=now.timestamp(),
+                )
+            (j_storage._archives_dir("测试人格") / "legacy_v1_2024-12.jsonl").write_text(
+                '{"date":"2024-12","shard":"200000001","kind":"monthly_rollup","entries":["遗留旧归档_2024"],"ts":1}\n',
+                encoding="utf-8",
+            )
+            j_hits_g1 = _collect_journal_hits_sync(
+                "年度总结",
+                persona_name="测试人格",
                 group_id="200000001",
-                hook_ctx=ctx_skip,
-            )
-            assert ANCHOR_LORE_HEADER not in txt_skip
-
-            monkeypatch.setattr(MemoryConfig, "enable_retrieval", property(lambda _s: False))
-            txt_ret_off, _ = await assemble_dynamic_context(
-                query="老B最近忙啥呢",
                 user_id="100000001",
-                bot_id="b1",
-                persona_name="default",
-                mood_key="calm",
-                group_id="200000001",
+                memory_intent="broad_summary",
+                limit=16,
             )
-            assert ANCHOR_LORE_HEADER not in txt_ret_off
-
-            monkeypatch.setattr(MemoryConfig, "enable_retrieval", property(lambda _s: True))
-            from gsuid_core.ai_core.configs.ai_config import ai_config as _ai_cfg
-
-            _orig_get_cfg = _ai_cfg.get_config
-
-            class _FakeCfgVal:
-                def __init__(self, data: object) -> None:
-                    self.data = data
-
-            monkeypatch.setattr(
-                _ai_cfg,
-                "get_config",
-                lambda key: _FakeCfgVal(False) if key == "enable_memory" else _orig_get_cfg(key),
+            j_g1_txt = "\n".join(h.title for h in j_hits_g1)
+            assert "[当月] 本群讨论湿地路线" in j_g1_txt and "完成里程碑_2026-02" in j_g1_txt
+            assert "静默巡检" not in j_g1_txt
+            assert "完成里程碑_2025-01" not in j_g1_txt and "遗留旧归档_2024" not in j_g1_txt
+            assert "B群秘密计划" not in j_g1_txt and "私聊个人复盘" not in j_g1_txt
+            fed_journal = await _fac_mod.search_cognition(
+                "年度总结",
+                kinds=frozenset({CogKind.JOURNAL}),
+                scope=grp_scope,
+                limit=10,
+                memory_intent="broad_summary",
             )
-            txt_mem_off, _ = await assemble_dynamic_context(
-                query="老B最近忙啥呢",
+            assert any(h.kind is CogKind.JOURNAL and "本群讨论湿地路线" in h.title for h in fed_journal)
+            fed_kind = await _fac_mod.search_cognition(
+                "",
+                kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+                scope=grp_scope,
+                limit=16,
+                entity_kind="location",
+            )
+            fed_kind_txt = "\n".join(h.title for h in fed_kind)
+            assert "测试用户A一年前规划去测试湿地游玩" in fed_kind_txt
+            assert "测试用户B一年前也规划去测试湿地游玩" in fed_kind_txt
+            # entity_kind + 非空 query 搭配默认联邦面时严禁混入偏好/知识/故事线/手账或其它大类实体。
+            with monkeypatch.context() as mp_ek:
+
+                async def _boom_kb(*_a: object, **_kw: object) -> tuple[list[str], dict[str, object]]:
+                    raise AssertionError("entity_kind filtered search must not query knowledge backend")
+
+                mp_ek.setattr(_fac_mod, "_search_knowledge_backend", _boom_kb)
+                from gsuid_core.ai_core.cognition.types import DEFAULT_RECALL_KINDS
+
+                fed_loc_q = await _fac_mod.search_cognition(
+                    "测试湿地",
+                    kinds=DEFAULT_RECALL_KINDS,
+                    scope=grp_scope,
+                    limit=10,
+                    entity_kind="location",
+                )
+                assert fed_loc_q and all(h.kind in (CogKind.FACT, CogKind.ENTITY) for h in fed_loc_q)
+                assert all("橘猫" not in h.title and "露营" not in h.title for h in fed_loc_q)
+            ws_kind_res = await tool_search_cognition(make_run_ctx(ev=ev_bad_kind), query="   ", entity_kind="location")
+            assert "entity_kind=location" in ws_kind_res
+            j_hits_dm = _collect_journal_hits_sync(
+                "复盘",
+                persona_name="测试人格",
+                group_id=None,
                 user_id="100000001",
-                bot_id="b1",
-                persona_name="default",
-                mood_key="calm",
-                group_id="200000001",
+                memory_intent="broad_summary",
+                limit=10,
             )
-            assert ANCHOR_LORE_HEADER not in txt_mem_off
-            monkeypatch.setattr(_ai_cfg, "get_config", _orig_get_cfg)
+            j_dm_txt = "\n".join(h.title for h in j_hits_dm)
+            assert "私聊个人复盘" in j_dm_txt and "本群讨论湿地路线" not in j_dm_txt
 
-            # 私聊直注：仅单向汇聚本人跨群事实（附 [群:gid]），严禁泄露他人；预算截断的事实不进 exclude 集
-            dm_anchor = await anchor_mod.build_anchor_lore_block("100000001", None, "聊聊近况")
-            assert "[群:200000001]" in dm_anchor and "[群:200000002]" in dm_anchor and "学吉他" in dm_anchor
-            assert "日本旅游" not in dm_anchor and "新相机" not in dm_anchor
-            tight_anchor = await anchor_mod.build_anchor_lore_result(
-                "100000001", "200000001", "老B最近忙啥呢", max_chars=75
+            # Memory -> Journal 夜间顺带融合：群分片吸收近48h故事线与里程碑并过滤敏感事实，__self__ 严格隔离
+            gt_g1 = await dream_mod.collect_ground_truth("测试人格", "200000001", now.timestamp())
+            gt_blob = gt_g1.to_prompt_block()
+            assert "周末露营" in gt_blob and "刚完成版本发布" in gt_blob
+            assert "住院确诊" not in gt_blob and "月薪" not in gt_blob and "房贷" not in gt_blob
+            rule_slots = dream_mod.rule_rollover_shard(
+                doc_g1,
+                persona_name="测试人格",
+                sleep_date="2026-12-06",
+                current_month="2026-12",
+                ground_truth=gt_g1,
             )
-            assert "日本旅游" not in tight_anchor.text and "ed_b_g1" not in tight_anchor.edge_ids
+            assert any("周末露营" in line or "刚完成版本发布" in line for line in rule_slots["yesterday"])
+            gt_self = await dream_mod.collect_ground_truth("测试人格", "__self__", now.timestamp())
+            assert not gt_self.memory_highlights
+
+            # P3 存量无损迁移：
+            # 1) LLM 返回「执行出错」/非法 JSON/空压缩文本时严禁静默硬截断或误标 done；
+            # 2) 双候选实体（含换行与竖线）压缩后进入接地阶段不反写旧膨胀摘要，保留 created_at_ts；
+            # 3) 完成后幂等跳过；4) algebra MERGE 保留富化边向量与 payload。
+            async with maker() as session:
+                loc_bloat = await session.get(AIMemEntity, "loc_old")
+                assert loc_bloat is not None
+                loc_bloat.summary = ("测试湿地多行旧摘要\n含竖线|字段；" * 16).strip()
+                session.add(loc_bloat)
+                await session.commit()
+
+            reembedded_batches: list[list[dict[str, object]]] = []
+            upserted_ent_batches: list[list[dict[str, object]]] = []
+            seen_prompts: list[str] = []
+
+            async def _fake_upsert_ents(items: list[dict[str, object]]) -> None:
+                upserted_ent_batches.append(list(items))
+
+            async def _fake_upsert_edges(items: list[dict[str, object]]) -> None:
+                reembedded_batches.append(list(items))
+
+            monkeypatch.setattr(gm_mod, "upsert_entity_vectors_batch", _fake_upsert_ents)
+            monkeypatch.setattr(gm_mod, "upsert_edge_vectors_batch", _fake_upsert_edges)
+            call_count = 0
+
+            async def _flaky_llm(sys_p: str, user_p: str) -> str:
+                nonlocal call_count
+                call_count += 1
+                seen_prompts.append(user_p)
+                if call_count == 1:
+                    return "执行出错: upstream 503"
+                if call_count == 2:
+                    return "not valid json"
+                if call_count == 3:
+                    assert all(line.startswith("id=") for line in user_p.splitlines())
+                    return '[{"id":"a_g1","s":"测试群活跃成员，负责项目开发"},{"id":"loc_old","s":""}]'
+                if "语义接地" in sys_p:
+                    return '[{"id":"loc_old","s":"测试湿地景区","tags":["测试省","测试市","湿地","景区"]}]'
+                return '[{"id":"loc_old","s":"位于测试省测试市的高原生态湿地景区，适合休闲游览。"}]'
+
+            st1 = await gm_mod.migrate_memory_entity_grounding_v1(
+                spawn_background=False, llm_caller=_flaky_llm, batch_sleep=0.0, vector_sleep=0.0
+            )
+            assert st1["status"] == "in_progress"
+            assert st1["backup_path"] and Path(st1["backup_path"]).parent == tmp_path
+            grounding_bak_path = st1["backup_path"]
+            async with maker() as session:
+                spk_untouched = await session.get(AIMemEntity, "a_g1")
+                assert spk_untouched is not None and len(spk_untouched.summary) > 150
+            st1b = await gm_mod.migrate_memory_entity_grounding_v1(
+                spawn_background=False, llm_caller=_flaky_llm, batch_sleep=0.0, vector_sleep=0.0
+            )
+            assert st1b["status"] == "in_progress"
+            # 单条空压缩在同一轮内自动重试并继续完成接地与边重嵌，不再卡死到下次重启。
+            st2 = await gm_mod.migrate_memory_entity_grounding_v1(
+                spawn_background=False, llm_caller=_flaky_llm, batch_sleep=0.0, vector_sleep=0.0
+            )
+            assert st2["status"] == "done" and st2["entities_enriched"] >= 1 and st2["entities_compressed"] >= 2
+            assert st2["processed_entity_ids"] == [] and st2["failed_compress_counts"] == {}
+            assert any("含竖线／字段" in p for p in seen_prompts)
+            assert any(
+                p["entity_id"] == "qid_loc_old" for batch in upserted_ent_batches for p in batch if "entity_id" in p
+            )
+            # 实体接地补全标签后，entity_kind + query 按锚点 tags 命中（不再只看 fact 原文）。
+            bag_tag_q = _HitBag()
+            await _append_entity_kind_hits(
+                bag_tag_q,
+                scope=grp_scope,
+                entity_kind="location",
+                search_q="测试省",
+                kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+            )
+            assert "kind_edge_e_a_old_loc" in bag_tag_q.hits and bag_tag_q.hits["kind_edge_e_a_old_loc"].score >= 0.90
+            assert all(
+                p["created_at_ts"] is not None for batch in upserted_ent_batches for p in batch if "created_at_ts" in p
+            )
+            assert st2["edges_reembedded"] >= 1 and any(
+                "测试省" in str(p["index_text"])
+                for batch in reembedded_batches
+                for p in batch
+                if p["edge_id"] == "e_a_old_loc"
+            )
+            async with maker() as session:
+                loc_after = await session.get(AIMemEntity, "loc_old")
+                spk_after = await session.get(AIMemEntity, "a_g1")
+                assert loc_after is not None and "测试省" in loc_after.tag and "location" not in loc_after.tag
+                assert len(loc_after.summary) <= 120 and "多行旧摘要" not in loc_after.summary
+                assert spk_after is not None and len(spk_after.summary) <= 80
+            calls_before_3rd = call_count
+            st3 = await gm_mod.migrate_memory_entity_grounding_v1(
+                spawn_background=False, llm_caller=_flaky_llm, batch_sleep=0.0, vector_sleep=0.0
+            )
+            assert st3["status"] == "done" and call_count == calls_before_3rd
+
+            # 验证 enrich 阶段毒数据 3 次漏返后自动跳过（不再永久阻塞迁移与边重嵌）
+            async with maker() as session:
+                session.add(
+                    AIMemEntity(
+                        id="poison_ent",
+                        scope_key="group:200000001",
+                        name="毒实体",
+                        summary="短摘要",
+                        tag=["concept"],
+                        is_speaker=False,
+                        entity_kind="concept",
+                        qdrant_id="poison_ent",
+                    )
+                )
+                session.add(
+                    AIMemEdge(
+                        id="e_poison",
+                        scope_key="group:200000001",
+                        fact="测试用户A提到毒实体用于回归验证",
+                        source_entity_id="a_g1",
+                        target_entity_id="poison_ent",
+                        resolution_state="active",
+                        valid_at=now,
+                        qdrant_id="e_poison",
+                    )
+                )
+                await session.commit()
+            from gsuid_core.ai_core.state_store import state_set_value
+
+            await state_set_value(
+                "system:migrations",
+                "memory_entity_grounding_v1",
+                {
+                    "version": "memory_entity_grounding_v1",
+                    "status": "in_progress",
+                    "backup_path": "",
+                    "processed_entity_ids": ["loc_old"],
+                    "failed_compress_counts": {},
+                    "failed_enrich_counts": {},
+                    "last_reembedded_edge_id": "",
+                    "entities_enriched": 1,
+                    "entities_compressed": 2,
+                    "edges_reembedded": 0,
+                    "updated_at": now.isoformat(),
+                },
+            )
+
+            poison_calls = 0
+
+            async def _drop_poison_llm(_sys_p: str, _user_p: str) -> str:
+                nonlocal poison_calls
+                poison_calls += 1
+                return '[{"id":"nonexistent_id","s":"ignored","tags":["x"]}]'
+
+            # 单次运行内自动重试 3 次后跳过毒实体并完成边重嵌，不再要求重启 3 次。
+            st_p3 = await gm_mod.migrate_memory_entity_grounding_v1(
+                spawn_background=False, llm_caller=_drop_poison_llm, batch_sleep=0.0, vector_sleep=0.0
+            )
+            assert poison_calls == 3 and st_p3["status"] == "done" and st_p3["edges_reembedded"] >= 1
+
+            # 并发防覆盖护栏：LLM 期间并发摄入更新摘要/标签/别名，压缩跳过覆写，接地基于最新行合并并同步最新向量。
+            async with maker() as session:
+                session.add(
+                    AIMemEntity(
+                        id="conc_comp",
+                        scope_key="group:200000001",
+                        name="并发压缩实体",
+                        summary="待压缩旧摘要" * 30,
+                        tag=["老标签"],
+                        is_speaker=False,
+                        entity_kind="project",
+                        qdrant_id="qid_conc_comp",
+                        updated_at=one_year_ago,
+                    )
+                )
+                session.add(
+                    AIMemEntity(
+                        id="conc_enr",
+                        scope_key="group:200000001",
+                        name="并发接地实体",
+                        summary="短定义",
+                        tag=["project"],
+                        is_speaker=False,
+                        entity_kind="project",
+                        qdrant_id="qid_conc_enr",
+                        updated_at=one_year_ago,
+                    )
+                )
+                session.add(
+                    AIMemEdge(
+                        id="e_conc_enr",
+                        scope_key="group:200000001",
+                        fact="测试用户A维护并发接地实体",
+                        source_entity_id="a_g1",
+                        target_entity_id="conc_enr",
+                        resolution_state="active",
+                        valid_at=now,
+                        qdrant_id="e_conc_enr",
+                    )
+                )
+                await session.commit()
+            await state_set_value(
+                "system:migrations",
+                "memory_entity_grounding_v1",
+                {
+                    "version": "memory_entity_grounding_v1",
+                    "status": "in_progress",
+                    "backup_path": "",
+                    "processed_entity_ids": ["loc_old", "poison_ent"],
+                    "failed_compress_counts": {},
+                    "failed_enrich_counts": {},
+                    "last_reembedded_edge_id": "",
+                    "entities_enriched": 1,
+                    "entities_compressed": 2,
+                    "edges_reembedded": 0,
+                    "updated_at": now.isoformat(),
+                },
+            )
+            conc_upserts: list[dict[str, object]] = []
+
+            async def _cap_conc_ents(items: list[dict[str, object]]) -> None:
+                conc_upserts.extend(items)
+
+            async def _concurrent_llm(sys_p: str, _user_p: str) -> str:
+                async with maker() as c_session:
+                    if "摘要压缩" in sys_p:
+                        c_row = await c_session.get(AIMemEntity, "conc_comp")
+                        assert c_row is not None
+                        c_row.summary = "并发摄入写入的新定义"
+                        c_row.updated_at = now
+                        c_session.add(c_row)
+                        await c_session.commit()
+                        return '[{"id":"conc_comp","s":"旧快照压缩文本不应覆盖"}]'
+                    e_row = await c_session.get(AIMemEntity, "conc_enr")
+                    assert e_row is not None
+                    e_row.tag = ["并发新标签"]
+                    e_row.set_aliases(["并发别名"])
+                    e_row.updated_at = now
+                    c_session.add(e_row)
+                    await c_session.commit()
+                    return '[{"id":"conc_enr","s":"位于测试域的开源项目定义","tags":["开源","工具"]}]'
+
+            monkeypatch.setattr(gm_mod, "upsert_entity_vectors_batch", _cap_conc_ents)
+            st_conc = await gm_mod.migrate_memory_entity_grounding_v1(
+                spawn_background=False, llm_caller=_concurrent_llm, batch_sleep=0.0, vector_sleep=0.0
+            )
+            assert st_conc["status"] == "done"
+            async with maker() as session:
+                cc_after = await session.get(AIMemEntity, "conc_comp")
+                ce_after = await session.get(AIMemEntity, "conc_enr")
+                assert cc_after is not None and cc_after.summary == "并发摄入写入的新定义"
+                assert ce_after is not None and {"并发新标签", "开源", "工具"} <= set(ce_after.tag)
+            enr_vecs = [p for p in conc_upserts if p["entity_id"] == "qid_conc_enr"]
+            assert enr_vecs and "并发新标签" in str(enr_vecs[-1]["tag"]) and "并发别名" in str(enr_vecs[-1]["aliases"])
+            monkeypatch.setattr(gm_mod, "upsert_entity_vectors_batch", _fake_upsert_ents)
+
+            # 验证 algebra MERGE 分支保留富化 index_text / target_entity_kind / expired_at_ts
+            from gsuid_core.ai_core.memory.ingestion import algebra as algebra_mod
+
+            merge_edge_payloads: list[dict[str, object]] = []
+
+            async def _cap_merge_edges(items: list[dict[str, object]]) -> None:
+                merge_edge_payloads.extend(items)
+
+            monkeypatch.setattr(algebra_mod, "async_maker", maker)
+            monkeypatch.setattr("gsuid_core.ai_core.memory.vector.ops.upsert_edge_vectors_batch", _cap_merge_edges)
+            monkeypatch.setattr("gsuid_core.ai_core.memory.vector.ops.upsert_entity_vectors_batch", _fake_upsert_ents)
+            async with maker() as session:
+                old_edge_row = await session.get(AIMemEdge, "e_a_old_loc")
+                assert old_edge_row is not None
+                old_edge_row.target_entity_id = "loc_old"
+                old_edge_row.expired_at = (now + timedelta(days=5)).replace(tzinfo=None)
+                session.add(old_edge_row)
+                await session.commit()
+            m_rec = _mk_obs(
+                "测试湿地确实值得再去一次",
+                speaker_id="100000001",
+                speaker_name="测试用户A",
+                group_id="200000001",
+                scope_key="group:200000001",
+                timestamp=now,
+            )
+            await algebra_mod.apply_algebra_output(
+                "group:200000001",
+                [m_rec],
+                [0],
+                {
+                    "entities": [],
+                    "edges": [
+                        {
+                            "op": "MERGE",
+                            "target_edge_id": algebra_mod._short_edge("e_a_old_loc"),
+                            "source": "测试用户A",
+                            "target": "测试湿地",
+                            "edge_kind": "attribute",
+                            "slot_key": "travel_old",
+                            "fact": "测试用户A一年前规划去测试湿地游玩且觉得值得再去",
+                            "subject_user_id": "100000001",
+                            "speaker_user_id": "100000001",
+                            "line_idx": 0,
+                            "event_date": None,
+                            "ttl_days": 7,
+                        }
+                    ],
+                    "preferences": [],
+                    "aliases": [],
+                    "thread_summary": "",
+                },
+                known_edges=[old_edge_row],
+                thread_ref=None,
+                topic_title="",
+                episode_id="ep_merge_check",
+            )
+            assert merge_edge_payloads and merge_edge_payloads[-1]["edge_id"] == "e_a_old_loc"
+            assert merge_edge_payloads[-1]["target_entity_kind"] == "location"
+            assert "测试省" in str(merge_edge_payloads[-1]["index_text"])
+            assert merge_edge_payloads[-1]["expired_at_ts"] is not None
+            async with maker() as session:
+                merged_row = await session.get(AIMemEdge, "e_a_old_loc")
+                assert merged_row is not None and merged_row.mention_count == 2
+            # bulk_ops 备份还原边向量批量出口同样产出富化 index_text / target_entity_kind / expired_at_ts
+            bulk_edge_rows = await bulk_ops_mod.vector_batch("edge", ["group:200000001"], "", 50)
+            bulk_old_loc = [r for r in bulk_edge_rows if r["edge_id"] == "e_a_old_loc"]
+            assert bulk_old_loc and bulk_old_loc[0]["target_entity_kind"] == "location"
+            assert "测试省" in str(bulk_old_loc[0]["index_text"]) and bulk_old_loc[0]["expired_at_ts"] is not None
 
             # lookup_person_memory：群聊按外号查人；私聊查自己通过、查他人拒绝
             ev_grp = Event(bot_id="b1", bot_self_id="s1", user_id="100000001", group_id="200000001", user_type="group")
@@ -2938,7 +3761,7 @@ def test_phase3_anchor_lore_retrieval_time_ordering_and_dossier_privacy(
             assert "临时出差已过期" in res_grp_me_hist
             ev_dm = Event(bot_id="b1", bot_self_id="s1", user_id="100000001", group_id=None, user_type="direct")
             res_dm_self = await dossier_mod.lookup_person_memory(make_run_ctx(ev=ev_dm), "我")
-            assert "[群:200000002]" in res_dm_self and "新相机" not in res_dm_self
+            assert "[群:200000002]" in res_dm_self and "测试海岛" not in res_dm_self
             res_dm_other = await dossier_mod.lookup_person_memory(make_run_ctx(ev=ev_dm), "测试用户B")
             assert "私聊中只能查询你本人" in res_dm_other
 
@@ -2990,7 +3813,11 @@ def test_phase3_anchor_lore_retrieval_time_ordering_and_dossier_privacy(
             )
             assert any(item["id"] == "th_g1_archived" for item in th_sums)
 
-    asyncio.run(scenario())
+            # 避免 async 函数内部直接阻塞查 Path.is_file (ASYNC240)
+            return grounding_bak_path
+
+    grounding_bak_path = asyncio.run(scenario())
+    assert Path(grounding_bak_path).is_file()
 
 
 def test_phase4_webconsole_curation_and_reconcile_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

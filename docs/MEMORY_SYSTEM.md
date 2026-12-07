@@ -1,6 +1,6 @@
-# 记忆系统（schema_v2）
+# 记忆系统（schema_v2 + 实体接地）
 
-> 2026-11-08 起，记忆系统进入 schema_v2：四表 + 偏好、两阶段摄入、四态代数、五模态检索。
+> 记忆系统采用四张核心表 + 偏好表、两阶段摄入（`WindowRouter` + 五态代数）、极简 H05 事实注入、以及 `search_cognition` 联邦深度回想。
 > 旧的 `AIMemSession` / `AIMemTurnGist` / `AIMemEvent` / `AIMemConflict` / `AIMemCategory*` /
 > `AIMemHierarchicalGraphMeta` 已物理删除，旧 System-2 图遍历与分层类目树不再存在。
 
@@ -13,18 +13,21 @@
   ├─ TurnRouter（一次无思考低档调用）→ TurnRouteDecision
   │    intent / memory_intent / soft_speak / is_live_lookup / needs_committed_work
   ├─ MemoryObserver（富元数据 + 环形窗口）
-  └─ IngestionWorker（28 条 / 180s 空闲 / 1800s 上限）
+  └─ IngestionWorker（按 scope 缓冲，容量 / 空闲 / 最长驻留出口）
        ├─ Pass 1 WindowRouter：话题分诊 → 多 Episode 或 open_lines
-       └─ Pass 2 Algebra：实体 / 四态边 / 偏好 / 故事线里程碑
+       └─ Pass 2 Algebra：实体（7 类 entity_kind + 开放 tags）/ 五态边 / 偏好 / 故事线里程碑
 
-检索
-  └─ dual_route_retrieve(memory_intent=...)：FTS5 + 稠密 S1 + 线程时间轴
-       ├─ point_latest / version_diff / timeline_order / broad_summary / none
-       └─ 边过滤、版本链展开、升序时间线、线程/会话均衡节选
+检索与注入
+  ├─ H05 自动注入（kits/memory.py）：is_pure_chitchat_query() 短路零问号纯寒暄；
+  │    否则仅查结构化事实边（include_episodes=False, include_entities=False, inject_preferences=False），
+  │    经 format_retrieved_memory() 注入 ≤5 条高置信线索（无 Reranker 时按 0.55 纯稠密阈值门控）；
+  │    仅对实际进入 Prompt 的边（injected_edge_ids）异步刷新 last_accessed
+  └─ 按需深查（cognition/facade.py::search_cognition）：
+       支持 entity_kind 跨任意时间跨度检索（Qdrant target_entity_kind / entity_kind 下推 + SQL 补路），
+       并纳入 archived 故事线与 CogKind.JOURNAL 手账及月度归档
 ```
 
-**不再有**：正则意图分类、System-2 LLM 问答、LLM 压缩摘要、决策蒸馏二次 LLM 调用、
-分层图定时重建、`AIMemCategory` 真实表。
+**已下线 / 不再保留**：正则意图分类、System-2 LLM 问答、分层图定时重建、`AIMemCategory` 真实表、`anchor_lore`（人物锚点）、`inject_memory_slice`、`evidence_mode` 配置项。
 
 ---
 
@@ -32,15 +35,15 @@
 
 | 表 | 作用 | 关键字段 |
 |----|------|----------|
-| `AIMemThread` | 故事线 / 专题 | `scope_key`、`title`、`aliases`、`summary`、`status`、`first_at`、`last_at`、`milestone_count`、`watermark_valid_at` |
+| `AIMemThread` | 故事线 / 专题 | `scope_key`、`title`、`aliases`、`summary`、`status`、`first_at`、`last_at`、`milestone_count`、`participant_uids_json` |
 | `AIMemEpisode` | 原始对话片段 | `scope_key`、`content`、`speaker_ids`、`valid_at`、`session_id`、`turn_index`、`thread_id`、`qdrant_id` |
-| `AIMemEntity` | 人或物 | `scope_key`、`name`、`summary`、`tag`、`entity_type`、`user_id`、`is_speaker`、`qdrant_id` |
-| `AIMemEdge` | 四态事实边 | `scope_key`、`fact`、`source_entity_id`、`target_entity_id`、`edge_kind`、`slot_key`、`resolution_state`、`superseded_by_id`、`contradicts_edge_id`、`thread_id`、`source_episode_id`、`event_at`、`valid_at`、`invalid_at` |
+| `AIMemEntity` | 具名实体 | `scope_key`、`name`、`summary`（说话人 `<= 80` 字 / 非说话人 `<= 120` 字）、`tag`（开放上位词 JSON，上限 8 个）、`entity_kind`（`speaker`/`person`/`project`/`item`/`org`/`concept`/`event`）、`user_id`、`is_speaker`、`qdrant_id` |
+| `AIMemEdge` | 五态事实边 | `scope_key`、`fact`、`source_entity_id`、`target_entity_id`、`edge_kind`、`slot_key`、`resolution_state`、`superseded_by_id`、`contradicts_edge_id`、`thread_id`、`source_episode_id`、`event_at`、`valid_at`、`invalid_at`、`expired_at`、`last_accessed` |
 | `AIMemPreference` | 用户偏好 | `user_id`、`target_context`、`preference_rule`、`polarity`、`is_correction` |
 
-- `resolution_state` 只允许 `active / staging / superseded / contradicted`。
+- `resolution_state` 允许 `active / staging / superseded / contradicted / retracted`。
 - `staging` = 转述、传闻、第三人称未证实信息；本人自述直接 `active`。
-- `superseded` 保留 `invalid_at` 与 `superseded_by_id`；`contradicted` 双边互相记录 `contradicts_edge_id`，不设 `invalid_at`。
+- `superseded` 保留 `invalid_at` 与 `superseded_by_id`；`retracted` 表示明确取消/撤回旧计划且无替代新值；`contradicted` 双边互相记录 `contradicts_edge_id`，不设 `invalid_at`。
 - `AIMemThread` 是**追加式里程碑脊柱**：`AIMemEdge.edge_kind == "milestone"` 的边按 `event_at` 追加，不改写旧里程碑。
 - Episode 关联实体通过 `mem_episode_entity_mentions` 多对多表。
 
@@ -96,53 +99,50 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 
 `memory/ingestion/algebra.py`
 
-1. 解析实体（姓名、类型、摘要），经 `AIMemEntity.extract_and_upsert` 两阶段去重写入。
+1. 解析实体（名称、7 类 `entity_kind`、受控摘要及非说话人 1–4 个开放上位词 `tags`），经 `AIMemEntity.extract_and_upsert` 两阶段去重写入。
 2. 解析边操作：
    - `ADD` → 新建边
-   - `MERGE(target)` → 合并事实、`mention_count + 1`
-   - `SUPERSEDE(old)` → 新边 active，旧边 superseded + invalid_at + superseded_by_id
-   - `CONTRADICT(old)` → 双边 contradicted，互相记录 `contradicts_edge_id`
-3. `provenance_tier`：本人自述或 `subject_user_id` 为空 → active；他人转述 → staging。
-4. 偏好写入 `USER_GLOBAL` scope。
-5. `milestone` 边绑定 `thread_id`、`event_at`、`source_episode_id`，并推进 Thread 的 `milestone_count / last_at`。
-6. Pass 2 整体受 `db_write_guard` 保护，单条坏输出只丢该条。
+   - `MERGE(target)` → 合并事实、`mention_count + 1` 并保留富化边向量 `index_text` / `target_entity_kind` / `expired_at_ts`
+   - `SUPERSEDE(old)` → 新边 `active`，旧边 `superseded` + `invalid_at` + `superseded_by_id`
+   - `RETRACT(old)` → 旧边 `retracted` + `invalid_at`
+   - `CONTRADICT(old)` → 双边 `contradicted`，互相记录 `contradicts_edge_id`
+3. 边向量统一通过 `vector/ops.py::build_edge_vector_payload` 富化非说话人锚点实体摘要与上位词（展示仍保留原 `fact`）。
+4. `provenance_tier`：本人自述或 `subject_user_id` 为空 → `active`；他人转述 → `staging`。
+5. 偏好写入 `USER_GLOBAL` scope。
+6. `milestone` 边绑定 `thread_id`、`event_at`、`source_episode_id`，并推进 Thread 的 `milestone_count / last_at`。
+7. Pass 2 整体受 `sqlite_write_gate` 保护，单条坏输出只丢该条。
 
 ---
 
-## 5. 检索
+## 5. 检索与 H05 自动注入
 
-`memory/retrieval/dual_route.py`
-
-`dual_route_retrieve(..., memory_intent=...)`：
+- **H05 自动注入（`kits/memory.py`）**：
+  - 旁听与 `is_pure_chitchat_query()`（零问号纯寒暄/应答）直接跳过检索；
+  - 实义轮仅查结构化事实边（`include_episodes=False, include_entities=False, inject_preferences=False`）；
+  - `format_retrieved_memory()` 通过 `to_prompt_text(..., dense_only_floor=0.55, max_facts=min(5, fact_max_inject), include_episodes=False)` 仅注入最多 5 条高置信事实，单说话人偏好独立走 `speaker_preference` 尾块；
+  - `MemoryKit.retrieve()` 仅对实际进入 Prompt 的 `mem.injected_edge_ids` 后台刷新 `last_accessed`。
+- **深度检索 `dual_route_retrieve(..., memory_intent=...)`（`memory/retrieval/dual_route.py`）**：
 
 | memory_intent | Episode | Edge |
 |---------------|---------|------|
 | `none` | 不重检索，仅偏好 + 高频实体卡 | 无 |
-| `point_latest` | FTS5 + 稠密 + 近邻扩展 | 只取 active / contradicted；同 slot 有 active 时丢弃 staging / superseded；按 `event_at, valid_at` 倒序 |
-| `version_diff` | 常规召回 | 展开 superseded 版本链，按 `valid_at` 升序 |
-| `timeline_order` | Thread 里程碑脊柱 + Episode 时间轴；无 Thread 时按 session 分桶、每桶最多 2 条、严格升序 | 里程碑 + 相关事实，按时间升序 |
-| `broad_summary` | 线程/会话均衡节选，保留原文，不调 LLM 压缩 | active 属性/关系骨架，不含 milestone |
+| `point_latest` | FTS5 + 稠密 + 近邻扩展 | 只取 `active` / `contradicted`；同 slot 有 `active` 时丢弃 `staging` / `superseded` / `retracted`；按 `event_at, valid_at` 倒序 |
+| `version_diff` | 常规召回 | 展开 `superseded` / `retracted` 版本链，按 `valid_at` 升序 |
+| `timeline_order` | Thread 里程碑脊柱 + Episode 时间轴；无 Thread 时按 session 分桶升序 | 里程碑 + 相关事实，按时间升序 |
+| `broad_summary` | 线程/会话均衡节选，保留原文（含 `archived` 故事线） | `active` 属性/关系骨架，不含 `milestone` |
 
-`MemoryContext.to_prompt_text()`：
-
-- 偏好块置顶。
-- contradicted 边加 `⚠️[存在未消解矛盾]`，staging 加 `[待证实传闻]`，version_diff 的 superseded 加 `[已于后续更新]`。
-- `timeline_order` 加 `MEMORY_TIMELINE_ORDER_NOTE`，`broad_summary` 保持原文节选。
-- 所有召回正文经 `wrap_untrusted("memory_recall", ...)` 包裹。
+- **联邦按需工具 `search_cognition`（`cognition/facade.py`）**：
+  - 传 `entity_kind` 时按实体大类跨任意时间跨度检索（非空 `query` 时 Qdrant 下推 `target_entity_kind` / `entity_kind` 并抑制非记忆后端与无关偏好，无 `query` 时全时段近期 + 等距抽样）；
+  - 支持 `archived` 故事线与 `CogKind.JOURNAL` 当前分片及月度归档检索；
+  - 召回正文统一经 `wrap_untrusted("memory_recall", ...)` 包裹，遵循 `contradicted` / `staging` / `superseded` / `retracted` 标记。
 
 ---
 
-## 6. schema_v2 迁移
+## 6. 数据库迁移（schema_v2 与存量接地）
 
-`memory/database/migration_v2.py` 在 `init_memory_system()` 最前面执行：
-
-1. 读 `data/ai_core/memory/schema_version.json`；已是 v2 只确保 FTS 虚表与查询索引（`ix_mem_episode_valid_at` 等）。
-2. SQLite 备份到 `data/ai_core/memory/backup_v1/GsData_pre_v2.db.bak`，并复制 `group_profiles/`。
-3. DROP 旧表（含 `mem_episode_entity_mentions` / `aimemepisode_fts`）；`aimempreference.source_episode_id` 置空。
-4. `SQLModel.metadata.create_all` 建四表 + 偏好 + 关联表，建 FTS5。
-5. 删除旧 Qdrant 集合（`memory_sessions / memory_gists / memory_events / memory_categories / memory_hiergraph / memory_conflicts`）及 payload 备份。
-6. 清理 `group_profiles` 的 `term_mappings / pending_terms / tag_counts`。
-7. 写版本标记。迁移失败则记忆初始化中止，不带着半套 schema 运行。
+1. `memory/database/migration_v2.py`：在 `init_memory_system()` 最前面执行一次净室建表（四表 + 偏好 + `aimemepisode_fts`，备份 `GsData_pre_v2.db.bak`，删旧 System-2 集合）。
+2. `ai_core/migrations/memory_nondestructive_v2_1.py`：零物理删除存量纠偏（修畸形 `self:` scope、非人类说话人降级、补建说话人实体、`Thread` 状态归档/休眠流转）。
+3. `ai_core/migrations/memory_entity_grounding_v1.py`：在 `v2.1` 后台回刷完成后执行存量实体接地迁移（必要时原子备份至 `GsData_pre_grounding_v1.db.bak`；压缩超 150 字摘要、补全非说话人开放 `tags`、按 `(scope_key, id)` 游标分批重嵌富化边向量，断点持久化至 `system:migrations` 并接入停机清理）。
 
 **保留**：`AIMemPreference`、`UserFavorability`、`AIPersistentState`、全部插件业务表。
 
@@ -150,15 +150,15 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 
 ## 7. Qdrant 集合
 
-`memory/vector/collections.py` 只保留三个活跃集合（`AIMemThread` 故事线仅存 SQLite）：
+`memory/vector/ops.py` 保留三个活跃集合（`AIMemThread` 故事线仅存 SQLite）：
 
-| 集合 | 向量 |
-|------|------|
-| `memory_episodes` | `dense` |
-| `memory_entities` | `name_dense` + `summary_dense` |
-| `memory_edges` | `dense` |
+| 集合 | 向量 | 额外 Payload 索引 |
+|------|------|-------------------|
+| `memory_episodes` | `dense` + `sparse` | `scope_key`（KEYWORD）、`valid_at_ts`（FLOAT） |
+| `memory_entities` | `name_dense` + `summary_dense` + `sparse` | `scope_key`（KEYWORD）、`valid_at_ts`（FLOAT）、`entity_kind`（KEYWORD） |
+| `memory_edges` | `dense` + `sparse` | `scope_key`（KEYWORD）、`valid_at_ts`（FLOAT）、`target_entity_kind`（KEYWORD） |
 
-统一 Payload 索引：`scope_key`（KEYWORD）、`valid_at_ts`（FLOAT）。
+`memory_edges` 的 `dense` / `sparse` 均基于富化索引串 `index_text` 计算，展示层仍只输出真实 `fact`。
 
 ---
 
@@ -171,7 +171,7 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 - `GET /api/ai/memory/edges?include_history=true`：包含 staging / superseded。
 - `GET /api/ai/memory/threads`：故事线分页。
 - `POST /api/ai/memory/hiergraph/rebuild`：零 LLM，只做 FTS 与 Qdrant 补偿。
-- 前端 `gsuid_hub` 的 `src/pages/AIMemoryPage.tsx` 已适配虚拟分类、四态边标签、故事线页签与历史边开关。
+- 前端 `gsuid_hub` 的 `src/pages/AIMemoryPage.tsx` 已适配虚拟分类、五态边标签、故事线页签与历史边开关。
 
 ---
 
@@ -179,23 +179,24 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 
 | 文件 | 职责 |
 |------|------|
-| `classifier/turn_router.py` | `TurnRouteDecision` + 唯一前置路由调用 + 结构退化 |
-| `hooks/models.py` | `AgentHookContext.route_decision` |
-| `kits/classifier.py` | CLASSIFY 点位调用 TurnRouter（含 `soft_speak`） |
-| `kits/decision_distill.py` | 缓冲 + 规则摘要，零 LLM |
+| `classifier/turn_router.py` | `TurnRouteDecision` + 前置路由调用 + 结构退化 |
+| `kits/memory.py` | H05 极简事实注入与纯寒暄短路、`touch_accessed` 触发 |
+| `cognition/facade.py` | `search_cognition` 联邦检索、`entity_kind` 跨期图谱、`JOURNAL` 手账检索 |
 | `memory/observer.py` | 富元数据观察、噪声/命令门控、环形窗口 |
 | `memory/ingestion/window_router.py` | Pass 1 话题分诊 |
-| `memory/ingestion/algebra.py` | Pass 2 四态代数 + 偏好 + 线程里程碑 |
+| `memory/ingestion/algebra.py` | Pass 2 五态代数 + 开放标签 + 偏好 + 线程里程碑 |
 | `memory/ingestion/worker.py` | 窗口消费、Episode 落库、Pass 1/2 调度 |
 | `memory/database/fts.py` | FTS5 索引 + LIKE 回退 |
 | `memory/database/models.py` | 四表 + 偏好 + 业务方法 |
-| `memory/database/migration_v2.py` | 一次性净室迁移 |
-| `memory/retrieval/dual_route.py` | 五模态检索与 Prompt 装配 |
+| `memory/vector/ops.py` & `startup.py` | Qdrant 集合初始化、Payload 索引与富化向量读写 |
+| `memory/retrieval/dual_route.py` | 检索路由与 `schedule_touch_edges_accessed` |
+| `memory/retrieval/prompt_render.py` | 提示词渲染、相关度/隐私过滤与实际入 Prompt 边追踪 |
+| `memory/retrieval/relevance.py` | `is_pure_chitchat_query` 与统一相关度门 |
 | `memory/retrieval/thread_recall.py` | Thread / session 时间轴召回 |
+| `migrations/memory_entity_grounding_v1.py` | 存量实体开放标签接地、摘要压缩与边向量重嵌 |
 | `memory/lifecycle/sleep_extract.py` | 睡眠期补线程：无 Thread 的 session 归入故事线 |
 | `memory/lifecycle/consolidation_worker.py` | 衰减、遗忘、容量裁剪、孤儿 GC、向量对账 |
-| `rag/tool_lexical.py` | 工具中文 CJK-BM25 + RRF |
-| `webconsole/ai_memory_api.py` | 记忆控制台 API（虚拟分类 / 线程 / 四态边） |
+| `webconsole/ai_memory_api.py` & `ai_memory_curation.py` | 记忆控制台 API（虚拟分类 / 线程 / 五态边 / 实体治理） |
 
 ---
 
@@ -204,8 +205,8 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 1. **TurnRouter 是语义判断的唯一入口**；检索、门控、脚手架只消费结论。
 2. **Episode 先持久化**：Pass 2 抽取失败只丢抽取结果，不重试写 Episode。
 3. **schema_v2 不允许旧表回灌**：迁移后任何 `AIMemSession` / `AIMemTurnGist` / `AIMemEvent` / `AIMemConflict` / `AIMemCategory` / `AIMemHierarchicalGraphMeta` 引用都是事故。
-4. **SQL 是权威，向量是索引**：写入 SQL 后再写 Qdrant；删除两侧同步。
-5. **前缀缓存红线**：系统提示运行中不改写；动态记忆只进 user 侧，落盘前剥掉。
+4. **SQL 是权威，向量是索引**：写入 SQL 后再写 Qdrant；删除两侧同步；`last_accessed` 仅在边真正进入 Prompt 后刷新。
+5. **前缀缓存红线**：系统提示运行中不改写；动态记忆只进 user 侧，落盘前剥掉；`evidence_mode` 已下线。
 6. **人格 / 能力不锁定**：框架不写死口癖与业务词表；能力由插件 `covers` / `aliases` 自描述。
 7. **当轮控制句唯一来源**：`control/lines.py`。
-8. **测试规模**：`tests/` 收集用例 ≤200；一次性验证脚本用后即删。
+8. **测试隔离与规模**：`tests/` 收集用例 `<= 200`；`isolated_sqlite_db` 隔离 `DB_PATH` / `db_url`，迁移测试禁止触及 `data/`。

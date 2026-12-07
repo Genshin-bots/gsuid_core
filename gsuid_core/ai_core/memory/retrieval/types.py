@@ -43,6 +43,7 @@ class Edge(TypedDict):
     source_name: str
     target_name: str
     fact: str
+    index_text: NotRequired[str]
     weight: float
     score: float
     dense_score: NotRequired[float]
@@ -82,13 +83,6 @@ class MemoryEventCue(TypedDict):
     scope_key: NotRequired[str]
     source_id: NotRequired[str]
     target_id: NotRequired[str]
-
-
-class Category(TypedDict):
-    id: str
-    name: str
-    summary: str
-    layer: int
 
 
 class RetrievalMeta(TypedDict):

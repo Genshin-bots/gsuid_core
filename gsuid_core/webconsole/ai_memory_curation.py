@@ -296,7 +296,11 @@ async def load_entity_detail_payload(entity_id: str) -> dict[str, object] | None
 
 
 async def _sync_entity_vector_safe(entity: AIMemEntity) -> None:
-    from gsuid_core.ai_core.memory.vector.ops import upsert_entity_vector
+    from gsuid_core.ai_core.memory.vector.ops import (
+        _QDRANT_WRITE_ERRORS,
+        _utc_ts,
+        upsert_entity_vector,
+    )
 
     try:
         await upsert_entity_vector(
@@ -307,35 +311,29 @@ async def _sync_entity_vector_safe(entity: AIMemEntity) -> None:
             is_speaker=entity.is_speaker,
             user_id=entity.user_id,
             tag=[str(x) for x in entity.tag if isinstance(x, str)],
+            created_at_ts=_utc_ts(entity.created_at),
             aliases=entity.get_aliases(),
             entity_kind=entity.entity_kind,
             avatar_url=entity.avatar_url,
         )
-    except (OSError, RuntimeError, ValueError) as exc:
+    except _QDRANT_WRITE_ERRORS as exc:
         logger.warning(t("log.webconsole.memory_reconcile_vectors_fail", e=exc))
 
 
 async def _sync_edges_vectors_safe(edges: Sequence[AIMemEdge]) -> None:
-    if not edges:
+    if not edges or async_maker is None:
         return
-    from gsuid_core.ai_core.memory.vector.ops import upsert_edge_vectors_batch
+    from gsuid_core.ai_core.memory.vector.ops import (
+        _QDRANT_WRITE_ERRORS,
+        upsert_edge_vectors_batch,
+        build_enriched_edge_payloads_for_rows,
+    )
 
-    items: list[dict[str, str | float | None]] = [
-        {
-            "edge_id": e.qdrant_id or e.id,
-            "fact": e.fact,
-            "scope_key": e.scope_key,
-            "valid_at_ts": e.valid_at.timestamp() if e.valid_at else None,
-            "invalid_at_ts": e.invalid_at.timestamp() if e.invalid_at else None,
-            "source_entity_id": e.source_entity_id,
-            "target_entity_id": e.target_entity_id,
-            "resolution_state": e.resolution_state,
-        }
-        for e in edges
-    ]
     try:
+        async with async_maker() as session:
+            items = await build_enriched_edge_payloads_for_rows(session, edges)
         await upsert_edge_vectors_batch(items)
-    except (OSError, RuntimeError, ValueError) as exc:
+    except _QDRANT_WRITE_ERRORS as exc:
         logger.warning(t("log.webconsole.memory_reconcile_vectors_fail", e=exc))
 
 
@@ -949,13 +947,16 @@ async def reconcile_scope_index_full(scope_key: str) -> ReconcileResult:
             existing_ent_payloads: dict[str, dict[str, object]] = {
                 str(p.id): (p.payload if isinstance(p.payload, dict) else {}) for p in points
             }
+            from gsuid_core.ai_core.memory.vector.ops import _utc_ts, normalize_entity_vector_summary
+
             missing_ents: list[dict[str, object]] = []
             drifted_ent_patches: list[tuple[str, dict[str, object]]] = []
             for e in ent_rows:
                 qid = e.qdrant_id or e.id
+                # 与 upsert_entity_vectors_batch 保持同一摘要截断口径，防超帽存量实体对账永动漂移。
                 expected_pl: dict[str, object] = {
                     "name": e.name,
-                    "summary": e.summary,
+                    "summary": normalize_entity_vector_summary(e.summary, is_speaker=e.is_speaker),
                     "scope_key": e.scope_key,
                     "is_speaker": e.is_speaker,
                     "user_id": e.user_id,
@@ -965,7 +966,7 @@ async def reconcile_scope_index_full(scope_key: str) -> ReconcileResult:
                     "avatar_url": e.avatar_url,
                 }
                 if qid not in existing_ent_payloads:
-                    missing_ents.append({"entity_id": qid, **expected_pl})
+                    missing_ents.append({"entity_id": qid, **expected_pl, "created_at_ts": _utc_ts(e.created_at)})
                 else:
                     cur_pl = existing_ent_payloads[qid]
                     if any(k not in cur_pl or cur_pl[k] != v for k, v in expected_pl.items()):
@@ -1008,24 +1009,19 @@ async def reconcile_scope_index_full(scope_key: str) -> ReconcileResult:
                 inv_raw = pl["invalid_at_ts"] if "invalid_at_ts" in pl else None
                 inv_val = float(inv_raw) if isinstance(inv_raw, (int, float)) else None
                 existing_meta[str(pt.id)] = (str(st_raw) if isinstance(st_raw, str) else "", inv_val)
-            missing_edges: list[dict[str, str | float | None]] = []
+            missing_edge_rows: list[AIMemEdge] = []
             drifted_updates: list[EdgeLifecycleUpdate] = []
             for e in edge_rows:
                 qid = e.qdrant_id or e.id
-                exp_inv = e.invalid_at.timestamp() if e.invalid_at else None
+                exp_inv = (
+                    (
+                        e.invalid_at if e.invalid_at.tzinfo is not None else e.invalid_at.replace(tzinfo=timezone.utc)
+                    ).timestamp()
+                    if e.invalid_at
+                    else None
+                )
                 if qid not in existing_meta:
-                    missing_edges.append(
-                        {
-                            "edge_id": qid,
-                            "fact": e.fact,
-                            "scope_key": e.scope_key,
-                            "valid_at_ts": e.valid_at.timestamp() if e.valid_at else None,
-                            "invalid_at_ts": exp_inv,
-                            "source_entity_id": e.source_entity_id,
-                            "target_entity_id": e.target_entity_id,
-                            "resolution_state": e.resolution_state,
-                        }
-                    )
+                    missing_edge_rows.append(e)
                 else:
                     cur_state, cur_inv = existing_meta[qid]
                     inv_drifted = (cur_inv is None) != (exp_inv is None) or (
@@ -1039,7 +1035,11 @@ async def reconcile_scope_index_full(scope_key: str) -> ReconcileResult:
                                 "resolution_state": e.resolution_state,
                             }
                         )
-            if missing_edges:
+            if missing_edge_rows:
+                from gsuid_core.ai_core.memory.vector.ops import build_enriched_edge_payloads_for_rows
+
+                async with async_maker() as enrich_session:
+                    missing_edges = await build_enriched_edge_payloads_for_rows(enrich_session, missing_edge_rows)
                 await upsert_edge_vectors_batch(missing_edges)
                 repaired += len(missing_edges)
             if drifted_updates:

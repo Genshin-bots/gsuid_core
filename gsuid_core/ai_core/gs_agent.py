@@ -401,6 +401,10 @@ class GsCoreAIAgent(RunOnceMixin):
         """本轮已出站的可见台词（插入序）。评测 HTTP 在 SILENCE 返回时拼回这条。"""
         return tuple(self._run_sent_texts)
 
+    def close_session_logger(self) -> None:
+        """关闭会话日志句柄，供无常驻会话的后台一次性调用收尾。"""
+        self._session_logger.close()
+
     def _emit_trace(self, kind: TraceKind, text: str) -> None:
         """把模型思考 / 工具调用轨迹推给观察者（``on_trace``）。
 

@@ -26,6 +26,7 @@ _ASCII_TOKEN_RE = re.compile(
     r"[A-Za-z]+\d+[A-Za-z0-9+\-#]*|"
     r"\d+[A-Za-z]+[A-Za-z0-9+\-#]*|"
     r"[A-Za-z]{3,}|"
+    r"[A-Z]{2,}(?:-[A-Z0-9]{2,})*|"
     r"\d{2,}"
 )
 
@@ -50,11 +51,20 @@ _ZH_STOPWORDS = frozenset(
         "下午",
         "晚上",
         "早上好",
+        "早安",
+        "晚安",
+        "午安",
         "晚上好",
         "中午好",
         "下午好",
         "你好",
         "您好",
+        "拜拜",
+        "再见",
+        "收到",
+        "明白",
+        "了解",
+        "辛苦了",
         "大家",
         "咱们",
         "我们",
@@ -161,6 +171,7 @@ def _strip_query_noise(
     *,
     speaker_names: Sequence[str] = (),
     persona_surfaces: Sequence[str] = (),
+    min_remaining: int = 2,
 ) -> str:
     body = strip_clock_lines(query or "")
     if not body:
@@ -168,7 +179,7 @@ def _strip_query_noise(
     surfaces = [s.strip() for s in (*speaker_names, *persona_surfaces) if isinstance(s, str) and len(s.strip()) >= 2]
     if surfaces:
         stripped = strip_surfaces(body, surfaces)
-        if len(stripped.strip()) >= 2:
+        if len(stripped.strip()) >= min_remaining:
             body = stripped
     return body.strip()
 
@@ -186,6 +197,7 @@ def extract_query_content_tokens(
         query,
         speaker_names=speaker_names,
         persona_surfaces=persona_surfaces,
+        min_remaining=1,
     )
     if not cleaned:
         return []
@@ -218,6 +230,8 @@ def extract_query_content_tokens(
                 continue
             _flush_pending()
             if len(word) < 2 or word in _ZH_STOPWORDS or word in seen:
+                continue
+            if len(set(word)) == 1 and word[0] in _ZH_SINGLE_STOP:
                 continue
             seen.add(word)
             tokens.append(word)
@@ -261,6 +275,90 @@ def has_lexical_relevance(
     return any(_is_proper_long_token(tok) for tok in matched)
 
 
+_CHITCHAT_STRIP_RE = re.compile(r"[\s,，.。!！?？~～、…·\-_—\"'“”‘’()（）\[\]【】]+")
+# 仅封闭纯寒暄/应答词表（白名单，最长优先）：严禁用「停用词扣空」反推闲聊，防误杀短问句/单字实词/双字母缩写。
+_PHATIC_TOKENS: tuple[str, ...] = tuple(
+    sorted(
+        (
+            "早上好",
+            "中午好",
+            "下午好",
+            "晚上好",
+            "辛苦了",
+            "早安",
+            "午安",
+            "晚安",
+            "你好",
+            "您好",
+            "拜拜",
+            "再见",
+            "谢谢",
+            "感谢",
+            "好的",
+            "好哒",
+            "好呀",
+            "好耶",
+            "收到",
+            "明白",
+            "了解",
+            "加油",
+            "thanks",
+            "hello",
+            "okay",
+            "hey",
+            "bye",
+            "thx",
+            "hi",
+            "ok",
+            "早",
+            "嗨",
+        ),
+        key=len,
+        reverse=True,
+    )
+)
+_PHATIC_REPEAT_CHARS: frozenset[str] = frozenset("哈嘿呵嘻呜嗯哦噢啊哇呀啦嘛呢吧")
+
+
+def is_pure_chitchat_query(
+    query: str,
+    *,
+    speaker_names: Sequence[str] = (),
+    persona_surfaces: Sequence[str] = (),
+) -> bool:
+    """严格白名单判定纯寒暄/应答（零问号且整句 100% 由寒暄/语气词组成），严禁误杀短问句。"""
+    raw_body = strip_clock_lines(query or "")
+    if "?" in raw_body or "？" in raw_body:
+        return False
+    cleaned = _strip_query_noise(
+        raw_body,
+        speaker_names=speaker_names,
+        persona_surfaces=persona_surfaces,
+        min_remaining=0,
+    )
+    compact = _CHITCHAT_STRIP_RE.sub("", cleaned)
+    if not compact:
+        return True
+    if len(compact) > 12 or any(ch.isdigit() for ch in compact):
+        return False
+    low = compact.casefold()
+    pos = 0
+    while pos < len(low):
+        matched = False
+        for tok in _PHATIC_TOKENS:
+            if low.startswith(tok, pos):
+                pos += len(tok)
+                matched = True
+                break
+        if matched:
+            continue
+        if low[pos] in _PHATIC_REPEAT_CHARS:
+            pos += 1
+            continue
+        return False
+    return True
+
+
 def is_relevant(
     *,
     query: str,
@@ -268,16 +366,19 @@ def is_relevant(
     dense_score: float | None = None,
     rerank_score: float | None = None,
     floor: float | None = None,
+    dense_only_floor: float | None = None,
     speaker_names: Sequence[str] = (),
     persona_surfaces: Sequence[str] = (),
 ) -> bool:
-    """统一相关度门：单项有精排分时以精排为准，无精排分时回退稠密余弦分，最后看词面命中。"""
+    """统一相关度门：有精排分看精排，无精排分看稠密余弦（可设更高纯稠密门），再看词面命中。"""
     threshold = memory_config.memory_relevance_floor if floor is None else floor
     if rerank_score is not None:
         if rerank_score >= threshold:
             return True
-    elif dense_score is not None and dense_score >= threshold:
-        return True
+    elif dense_score is not None:
+        dense_gate = max(threshold, dense_only_floor) if dense_only_floor is not None else threshold
+        if dense_score >= dense_gate:
+            return True
     return has_lexical_relevance(
         query,
         text,

@@ -1,26 +1,24 @@
-# 九、记忆系统（Mnemis 双路检索）
+# 九、记忆系统（Mnemis 检索与认知联邦）
 
 > **返回主入口**：[`../SKILL.md`](../SKILL.md) · **上一章**：[八、主动发言与任务编排](./08-heartbeat-scheduled-planning.md) · **下一章**：[十、RAG 知识库与嵌入](./10-rag-knowledge-embedding.md)
 
-记忆系统（`ai_core/memory/`）让 AI"记住"群聊里发生的事。本章覆盖整条链路 + 偏好记忆 +
-生命周期 + 多模态摄入。
+记忆系统（`ai_core/memory/`）让 AI"记住"群聊与私聊中发生的事。本章覆盖摄入、H05 极简事实注入、联邦按需检索、偏好记忆与存量迁移。
 
 ## 9.1 设计理念（先建立心智）
 
 - **Observer 与发言决策正交**：AI 读所有消息构建认知，但不因此回复任何一条。**即使 Persona
   纯静默，记忆仍在后台积累**。
-- **双路检索**：System-1（向量相似度快速匹配）+ System-2（分层图遍历全局选择），合并经
-  Reranker 重排。
+- **双轨检索分工**：H05 自动注入经纯寒暄白名单短路后，仅注入 ≤5 条高置信结构化事实；深度多跳、Episode 原文、跨类图谱、归档故事线与手账归档统一按需走 `search_cognition`（`cognition/facade.py`）。旧 System-2 分层类目遍历已于 `schema_v2` 物理删除。
 - **Scope Key 隔离**：群组间严格隔离，同时支持用户跨群全局画像。
-- **门控纯规则零 LLM**：摄入质量门控 100% 正则/规则实现，绝不调 LLM。
+- **门控纯规则零 LLM**：摄入质量门控与纯寒暄短路 100% 规则实现，绝不调 LLM。
 
 **核心数据流**：
 
 ```
 用户消息 → handler.py（observe 入队）
-        → handle_ai.py（dual_route_retrieve 检索 → 注入上下文）
-        → AI 回复 → handle_ai.py / bot.py（observe 入队）
-        → IngestionWorker 后台消费 → LLM 提取 Entity/Edge → 写 SQLAlchemy + Qdrant → 分层图增量重建
+        → handle_ai / kits/memory.py（H05：is_pure_chitchat_query 短路 → dual_route_retrieve 仅查结构化事实边 ≤5 条）
+        → AI 回复 / 按需 search_cognition（含 entity_kind 跨期检索 + archived 故事线 + JOURNAL 归档）
+        → IngestionWorker 后台消费 → WindowRouter + 五态 Algebra（实体7类 + 开放 tags + 边富化向量）→ SQLAlchemy + Qdrant
 ```
 
 ## 9.2 Scope Key 隔离（`memory/scope.py`）
@@ -111,18 +109,12 @@ class ObservationRecord:
 > 新增任何"先攒后落"的缓冲时先问一句：**进程被 kill -9 会丢多少？** 攒批是为了省 LLM 调用，
 > 不是为了省磁盘。
 
-Flush：`create_episode()` → `_llm_extract()` → `extract_and_upsert_entities()`（两阶段去重）→
-`extract_and_upsert_edges()`（冲突检测）→ user_global 跨群属性 → `check_and_trigger_hierarchical_update()`。
+Flush：`create_episode()` → Pass 1 `WindowRouter`（分诊 `discard|episode_only|extract`、`thread_ref` 与尾部 `open_lines`）→ Pass 2 五态 `Algebra`（抽取 7 类 `entity_kind` + 非说话人开放 `tags` + 摘要封顶；`ADD`/`MERGE`/`SUPERSEDE`/`RETRACT`/`CONTRADICT` 边写入 + `build_edge_vector_payload` 富化边向量；`USER_GLOBAL` 偏好规则）→ `AIMemThread` 里程碑追加。
 
-- **Entity 两阶段去重**（`entity.py`）：Phase 1 精确名称匹配；未命中 Phase 2 Qdrant 向量相似，
-  `similarity >= dedup_similarity_threshold(0.92)` 视为同一实体合并。**Phase 2 在写锁外**
-  `prefetch_hybrid_name_ids`，锁内只 SQL 写（防持锁做 embed）。
-- **Edge 冲突检测**（`edge.py`）：向量搜在 session 外；同 src/tgt 极性相反 → 软删旧边 +
-  `AIMemConflict.attach` **同事务**（勿再 `@with_session` 嵌套）。极性中英双语
-  （`_NEGATION_MARKERS` + `_NEGATION_RE_EN`）。语义等价只 `mention_count++`，**不刷
-  `valid_at`**；其余同 src/tgt 只追加（版本更新两条并存）。
+- **Entity 两阶段去重**（`models.py::AIMemEntity.extract_and_upsert`）：Phase 1 精确名称 + `are_entity_kinds_compatible` 兼容矩阵匹配（禁止 `speaker`/`person` 与非人物实体合并）；未命中 Phase 2 Qdrant `name_dense` 向量相似，`similarity >= dedup_similarity_threshold(0.92)` 合并。**Phase 2 在写锁外** `prefetch_hybrid_name_ids`，锁内只 SQL 写（防持锁做 embed）。
+- **Edge 五态与写锁**（`algebra.py`）：语义等价只 `MERGE` 累加 `mention_count` 并同步最新富化边向量与 `expired_at_ts`；有依据变更走 `SUPERSEDE`；明确取消无替代走 `RETRACT`；矛盾/本人否认传闻走 `CONTRADICT` 双边互相挂接。
 - **SQLite 写队列**（`utils/database/write_gate.py`）：`sqlite_write_gate` 串行化 Episode / Entity /
-  Edge / Preference / 检索 touch / 生命周期写；LLM 与向量在锁外。
+  Edge / Preference / `touch_accessed` / `touch_applied` / 生命周期写；LLM 与向量在锁外。
 
 > 🟡 **大语料回灌 / 图谱评测走的是另一条摄入路径**（`batch_observe` 的 granular Episode + 窗口化
 > 抽取，与上面 `observe→worker` 的 80-turn 聚合**刻意解耦**）。动它前必读
@@ -136,82 +128,50 @@ Flush：`create_episode()` → `_llm_extract()` → `extract_and_upsert_entities
 > 击穿主循环 Proactor（WinError 995 → InvalidStateError → 主循环崩溃 → **WS 全线断连**）。现已
 > 回归主循环 `asyncio.create_task`（与 ImageUnderstandWorker 同架构）。**不要再尝试独立线程。**
 
-## 9.5 双路检索引擎（`memory/retrieval/`）
+## 9.5 检索与提示词渲染（`memory/retrieval/` 与 `kits/memory.py`）
 
-- **System-1**（`system1.py`）：对 Episode/Entity/Edge 三个 Qdrant Collection 分别向量搜，
-  **RRF（Reciprocal Rank Fusion）** 融合（`score = Σ 1/(k+rank_i)`, k=60）+ One-hop 邻居扩展。
-- **System-2**（`system2.py`）：从顶层 Category BFS，每层 LLM 判哪些子节点相关、逐层深入到
-  Entity 叶子。多次 LLM 调用，可 `enable_system2=False` 关。
-- **合并 + Reranker**（`dual_route.py`）：`dual_route_retrieve()` 并行跑双路 → 合并去重 →
-  Reranker 重排（三路 episodes/entities/edges `asyncio.gather` 并行）→ `MemoryContext`。
-  排序 / 摘要问句有主题词时走 **thread recall**（`thread_recall.py`）：混合检索只用来
-  **给 session 打分**；命中 session 后 SQL `list_by_sessions` 展开用户原文（RPE），再
-  `chrono_diverse` 按词面新颖度取样。禁止只用 hybrid 名次当证据。会话少时全收。
-  `expand_lexical_recall` 不再二次 thread recall，候选过薄才时间采样。
-  注入前按 session 轮询收敛到 N，只改 user 侧（§1.7）。主题词空才退回 `user_episodes_chrono_sample`。
-  写成编号骨架（日期 · 一句话），只改 user 侧（§1.7）。生产注入只给时间序，禁止评测金标口径与框架领域词表。
-  有 embedding 时 `pack_first_mention` 必须走 `cluster_first_mentions`（禁止向量旁路 chrono）。
-  Chat join：order/span/summary 与 pack 同帽 16k，其它问句仍 8k。骨架不在 H06 再打一轮 LLM。
-  证据分过低时注入头加一行 abstention。召回原话只证明谁在该时点说过，不把句中日期或状态当成当前事实（`SPEECH_ACT_HINT`）。
-  `looks_like_span_query` 也开 temporal arm；无显式日期则该 scope 全程、bucket 按 session 数自适应。
-  工具：`search_turns` / `read_session` / `recall_session`（`visible_when` 仅 order/span/summary）。
-  排序题一律走编号骨架（`format_order_skeleton`，日期 · 一句话 + 同日累计序号），按 session 轮询收敛到 N。
-  **账本时间线（`eo_strategy=ledger` + `EoSelector` + `build_ledger`）已于 2026-10-05 整体删除**：
-  开关、配置项、`ledger_timeline.py` / `paging.py` / `eo_selector.py` / `order_answer.py` 一并移除，
-  order/summary/span 回到骨架注入。删除原因见下条。
-  v11–v13：96 选 N 与「金标+N 干扰」均不过。评测保持 `eo_pick=v9`。
-  100k 官方 EO 曾冻结，见 `docs/MEMORY_EO_LEDGER_20260921.md`。
-  **2026-10-03 解冻**：冻结期只证明了「选 N」一族（walk/ground/cluster/two_pass/pack）不成立，
-  并不等于 EO 不可做。EO 0/70 的真实瓶颈可能在答卷路径（要求 5 到 10 对排序全对齐）而非召回，
-  要动请从**答卷/判分侧**取证，别再重复选 N 试验。
-  **2026-10-05 删除账本**：`event_ordering` 0/70、`summarization` 4/70（5.7%）在账本开启下
-  依然是全场最差两档，账本这条线被判为无收益而整体移除。注意两点取证前提：① 302/700 本来就是
-  开着账本跑的，legacy 从未在同一批语料上对照过；② `judge.py:490` 要求 `coverage≥1.0 ∧ τ≥0.999
-  ∧ rubric 全中`，而题面要 9 项，**错一项 τ 就掉到 0.9444 直接判负**——这一栏几乎没有梯度，
-  改不动它之前不要再用 43.1% 这个总数判断 EO 改动的好坏。
-  睡眠期用 `gist_backfill` 写 `AIMemTurnGist` 侧表。
+- **System-1**（`system1.py`）：对 `memory_episodes` / `memory_entities` / `memory_edges` 分别执行 Dense + BM25 混合检索（支持 `entity_kinds` / `target_entity_kinds` 下推过滤）与私聊跨群属主下推。
+- **合并 + Reranker**（`dual_route.py`）：`dual_route_retrieve()` 合并 S1 + FTS5 + 线程时间轴（`thread_recall.py`）→ Reranker 重排（`route_helpers.py`，边精排读取富化 `index_text`）→ `MemoryContext`。
+  - **生产 H05 自动注入**（`kits/memory.py::format_retrieved_memory`）：`is_pure_chitchat_query()` 零问号纯寒暄直接跳过；实义轮传 `include_episodes=False, include_entities=False, inject_preferences=False`，经 `to_prompt_text(..., dense_only_floor=0.55, max_facts=min(5, fact_max_inject))` 仅注 `≤5` 条高置信结构化事实；**仅对实际进入 Prompt 的 `mem.injected_edge_ids` 后台调用 `AIMemEdge.touch_accessed`**。
+  - **按需深度检索**（`cognition/facade.py::search_cognition`）：传 `entity_kind` 时关闭非记忆后端并联合 Qdrant `target_entity_kind` + SQL 全时段采样；支持 `archived` 故事线与 `CogKind.JOURNAL` 分片/归档检索。
+  - 排序 / 摘要问句走 **thread recall**（`thread_recall.py`）：混合检索给 session 打分后 SQL 展开用户原文，按 `chrono_diverse` 取样并以编号骨架渲染。
 
 ```python
 @dataclass
 class MemoryContext:
-    episodes: list[dict]; entities: list[dict]; edges: list[dict]; retrieval_meta: dict
-    def to_prompt_text(self, max_chars=3000) -> str: ...   # 【已知事实】+【历史对话片段】
+    episodes: list[Episode]; entities: list[Entity]; edges: list[Edge]
+    injected_edge_ids: list[str]; retrieval_meta: RetrievalMeta
+    def to_prompt_text(
+        self,
+        max_chars: int,
+        *,
+        dense_only_floor: float | None = None,
+        max_facts: int | None = None,
+        include_episodes: bool = True,
+        ...,
+    ) -> str: ...
 ```
 
-## 9.6 分层语义图（`memory/ingestion/hiergraph.py`）
+## 9.6 存量纠偏与接地迁移（`ai_core/migrations/`）
 
-把大量 Entity 归纳为多层 Category，支撑 System-2 自顶向下遍历。`incremental_rebuild()` 增量构建，
-**多步短事务**（每步 `@with_session` + `db_write_guard`），**不是**整次 rebuild 一个长事务；
-LLM 分类与向量检索在 session / 写锁外：
+旧 System-2 分层图（`hiergraph.py` / `AIMemCategory*` / `mem_category_entity_members`）已于 `schema_v2` 物理删除，相关前端展示改为虚拟投影。存量数据升级由两个启动后台无损迁移承接（均接入 `shutdown_memory_system` 清理）：
 
-- 小 scope 跳过：总 Entity < `MIN_ENTITIES_FOR_HIERGRAPH(30)` → 仅更 Meta 返回（类目对小数据无收益）。
-- 单轮上限：按 `created_at` 取最旧至多 `MAX_ENTITIES_PER_REBUILD(800)` 个，超额续轮（backlog 单调收敛）。
-- 向量预分配：Qdrant 近邻在锁外；达阈值后短事务写 `mem_category_entity_members`，零 LLM。
-- Layer-2/3 仅取"尚无父类目"的下层节点喂 LLM（`_filter_unparented`），消除高频复发 token。
+- `memory_nondestructive_v2_1.py`：原子备份 + 畸形 `self:` scope 修复 + 非人类说话人降级 + 补建说话人实体 + 故事线状态归档/休眠流转。
+- `memory_entity_grounding_v1.py`：排在 `v2.1` 回刷之后执行（流式分页扫描、写前校验 `_row_diverged` 乐观防并发覆盖），压缩膨胀摘要（说话人 `≤80` / 非说话人 `≤120`）、补全非说话人开放 `tags`、按 `(scope_key, id)` 游标分批重嵌富化边向量，并监听 `enable`/`enable_memory` 运行时开关。
 
 ## 9.7 数据库模型（`memory/database/models.py`）
 
-记忆系统用 `SQLModel, table=True`（**非** `BaseIDModel`），主键 `uuid.uuid4()`。
+记忆系统用 `SQLModel, table=True`（**非** `BaseIDModel`），主键 `uuid.uuid4()`，已合并为四表 + 偏好表：
 
 | 模型 | 表名 | 说明 |
 |------|------|------|
-| `AIMemEpisode` | `aimemepisode` | 原始对话片段；可空 `session_id` / `turn_index`；索引 `(scope_key, session_id, valid_at)` |
-| `AIMemSession` | `aimemsession` | gap 切出的会话（`start_at` / `end_at` / `n_turns` / `opener_episode_id`）；title / thread_id 留给睡眠期抽取 |
-| `AIMemEntity` | `aimementity` | 实体节点（唯一约束 `(scope_key, name)`） |
-| `AIMemEdge` | `aimemedge` | 实体间关系边（`fact`/`valid_at`/`invalid_at`/`decay_score`/`mention_count`/`last_accessed`） |
-| `AIMemEvent` | `aimemevent` | 抽取事件行（清 scope 必须一并删，避免以后 `search_by_scope` 混入） |
-| `AIMemCategory` | `aimemcategory` | 分层语义图节点 |
-| `AIMemCategoryEdge` | `aimemcategoryedge` | Category↔Category 层次关联 |
-| `AIMemHierarchicalGraphMeta` | `aimemhierarchicalgraphmeta` | 分层图构建状态（定义在 `hiergraph.py` 而非 models.py） |
+| `AIMemThread` | `aimemthread` | 跨 session 故事线脊柱（`status`: `active`/`dormant`/`archived`，含 `participant_uids_json`） |
+| `AIMemEpisode` | `aimemepisode` | 原始对话片段；`session_id` / `turn_index` / `thread_id`；索引 `(scope_key, session_id, valid_at)` |
+| `AIMemEntity` | `aimementity` | 具名实体节点（唯一约束 `(scope_key, name)`，含 `entity_kind`、`tag`、`aliases_json`） |
+| `AIMemEdge` | `aimemedge` | 五态事实边（`fact`/`valid_at`/`invalid_at`/`expired_at`/`decay_score`/`mention_count`/`last_accessed`） |
+| `AIMemPreference` | `aimempreference` | SQL-only 用户偏好/纠错规则（见 `memory/database/preference.py`） |
 
-关联表：`mem_episode_entity_mentions`、`mem_category_entity_members`。
-
-`session_id` 按 `valid_at` 间隔切（默认 `session_gap_seconds=1800`）。`create_episode` /
-`create_episodes_bulk` 在 `db_write_guard` 内读 cursor、分配、insert、touch（禁止锁外算 assignment）。
-旧行由 `AIMemEpisode.ensure_sessions` / `backfill_sessions` 懒回填（`dual_route_retrieve`
-首次碰到 `session_id IS NULL` 时跑一次）。`neighbors_by_time(..., mode="session")` 取整段；
-`episodes_in_time_window` 的日 opener 走 `AIMemSession.openers_for`（同日两 session 不丢）。
-清 scope 时同步删 `AIMemSession` 与 `AIMemEvent`。事件 bulk upsert 同样进写队列。
+关联表：`mem_episode_entity_mentions`。`session_id` 按 `valid_at` 间隔切分（默认 `session_gap_seconds=1800`）。
 
 > ⚠️ **ORM Relationship 用 `lazy='noload'` 显式加载**，不是 `'selectin'`（历史缺陷 D-17：N+1
 > 查询）。向量去重用 `asyncio.gather` 并行而非 O(N) 串行 await（D-15）。
@@ -219,8 +179,7 @@ LLM 分类与向量检索在 session / 写锁外：
 ## 9.8 向量存储（`memory/vector/`）
 
 复用 `rag/base.py` 的 Qdrant 客户端 + `embedding_provider`，3 个独立 Collection：
-`memory_episodes` / `memory_entities` / `memory_edges`。用 `client.query_points()`（非弃用的
-`client.search()`）。向量维度随启用嵌入模型动态变化（默认回退 512）。
+`memory_episodes` / `memory_entities` / `memory_edges`。统一建立 `scope_key`（KEYWORD）与 `valid_at_ts`（FLOAT）Payload 索引，并在 `memory_entities` 补建 `entity_kind`、在 `memory_edges` 补建 `target_entity_kind` keyword 索引（`vector/startup.py`）。用 `client.query_points()`，边向量索引串通过 `build_edge_vector_payload` 统一构造。
 
 ## 9.9 偏好记忆（Procedural / Preference Memory，2026-06-15，默认开）
 
@@ -237,19 +196,7 @@ LLM 分类与向量检索在 session / 写锁外：
 - **轨迹背景**（`ingestion/tool_trace.py`）：有界 ring buffer 记最近工具调用，供蒸馏把"参数
   传错了"蒸成带具体参数的规则。
 - **写入**：`AIMemPreference.upsert()`（语义等价强化 / 极性反转软停用 / 新建）。
-- **注入**（`retrieval/dual_route.py`）：检索时 SQL 精确取活跃规则，**置顶强约束**注入。
-- **选择性注入 = 能力域过滤，不是整轮开关**（2026-07-15 修正）：`handle_ai` **恒传**
-  `inject_preferences=True`，靠 `preference_contexts` 控制注什么——非闲聊轮传本轮相关能力域
-  （`_relevant_preference_contexts(query)` 子串近似 **∪** `session.get_assembled_capability_domains()`），
-  **闲聊轮传空 list**。检索侧的过滤恒保留 `is_correction` 与 `target_context == "general"`，
-  于是风格类偏好在闲聊轮照常生效，只有工具行为规则被剔除。
-
-> 🔴 **别再用意图门整轮关闭偏好注入**（本文档曾同时写着"纯闲聊不注入"与"general 永远注入"，
-> 这两句不可能同时成立）。旧代码 `inject_preferences = intent != "闲聊"` 在**上游**就跳过了
-> 偏好查询，检索侧"general 永远保留"的设计**根本没机会执行**；叠加意图分类器把
-> "帮我查一下长离的练度"误判成闲聊（实测 conf=0.8），**偏好几乎从未被参考过**。
-> 而"回复保持简短"这类 `general` 风格偏好，恰恰**最该在闲聊轮生效**。
-> 回归锁：`tests/test_output_linebreaks_and_preference_gate.py`。
+- **注入**（`self_cognition.py::load_speaker_preference_tail`）：H05 主记忆块已传 `inject_preferences=False` 并下线 `evidence_mode`；单说话人偏好改为尾块 `speaker_preference` 单出口注入（最多 4 条 `general` 规则，命中能力域时附带域规则，屏蔽 `possession`/one-off 误抽）。显式调用 `dual_route_retrieve(..., inject_preferences=True)` 与 `search_cognition` 时仍可按能力域检索偏好。
 - **生命周期**（`lifecycle/consolidation_worker.py`）：按 salience 裁剪，纠错类受保护。
 - **清空联动**（`clear_ops.py`）：清空用户记忆一并删偏好规则。
 
@@ -282,13 +229,13 @@ Observer Hook 检测到图片 → `submit_image_observation` 纯规则过滤（U
 异步调 `understand_image` 转述 → 以 `[图片理解]` 前缀包装成观察记录推入主 `observe()` 管道。
 **图片风暴不阻塞文本聊天。**
 
-## 9.13 配置项（`memory/config.py`）
+## 9.13 配置项（`memory/config.py` 与 `configs/ai_config.py`）
 
 全局单例 `memory_config = MemoryConfig()`。要点：`observer_enabled`(True) /
 `observer_blacklist` / `ingestion_enabled`(True) / `enable_retrieval`(True) /
-`enable_system2`(True) / `enable_user_global_memory`(False) / `retrieval_top_k`(10) /
-`dedup_similarity_threshold`(0.92) / `edge_conflict_threshold`(0.88) /
-`idle_flush_seconds`(180，静默落库，见 [§9.4](#94-ingestion-摄入引擎-memoryingestion))。
+`enable_system2`（固定 `False`，兼容保留）/ `enable_user_global_memory`(True) /
+`retrieval_top_k`(15) / `memory_inject_max_chars`(2000) / `fact_max_inject`(8，H05 再按 5 条取严) /
+`dedup_similarity_threshold`(0.92) / `idle_flush_seconds`(180)（`evidence_mode` 已下线）。
 
 > ⚠️ **本表是 dataclass 字段默认值，不是配置文件里的值**。`batch_max_size` /
 > `batch_interval_seconds` 等**不在** `data/ai_core/memory_config.json` 里，改默认值要改代码。
@@ -323,8 +270,7 @@ Observer Hook 检测到图片 → `submit_image_observation` 纯规则过滤（U
 同长多个 tag 时取标题前缀那一个。知识 `plugin` 字符串和 alias 模块名不一致时，表面只被
 一个插件登记仍可用那份正式名。文档显式 tag 允许单字 CJK 当挂载主语；聊天扫词与
 `lookup_surface` 仍守短词/歧义门。合词 tag、没 tag 也没别名的索引页仍跳过。
-写入继续漏不可错；`search_cognition` 展开路径卡时按本群 env 连边与本群 `term_mappings`
-排序，没有本群证据就两卡并列，不偷选。
+写入继续漏不可错；`search_cognition` 展开路径卡时按本群 env 连边排序，没有本群证据就两卡并列，不偷选。
 群关系/进度留在记忆边，不升级成公共蓝线。
 网页落盘短标题取 `query:`，整页 SERP 只留规则摘要（FileOS + 挂件），禁止把
 `<search_results>` 或结果正文当公共名词。
@@ -335,7 +281,13 @@ Agent 补文落 SQL 时打标签 `hub:{正式名}`，重建挂载只回挂已有
 选定全文只 inline `kb_plugin:` / `kb_kbdoc:`；FileOS `to_` 只出现在路径卡，由
 `read_handle` 做属主 ACL。
 
-回想入口仍是 `search_cognition`；⑧ 每轮注入仍只记忆+偏好。
+回想入口仍是 `search_cognition`；每轮自动注入（H05）仅提供 ≤5 条高置信结构化事实
+（不查 Episode/Entity，无 Reranker 时按 `H05_DENSE_ONLY_FLOOR=0.55` 门控；单说话人偏好由
+`speaker_preference` 单出口注入）。写入侧为非说话人实体抽取开放上位词 `tags` 并对摘要封顶，
+边向量统一通过 `build_edge_vector_payload` 富化上位词与锚点简介；`search_cognition` 支持
+`entity_kind` 跨任意时间跨度检索，并将 `archived` 故事线与 `CogKind.JOURNAL` 手账归档纳入统一检索。
+存量旧数据由启动后台迁移 `migrations/memory_entity_grounding_v1.py`（排在 v2.1 回刷之后、接入停机清理）
+无损补全开放标签、压缩膨胀摘要并按游标重嵌富化边。
 统一写走 `cognition.remember.MemoryWrite`（落盘 / 任务终态 / 笔记 / record / artifact
 都登记同一份元数据，正文不搬家）。`web_search` / `web_fetch` **先写后读**：≥40 字即
 同步落 FileOS，当轮可被联邦命中。联邦补路还包括 History A 近窗、`record_*`、图片、表情；

@@ -15,7 +15,7 @@ from sqlmodel import SQLModel, col, func, delete, insert, select
 
 from gsuid_core.utils.database import base_models
 from gsuid_core.ai_core.cognition.nodes import AICogNode
-from gsuid_core.ai_core.memory.vector.ops import MEMORY_COLLECTIONS
+from gsuid_core.ai_core.memory.vector.ops import MEMORY_COLLECTIONS, build_enriched_edge_payloads_for_rows
 from gsuid_core.utils.database.write_gate import sqlite_write_gate
 from gsuid_core.ai_core.memory.database.fts import index_episodes, delete_episode_ids
 from gsuid_core.ai_core.memory.database.models import (
@@ -351,6 +351,11 @@ async def vector_batch(
             .limit(limit)
         )
         rows = list((await session.execute(stmt)).scalars().all())
+        if kind == "edge":
+            edge_rows = [r for r in rows if isinstance(r, AIMemEdge)]
+            enriched = await build_enriched_edge_payloads_for_rows(session, edge_rows, include_row_id=True)
+            # dict 值类型不变性要求将 dict[str, str | float | None] 显式转为 JsonRow（无 cast）。
+            return [{k: v for k, v in payload.items()} for payload in enriched]
     out: list[JsonRow] = []
     for row in rows:
         if isinstance(row, AIMemEpisode):
@@ -385,20 +390,6 @@ async def vector_batch(
                     "entity_kind": row.entity_kind,
                     "avatar_url": row.avatar_url,
                     "created_at_ts": _ts(row.created_at),
-                }
-            )
-        else:
-            out.append(
-                {
-                    "_row_id": row.id,
-                    "edge_id": row.qdrant_id or row.id,
-                    "fact": row.fact,
-                    "scope_key": row.scope_key,
-                    "valid_at_ts": _ts(row.valid_at),
-                    "invalid_at_ts": _ts(row.invalid_at),
-                    "source_entity_id": row.source_entity_id,
-                    "target_entity_id": row.target_entity_id,
-                    "resolution_state": row.resolution_state,
                 }
             )
     return out

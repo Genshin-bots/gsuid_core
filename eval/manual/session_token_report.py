@@ -19,10 +19,9 @@ from collections import Counter
 from dataclasses import field, dataclass
 
 _BLOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("long_term_memory", re.compile(r"\[长期记忆\]")),
+    ("long_term_memory", re.compile(r"\[长期记忆\]|【高置信线索")),
     ("speaker_pref", re.compile(r"【当前说话人要求与习惯】")),
     ("speaker_bg", re.compile(r"【当前说话人背景】")),
-    ("anchor_lore", re.compile(r"\[人物档案锚点\]|【人物档案锚点】")),
     ("life_journal", re.compile(r"\[生活手账\]")),
     ("inbox_pending", re.compile(r"\[待你回应\]|（待你回应）|[★☆]#")),
     ("evidence", re.compile(r"【(?:凭据与工具依据|工具证据)】")),

@@ -1029,12 +1029,6 @@ MEMORY_CONFIG: Dict[str, GSC] = {
         min_value=0.0,
         max_value=1.0,
     ),
-    "evidence_mode": GsBoolConfig(
-        "记忆证据优先模式",
-        "默认关闭。开启后非纯实时查数轮次跳过目录卡、在 memory_inject_max_chars 预算内直接注入记忆证据正文，"
-        "路由未指定深度时按 point_latest 检索",
-        False,
-    ),
     "session_gap_seconds": GsIntConfig(
         "Session 切分静默阈值（秒）",
         "同 scope 相邻 Episode 间隔超过此秒数则开新 session；默认 1800（30 分钟）",
@@ -1061,9 +1055,9 @@ MEMORY_CONFIG: Dict[str, GSC] = {
     ),
     "fact_max_inject": GsIntConfig(
         "核心事实单次注入条数上限",
-        "单次回复最多注入的核心事实条数; 与字符预算双限取严, 防止大量短句占满上下文",
+        "检索与面板展开时单次最多注入的核心事实条数；主会话 H05 自动注入再按 ≤5 条封顶取严，防止大量短句占满上下文",
         8,
-        options=[6, 8, 12, 20, 30],
+        options=[3, 5, 8, 12, 20],
     ),
     "preference_max_per_context": GsIntConfig(
         "偏好单能力域保留上限",

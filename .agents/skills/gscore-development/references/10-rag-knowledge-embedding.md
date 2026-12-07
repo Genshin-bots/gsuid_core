@@ -17,8 +17,8 @@ AI 入口（现 `handle_inbox_turn`/`run_interactive_turn`）的 `rag_context` �
 `to_` 不展开正文）。
 ⑧ 闲聊不灌路径卡。
 
-> 改 handle_ai 上下文拼装时不要把 RAG 检索改回前置强制。不要改冻结门面
-> `cognition.facade.search_cognition(query, *, kinds, scope) -> List[CognitiveHit]` 的签名。
+> 改 handle_ai 上下文拼装时不要把 RAG 检索改回前置强制。保持门面核心必填契约
+> `cognition.facade.search_cognition(query, *, kinds, scope, entity_kind="") -> List[CognitiveHit]`。
 
 > 改 handle_ai 上下文拼装时不要把 RAG 检索改回前置强制。
 

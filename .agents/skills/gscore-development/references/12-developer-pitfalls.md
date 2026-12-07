@@ -338,8 +338,8 @@ output 近似平方级膨胀。Moonshot/OpenAI/DeepSeek 官方等标准网关不
   不进 RAM），只有 HNSW 图在 RAM 且亚 GB；但**所有 scope 共享一个 collection** 靠 `scope_key` 过滤，
   总量涨到百万级后 filtered-HNSW 变慢（**这是"评测越跑越慢"根因**——上百 scope 堆一集合且不清理）。
   生产靠冷热分集合 + 容量裁剪（[§09 / MEMORY_SYSTEM §7](./09-memory-system.md)）压住热集合；
-  **建议补 `valid_at_ts` payload 索引**（`vector/startup.py` 目前只建 `scope_key`），否则 `ts_range`
-  时间过滤随 scope 增大扫描变慢。详见 `MEMORY_SYSTEM.md` §3.2.2。
+  **Payload 索引**（`vector/startup.py` 已创建 `scope_key`、`valid_at_ts`，并在 `memory_entities` / `memory_edges`
+  上额外创建 `entity_kind` / `target_entity_kind` keyword 索引），避免远端过滤检索退化或报错。详见 `MEMORY_SYSTEM.md` §7。
 - **2C2G 清单**：`embedding_provider=openai`（远程嵌入，消 CPU-bound + 最大动态内存）+
   `enable_rerank=false`（本地 reranker ONNX 是另一大内存项）+ `qdrant_provider=remote` + 精简插件
   → 空载可压到 ~0.6–1GB。本地全栈跑 2C2G 会周期打满核 + 逼近 2GB。
@@ -374,16 +374,17 @@ BEAM-10M / LongMemEval 这类"单题灌数百~上千 turn"的大语料，会撞�
   进程内 `sqlite_write_gate`（`utils/database/write_gate.py`，**线上与 eval 共用**，
   与 `@with_session` 是同一把写闸门）串行化 commit 级写。**铁律**：LLM / 嵌入 / Qdrant 混合检索必须在写锁外（entity 先
   `prefetch_hybrid_name_ids` 再锁内 SQL 写；hiergraph 向量预分配同理）。热路径 Episode /
-  Preference / `touch_accessed` / `touch_applied` / 生命周期大写也走同一把锁。Conflict 记
+  Preference / `touch_accessed`（仅对实际进入 Prompt 的 `injected_edge_ids` 刷新）/ `touch_applied` / 生命周期写入也走同一把锁。Conflict 记
   录用 `AIMemConflict.attach(session, …)` **同事务**，禁止在未提交 session 内再调
   `@with_session` 的 `record`（嵌套连接自锁）。
 - **`write_episodes=False`**：对已摄入 Episode 的 scope 只补抽取，避免重复嵌入 6 万+ 条、规避高并发
   重嵌入丢向量。**`trigger_rebuild=true` 仍同步 `await rebuild_task(scope_key)`**（曾被误删致静默
   失效、响应谎报 `rebuild:true`，现已恢复）——rebuild 要在 episodes/实体/边都落库后才看得到最新图。
 - **注入侧配套**：注入路径一律经 `kits/base.py` 的 `inject_memory_cap()`
-  取总帽（严格尊重唯一配置 `memory_inject_max_chars`，无隐式宽档特判），再传给
-  `to_prompt_text(max_chars=…)`——**该参数必填**，别在调用点手写第二个数。纯 episode-RAG（无图谱）时
-  `to_prompt_text` 必须带上 episodes，否则 `memory` 字段恒空。
+  取总帽（严格尊重唯一配置 `memory_inject_max_chars`，无隐式宽档特判）；生产 H05 经
+  `kits/memory.py::format_retrieved_memory` 仅注 `≤5` 条结构化事实（`include_episodes=False`，
+  上限按 `min(5, fact_max_inject)` 取严）；评测 `to_prompt_text(max_chars=…)` **该参数必填**，
+  纯 episode-RAG（无图谱）时需显式保持 `include_episodes=True`，否则 `memory` 字段恒空。
 
 驱动脚本见 `eval/BEAM_10M/ingest_graph.py`（逐 plan 断点续跑 + 统一 rebuild 轮询）/ `quick_eval.py`
 （复用已摄入记忆、调参后分钟级子集重测）。

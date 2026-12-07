@@ -454,7 +454,7 @@ MEMORY_SPEAKER_ISOLATION_NOTE = (
     "（注意主体隔离：未绑定到具体群成员的自我/全局记录仅代表你自己的过往认知或发言，"
     "严禁将其归为群内任何当前说话人的特征或昵称；涉及他人事实必须核对明确的用户账号。）"
 )
-ANCHOR_LORE_HEADER = "[人物档案锚点]"
+MEMORY_H05_FACTS_HEADER = "【高置信线索（局部片段，未覆盖内容或旧事请调 search_cognition）】"
 MEMORY_RUMOR_UNCONFIRMED_TAG = "[群友传闻·本人未证实] "
 MEMORY_RUMOR_DENIED_TAG = "⚠️[存在未消解矛盾/已被否认] "
 MEMORY_RETRACTED_EDGE_TAG = "[已撤回/取消] "

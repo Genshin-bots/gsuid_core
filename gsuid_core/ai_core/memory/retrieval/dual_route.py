@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 import asyncio
-from typing import Callable, Optional, Awaitable
+from typing import Callable, Optional, Sequence, Awaitable
 from datetime import datetime, timezone
 
 from gsuid_core.i18n import t as i18n_t
@@ -60,6 +60,7 @@ __all__ = [
     "compute_edge_confidence",
     "dual_route_retrieve",
     "get_reranker",
+    "schedule_touch_edges_accessed",
     "system1_search",
 ]
 
@@ -245,11 +246,27 @@ async def _gather_candidate_episodes(
     dm_user_eids: frozenset[str],
     memory_intent: str,
     time_range: Optional[tuple[datetime, datetime]],
+    include_episodes: bool = True,
+    include_entities: bool = True,
+    entity_kinds: Sequence[str] | None = None,
 ) -> tuple[System1Result, list[Episode], list[Episode], list[MemoryEventCue]]:
     from gsuid_core.ai_core.memory.observer import pending_episodes_for_scopes
     from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens, token_in_text
 
     from .thread_recall import recall_span_threads
+
+    if not include_episodes:
+        s1 = await system1_search(
+            query,
+            scope_keys,
+            top_k=cand_k,
+            dm_user_id=user_id if is_private else "",
+            dm_user_entity_ids=tuple(dm_user_eids) if is_private else (),
+            include_episodes=False,
+            include_entities=include_entities,
+            entity_kinds=entity_kinds,
+        )
+        return s1, [], [], []
 
     s1_task = asyncio.create_task(
         system1_search(
@@ -258,6 +275,8 @@ async def _gather_candidate_episodes(
             top_k=cand_k,
             dm_user_id=user_id if is_private else "",
             dm_user_entity_ids=tuple(dm_user_eids) if is_private else (),
+            include_entities=include_entities,
+            entity_kinds=entity_kinds,
         )
     )
     fts_task = asyncio.create_task(_fts_episodes(query, scope_keys, limit=cand_k))
@@ -482,6 +501,7 @@ async def _finalize_memory_context(
     covered: list[Episode],
     thread_cues: list[MemoryEventCue],
     reranker_factory: Callable[[], RerankerProvider | None],
+    include_episodes: bool = True,
 ) -> MemoryContext:
     from gsuid_core.ai_core.memory.privacy import enforce_memory_privacy
     from gsuid_core.ai_core.memory.retrieval.lexical import expand_lexical_recall
@@ -519,7 +539,7 @@ async def _finalize_memory_context(
             if re.search(r"\d", raw) and any(token_in_text(t, raw) for t in q_tokens):
                 reserved_episodes.append(ep)
 
-    if memory_intent in ("point_latest", "broad_summary") and not episodes and scope_keys:
+    if include_episodes and memory_intent in ("point_latest", "broad_summary") and not episodes and scope_keys:
         episodes = await expand_lexical_recall(
             episodes,
             query=query,
@@ -532,7 +552,9 @@ async def _finalize_memory_context(
             dm_group_scopes=dm_group_scopes,
         )
 
-    ranked_entities = await _rerank_entities(query, s1.entities, top_k * 2, reranker_factory=reranker_factory)
+    ranked_entities = (
+        await _rerank_entities(query, s1.entities, top_k * 2, reranker_factory=reranker_factory) if s1.entities else []
+    )
     ranked_edges = await _rerank_edges(query, s1.edges, top_k * 2, reranker_factory=reranker_factory)
     if memory_intent == "point_latest" and not covered and episodes:
         episodes = await _rerank_episodes(query, episodes, reranker_factory=reranker_factory)
@@ -588,23 +610,32 @@ async def _finalize_memory_context(
                     mc, decay = conf_inputs[e["id"]]
                     e["weight"] = compute_edge_confidence(mc, decay)
 
-        async def _touch_edges_accessed() -> None:
-            try:
-                await AIMemEdge.touch_accessed(edge_ids)
-            except (OSError, RuntimeError, ValueError) as e:
-                logger.debug(i18n_t("log.memory.refresh_edge_last_accessed", _e=e))
-
-        def _on_task_done(task: asyncio.Task[object]) -> None:
-            if task.cancelled():
-                return
-            exc = task.exception()
-            if exc is not None:
-                logger.warning(i18n_t("log.memory.background_task_refreshing_edge", exc=exc))
-
-        task = asyncio.create_task(_touch_edges_accessed())
-        task.add_done_callback(_on_task_done)
-
     return mem
+
+
+def schedule_touch_edges_accessed(edge_ids: Sequence[str]) -> asyncio.Task[None] | None:
+    """后台刷新实际进入 Prompt 的边访问时间，避免被阈值/条数裁掉的噪声边无效续命。"""
+    unique_ids = list(dict.fromkeys(eid for eid in edge_ids if eid))
+    if not unique_ids:
+        return None
+    from gsuid_core.ai_core.memory.database.models import AIMemEdge
+
+    async def _touch_edges_accessed() -> None:
+        try:
+            await AIMemEdge.touch_accessed(unique_ids)
+        except (OSError, RuntimeError, ValueError) as e:
+            logger.debug(i18n_t("log.memory.refresh_edge_last_accessed", _e=e))
+
+    def _on_task_done(task: asyncio.Task[object]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(i18n_t("log.memory.background_task_refreshing_edge", exc=exc))
+
+    task: asyncio.Task[None] = asyncio.create_task(_touch_edges_accessed())
+    task.add_done_callback(_on_task_done)
+    return task
 
 
 async def dual_route_retrieve(
@@ -623,6 +654,9 @@ async def dual_route_retrieve(
     persona_name: str = "",
     memory_intent: str = "point_latest",
     clock_at: datetime | None = None,
+    include_episodes: bool = True,
+    include_entities: bool = True,
+    entity_kinds: Sequence[str] | None = None,
 ) -> MemoryContext:
     del enable_system2
     from gsuid_core.ai_core.memory.retrieval.lexical_query import (
@@ -687,6 +721,9 @@ async def dual_route_retrieve(
         dm_user_eids=dm_user_eids,
         memory_intent=memory_intent,
         time_range=time_range,
+        include_episodes=include_episodes,
+        include_entities=include_entities,
+        entity_kinds=entity_kinds,
     )
     return await _finalize_memory_context(
         query=query,
@@ -708,4 +745,5 @@ async def dual_route_retrieve(
         covered=covered,
         thread_cues=thread_cues,
         reranker_factory=get_reranker,
+        include_episodes=include_episodes,
     )

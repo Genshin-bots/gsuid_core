@@ -247,7 +247,7 @@ async def _populate_tail_blocks(
     memory_text: str,
     event: Optional[Event],
 ) -> None:
-    """将说话人偏好、人物锚点、别名绑定与群提及统一写入命名块，走单源预算与顺序表。"""
+    """将说话人偏好、别名绑定与群提及统一写入命名块，走单源预算与顺序表。"""
     from gsuid_core.ai_core.inbox.turn import current_turn
     from gsuid_core.ai_core.entity_index import strip_surfaces, format_alias_bindings
     from gsuid_core.ai_core.self_cognition import load_speaker_preference_tail

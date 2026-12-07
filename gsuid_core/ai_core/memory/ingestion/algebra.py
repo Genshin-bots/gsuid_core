@@ -9,10 +9,10 @@ from __future__ import annotations
 import re
 import uuid
 import asyncio
-from typing import TYPE_CHECKING, Literal, Sequence, TypedDict
+from typing import TYPE_CHECKING, Literal, Sequence, TypedDict, NotRequired
 from datetime import datetime, timezone, timedelta
 
-from sqlmodel import col, or_, func, select, update
+from sqlmodel import col, or_, desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gsuid_core.i18n import t
@@ -118,7 +118,7 @@ def _fact_polarity(fact: str) -> bool:
 EdgeKind = Literal["attribute", "relation", "milestone"]
 EdgeOp = Literal["ADD", "MERGE", "SUPERSEDE", "CONTRADICT", "RETRACT"]
 ResolutionState = Literal["active", "staging", "superseded", "contradicted", "retracted"]
-EntityKind = Literal["speaker", "person", "project", "item", "location", "org"]
+EntityKind = Literal["speaker", "person", "project", "item", "location", "org", "concept", "event"]
 
 
 class ExtractedEntitySpec(TypedDict):
@@ -126,6 +126,7 @@ class ExtractedEntitySpec(TypedDict):
     kind: EntityKind
     user_id: str | None
     summary: str
+    tags: NotRequired[list[str]]
 
 
 class ExtractedEdgeOpSpec(TypedDict):
@@ -196,6 +197,10 @@ def _as_entity_kind(raw: object) -> EntityKind:
         return "location"
     if raw == "org":
         return "org"
+    if raw == "concept":
+        return "concept"
+    if raw == "event":
+        return "event"
     return "person"
 
 
@@ -229,12 +234,23 @@ def _parse_output(raw: str) -> AlgebraExtractOutput | None:
             raw_sum = item["summary"] if "summary" in item else item["s"] if "s" in item else ""
             summary = raw_sum if isinstance(raw_sum, str) else ""
             raw_kind = item["kind"] if "kind" in item else item["k"] if "k" in item else None
+            raw_tags = item["tags"] if "tags" in item else item["t"] if "t" in item else None
+            parsed_tags: list[str] = []
+            if isinstance(raw_tags, list):
+                for tag_item in raw_tags:
+                    if isinstance(tag_item, str):
+                        clean_tag = tag_item.strip()[:24]
+                        if clean_tag and clean_tag not in parsed_tags:
+                            parsed_tags.append(clean_tag)
+                            if len(parsed_tags) >= 4:
+                                break
             entities.append(
                 {
                     "name": name.strip(),
                     "kind": _as_entity_kind(raw_kind),
                     "user_id": uid,
-                    "summary": summary[:200],
+                    "summary": summary[:120],
+                    "tags": parsed_tags,
                 }
             )
 
@@ -518,7 +534,9 @@ async def apply_algebra_output(
     from gsuid_core.ai_core.memory.identity import _normalize_surface
     from gsuid_core.ai_core.memory.observer import _is_known_bot_speaker
     from gsuid_core.ai_core.memory.vector.ops import (
+        EdgeVectorPayload,
         EdgeLifecycleUpdate,
+        build_edge_vector_payload,
         upsert_edge_vectors_batch,
         upsert_entity_vectors_batch,
         update_edge_lifecycle_payloads,
@@ -528,7 +546,7 @@ async def apply_algebra_output(
     thread_list = threads if threads is not None else []
     by_short = {_short_edge(edge.id): edge for edge in known_edges}
     entity_vector_payloads: list[dict[str, object]] = []
-    edge_vector_payloads: list[dict[str, object]] = []
+    edge_vector_payloads: list[EdgeVectorPayload] = []
     lifecycle_updates: list[EdgeLifecycleUpdate] = []
     affected_threads: set[str] = set()
     written_edges = 0
@@ -620,11 +638,13 @@ async def apply_algebra_output(
                 kind = "person"
             elif is_speaker and kind == "person":
                 kind = "speaker"
+            raw_tags = spec["tags"] if "tags" in spec else []
+            ent_tags = [kind] if (is_speaker or not raw_tags) else raw_tags
             entity_data.append(
                 {
                     "name": spec["name"],
                     "summary": spec["summary"],
-                    "tag": [kind],
+                    "tag": ent_tags,
                     "user_id": uid if person_kind else None,
                     "is_speaker": is_speaker,
                     "kind": kind,
@@ -670,9 +690,69 @@ async def apply_algebra_output(
             )
             entity_by_id = {e.id: e for e in ent_rows}
 
+        # 有界预取本 scope 近 400 条非说话人实体并按本批 fact 文本预筛，避免热路径无界全扫。
+        scope_non_spk_by_id: dict[str, AIMemEntity] = {}
+        if output["edges"]:
+            scope_non_spk_rows = (
+                (
+                    await session.execute(
+                        select(AIMemEntity)
+                        .where(
+                            col(AIMemEntity.scope_key) == scope_key,
+                            col(AIMemEntity.is_speaker).is_(False),
+                        )
+                        .order_by(desc(col(AIMemEntity.updated_at)))
+                        .limit(400)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for se in scope_non_spk_rows:
+                scope_non_spk_by_id[se.id] = se
+            for eid, ent in entity_by_id.items():
+                if not ent.is_speaker:
+                    scope_non_spk_by_id[eid] = ent
+        batch_facts_blob = "\n".join([*(s["fact"] for s in output["edges"]), *(e.fact for e in known_edges)])
+        scope_non_speakers: list[AIMemEntity] = [
+            e for e in scope_non_spk_by_id.values() if len(e.name) >= 2 and e.name in batch_facts_blob
+        ]
+        anchor_lookup: dict[str, AIMemEntity] = {**scope_non_spk_by_id, **entity_by_id}
+
+        def _to_utc(dt: datetime) -> datetime:
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+        async def _make_edge_vector_payload(
+            edge_vec_id: str,
+            fact_text: str,
+            src_eid: str,
+            tgt_eid: str,
+            valid_dt: datetime,
+            invalid_dt: datetime | None,
+            expired_dt: datetime | None,
+            res_state: str,
+        ) -> EdgeVectorPayload:
+            if tgt_eid and tgt_eid not in anchor_lookup:
+                extra_ent = await session.get(AIMemEntity, tgt_eid)
+                if extra_ent is not None:
+                    anchor_lookup[tgt_eid] = extra_ent
+            return build_edge_vector_payload(
+                edge_id=edge_vec_id,
+                fact=fact_text,
+                scope_key=scope_key,
+                source_entity_id=src_eid,
+                target_entity_id=tgt_eid,
+                valid_at=valid_dt,
+                invalid_at=invalid_dt,
+                expired_at=expired_dt,
+                resolution_state=res_state,
+                entity_by_id=anchor_lookup,
+                scope_non_speakers=scope_non_speakers,
+            )
+
         batch_edges_by_slot: dict[tuple[str, str], AIMemEdge] = {}
         batch_edges_by_pair: dict[tuple[str, str], AIMemEdge] = {}
-        edge_payload_by_id: dict[str, dict[str, object]] = {}
+        edge_payload_by_id: dict[str, EdgeVectorPayload] = {}
 
         for spec in output["edges"]:
             line_idx = spec["line_idx"] if 0 <= spec["line_idx"] < len(records) else (lines[0] if lines else 0)
@@ -798,18 +878,25 @@ async def apply_algebra_output(
                 old.last_accessed = datetime.now(timezone.utc)
                 if old.resolution_state == "staging" and state == "active":
                     old.resolution_state = "active"
+                if (
+                    expired_at is not None
+                    and old.expired_at is not None
+                    and _to_utc(expired_at) > _to_utc(old.expired_at)
+                ):
+                    old.expired_at = expired_at
                 session.add(old)
-                merge_payload: dict[str, object] = {
-                    "edge_id": old.qdrant_id,
-                    "fact": old.fact,
-                    "scope_key": scope_key,
-                    "valid_at_ts": old.valid_at.timestamp(),
-                    "invalid_at_ts": old.invalid_at.timestamp() if old.invalid_at else None,
-                    "source_entity_id": old.source_entity_id,
-                    "target_entity_id": old.target_entity_id,
-                    "resolution_state": old.resolution_state,
-                }
+                merge_payload = await _make_edge_vector_payload(
+                    old.qdrant_id or old.id,
+                    old.fact,
+                    old.source_entity_id,
+                    old.target_entity_id,
+                    old.valid_at,
+                    old.invalid_at,
+                    old.expired_at,
+                    old.resolution_state,
+                )
                 edge_vector_payloads.append(merge_payload)
+                edge_payload_by_id[old.id] = merge_payload
                 continue
 
             edge_id = str(uuid.uuid4())
@@ -872,16 +959,16 @@ async def apply_algebra_output(
                         }
                     )
             session.add(new_edge)
-            new_payload: dict[str, object] = {
-                "edge_id": edge_id,
-                "fact": spec["fact"],
-                "scope_key": scope_key,
-                "valid_at_ts": valid_at.timestamp(),
-                "invalid_at_ts": None,
-                "source_entity_id": source_id,
-                "target_entity_id": target_id,
-                "resolution_state": new_edge.resolution_state,
-            }
+            new_payload = await _make_edge_vector_payload(
+                edge_id,
+                spec["fact"],
+                source_id,
+                target_id,
+                valid_at,
+                None,
+                expired_at,
+                new_edge.resolution_state,
+            )
             edge_vector_payloads.append(new_payload)
             edge_payload_by_id[edge_id] = new_payload
             if new_edge.resolution_state in ("active", "staging"):
