@@ -8,6 +8,8 @@
 导入/粘贴配置里常见的 ``http`` / ``streamable-http`` 会归一到 ``streamable_http``。
 """
 
+from typing import Literal, TypedDict
+
 MCP_TRANSPORT_STDIO = "stdio"
 MCP_TRANSPORT_SSE = "sse"
 MCP_TRANSPORT_STREAMABLE_HTTP = "streamable_http"
@@ -71,3 +73,23 @@ def resolve_mcp_transport(raw: str = "", *, url: str = "", command: str = "") ->
 def is_http_mcp_transport(transport: str) -> bool:
     """是否为远程 HTTP 类传输（sse 或 streamable_http）。"""
     return transport in MCP_HTTP_TRANSPORTS
+
+
+McpAuthMode = Literal["open", "api_key", "plugin", "static_and_plugin"]
+
+
+class McpServerStatus(TypedDict):
+    ai_enabled: bool
+    configured_enabled: bool
+    running: bool
+    http_mounted: bool
+    transport: str
+    configured_transport: str
+    port: int
+    path: str
+    configured_path: str
+    auth_mode: McpAuthMode
+    has_static_api_key: bool
+    plugin_verifier_count: int
+    exported_tool_count: int
+    restart_required: bool

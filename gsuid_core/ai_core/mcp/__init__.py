@@ -27,7 +27,9 @@ if TYPE_CHECKING:
     )
     from gsuid_core.ai_core.mcp.client import MCPClient, MCPToolInfo, MCPToolResult
     from gsuid_core.ai_core.mcp.server import (
+        McpServerStatus,
         get_mcp_server,
+        get_mcp_server_status,
         get_mcp_trigger_count,
         clear_mcp_token_verifiers,
         register_mcp_export_filter,
@@ -85,7 +87,9 @@ _EXPORTS: dict[str, str] = {
     "register_all_mcp_tools": "gsuid_core.ai_core.mcp.startup",
     "register_single_mcp_server": "gsuid_core.ai_core.mcp.startup",
     "unregister_mcp_server": "gsuid_core.ai_core.mcp.startup",
+    "McpServerStatus": "gsuid_core.ai_core.mcp.server",
     "get_mcp_server": "gsuid_core.ai_core.mcp.server",
+    "get_mcp_server_status": "gsuid_core.ai_core.mcp.server",
     "get_mcp_trigger_count": "gsuid_core.ai_core.mcp.server",
     "get_mcp_exported_tool_count": "gsuid_core.ai_core.mcp.server",
     "register_mcp_token_verifier": "gsuid_core.ai_core.mcp.server",
@@ -131,7 +135,9 @@ __all__ = [
     "register_all_mcp_tools",
     "register_single_mcp_server",
     "unregister_mcp_server",
+    "McpServerStatus",
     "get_mcp_server",
+    "get_mcp_server_status",
     "get_mcp_trigger_count",
     "get_mcp_exported_tool_count",
     "register_mcp_token_verifier",

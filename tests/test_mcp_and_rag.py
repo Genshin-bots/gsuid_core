@@ -1005,3 +1005,123 @@ def test_cognition_rendering_and_hub_selection(tmp_path: Path, monkeypatch: pyte
             clear_entity_index()
 
     asyncio.run(scenario())
+
+
+def test_mcp_server_http_auth_middleware_and_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MCP HTTP 开放模式免鉴权、静态 key/动态插件校验器切换与运行态状态接口契约。"""
+    from fastmcp import FastMCP
+    from starlette.testclient import TestClient
+
+    import gsuid_core.ai_core.mcp.server as mcp_srv
+    from gsuid_core.config import core_config
+    from gsuid_core.ai_core.mcp.server import (
+        BearerTokenAuth,
+        _McpRunningConfig,
+        _build_http_runtime,
+        get_mcp_server_status,
+        clear_mcp_token_verifiers,
+        _identity_from_access_token,
+        register_mcp_token_verifier,
+    )
+    from gsuid_core.ai_core.configs.ai_config import ai_config, mcp_server_config
+
+    hdrs = {"Accept": "application/json, text/event-stream"}
+    init_body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "test_client", "version": "1.0"},
+        },
+    }
+    call_body = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "whoami", "arguments": {}}}
+
+    def _make_server() -> FastMCP:
+        srv = FastMCP(name="TestGsCore", auth=None)
+
+        @srv.tool()
+        def whoami() -> dict[str, object]:
+            return _identity_from_access_token()
+
+        return srv
+
+    clear_mcp_token_verifiers()
+    try:
+        # 1. 开放模式：不带 Authorization 头、带非 Bearer 头、带任意 Bearer 均可 200 匿名通过
+        open_app = _build_http_runtime(_make_server(), BearerTokenAuth(api_key=""))._new_http_app()
+        with TestClient(open_app) as client:
+            assert client.post("/", json=init_body, headers=hdrs).status_code == 200
+            call_resp = client.post("/", json=call_body, headers=hdrs)
+            assert call_resp.status_code == 200
+            assert '"auth":"anonymous"' in call_resp.text and '"user_pm":6' in call_resp.text
+            assert (
+                client.post("/", json=init_body, headers={**hdrs, "Authorization": "Basic dGVzdA=="}).status_code == 200
+            )
+            assert (
+                client.post("/", json=init_body, headers={**hdrs, "Authorization": "Bearer any-dev-token"}).status_code
+                == 200
+            )
+
+            # 运行期动态注册插件校验器后立刻转为强制鉴权，注销后恢复开放
+            async def _plugin_verifier(token: str) -> dict[str, object] | None:
+                if token == "plugin-valid-token":
+                    return {"user_id": "100000001", "user_pm": 1}
+                return None
+
+            register_mcp_token_verifier(_plugin_verifier)
+            try:
+                no_hdr = client.post("/", json=init_body, headers=hdrs)
+                assert no_hdr.status_code == 401
+                assert no_hdr.headers["www-authenticate"] == "Bearer"
+                assert no_hdr.content == b""
+
+                bad_tok = client.post("/", json=init_body, headers={**hdrs, "Authorization": "Bearer wrong"})
+                assert bad_tok.status_code == 401 and bad_tok.json()["error"] == "invalid_token"
+
+                ok_call = client.post(
+                    "/", json=call_body, headers={**hdrs, "Authorization": "Bearer plugin-valid-token"}
+                )
+                assert ok_call.status_code == 200
+                assert '"user_id":"100000001"' in ok_call.text and '"auth":"plugin"' in ok_call.text
+            finally:
+                clear_mcp_token_verifiers()
+
+            assert client.post("/", json=init_body, headers=hdrs).status_code == 200
+
+        # 2. 静态 api_key 模式：缺头 / 非 Bearer / 错密钥均 401，正确密钥 200 且 user_pm=0
+        keyed_app = _build_http_runtime(_make_server(), BearerTokenAuth(api_key="secret-test-key"))._new_http_app()
+        with TestClient(keyed_app) as client:
+            assert client.post("/", json=init_body, headers=hdrs).status_code == 401
+            assert client.post("/", json=init_body, headers={**hdrs, "Authorization": "Basic abc"}).status_code == 401
+            assert client.post("/", json=init_body, headers={**hdrs, "Authorization": "Bearer nope"}).status_code == 401
+            ok_key = client.post("/", json=call_body, headers={**hdrs, "Authorization": "Bearer secret-test-key"})
+            assert ok_key.status_code == 200
+            assert '"auth":"api_key"' in ok_key.text and '"user_pm":0' in ok_key.text
+
+        # 3. 运行态状态快照：主服务端口、sse→http 归一、插件校验器计数与 restart_required 判定
+        with monkeypatch.context() as mp:
+            mp.setattr(core_config, "get_config", lambda k: "8799" if k == "PORT" else "")
+            mp.setattr(ai_config.get_config("enable"), "data", True)
+            mp.setattr(mcp_server_config.get_config("enable_mcp_server"), "data", True)
+            mp.setattr(mcp_server_config.get_config("mcp_server_transport"), "data", "sse")
+            mp.setattr(mcp_server_config.get_config("mcp_server_path"), "data", "/api/mcp/")
+            mp.setattr(mcp_server_config.get_config("mcp_server_api_key"), "data", "")
+            mp.setattr(mcp_srv, "_http_mounted", True)
+            mp.setattr(mcp_srv, "_mcp_mount_path", "/api/mcp")
+            mp.setattr(mcp_srv, "_exported_tool_count", 12)
+            mp.setattr(mcp_srv, "_running_config", _McpRunningConfig(transport="http", path="/api/mcp", api_key=""))
+
+            st_ok = get_mcp_server_status()
+            assert st_ok["running"] is True and st_ok["port"] == 8799
+            assert st_ok["transport"] == "http" and st_ok["path"] == "/api/mcp"
+            assert st_ok["auth_mode"] == "open" and st_ok["restart_required"] is False
+            assert st_ok["exported_tool_count"] == 12
+
+            # 修改静态密钥但未重启 → 仍反映运行态 open，且 restart_required=True
+            mp.setattr(mcp_server_config.get_config("mcp_server_api_key"), "data", "new-key")
+            st_drift = get_mcp_server_status()
+            assert st_drift["auth_mode"] == "open" and st_drift["restart_required"] is True
+    finally:
+        clear_mcp_token_verifiers()

@@ -164,6 +164,7 @@ def test_persona_journal_read_routes_require_admin() -> None:
     import gsuid_core.webconsole.approvals_api  # noqa: F401
     import gsuid_core.webconsole.artifacts_api  # noqa: F401
     import gsuid_core.webconsole.workspace_api  # noqa: F401
+    import gsuid_core.webconsole.mcp_config_api  # noqa: F401
     import gsuid_core.webconsole.github_auth_api  # noqa: F401
     import gsuid_core.webconsole.capability_agents_api  # noqa: F401
     from gsuid_core.webconsole.app_app import app
@@ -228,6 +229,7 @@ def test_persona_journal_read_routes_require_admin() -> None:
         assert client.post("/api/plugins/Demo/sv/DemoSV", json={}).status_code == 403
         assert client.post("/api/plugins/Demo/sv/DemoSV/pm", json={}).status_code == 403
         assert client.post("/api/plugins/Demo/toggle", json={}).status_code == 403
+        assert client.get("/api/ai/mcp-server/status").status_code == 403
     finally:
         del app.dependency_overrides[require_auth]
 

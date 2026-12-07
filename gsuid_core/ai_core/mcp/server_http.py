@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-from typing import Callable, Protocol, Awaitable, TypedDict, TypeGuard, runtime_checkable
+from typing import Callable, Protocol, Sequence, Awaitable, TypedDict, TypeGuard, runtime_checkable
 
 import anyio
 from fastmcp import FastMCP
@@ -12,6 +12,7 @@ from starlette.types import Send, Scope, ASGIApp, Message, Receive
 from starlette.routing import Match, Mount
 from fastmcp.server.http import StarletteWithLifespan
 from starlette.responses import JSONResponse
+from starlette.middleware import Middleware
 from starlette.applications import Starlette
 
 from gsuid_core.i18n import t
@@ -60,8 +61,9 @@ def _release_task_cancellation() -> None:
 class _McpHttpRuntime:
     """由常驻任务按顺序进入和退出每代 HTTP lifespan。"""
 
-    def __init__(self, server: FastMCP) -> None:
+    def __init__(self, server: FastMCP, *, middleware: Sequence[Middleware] | None = None) -> None:
         self._server = server
+        self._middleware: list[Middleware] | None = list(middleware) if middleware else None
         self._app: StarletteWithLifespan | None = None
         self._pending_app: StarletteWithLifespan | None = None
         self._task: asyncio.Task[None] | None = None
@@ -74,7 +76,12 @@ class _McpHttpRuntime:
         return self._app
 
     def _new_http_app(self) -> StarletteWithLifespan:
-        return self._server.http_app(path="/", transport="streamable-http", stateless_http=True)
+        return self._server.http_app(
+            path="/",
+            transport="streamable-http",
+            stateless_http=True,
+            middleware=self._middleware,
+        )
 
     async def start(self) -> None:
         await self.restart()

@@ -334,10 +334,10 @@ if is_mcp_provider(provider):
   同一次重建由这个任务进入新会话。状态码还没写给客户端的请求会重放
 
 **鉴权（框架零插件依赖；方向永远是插件 → 框架）:**
-- `Authorization: Bearer <token>`
+- `Authorization: Bearer <token>`（HTTP 入口由框架自控 ASGI 中间件 `_McpBearerAuthMiddleware` 统一校验，不依赖 FastMCP 强拦截缺失头的 `RequireAuthMiddleware`）
 - 静态 `mcp_server_api_key`（框架内建）
-- 插件经 ``register_mcp_token_verifier(async fn)`` 注入校验
-- **key 或校验器任一存在即强制鉴权**；均不存在时为开发用开放模式
+- 插件经 ``register_mcp_token_verifier(async fn)`` 注入校验（动态生效）
+- **key 或校验器任一存在即强制鉴权**（缺头回 401 `WWW-Authenticate: Bearer`，错令牌回 401 `invalid_token`）；均不存在时为开发用开放模式（不带 `Authorization` 头即可匿名连接）
 - claims 须含 ``user_id``；缺 ``user_pm`` 时按最低权限 ``6`` 写入 Event
 - 静态 key 成功时服务身份 ``user_pm=0``
 - `api_key` / 开放模式下可委托调用方 ``user_id``（见文末「外部客户端 → 框架 MCP Server」）；

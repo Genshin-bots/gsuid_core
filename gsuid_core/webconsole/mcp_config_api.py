@@ -6,7 +6,7 @@ MCP Config APIs
 所有增删改和 toggle 操作会自动触发实时工具注册/注销，无需重启服务。
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TypedDict
 
 from fastapi import Depends
 from pydantic import BaseModel
@@ -22,8 +22,9 @@ from gsuid_core.ai_core.mcp.startup import (
     register_single_mcp_server,
     register_single_from_catalog,
 )
-from gsuid_core.ai_core.mcp.transport import MCP_TRANSPORT_STDIO, resolve_mcp_transport
+from gsuid_core.ai_core.mcp.transport import MCP_TRANSPORT_STDIO, McpServerStatus, resolve_mcp_transport
 from gsuid_core.ai_core.mcp.mcp_presets import MCP_PRESETS
+from gsuid_core.webconsole.session_store import SessionRecord
 from gsuid_core.ai_core.mcp.config_manager import (
     MCPConfig,
     MCPToolDefinition,
@@ -34,6 +35,22 @@ from gsuid_core.ai_core.mcp.config_manager import (
 from gsuid_core.utils.plugins_config.models import GsStrConfig
 
 from ._api_tags import MCP_CONFIG
+
+
+class _McpServerStatusResponse(TypedDict):
+    status: int
+    msg: str
+    data: McpServerStatus
+
+
+@app.get("/api/ai/mcp-server/status", summary="获取内置 MCP Server 运行状态", tags=MCP_CONFIG)
+async def get_mcp_server_status_api(
+    _: SessionRecord = Depends(require_admin),
+) -> _McpServerStatusResponse:
+    """返回内置 MCP Server 的挂载状态、主服务端口、路径、鉴权模式与是否需要重启。"""
+    from gsuid_core.ai_core.mcp.server import get_mcp_server_status
+
+    return {"status": 0, "msg": "ok", "data": get_mcp_server_status()}
 
 
 class MCPToolDefinitionModel(BaseModel):

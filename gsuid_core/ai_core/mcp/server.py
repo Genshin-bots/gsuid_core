@@ -25,12 +25,14 @@ MCP Server 模块 — 将框架 `_TOOL_REGISTRY`（@ai_tools 整库）对外暴�
 from __future__ import annotations
 
 import hmac
+import json
 import time
 import base64
 import asyncio
 import inspect
 import contextlib
-from typing import Dict, List, Literal, Mapping, Callable, Optional, Awaitable, TypeGuard
+from typing import Dict, List, Literal, Mapping, Callable, Iterable, Optional, Awaitable, TypeGuard
+from dataclasses import dataclass
 from urllib.parse import urljoin
 
 import anyio
@@ -43,8 +45,12 @@ from pydantic_ai.usage import RunUsage
 from fastmcp.tools.base import ToolResult
 from fastmcp.server.auth import AccessToken, AuthProvider
 from pydantic_ai.messages import BinaryContent
+from starlette.middleware import Middleware
 from fastmcp.utilities.types import Image as FastMcpImage
 from pydantic_ai.models.test import TestModel
+from starlette.authentication import AuthCredentials
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+from mcp.server.auth.middleware.auth_context import auth_context_var
 
 from gsuid_core.bot import Bot, _Bot
 from gsuid_core.i18n import t
@@ -54,6 +60,7 @@ from gsuid_core.server import on_core_shutdown
 from gsuid_core.ai_core.models import ToolBase, ToolContext
 from gsuid_core.utils.path_safety import reject_outbound_http_url
 from gsuid_core.utils.image.image_io import unwrap_image_url
+from gsuid_core.ai_core.mcp.transport import McpAuthMode as McpAuthMode, McpServerStatus as McpServerStatus
 from gsuid_core.utils.resource_manager import RM
 from gsuid_core.ai_core.mcp.server_http import (
     _ASGICallable,
@@ -197,6 +204,32 @@ def _auth_is_required(api_key: str) -> bool:
     return bool(api_key) or bool(_mcp_token_verifiers)
 
 
+@dataclass(frozen=True)
+class _McpRunningConfig:
+    transport: str
+    path: str
+    api_key: str
+
+
+def _resolve_auth_mode(api_key: str) -> McpAuthMode:
+    has_key = bool(api_key)
+    has_verifiers = bool(_mcp_token_verifiers)
+    if has_key and has_verifiers:
+        return "static_and_plugin"
+    if has_key:
+        return "api_key"
+    if has_verifiers:
+        return "plugin"
+    return "open"
+
+
+def _resolve_core_port() -> int:
+    from gsuid_core.config import core_config
+
+    raw = str(core_config.get_config("PORT")).strip()
+    return int(raw) if raw.isdigit() else 8765
+
+
 # ─── Auth（仅 api_key + 插件注册校验器；框架不 import 插件） ────────────────
 
 
@@ -211,7 +244,10 @@ class BearerTokenAuth(AuthProvider):
         super().__init__()
         self._api_key = api_key
 
-    def _anonymous_token(self, token: str = "") -> AccessToken:
+    def is_required(self) -> bool:
+        return _auth_is_required(self._api_key)
+
+    def anonymous_token(self, token: str = "") -> AccessToken:
         return AccessToken(
             token=token,
             client_id="mcp_anonymous",
@@ -220,10 +256,10 @@ class BearerTokenAuth(AuthProvider):
         )
 
     async def verify_token(self, token: str) -> Optional[AccessToken]:
-        required = _auth_is_required(self._api_key)
+        required = self.is_required()
 
         if not token:
-            return None if required else self._anonymous_token("")
+            return None if required else self.anonymous_token("")
 
         if _token_matches_api_key(token, self._api_key):
             return AccessToken(
@@ -256,10 +292,106 @@ class BearerTokenAuth(AuthProvider):
             return AccessToken(token=token, client_id=client_id, scopes=["mcp:tools"], claims=out_claims)
 
         if not required:
-            return self._anonymous_token(token)
+            return self.anonymous_token(token)
 
         logger.warning(t("log.mcp.mcp_server_bearer_token_verification_fail"))
         return None
+
+
+def _extract_authorization_header(scope: Scope) -> str | None:
+    if "headers" not in scope:
+        return None
+    raw_headers: object = scope["headers"]
+    if not isinstance(raw_headers, Iterable):
+        return None
+    for pair in raw_headers:
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            continue
+        name, value = pair
+        if isinstance(name, bytes) and isinstance(value, bytes) and name.lower() == b"authorization":
+            return value.decode("latin-1")
+    return None
+
+
+async def _send_missing_auth(send: Send) -> None:
+    # RFC 6750 §3.1: 缺失认证头回 401 且不带 error 属性
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [
+                (b"content-length", b"0"),
+                (b"www-authenticate", b"Bearer"),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": b""})
+
+
+async def _send_invalid_token(send: Send) -> None:
+    desc = "Authentication failed: invalid or expired bearer token."
+    body = json.dumps({"error": "invalid_token", "error_description": desc}).encode("utf-8")
+    www_auth = f'Bearer error="invalid_token", error_description="{desc}"'.encode("ascii")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+                (b"www-authenticate", www_auth),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+class _McpBearerAuthMiddleware:
+    """MCP HTTP 可选/动态 Bearer 鉴权中间件。
+
+    FastMCP RequireAuthMiddleware 对缺失 Authorization 头会直接 401，
+    此处改为在 HTTP 子应用入口统一校验：无 key 且无插件校验器时放行匿名身份，
+    任一存在（含运行期注册的插件校验器）时强制校验 Bearer Token。
+    """
+
+    def __init__(self, app: ASGIApp, auth: BearerTokenAuth) -> None:
+        self._app = app
+        self._auth = auth
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        auth_header = _extract_authorization_header(scope)
+        access_token: Optional[AccessToken]
+        if auth_header is None:
+            if self._auth.is_required():
+                await _send_missing_auth(send)
+                return
+            access_token = self._auth.anonymous_token("")
+        elif auth_header[:7].lower() != "bearer ":
+            if self._auth.is_required():
+                await _send_invalid_token(send)
+                return
+            access_token = self._auth.anonymous_token("")
+        else:
+            access_token = await self._auth.verify_token(auth_header[7:])
+            if access_token is not None and access_token.expires_at is not None:
+                if access_token.expires_at < int(time.time()):
+                    access_token = None
+            if access_token is None:
+                await _send_invalid_token(send)
+                return
+
+        auth_user = AuthenticatedUser(access_token)
+        scope["auth"] = AuthCredentials(access_token.scopes)
+        scope["user"] = auth_user
+        ctx_token = auth_context_var.set(auth_user)
+        try:
+            await self._app(scope, receive, send)
+        finally:
+            auth_context_var.reset(ctx_token)
 
 
 # ─── 全局状态 ───────────────────────────────────────────────────────────────
@@ -271,6 +403,7 @@ _http_mounted: bool = False
 # 常驻任务进出每一代 lifespan。请求任务不得调用 __aexit__
 _mcp_lifespan_cm: _McpHttpRuntime | None = None
 _mcp_mount_path: Optional[str] = None
+_running_config: _McpRunningConfig | None = None
 
 
 def _identity_from_access_token() -> Dict[str, object]:
@@ -932,17 +1065,18 @@ def _iter_registry_tools() -> List[tuple[str, str, ToolBase]]:
     return out
 
 
-def _create_mcp_server(auth: Optional[BearerTokenAuth] = None) -> FastMCP:
+def _create_mcp_server() -> FastMCP:
     """创建 FastMCP，注册启动时刻 `_TOOL_REGISTRY` 快照中的全部 @ai_tools。"""
     global _exported_tool_count
 
+    # HTTP 鉴权改由 _McpBearerAuthMiddleware 统一处理，避免开放模式被 RequireAuthMiddleware 401
     server = FastMCP(
         name="GsCore",
         instructions=(
             "GsCore 框架 MCP Server：暴露全部已注册的 @ai_tools。"
-            "请按各工具 JSON Schema 传参；鉴权使用 Authorization: Bearer <token>。"
+            "请按各工具 JSON Schema 传参；开启鉴权时使用 Authorization: Bearer <token>。"
         ),
-        auth=auth,
+        auth=None,
     )
 
     tools = _iter_registry_tools()
@@ -1113,13 +1247,18 @@ async def _rebuild_http_mcp_session() -> None:
         logger.warning(t("log.mcp.mcp_server_http_rebuilt"))
 
 
-async def _mount_http_mcp(server: FastMCP, path: str) -> None:
+def _build_http_runtime(server: FastMCP, auth: BearerTokenAuth) -> _McpHttpRuntime:
+    """构造带框架可选 Bearer 鉴权中间件的 Streamable HTTP 运行时。"""
+    return _McpHttpRuntime(server, middleware=[Middleware(_McpBearerAuthMiddleware, auth=auth)])
+
+
+async def _mount_http_mcp(server: FastMCP, path: str, *, auth: BearerTokenAuth, api_key: str) -> None:
     """就绪后挂载。lifespan 的进入、恢复和退出由同一任务负责。
 
     主 FastAPI 的 lifespan 早已 yield，晚挂载不会自己跑子 lifespan。子应用内部路由
     挂在 ``/``，对外路径由 mount 前缀构成（如 ``/api/mcp``）。
     """
-    global _http_mounted, _mcp_lifespan_cm, _mcp_mount_path
+    global _http_mounted, _mcp_lifespan_cm, _mcp_mount_path, _running_config
 
     if _http_mounted or _mcp_lifespan_cm is not None:
         logger.warning(t("log.mcp.mcp_server_http_already_mounted"))
@@ -1127,7 +1266,7 @@ async def _mount_http_mcp(server: FastMCP, path: str) -> None:
 
     from gsuid_core.app_life import app as main_app
 
-    runtime = _McpHttpRuntime(server)
+    runtime = _build_http_runtime(server, auth)
     # 入口可能等待。先登记，关闭钩子才能停它。
     _mcp_lifespan_cm = runtime
     ready = False
@@ -1151,18 +1290,18 @@ async def _mount_http_mcp(server: FastMCP, path: str) -> None:
     _mcp_lifespan_cm = runtime
     _mcp_mount_path = path
     _http_mounted = True
+    _running_config = _McpRunningConfig(transport="http", path=path, api_key=api_key)
     logger.info(t("log.mcp.mcp_server_http_mounted", path=path))
 
 
 def _log_auth_mode(api_key: str) -> None:
     """启动时区分 open / 静态 key / 插件校验器 / 并存。"""
-    has_key = bool(api_key)
-    has_verifiers = bool(_mcp_token_verifiers)
-    if has_key and has_verifiers:
+    mode = _resolve_auth_mode(api_key)
+    if mode == "static_and_plugin":
         logger.info(t("log.mcp.mcp_server_auth_static_and_plugin", p0=len(_mcp_token_verifiers)))
-    elif has_key:
+    elif mode == "api_key":
         logger.info(t("log.mcp.mcp_server_bearer_token_authentication_ok"))
-    elif has_verifiers:
+    elif mode == "plugin":
         logger.info(t("log.mcp.mcp_server_auth_plugin_only", p0=len(_mcp_token_verifiers)))
     else:
         logger.warning(t("log.mcp.mcp_server_auth_open"))
@@ -1170,7 +1309,7 @@ def _log_auth_mode(api_key: str) -> None:
 
 async def _start_mcp_server() -> None:
     """启动 MCP Server：http 挂载主应用；stdio 后台 task。"""
-    global _mcp_server
+    global _mcp_server, _running_config
 
     from gsuid_core.ai_core.configs.ai_config import mcp_server_config
 
@@ -1186,20 +1325,26 @@ async def _start_mcp_server() -> None:
     auth = BearerTokenAuth(api_key)
     _log_auth_mode(api_key)
 
-    _mcp_server = _create_mcp_server(auth=auth)
+    _mcp_server = _create_mcp_server()
 
     if transport == "http":
         try:
-            await _mount_http_mcp(_mcp_server, path)
+            await _mount_http_mcp(_mcp_server, path, auth=auth, api_key=api_key)
         except Exception as e:
             logger.error(t("log.mcp.mcp_server_startup", e=e))
             _mcp_server = None
+            _running_config = None
     elif transport == "stdio":
         logger.info(t("log.mcp.mcp_server_stdio_mode"))
+        run_cfg = _McpRunningConfig(transport="stdio", path="", api_key=api_key)
+        _running_config = run_cfg
         try:
             await _mcp_server.run_async(transport="stdio")
         except Exception as e:
             logger.error(t("log.mcp.mcp_server_startup", e=e))
+        finally:
+            if _running_config is run_cfg:
+                _running_config = None
     else:
         logger.error(
             t(
@@ -1212,10 +1357,11 @@ async def _start_mcp_server() -> None:
 async def _shutdown_mcp_server() -> None:
     """关闭 MCP Server，并卸下 HTTP 挂载。"""
     global _mcp_server, _server_task, _exported_tool_count, _http_mounted
-    global _mcp_lifespan_cm, _mcp_mount_path
+    global _mcp_lifespan_cm, _mcp_mount_path, _running_config
 
     # 先停所属任务。重建可能正持锁，等新一代入口就绪。
     _http_mounted = False
+    _running_config = None
     cm, _mcp_lifespan_cm = _mcp_lifespan_cm, None
     await _close_lifespan_cm(cm)
 
@@ -1237,6 +1383,7 @@ async def _shutdown_mcp_server() -> None:
     _server_task = None
     _exported_tool_count = 0
     _http_mounted = False
+    _running_config = None
     logger.info(t("log.mcp.mcp_server_stopped"))
 
 
@@ -1248,6 +1395,64 @@ def get_mcp_server() -> Optional[FastMCP]:
 def get_mcp_exported_tool_count() -> int:
     """当前 MCP Server 已导出的 @ai_tools 数量。"""
     return _exported_tool_count
+
+
+def get_mcp_server_status() -> McpServerStatus:
+    """返回内置 MCP Server 的配置态、运行态与是否需要重启。"""
+    from gsuid_core.ai_core.configs.ai_config import ai_config, mcp_server_config
+
+    ai_enabled = bool(ai_config.get_config("enable").data)
+    configured_enabled = bool(mcp_server_config.get_config("enable_mcp_server").data)
+    configured_transport = _normalize_transport(str(mcp_server_config.get_config("mcp_server_transport").data))
+    configured_path = _normalize_mcp_path(str(mcp_server_config.get_config("mcp_server_path").data))
+    configured_api_key = str(mcp_server_config.get_config("mcp_server_api_key").data or "")
+
+    stdio_running = (
+        _running_config is not None
+        and _running_config.transport == "stdio"
+        and _server_task is not None
+        and not _server_task.done()
+    )
+    running = _http_mounted or stdio_running
+
+    if running and _running_config is not None:
+        active_transport = _running_config.transport
+        active_path = _mcp_mount_path or _running_config.path
+        active_api_key = _running_config.api_key
+    else:
+        active_transport = configured_transport
+        active_path = configured_path
+        active_api_key = configured_api_key
+
+    restart_required = False
+    if running and _running_config is not None:
+        if not ai_enabled or not configured_enabled:
+            restart_required = True
+        elif configured_transport != _running_config.transport:
+            restart_required = True
+        elif _running_config.transport == "http" and (
+            configured_path != _running_config.path or configured_api_key != _running_config.api_key
+        ):
+            restart_required = True
+    elif ai_enabled and configured_enabled:
+        restart_required = True
+
+    return {
+        "ai_enabled": ai_enabled,
+        "configured_enabled": configured_enabled,
+        "running": running,
+        "http_mounted": _http_mounted,
+        "transport": active_transport,
+        "configured_transport": configured_transport,
+        "port": _resolve_core_port(),
+        "path": active_path,
+        "configured_path": configured_path,
+        "auth_mode": _resolve_auth_mode(active_api_key),
+        "has_static_api_key": bool(active_api_key),
+        "plugin_verifier_count": len(_mcp_token_verifiers),
+        "exported_tool_count": _exported_tool_count,
+        "restart_required": restart_required,
+    }
 
 
 def get_mcp_trigger_count() -> int:
