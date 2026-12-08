@@ -5,10 +5,11 @@ import uuid
 import shutil
 import asyncio
 import subprocess
-from typing import Dict, List, Union, Optional
+from typing import Dict, List, Union, Literal, Optional, TypedDict
 from pathlib import Path
 from weakref import WeakKeyDictionary
 from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
 
 import aiohttp
 
@@ -33,8 +34,12 @@ from gsuid_core.plugin_registry import (
     plugin_registry,
     close_probe_client,
     classify_git_source,
+    parse_repo_identity,
     detect_plugin_layout,
+    read_plugin_manifest,
     is_valid_plugin_entry,
+    strip_url_credentials,
+    compare_plugin_version,
     is_loadable_plugin_dir,
     resolve_plugin_on_disk,
     resolve_plugin_path_sync,
@@ -58,6 +63,16 @@ from .git_async import (
     git_set_local_config,
     git_get_current_branch,
     git_unset_local_config,
+)
+from .install_plan import (
+    StoreMap,
+    InstallPlanDep,
+    ManifestFetcher,
+    InstallPlanDepDict,
+    dep_to_dict,
+    build_install_plan,
+    find_plugin_dependents,
+    build_plan_from_local_dir,
 )
 from .reload_plugin import reload_plugin_async
 
@@ -318,13 +333,18 @@ def _remove_plugin_path(path: Path) -> tuple[bool, str]:
     return True, ""
 
 
-async def uninstall_plugin(path: Path):
+async def uninstall_plugin(path: Path, *, force: bool = False) -> str:
     name = path.name
     if not await asyncio.to_thread(path.exists):
         return f"❌ 插件 {name} 不存在!"
 
     from gsuid_core.server import read_meta_plugin_info
     from gsuid_core.meta_plugins import unregister_meta_plugin
+
+    dependents = find_plugin_dependents(name)
+    if dependents.required_by and not force:
+        affected = "、".join(dependents.required_by)
+        return f"❌ 无法卸载 {name}：以下已安装插件强制依赖它（{affected}），如需强制卸载请确认风险后重试"
 
     # meta 信息必须在删除前读完
     meta_info = await asyncio.to_thread(read_meta_plugin_info, path)
@@ -337,6 +357,9 @@ async def uninstall_plugin(path: Path):
         unregister_meta_plugin(name)
         logger.warning(t("log.plugin.uninstall_meta_warn", plugin_name=name))
         warn = f"⚠️ 已卸载基础设施插件 {name}，依赖它的插件下次调用会失败。\n"
+    if dependents.required_by:
+        affected = "、".join(dependents.required_by)
+        warn += f"⚠️ 已强制卸载 {name}，以下强依赖插件将受影响：{affected}\n"
 
     try:
         from gsuid_core.help.utils import clean_plugin_help
@@ -546,10 +569,195 @@ async def get_plugins_url(name: str) -> Optional[Dict[str, str]]:
     return None
 
 
-async def load_installed_plugin(plugin_name: str) -> str:
+@dataclass(frozen=True)
+class CloneResult:
+    """仅克隆插件到磁盘的结构化结果（不触发热重载）。"""
+
+    ok: bool
+    plugin_name: str
+    path: Path | None
+    msg: str
+    already_installed: bool = False
+
+
+@dataclass(frozen=True)
+class UpgradeResult:
+    """按 min_version 安全 git pull 升级已装插件的结构化结果。"""
+
+    ok: bool
+    plugin_name: str
+    old_version: str
+    new_version: str
+    msg: str
+
+
+BundleItemRole = Literal["required", "target", "recommended", "extra_required"]
+BundleItemAction = Literal["install", "upgrade", "skip"]
+BundleInstallMode = Literal["full", "recommendations_only", "repair_required"]
+
+
+@dataclass(frozen=True)
+class BundleInstallItem:
+    """组合安装中的单个插件执行明细。"""
+
+    id: str
+    role: BundleItemRole
+    action: BundleItemAction
+    ok: bool
+    skipped: bool
+    msg: str
+
+
+@dataclass(frozen=True)
+class BundleInstallResult:
+    """组合安装（主插件 + 必需依赖 + 已选推荐）的统一结果。"""
+
+    ok: bool
+    msg: str
+    target_id: str
+    target_ok: bool
+    installed_ids: tuple[str, ...] = ()
+    upgraded_ids: tuple[str, ...] = ()
+    items: tuple[BundleInstallItem, ...] = ()
+    partial_failure: bool = False
+    restart_recommended: bool = False
+    post_discovered_recommendations: tuple[InstallPlanDep, ...] = ()
+
+
+class BundleInstallItemDict(TypedDict):
+    id: str
+    role: BundleItemRole
+    action: BundleItemAction
+    ok: bool
+    skipped: bool
+    msg: str
+
+
+class BundleInstallResultDict(TypedDict):
+    target_id: str
+    target_ok: bool
+    installed_ids: list[str]
+    upgraded_ids: list[str]
+    items: list[BundleInstallItemDict]
+    partial_failure: bool
+    restart_recommended: bool
+    post_discovered_recommendations: list[InstallPlanDepDict]
+
+
+def bundle_result_to_dict(result: BundleInstallResult) -> BundleInstallResultDict:
+    return {
+        "target_id": result.target_id,
+        "target_ok": result.target_ok,
+        "installed_ids": list(result.installed_ids),
+        "upgraded_ids": list(result.upgraded_ids),
+        "items": [
+            {
+                "id": item.id,
+                "role": item.role,
+                "action": item.action,
+                "ok": item.ok,
+                "skipped": item.skipped,
+                "msg": item.msg,
+            }
+            for item in result.items
+        ],
+        "partial_failure": result.partial_failure,
+        "restart_recommended": result.restart_recommended,
+        "post_discovered_recommendations": [dep_to_dict(rec) for rec in result.post_discovered_recommendations],
+    }
+
+
+_bundle_install_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+
+
+def _get_bundle_install_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    if loop not in _bundle_install_locks:
+        _bundle_install_locks[loop] = asyncio.Lock()
+    return _bundle_install_locks[loop]
+
+
+def _normalize_repo_approval_key(url: str) -> str:
+    cleaned = strip_url_credentials(url.strip()).rstrip("/")
+    if cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4]
+    return cleaned.lower()
+
+
+def _is_third_party_repo_approved(repo_url: str, approved_keys: frozenset[str]) -> bool:
+    if not repo_url.strip():
+        return False
+    if _normalize_repo_approval_key(repo_url) in approved_keys:
+        return True
+    ident = parse_repo_identity(repo_url)
+    if ident is not None and _normalize_repo_approval_key(ident.canonical_url) in approved_keys:
+        return True
+    return False
+
+
+def _collect_py_deps_for_paths(paths: Sequence[Path]) -> None:
+    from gsuid_core.server import check_pyproject
+
+    for plugin_dir in paths:
+        pyproject = plugin_dir / "pyproject.toml"
+        if pyproject.is_file():
+            check_pyproject(pyproject)
+
+
+def _spec_targets_unloaded_conflict(spec_id: str, conflict_provides: frozenset[str]) -> bool:
+    from gsuid_core.meta_plugins import import_api
+
+    low = spec_id.strip().lower()
+    if low in conflict_provides and import_api(low) is None:
+        return True
+    dep_local = plugin_registry.find_by_identifier(spec_id, include_disabled=True)
+    if dep_local is not None and dep_local.meta_provides:
+        prov = dep_local.meta_provides.strip().lower()
+        if prov in conflict_provides and import_api(prov) is None:
+            return True
+    return False
+
+
+def has_hot_reload_conflict(plugin_names: Sequence[str], paths: Sequence[Path] = ()) -> bool:
+    """检查待热加载插件自身或其未加载强依赖是否与进程内旧版米哈游兼容模型冲突。"""
+    from gsuid_core.plugin_registry import read_meta_plugin_info
+    from gsuid_core.utils._mihoyo_compat import get_legacy_conflict_provides
+
+    conflict_provides = get_legacy_conflict_provides()
+    if not conflict_provides:
+        return False
+    for name in plugin_names:
+        low = name.strip().lower()
+        if low in conflict_provides:
+            return True
+        local = plugin_registry.find_by_identifier(name, include_disabled=True)
+        if local is not None:
+            if local.meta_provides and local.meta_provides.strip().lower() in conflict_provides:
+                return True
+            if any(_spec_targets_unloaded_conflict(s.id, conflict_provides) for s in local.require_plugins):
+                return True
+    for p in paths:
+        meta_info = read_meta_plugin_info(p)
+        if meta_info is not None and meta_info.provides.strip().lower() in conflict_provides:
+            return True
+        manifest = read_plugin_manifest(p)
+        if any(_spec_targets_unloaded_conflict(s.id, conflict_provides) for s in manifest.require_plugins):
+            return True
+    return False
+
+
+_has_hot_reload_conflict = has_hot_reload_conflict
+
+
+async def load_installed_plugin(plugin_name: str, *, flush_deps: bool = True) -> str:
     """插件目录已落地后，热加载它并返回统一结果文案。"""
-    # 安装完成后直接调用 reload_plugin_async 完成首次加载并触发启动钩子。
-    retcode = await reload_plugin_async(plugin_name)
+    if _has_hot_reload_conflict((plugin_name,)):
+        return f"✅ 插件{plugin_name}已安装落盘，当前进程正在运行旧版米哈游兼容模型，请重启 Core 后启用!"
+    retcode = (
+        await reload_plugin_async(plugin_name)
+        if flush_deps
+        else await reload_plugin_async(plugin_name, flush_deps=False)
+    )
     if not retcode.lstrip().startswith("✨"):
         cached = plugin_registry.get(plugin_name)
         if cached is not None and cached.load_status != "failed":
@@ -558,7 +766,13 @@ async def load_installed_plugin(plugin_name: str) -> str:
     return f"✅ 插件{plugin_name}安装并加载成功!"
 
 
-async def install_plugins(plugins: Dict[str, str]) -> str:
+async def clone_plugin_only(
+    link: str,
+    *,
+    branch: str = "",
+    plugin_name_override: str | None = None,
+) -> CloneResult:
+    """仅执行镜像路由、安全路径校验、git clone 与 .git/config 持久化，不热重载。"""
     from .git_async import git_set_remote_url
     from .git_mirror import get_current_mirror_mode
 
@@ -572,26 +786,28 @@ async def install_plugins(plugins: Dict[str, str]) -> str:
             logger.warning(
                 t(
                     "log.plugin.git_mirror_probe_blocked",
-                    plugin_name=plugins["link"].strip(),
+                    plugin_name=link.strip(),
                     target_url=git_mirror,
                     reason=mirror_err,
                 )
             )
             git_mirror = ""
 
-    raw_link = plugins["link"].strip().rstrip("/")
-    plugin_name = raw_link.split("/")[-1]
-    if plugin_name.lower().endswith(".git"):
-        plugin_name = plugin_name[:-4]
+    raw_link = link.strip().rstrip("/")
+    plugin_name = plugin_name_override.strip() if plugin_name_override and plugin_name_override.strip() else ""
+    if not plugin_name:
+        plugin_name = raw_link.split("/")[-1]
+        if plugin_name.lower().endswith(".git"):
+            plugin_name = plugin_name[:-4]
 
     from gsuid_core.utils.path_safety import PathEscapeError, safe_join, is_safe_filename
 
     if not is_safe_filename(plugin_name):
-        return f"❌ 非法插件目录名: {plugin_name}"
+        return CloneResult(ok=False, plugin_name=plugin_name, path=None, msg=f"❌ 非法插件目录名: {plugin_name}")
     try:
         path = safe_join(PLUGINS_PATH, plugin_name)
     except PathEscapeError:
-        return f"❌ 非法插件目录名: {plugin_name}"
+        return CloneResult(ok=False, plugin_name=plugin_name, path=None, msg=f"❌ 非法插件目录名: {plugin_name}")
 
     resolved_mode = resolve_target_mirror_mode(git_mirror, mirror_mode)
     if resolved_mode == "mirror" and not plugin_registry.has_store_catalog:
@@ -633,49 +849,69 @@ async def install_plugins(plugins: Dict[str, str]) -> str:
 
     logger.info(t("log.plugin.git_path_git_path_start", git_path=git_path))
     if path.exists():
-        return "❌ 该插件已经安装过了!"
+        return CloneResult(
+            ok=False,
+            plugin_name=plugin_name,
+            path=path,
+            msg="❌ 该插件已经安装过了!",
+            already_installed=True,
+        )
 
-    branch = plugins["branch"] if plugins["branch"] != "main" else None
+    clean_branch = branch.strip()
+    clone_branch = clean_branch if clean_branch and clean_branch != "main" else None
 
-    success, message = await git_clone(git_path, path, branch=branch, depth=1)
+    success = False
+    message = ""
     used_fallback = False
-    if not success and enable_mirror_fallback:
-        if _is_mirror_not_synced_error(message):
-            logger.warning(
-                t(
-                    "log.plugin.git_mirror_plugin_name",
-                    git_mirror=git_mirror,
-                    plugin_name=plugin_name,
-                    p0=message[:120],
-                    fallback_git_path=fallback_git_path,
+    try:
+        success, message = await git_clone(git_path, path, branch=clone_branch, depth=1)
+        if not success and enable_mirror_fallback:
+            if _is_mirror_not_synced_error(message):
+                if path.exists():
+                    await asyncio.to_thread(remove_tree, path)
+                logger.warning(
+                    t(
+                        "log.plugin.git_mirror_plugin_name",
+                        git_mirror=git_mirror,
+                        plugin_name=plugin_name,
+                        p0=message[:120],
+                        fallback_git_path=fallback_git_path,
+                    )
                 )
-            )
-            success, message = await git_clone(fallback_git_path, path, branch=branch, depth=1)
-            used_fallback = True
-            if success:
-                used_mode = "default"
-                used_prefix = ""
-                try:
-                    ok, set_msg = await git_set_remote_url(path, fallback_git_path)
-                    if ok:
-                        logger.info(t("log.plugin.plugin_name_remote_url_github", plugin_name=plugin_name))
-                    else:
-                        logger.warning(
-                            t(
-                                "log.plugin.plugin_name_remote_url_set",
-                                plugin_name=plugin_name,
-                                set_msg=set_msg,
+                success, message = await git_clone(fallback_git_path, path, branch=clone_branch, depth=1)
+                used_fallback = True
+                if success:
+                    used_mode = "default"
+                    used_prefix = ""
+                    try:
+                        ok, set_msg = await git_set_remote_url(path, fallback_git_path)
+                        if ok:
+                            logger.info(t("log.plugin.plugin_name_remote_url_github", plugin_name=plugin_name))
+                        else:
+                            logger.warning(
+                                t(
+                                    "log.plugin.plugin_name_remote_url_set",
+                                    plugin_name=plugin_name,
+                                    set_msg=set_msg,
+                                )
                             )
-                        )
-                except Exception as e:
-                    logger.warning(t("log.plugin.plugin_name_remote_url", plugin_name=plugin_name, e=e))
-        else:
-            logger.info(t("log.plugin.fail_error_sync_fallback", p0=message[:120]))
+                    except Exception as e:
+                        logger.warning(t("log.plugin.plugin_name_remote_url", plugin_name=plugin_name, e=e))
+            else:
+                logger.info(t("log.plugin.fail_error_sync_fallback", p0=message[:120]))
+    except BaseException:
+        if path.exists():
+            await asyncio.to_thread(remove_tree, path)
+        raise
 
     if not success:
+        if path.exists():
+            await asyncio.to_thread(remove_tree, path)
         if used_fallback:
-            return f"❌ 插件{plugin_name}安装失败：镜像源 {git_mirror} 与 GitHub 源均不可用，最后错误: {message}"
-        return f"❌ 插件{plugin_name}安装失败: {message}"
+            err_msg = f"❌ 插件{plugin_name}安装失败：镜像源 {git_mirror} 与 GitHub 源均不可用，最后错误: {message}"
+        else:
+            err_msg = f"❌ 插件{plugin_name}安装失败: {message}"
+        return CloneResult(ok=False, plugin_name=plugin_name, path=None, msg=err_msg)
 
     # 持久化真实上游与镜像模式到 .git/config，避免后续切源丢作者或误判自建镜像为 Fork
     if classified.upstream_url:
@@ -691,37 +927,685 @@ async def install_plugins(plugins: Dict[str, str]) -> str:
         logger.info(t("log.plugin.plugin_name_github", plugin_name=plugin_name))
     else:
         logger.info(t("log.plugin.plugin_name_2", plugin_name=plugin_name))
-    return await load_installed_plugin(plugin_name)
+    return CloneResult(ok=True, plugin_name=plugin_name, path=path, msg=f"✅ 插件{plugin_name}下载成功")
+
+
+async def upgrade_plugin_for_min_version(plugin_name: str, min_version: str) -> UpgradeResult:
+    """安全升级已安装的 Git 插件以满足 min_version（严禁 git reset --hard）。"""
+    local = plugin_registry.find_by_identifier(plugin_name, include_disabled=True)
+    if local is None:
+        return UpgradeResult(
+            ok=False,
+            plugin_name=plugin_name,
+            old_version="",
+            new_version="",
+            msg=f"❌ 插件 {plugin_name} 未安装，无法升级",
+        )
+    if local.disabled:
+        return UpgradeResult(
+            ok=False,
+            plugin_name=local.name,
+            old_version=local.version,
+            new_version=local.version,
+            msg=f"❌ 插件 {local.name} 当前已禁用，请先取消禁用",
+        )
+    if not local.is_git or not local.has_remote:
+        return UpgradeResult(
+            ok=False,
+            plugin_name=local.name,
+            old_version=local.version,
+            new_version=local.version,
+            msg=f"❌ 插件 {local.name} 非 Git 仓库，无法自动升级到 {min_version}",
+        )
+
+    old_ver = local.version
+    ok_fetch, fetch_msg = await git_fetch(local.path)
+    if not ok_fetch:
+        return UpgradeResult(
+            ok=False,
+            plugin_name=local.name,
+            old_version=old_ver,
+            new_version=old_ver,
+            msg="\n".join(_parse_git_error(fetch_msg, local.name, operation="fetch")),
+        )
+
+    ok_pull, pull_msg = await git_pull(local.path)
+    if not ok_pull:
+        return UpgradeResult(
+            ok=False,
+            plugin_name=local.name,
+            old_version=old_ver,
+            new_version=old_ver,
+            msg="\n".join(_parse_git_error(pull_msg, local.name, operation="pull")),
+        )
+
+    refreshed = await plugin_registry.refresh_one(local.name, with_commit=True)
+    new_ver = refreshed.version if refreshed is not None else old_ver
+    if min_version and compare_plugin_version(new_ver, min_version) != "ok":
+        return UpgradeResult(
+            ok=False,
+            plugin_name=local.name,
+            old_version=old_ver,
+            new_version=new_ver,
+            msg=f"❌ 插件 {local.name} 升级后版本 ({new_ver or '未知'}) 仍低于要求 ({min_version})",
+        )
+    return UpgradeResult(
+        ok=True,
+        plugin_name=local.name,
+        old_version=old_ver,
+        new_version=new_ver,
+        msg=f"✅ 插件 {local.name} 已安全升级至 {new_ver or '最新版本'}",
+    )
+
+
+async def install_plugins(plugins: Dict[str, str]) -> str:
+    raw_link = plugins["link"].strip()
+    branch = plugins["branch"].strip() if "branch" in plugins and plugins["branch"] else ""
+    cloned = await clone_plugin_only(raw_link, branch=branch)
+    if not cloned.ok:
+        return cloned.msg
+    return await load_installed_plugin(cloned.plugin_name)
+
+
+async def _materialize_dep(
+    dep: InstallPlanDep,
+    *,
+    role: BundleItemRole,
+    approved_keys: frozenset[str],
+    interactive: bool,
+) -> tuple[BundleInstallItem, Path | None, str]:
+    """将单个必需/推荐依赖落盘或安全升级，返回 (明细, 落盘目录或None, 实际目录名)。"""
+    if dep.status == "installed":
+        return (
+            BundleInstallItem(
+                id=dep.id,
+                role=role,
+                action="skip",
+                ok=True,
+                skipped=True,
+                msg=f"✅ 依赖 {dep.id} 已就绪",
+            ),
+            None,
+            dep.id,
+        )
+
+    if dep.status == "outdated":
+        upgraded = await upgrade_plugin_for_min_version(dep.id, dep.min_version)
+        local_after = plugin_registry.find_by_identifier(upgraded.plugin_name, include_disabled=False)
+        return (
+            BundleInstallItem(
+                id=upgraded.plugin_name,
+                role=role,
+                action="upgrade",
+                ok=upgraded.ok,
+                skipped=False,
+                msg=upgraded.msg,
+            ),
+            local_after.path if upgraded.ok and local_after is not None else None,
+            upgraded.plugin_name,
+        )
+
+    if dep.status != "not_installed":
+        reason_map = {
+            "disabled": f"❌ 依赖 {dep.id} 本地已禁用，请先取消禁用",
+            "third_party_blocked": f"❌ 依赖 {dep.id} 来自非官方商店第三方仓库（{dep.link}），已按安全策略拦截",
+            "unresolvable": f"❌ 依赖 {dep.id} 无法解析下载地址",
+        }
+        err_msg = reason_map[dep.status] if dep.status in reason_map else f"❌ 依赖 {dep.id} 状态异常: {dep.status}"
+        return (
+            BundleInstallItem(id=dep.id, role=role, action="install", ok=False, skipped=False, msg=err_msg),
+            None,
+            dep.id,
+        )
+
+    if dep.is_third_party:
+        if not interactive or not _is_third_party_repo_approved(dep.link, approved_keys):
+            return (
+                BundleInstallItem(
+                    id=dep.id,
+                    role=role,
+                    action="install",
+                    ok=False,
+                    skipped=False,
+                    msg=f"❌ 第三方仓库 {dep.id}（{dep.link}）未经管理员明确确认，已拒绝拉取",
+                ),
+                None,
+                dep.id,
+            )
+
+    cloned = await clone_plugin_only(dep.link, branch=dep.branch)
+    if not cloned.ok and cloned.already_installed:
+        return (
+            BundleInstallItem(
+                id=cloned.plugin_name,
+                role=role,
+                action="skip",
+                ok=True,
+                skipped=True,
+                msg=f"✅ 插件 {cloned.plugin_name} 已安装",
+            ),
+            None,
+            cloned.plugin_name,
+        )
+    return (
+        BundleInstallItem(
+            id=cloned.plugin_name,
+            role=role,
+            action="install",
+            ok=cloned.ok,
+            skipped=False,
+            msg=cloned.msg,
+        ),
+        cloned.path if cloned.ok else None,
+        cloned.plugin_name,
+    )
+
+
+async def _finalize_reloads_for_bundle(
+    ordered_to_reload: Sequence[tuple[str, BundleItemRole, Path]],
+    items: list[BundleInstallItem],
+    rec_extra_deps: Mapping[str, set[str]] | None = None,
+) -> tuple[bool, bool, bool]:
+    """统一 flush PyPI 依赖并按拓扑顺序热加载，返回 (必需全成功, 主插件成功, 建议重启)。"""
+    from gsuid_core.server import flush_pending_installs
+
+    if ordered_to_reload:
+        await asyncio.to_thread(_collect_py_deps_for_paths, [p for _n, _r, p in ordered_to_reload])
+        await asyncio.to_thread(flush_pending_installs)
+
+    item_indices_by_key: dict[str, list[int]] = {}
+    for idx, item in enumerate(items):
+        k = item.id.lower()
+        if k not in item_indices_by_key:
+            item_indices_by_key[k] = []
+        item_indices_by_key[k].append(idx)
+
+    def _update_items(plugin_name: str, *, ok: bool, msg: str) -> None:
+        key = plugin_name.lower()
+        if key not in item_indices_by_key:
+            return
+        for idx in item_indices_by_key[key]:
+            prev = items[idx]
+            items[idx] = BundleInstallItem(
+                id=prev.id,
+                role=prev.role,
+                action=prev.action,
+                ok=ok,
+                skipped=False,
+                msg=msg,
+            )
+
+    if _has_hot_reload_conflict(
+        [n for n, _r, _p in ordered_to_reload],
+        [p for _n, _r, p in ordered_to_reload],
+    ):
+        for plugin_name, _role, _path in ordered_to_reload:
+            defer_msg = f"✅ 插件{plugin_name}已安装落盘，当前进程正在运行旧版米哈游兼容模型，请重启 Core 后启用!"
+            _update_items(plugin_name, ok=True, msg=defer_msg)
+        return True, True, True
+
+    required_ok = True
+    target_ok = True
+    failed_extra_keys: set[str] = set()
+
+    for plugin_name, role, _path in ordered_to_reload:
+        key = plugin_name.lower()
+        if role == "target" and not required_ok:
+            target_ok = False
+            _update_items(plugin_name, ok=False, msg=f"❌ 因必需依赖加载失败，已跳过加载主插件 {plugin_name}")
+            continue
+        if role == "recommended" and rec_extra_deps is not None and key in rec_extra_deps:
+            if rec_extra_deps[key] & failed_extra_keys:
+                _update_items(
+                    plugin_name,
+                    ok=False,
+                    msg=f"❌ 推荐插件 {plugin_name} 的必需依赖加载失败，已跳过加载",
+                )
+                continue
+
+        load_msg = await load_installed_plugin(plugin_name, flush_deps=False)
+        loaded_ok = load_msg.lstrip().startswith("✅")
+        if not loaded_ok:
+            if role == "required":
+                required_ok = False
+            elif role == "target":
+                target_ok = False
+            elif role == "extra_required":
+                failed_extra_keys.add(key)
+
+        _update_items(plugin_name, ok=loaded_ok, msg=load_msg)
+
+    return required_ok, target_ok, False
+
+
+async def install_plugin_bundle(
+    *,
+    plugin_id: str = "",
+    url: str = "",
+    branch: str = "",
+    mode: BundleInstallMode = "full",
+    selected_recommendations: Sequence[str] = (),
+    approved_third_party_repos: Sequence[str] = (),
+    interactive: bool = True,
+    store_map: StoreMap | None = None,
+    manifest_fetcher: ManifestFetcher | None = None,
+) -> BundleInstallResult:
+    """按拓扑顺序编排安装主插件、必需依赖与已选推荐插件（含 D4 安全校验与 D9 安全升级）。"""
+    lock = _get_bundle_install_lock()
+    async with lock:
+        approved_keys = frozenset(_normalize_repo_approval_key(r) for r in approved_third_party_repos if r.strip())
+        selected_rec_keys = {r.strip().lower() for r in selected_recommendations if r.strip()}
+
+        if mode in ("recommendations_only", "repair_required"):
+            local_target = plugin_registry.find_by_identifier(plugin_id, include_disabled=False)
+            if local_target is None:
+                return BundleInstallResult(
+                    ok=False,
+                    msg=f"❌ 本地未找到已安装插件 {plugin_id}",
+                    target_id=plugin_id,
+                    target_ok=False,
+                )
+            plan = await build_plan_from_local_dir(
+                local_target.path,
+                plugin_name=local_target.name,
+                interactive=interactive,
+                registry=plugin_registry,
+                store_map=store_map,
+                manifest_fetcher=manifest_fetcher,
+            )
+        else:
+            plan = await build_install_plan(
+                plugin_id=plugin_id,
+                url=url,
+                branch=branch,
+                interactive=interactive,
+                registry=plugin_registry,
+                store_map=store_map,
+                manifest_fetcher=manifest_fetcher,
+            )
+
+        target_id = plan.target.id or plugin_id
+        if mode == "full" and plan.target.status == "installed":
+            return BundleInstallResult(
+                ok=False,
+                msg="❌ 该插件已经安装过了!",
+                target_id=target_id,
+                target_ok=False,
+            )
+        if mode in ("full", "repair_required") and not plan.can_install:
+            reason_text = "；".join(plan.blocking_reasons) if plan.blocking_reasons else "安装前预检未通过"
+            return BundleInstallResult(
+                ok=False,
+                msg=f"❌ 无法安装 {target_id}：{reason_text}",
+                target_id=target_id,
+                target_ok=False,
+            )
+
+        items: list[BundleInstallItem] = []
+        installed_ids: list[str] = []
+        upgraded_ids: list[str] = []
+        reload_queue: list[tuple[str, BundleItemRole, Path]] = []
+        queued_reload_keys: set[str] = set()
+
+        def _enqueue_reload(name: str, role: BundleItemRole, path: Path) -> None:
+            k = name.lower()
+            if k not in queued_reload_keys:
+                queued_reload_keys.add(k)
+                reload_queue.append((name, role, path))
+
+        # Step 1：按后序拓扑处理必需依赖（full 与 repair_required）。
+        if mode in ("full", "repair_required"):
+            for dep in plan.required:
+                item, dep_path, actual_name = await _materialize_dep(
+                    dep,
+                    role="required",
+                    approved_keys=approved_keys,
+                    interactive=interactive,
+                )
+                items.append(item)
+                if not item.ok:
+                    return BundleInstallResult(
+                        ok=False,
+                        msg=f"❌ 必需依赖 {dep.id} 安装/升级失败，已中止安装 {target_id}：\n{item.msg}",
+                        target_id=target_id,
+                        target_ok=False,
+                        installed_ids=tuple(installed_ids),
+                        upgraded_ids=tuple(upgraded_ids),
+                        items=tuple(items),
+                    )
+                if not item.skipped and dep_path is not None:
+                    if item.action == "upgrade":
+                        upgraded_ids.append(actual_name)
+                    else:
+                        installed_ids.append(actual_name)
+                    _enqueue_reload(actual_name, "required", dep_path)
+
+        # Step 2：安装目标主插件（full 模式）。
+        target_path: Path | None = None
+        if mode == "full":
+            cloned = await clone_plugin_only(
+                plan.target.link,
+                branch=plan.target.branch,
+            )
+            if not cloned.ok:
+                items.append(
+                    BundleInstallItem(
+                        id=target_id,
+                        role="target",
+                        action="install",
+                        ok=False,
+                        skipped=False,
+                        msg=cloned.msg,
+                    )
+                )
+                return BundleInstallResult(
+                    ok=False,
+                    msg=cloned.msg,
+                    target_id=target_id,
+                    target_ok=False,
+                    installed_ids=tuple(installed_ids),
+                    upgraded_ids=tuple(upgraded_ids),
+                    items=tuple(items),
+                )
+            target_id = cloned.plugin_name
+            target_path = cloned.path
+            installed_ids.append(target_id)
+            items.append(
+                BundleInstallItem(
+                    id=target_id,
+                    role="target",
+                    action="install",
+                    ok=True,
+                    skipped=False,
+                    msg=cloned.msg,
+                )
+            )
+        elif mode == "repair_required":
+            local_t = plugin_registry.find_by_identifier(target_id, include_disabled=False)
+            if local_t is not None and reload_queue:
+                _enqueue_reload(local_t.name, "target", local_t.path)
+
+        # Step 3：Post-clone 安全网（补检远端未拉到 pyproject.toml 时落盘暴露的依赖与推荐）。
+        post_recs: list[InstallPlanDep] = []
+        if mode == "full" and target_path is not None and plan.manifest_source != "remote_toml":
+            local_plan = await build_plan_from_local_dir(
+                target_path,
+                plugin_name=target_id,
+                interactive=False,
+                registry=plugin_registry,
+                store_map=store_map,
+                manifest_fetcher=manifest_fetcher,
+            )
+            if not local_plan.can_install:
+                if target_path.exists():
+                    await asyncio.to_thread(remove_tree, target_path)
+                    await plugin_registry.refresh_one(target_id, with_commit=False)
+                reasons = "；".join(local_plan.blocking_reasons)
+                return BundleInstallResult(
+                    ok=False,
+                    msg=f"❌ 补检必需依赖未通过（已回滚清理）：{reasons}",
+                    target_id=target_id,
+                    target_ok=False,
+                    installed_ids=tuple(i for i in installed_ids if i != target_id),
+                    upgraded_ids=tuple(upgraded_ids),
+                    items=tuple(items),
+                )
+            handled_req_keys = {item.id.lower() for item in items}
+            for post_dep in local_plan.required:
+                if post_dep.id.lower() in handled_req_keys or post_dep.status == "installed":
+                    continue
+                p_item, p_path, p_name = await _materialize_dep(
+                    post_dep,
+                    role="required",
+                    approved_keys=approved_keys,
+                    interactive=False,
+                )
+                items.append(p_item)
+                if not p_item.ok:
+                    if target_path.exists():
+                        await asyncio.to_thread(remove_tree, target_path)
+                        await plugin_registry.refresh_one(target_id, with_commit=False)
+                    return BundleInstallResult(
+                        ok=False,
+                        msg=f"❌ 补检必需依赖 {post_dep.id} 失败（已回滚清理）：\n{p_item.msg}",
+                        target_id=target_id,
+                        target_ok=False,
+                        installed_ids=tuple(i for i in installed_ids if i != target_id),
+                        upgraded_ids=tuple(upgraded_ids),
+                        items=tuple(items),
+                    )
+                if not p_item.skipped and p_path is not None:
+                    if p_item.action == "upgrade":
+                        upgraded_ids.append(p_name)
+                    else:
+                        installed_ids.append(p_name)
+                    _enqueue_reload(p_name, "required", p_path)
+            known_rec_keys = {rec.id.lower() for rec in plan.recommended}
+            for rec in local_plan.recommended:
+                if rec.id.lower() not in known_rec_keys and rec.status in ("not_installed", "outdated"):
+                    post_recs.append(rec)
+
+        if mode == "full" and target_path is not None:
+            _enqueue_reload(target_id, "target", target_path)
+
+        # Step 4：安装用户勾选的推荐插件（单项故障隔离，去重共享 extra_required，绝不连累主插件）。
+        rec_by_key = {rec.id.lower(): rec for rec in plan.recommended}
+        materialized_extras: dict[str, tuple[bool, str]] = {}
+        rec_extra_deps: dict[str, set[str]] = {}
+        for rec in plan.recommended:
+            if rec.id.lower() not in selected_rec_keys:
+                continue
+            extra_failed = False
+            this_rec_extras: set[str] = set()
+            for extra_dep in rec.extra_required:
+                ekey = extra_dep.id.lower()
+                if ekey in materialized_extras:
+                    prev_ok, prev_name = materialized_extras[ekey]
+                    if not prev_ok:
+                        extra_failed = True
+                        break
+                    this_rec_extras.add(prev_name.lower())
+                    continue
+                e_item, e_path, e_name = await _materialize_dep(
+                    extra_dep,
+                    role="extra_required",
+                    approved_keys=approved_keys,
+                    interactive=interactive,
+                )
+                items.append(e_item)
+                materialized_extras[ekey] = (e_item.ok, e_name)
+                if not e_item.ok:
+                    extra_failed = True
+                    break
+                this_rec_extras.add(e_name.lower())
+                if not e_item.skipped and e_path is not None:
+                    if e_item.action == "upgrade":
+                        upgraded_ids.append(e_name)
+                    else:
+                        installed_ids.append(e_name)
+                    _enqueue_reload(e_name, "extra_required", e_path)
+            if extra_failed:
+                items.append(
+                    BundleInstallItem(
+                        id=rec.id,
+                        role="recommended",
+                        action="install",
+                        ok=False,
+                        skipped=False,
+                        msg=f"❌ 推荐插件 {rec.id} 的必需依赖未满足，已跳过安装",
+                    )
+                )
+                continue
+
+            r_item, r_path, r_name = await _materialize_dep(
+                rec,
+                role="recommended",
+                approved_keys=approved_keys,
+                interactive=interactive,
+            )
+            items.append(r_item)
+            if r_item.ok and not r_item.skipped and r_path is not None:
+                if r_item.action == "upgrade":
+                    upgraded_ids.append(r_name)
+                else:
+                    installed_ids.append(r_name)
+                if this_rec_extras:
+                    rec_extra_deps[r_name.lower()] = this_rec_extras
+                _enqueue_reload(r_name, "recommended", r_path)
+
+        # 兼容前端勾选了本地未在原计划里的推荐键时给出明确记录（无静默吞掉）。
+        for wanted in selected_recommendations:
+            w_key = wanted.strip().lower()
+            if w_key and w_key not in rec_by_key:
+                items.append(
+                    BundleInstallItem(
+                        id=wanted.strip(),
+                        role="recommended",
+                        action="skip",
+                        ok=False,
+                        skipped=True,
+                        msg=f"❌ 推荐列表未包含插件 {wanted.strip()}",
+                    )
+                )
+
+        # Step 5 & 6：统一装 PyPI 依赖 + 拓扑顺序热加载。
+        req_loaded_ok, target_loaded_ok, restart_recommended = await _finalize_reloads_for_bundle(
+            reload_queue,
+            items,
+            rec_extra_deps=rec_extra_deps,
+        )
+
+        failed_recs = [i for i in items if i.role in ("recommended", "extra_required") and not i.ok]
+        partial_failure = bool(failed_recs) and target_loaded_ok and req_loaded_ok
+        overall_ok = (req_loaded_ok and target_loaded_ok) if mode != "recommendations_only" else (len(failed_recs) == 0)
+
+        if mode == "recommendations_only":
+            ok_count = sum(1 for i in items if i.role == "recommended" and i.ok and not i.skipped)
+            if overall_ok:
+                summary = (
+                    f"✅ 已安装/升级 {ok_count} 个推荐插件，请重启 Core 后启用"
+                    if restart_recommended
+                    else f"✅ 已成功安装/升级 {ok_count} 个推荐插件"
+                )
+            elif ok_count > 0:
+                summary = f"⚠️ 已安装 {ok_count} 个推荐插件，另有 {len(failed_recs)} 项失败"
+            else:
+                summary = "❌ 推荐插件安装失败，请查看详情"
+        elif not overall_ok:
+            failed_msgs = [i.msg for i in items if not i.ok]
+            summary = failed_msgs[0] if failed_msgs else f"❌ 插件 {target_id} 安装失败"
+        elif partial_failure:
+            summary = f"⚠️ 主插件 {target_id} 安装成功，但有 {len(failed_recs)} 个推荐插件安装失败"
+        else:
+            extra_parts: list[str] = []
+            req_done = sum(1 for i in items if i.role == "required" and i.ok and not i.skipped)
+            rec_done = sum(1 for i in items if i.role == "recommended" and i.ok and not i.skipped)
+            if req_done:
+                extra_parts.append(f"{req_done} 个必需依赖")
+            if rec_done:
+                extra_parts.append(f"{rec_done} 个推荐插件")
+            suffix = f"及 {'、'.join(extra_parts)}" if extra_parts else ""
+            if restart_recommended:
+                summary = f"✅ 插件 {target_id} {suffix}已安装落盘，请重启 Core 后启用!"
+            else:
+                summary = f"✅ 插件 {target_id} {suffix}安装并加载成功!"
+
+        return BundleInstallResult(
+            ok=overall_ok,
+            msg=summary,
+            target_id=target_id,
+            target_ok=target_loaded_ok and req_loaded_ok,
+            installed_ids=tuple(installed_ids),
+            upgraded_ids=tuple(upgraded_ids),
+            items=tuple(items),
+            partial_failure=partial_failure,
+            restart_recommended=restart_recommended,
+            post_discovered_recommendations=tuple(post_recs),
+        )
+
+
+async def _install_required_deps_for_local_plan(
+    required_deps: Sequence[InstallPlanDep],
+    *,
+    abort_on_fail: bool,
+) -> tuple[bool, str, list[str], list[str], bool]:
+    """为本地插件计划补装/升级商店白名单必需依赖并热加载（持有全局安装锁防并发竞态）。"""
+    async with _get_bundle_install_lock():
+        done_names: list[str] = []
+        reloaded: list[tuple[str, Path]] = []
+        logs: list[str] = []
+        for dep in required_deps:
+            if dep.status == "installed":
+                continue
+            d_item, d_path, d_name = await _materialize_dep(
+                dep,
+                role="required",
+                approved_keys=frozenset(),
+                interactive=False,
+            )
+            if not d_item.ok:
+                if abort_on_fail:
+                    return False, f"❌ 安装必需依赖 {dep.id} 失败：\n{d_item.msg}", done_names, logs, False
+                logs.append(d_item.msg)
+                continue
+            if not d_item.skipped and d_path is not None:
+                done_names.append(d_name)
+                reloaded.append((d_name, d_path))
+
+        if not reloaded:
+            return True, "", done_names, logs, False
+
+        from gsuid_core.server import flush_pending_installs
+
+        await asyncio.to_thread(_collect_py_deps_for_paths, [p for _n, p in reloaded])
+        await asyncio.to_thread(flush_pending_installs)
+        if _has_hot_reload_conflict([n for n, _p in reloaded], [p for _n, p in reloaded]):
+            for dep_name, _dep_path in reloaded:
+                logs.append(
+                    f"📦 已自动补装/升级必需依赖 {dep_name}（当前进程运行旧版米哈游兼容模型，请重启 Core 后启用）"
+                )
+            return True, "", done_names, logs, True
+        for dep_name, _dep_path in reloaded:
+            dep_load_msg = await load_installed_plugin(dep_name, flush_deps=False)
+            if abort_on_fail and not dep_load_msg.lstrip().startswith("✅"):
+                return False, f"❌ 必需依赖 {dep_name} 加载失败：\n{dep_load_msg}", done_names, logs, False
+            logs.append(f"📦 已自动补装/升级必需依赖 {dep_name}：{dep_load_msg}")
+        return True, "", done_names, logs, False
+
+
+async def resolve_store_plugin_id(raw_query: str) -> str | None:
+    """按精确键 → 大小写不敏感精确键 → 子串顺序解析插件商店键。"""
+    if not plugins_list:
+        await refresh_list()
+    clean = raw_query.strip()
+    if not clean:
+        return None
+    if clean in plugins_list:
+        return clean
+    low = clean.lower()
+    if low in plugins_list:
+        return low
+    for key in plugins_list:
+        if low == key.lower():
+            return key
+    for key in plugins_list:
+        if low in key.lower():
+            return key
+    return None
 
 
 async def install_plugin(plugin_name: str) -> str:
-    url = await get_plugins_url(plugin_name)
-    if url is None:
+    resolved_id = await resolve_store_plugin_id(plugin_name)
+    if resolved_id is None:
         return f"❌ 不存在插件 {plugin_name}, 请检查名称或使用[刷新插件列表]!"
-    return await install_plugins(url)
+    bundle = await install_plugin_bundle(plugin_id=resolved_id, interactive=False)
+    return bundle.msg
 
 
 async def install_plugin_from_url(url: str, branch: Optional[str] = None) -> str:
-    """
-    直接从用户提供的 git URL 安装插件（不走插件商店白名单）。
-
-    适用于安装未收录在插件商店中的自定义插件、内部仓库或第三方仓库。
-    复用 ``install_plugins`` 的 GitMirror 镜像 / fallback / reload 逻辑。
-
-    Args:
-        url: git 仓库 URL，支持 HTTP(S) / SSH(SCP) 两种格式
-             （如 ``https://github.com/owner/repo.git`` 、
-             ``git@github.com:owner/repo.git`` 或
-             ``https://gitcode.com/owner/repo``）。
-             末尾的 ``.git`` 后缀可选。
-        branch: 指定克隆的分支名称，可选；不传则使用仓库默认分支。
-
-    Returns:
-        人类可读的结果字符串（成功以 ✅ 开头，失败以 ❌ 开头）。
-    """
+    """直接从用户提供的 git URL 安装插件，并自动满足其商店白名单必需依赖。"""
     from .git_mirror import _extract_repo_name
 
-    # ── 1. 基础校验 ────────────────────────────────────────────
     if not url or not isinstance(url, str):
         return "❌ 请提供有效的 git 仓库 URL"
 
@@ -733,33 +1617,29 @@ async def install_plugin_from_url(url: str, branch: Optional[str] = None) -> str
     if not url.startswith(valid_prefixes):
         return "❌ URL 协议不支持, 当前仅支持 http://、https://、ssh://、git@ 开头的 git 仓库"
 
-    # ── 2. 从 URL 提取仓库名作为插件目录名 ─────────────────────
     plugin_name = _extract_repo_name(url)
     if not plugin_name:
         return "❌ 无法从 URL 中提取仓库名, 请检查 URL 是否合法"
 
-    # ── 3. 规范化 URL：去掉尾部斜杠和 .git 后缀，
-    #         install_plugins 会按 {link}.git 的格式重新拼装 ──
     clean_url = url.rstrip("/")
     if clean_url.endswith(".git"):
         clean_url = clean_url[:-4]
 
-    # ── 4. 构造 install_plugins 期望的 dict 并复用其完整流程 ──
-    plugins_dict: Dict[str, str] = {
-        "link": clean_url,
-        # 不传 branch 时 install_plugins 会用 None, 走仓库默认分支
-        "branch": branch.strip() if branch and branch.strip() else "main",
-    }
-
+    clean_branch = branch.strip() if branch and branch.strip() else ""
     logger.info(
         t(
             "log.plugin.url_name_branch",
             url=url,
             plugin_name=plugin_name,
-            p0=plugins_dict["branch"],
+            p0=clean_branch or "main",
         )
     )
-    return await install_plugins(plugins_dict)
+    bundle = await install_plugin_bundle(
+        url=clean_url,
+        branch=clean_branch,
+        interactive=False,
+    )
+    return bundle.msg
 
 
 async def check_plugins(plugin_name: str) -> Optional[Path]:
@@ -957,14 +1837,36 @@ async def update_from_git_async(
             await asyncio.to_thread(mark_pending_dep_sync, "core update")
             log_list.append("⏳ 依赖已登记，core 重启时自动安装（无需手动操作）")
 
+    # 插件更新后、重载前，自动补齐/升级官方商店白名单内的 require_plugins（遵循 D4/D6）。
+    defer_reload_for_restart = False
+    if (commits_diff or level >= 1) and plugin_name != "早柚核心":
+        manifest = await asyncio.to_thread(read_plugin_manifest, repo_path)
+        if manifest.require_plugins:
+            dep_plan = await build_plan_from_local_dir(repo_path, plugin_name=plugin_name, interactive=False)
+            unmet_deps = [dep for dep in dep_plan.required if dep.status != "installed"]
+            if unmet_deps:
+                if not dep_plan.can_install:
+                    log_list.append(f"⚠️ 插件 {plugin_name} 必需依赖未满足：{'；'.join(dep_plan.blocking_reasons)}")
+                else:
+                    _ok, _err, _done, dep_logs, defer_reload_for_restart = await _install_required_deps_for_local_plan(
+                        unmet_deps,
+                        abort_on_fail=False,
+                    )
+                    log_list.extend(dep_logs)
+            if not defer_reload_for_restart and has_hot_reload_conflict((plugin_name,), (repo_path,)):
+                defer_reload_for_restart = True
+
     # 仅在「确实有新提交」或「强制更新(reset --hard 可能改动工作区, 且为显式操作)」时才重载,
     # 避免无更新的插件被无谓重载 —— 尤其凌晨自动更新会遍历全部插件。
     if (commits_diff or level >= 1) and plugin_name != "早柚核心" and is_reload:
-        reload_result = await reload_plugin_async(plugin_name)
-        if reload_result.lstrip().startswith("❌"):
-            logger.warning(t("log.plugin.auto_reload_fail", plugin_name=plugin_name, result=reload_result))
-            detail = reload_result.lstrip().removeprefix("❌").strip()
-            log_list.append(f"{AUTO_RELOAD_FAIL_PREFIX}[{plugin_name}] {detail}")
+        if defer_reload_for_restart:
+            log_list.append(f"⏳ 插件 {plugin_name} 已更新落盘，因刚补装核心兼容依赖，请重启 Core 后启用！")
+        else:
+            reload_result = await reload_plugin_async(plugin_name)
+            if reload_result.lstrip().startswith("❌"):
+                logger.warning(t("log.plugin.auto_reload_fail", plugin_name=plugin_name, result=reload_result))
+                detail = reload_result.lstrip().removeprefix("❌").strip()
+                log_list.append(f"{AUTO_RELOAD_FAIL_PREFIX}[{plugin_name}] {detail}")
     return log_list
 
 
@@ -1048,6 +1950,9 @@ class ZipInstallResult:
     msg: str
     plugin_name: str = ""
     installed_on_disk: bool = False
+    installed_dependencies: tuple[str, ...] = ()
+    post_discovered_recommendations: tuple[InstallPlanDep, ...] = ()
+    restart_recommended: bool = False
 
 
 _NAME_ENTRY_DEPTH = 2
@@ -1236,6 +2141,35 @@ async def install_plugin_from_zip(
             if await asyncio.to_thread(target.exists):
                 return ZipInstallResult(ok=False, msg="❌ 该插件已经安装过了!", plugin_name=plugin_name)
 
+            # 落地前检查 ZIP 内 pyproject.toml 的 require_plugins / recommend_plugins。
+            installed_deps: list[str] = []
+            post_recs: tuple[InstallPlanDep, ...] = ()
+            restart_recommended = False
+            zip_manifest = await asyncio.to_thread(read_plugin_manifest, root)
+            if zip_manifest.require_plugins or zip_manifest.recommend_plugins:
+                zip_plan = await build_plan_from_local_dir(root, plugin_name=plugin_name, interactive=False)
+                if not zip_plan.can_install:
+                    reasons = "；".join(zip_plan.blocking_reasons)
+                    return ZipInstallResult(
+                        ok=False,
+                        msg=f"❌ 无法安装 {plugin_name}，必需依赖未满足：{reasons}",
+                        plugin_name=plugin_name,
+                    )
+                (
+                    dep_ok,
+                    dep_err,
+                    done_names,
+                    _dep_logs,
+                    restart_recommended,
+                ) = await _install_required_deps_for_local_plan(
+                    zip_plan.required,
+                    abort_on_fail=True,
+                )
+                if not dep_ok:
+                    return ZipInstallResult(ok=False, msg=dep_err, plugin_name=plugin_name)
+                installed_deps.extend(done_names)
+                post_recs = tuple(rec for rec in zip_plan.recommended if rec.status in ("not_installed", "outdated"))
+
             try:
                 await asyncio.to_thread(_rename_into_place, root, target)
             except FileExistsError:
@@ -1243,12 +2177,20 @@ async def install_plugin_from_zip(
 
             await plugin_registry.refresh_one(plugin_name, with_commit=False)
             logger.info(t("log.plugin.zip_install_extracted", plugin_name=plugin_name))
-            msg = await load_installed_plugin(plugin_name)
+            if not restart_recommended and _has_hot_reload_conflict((plugin_name,), (target,)):
+                restart_recommended = True
+            if restart_recommended:
+                msg = f"✅ 插件{plugin_name}及必需依赖已安装落盘，当前进程运行旧版米哈游兼容模型，请重启 Core 后启用!"
+            else:
+                msg = await load_installed_plugin(plugin_name)
             return ZipInstallResult(
                 ok=msg.lstrip().startswith("✅"),
                 msg=msg,
                 plugin_name=plugin_name,
                 installed_on_disk=True,
+                installed_dependencies=tuple(installed_deps),
+                post_discovered_recommendations=post_recs,
+                restart_recommended=restart_recommended,
             )
         finally:
             await asyncio.to_thread(remove_tree, staging)

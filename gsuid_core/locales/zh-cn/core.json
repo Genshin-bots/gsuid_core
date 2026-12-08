@@ -38,6 +38,7 @@
   "log.core.leftover_information_check_fail": "遗留信息检查失败!",
   "log.core.leftover_information_check_ok": "遗留信息检查完毕!",
   "log.core.me_start": "开始执行[给我发消息]",
+  "log.core.mihoyo_compat_deprecated": "[废弃兼容] {caller} 正在使用旧路径 {legacy}，请迁移至 {replacement}（预计于 {deadline} 移除兼容）",
   "log.core.no_signal_handler": "[GsCore] 当前平台不支持 add_signal_handler，将依赖 uvicorn 的关闭流程",
   "log.core.no_ws_token": "[GsCore] 未配置WS_TOKEN，所有外网连接将被拒绝！",
   "log.core.permission_manageme": "[Core权限管理] {p0} {p1}",

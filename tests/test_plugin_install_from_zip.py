@@ -453,3 +453,91 @@ def test_install_upload_api_auth_and_response_contract(tmp_path: Path, monkeypat
         assert meta is not None and meta.load_status == "failed"
     finally:
         del app.dependency_overrides[require_auth]
+
+
+def test_zip_install_checks_required_and_returns_post_recommendations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ZIP 上传前校验 require_plugins（不满足时中止不留残留），安装后回传未装推荐项。"""
+    import zipfile
+
+    from gsuid_core.utils.plugins_update import install_plan as plan_mod
+
+    plugins = tmp_path / "plugins"
+    buildin = tmp_path / "buildin_plugins"
+    core = tmp_path / "core"
+    plugins.mkdir()
+    buildin.mkdir()
+    core.mkdir()
+
+    # 预装一个满足条件的依赖插件，确保可测试「依赖已就绪 + 发现推荐插件」路径
+    (plugins / "ready_meta").mkdir()
+    (plugins / "ready_meta" / "pyproject.toml").write_text(
+        '[project]\nversion = "0.2.0"\n[tool.gsuid]\nkind = "meta"\nprovides = "ready_meta"\n',
+        encoding="utf-8",
+    )
+
+    reg = LocalPluginRegistry(
+        plugins_path=plugins,
+        buildin_path=buildin,
+        core_path=core,
+        store_cache_path=tmp_path / "store.json",
+        allow_remote_store_fetch=False,
+    )
+
+    def _zip_with_toml(name: str, toml_body: str) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(f"{name}/__init__.py", f'from gsuid_core.sv import Plugins\nPlugins(name="{name}")\n')
+            zf.writestr(f"{name}/pyproject.toml", toml_body)
+        return buf.getvalue()
+
+    async def scenario() -> None:
+        await reg.refresh_all(with_commit=False)
+        monkeypatch.setattr(plugins_mod, "plugin_registry", reg)
+        monkeypatch.setattr(plan_mod, "plugin_registry", reg)
+
+        fake_store = {
+            "opt_helper": plan_mod.StorePluginInfo(id="opt_helper", link="https://github.com/demo/opt_helper"),
+        }
+
+        async def _fake_store(*, allow_network: bool = True) -> plan_mod.StoreMap:
+            del allow_network
+            return fake_store
+
+        async def _fake_fetch(
+            _url: str,
+            _branch: str,
+            *,
+            plugin_name: str,
+            in_store: bool,
+            store_info: plan_mod.StorePluginInfo | None,
+        ) -> tuple[plan_mod.PluginManifest, plan_mod.ManifestSource, str | None]:
+            del plugin_name, in_store, store_info
+            return plan_mod.PluginManifest(), "none", None
+
+        async def _fake_reload(name: str) -> str:
+            return f"✨ 已重载插件 {name}!"
+
+        monkeypatch.setattr(plan_mod, "load_store_map", _fake_store)
+        monkeypatch.setattr(plan_mod, "fetch_remote_manifest", _fake_fetch)
+        monkeypatch.setattr(plugins_mod, "reload_plugin_async", _fake_reload)
+
+        # 1. 强依赖不可解析：直接阻断且不留目录
+        blocked_zip = _zip_with_toml("BlockedZip", '[tool.gsuid]\nrequire_plugins = ["missing_unknown_meta"]\n')
+        res_blocked = await install_plugin_from_zip(_ChunkStream(blocked_zip))
+        assert not res_blocked.ok and not res_blocked.installed_on_disk
+        assert not (plugins / "BlockedZip").exists()
+
+        # 2. 强依赖已满足 + 含未装推荐插件：安装成功并返回 post_discovered_recommendations
+        ok_zip = _zip_with_toml(
+            "GoodZip",
+            '[tool.gsuid]\nrequire_plugins = [{ id = "ready_meta", min_version = "0.1.0" }]\n'
+            'recommend_plugins = [{ id = "opt_helper", reason = "不装缺少辅助提示" }]\n',
+        )
+        res_ok = await install_plugin_from_zip(_ChunkStream(ok_zip))
+        assert res_ok.ok and res_ok.installed_on_disk
+        assert [r.id for r in res_ok.post_discovered_recommendations] == ["opt_helper"]
+        assert res_ok.post_discovered_recommendations[0].reason == "不装缺少辅助提示"
+
+    asyncio.run(scenario())

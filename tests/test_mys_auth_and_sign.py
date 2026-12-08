@@ -481,3 +481,91 @@ def test_hyp_stoken_upgrade_to_bbs_scope_and_qr_dedup(
             assert isinstance(masked["data"]["user_info"], dict) and masked["data"]["user_info"]["email"] == "***"
 
     asyncio.run(scenario())
+
+
+def test_mihoyo_compat_single_source_of_truth_and_hot_deactivation(tmp_path: Path) -> None:
+    """验证 core_mihoyo 已加载时旧路径代理返回同一对象、限频告警及热装/卸载登录 SV 闭环。"""
+    import sys
+    import warnings
+    from types import ModuleType
+
+    from gsuid_core import meta_plugins
+    from gsuid_core.sv import SL
+    from gsuid_core.utils import _mihoyo_compat
+    from gsuid_core.server import PluginKindMeta
+    from gsuid_core.utils.api import mys as legacy_mys, enka as legacy_enka, mys_api as legacy_mys_api
+    from gsuid_core.utils.database import utils as legacy_db_utils, models as legacy_db_models
+    from gsuid_core.utils.plugins_update import reload_plugin as reload_mod
+    from gsuid_core.buildin_plugins.core_command import user_login as legacy_user_login
+
+    # 子模块属性访问（enka.request / mys.models）在惰性代理下必须可用
+    _mihoyo_compat.reset_mihoyo_compat_warnings()
+    assert isinstance(legacy_enka.request, ModuleType)
+    assert isinstance(legacy_mys.models, ModuleType)
+
+    # 构造带同名 SV("扫码登陆") 的真实磁盘 core_mihoyo 模块，验证热加载不会误删新注册的 SV
+    cm_dir = tmp_path / "plugins" / "core_mihoyo" / "core_mihoyo"
+    cm_dir.mkdir(parents=True)
+    init_file = cm_dir / "__init__.py"
+    api_file = cm_dir / "api.py"
+    init_file.write_text(
+        'from gsuid_core.sv import SV\nsv_qr = SV("扫码登陆")\n',
+        encoding="utf-8",
+    )
+    api_file.write_text(
+        'class _FakeGsUser:\n    pass\nGsUser = _FakeGsUser\nmys_api = object()\nSERVER = {"1": "cn_gf01"}\n',
+        encoding="utf-8",
+    )
+
+    _mihoyo_compat.reset_mihoyo_compat_warnings()
+    legacy_user_login._register_legacy_mihoyo_commands()
+    old_qr_sv = SL.lst["扫码登陆"]
+
+    meta_info = PluginKindMeta(kind="meta", provides="core_mihoyo", plugin_name="core_mihoyo")
+    mod_list = [
+        ("plugins.core_mihoyo.core_mihoyo", init_file, "plugin"),
+        ("plugins.core_mihoyo.core_mihoyo.api", api_file, "module"),
+    ]
+    try:
+        err = reload_mod._import_plugin_modules("core_mihoyo", meta_info, mod_list, None)
+        assert err is None
+        # 热加载后：旧 core_command SV 已被替换，且 core_mihoyo 自带的同名 SV("扫码登陆") 存活
+        assert "扫码登陆" in SL.lst
+        assert SL.lst["扫码登陆"] is not old_qr_sv
+        assert SL.lst["扫码登陆"].self_plugin_name == "core_mihoyo"
+        assert "添加CK" not in SL.lst
+
+        api_mod = meta_plugins.import_api("core_mihoyo")
+        assert api_mod is not None
+        fake_enka = ModuleType("plugins.core_mihoyo.core_mihoyo.api.enka")
+
+        def _fake_get_enka_info() -> str:
+            return "from_core_mihoyo"
+
+        fake_enka.__dict__["get_enka_info"] = _fake_get_enka_info
+        api_mod.__dict__["enka"] = fake_enka
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            assert legacy_db_models.__getattr__("GsUser") is api_mod.__dict__["GsUser"]
+            # 同一调用方二次访问不重复发告警
+            assert legacy_db_models.__getattr__("GsUser") is api_mod.__dict__["GsUser"]
+            assert legacy_mys_api.__getattr__("mys_api") is api_mod.__dict__["mys_api"]
+            assert legacy_db_utils.__getattr__("SERVER") is api_mod.__dict__["SERVER"]
+            assert legacy_enka.__getattr__("get_enka_info") is _fake_get_enka_info
+
+        dep_warns = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        # 4 个独立符号（GsUser 第二次命中去重），恰好 4 条告警
+        assert len(dep_warns) == 4
+        # 模拟运行期惰性导入短名子模块，验证卸载时 _drop_aliases 一并清扫
+        sys.modules["core_mihoyo.lazy_sub_probe"] = ModuleType("core_mihoyo.lazy_sub_probe")
+    finally:
+        reload_mod._detach_plugin_registrations("core_mihoyo")
+        reload_mod._purge_plugin_modules("core_mihoyo")
+        assert "core_mihoyo.lazy_sub_probe" not in sys.modules
+        sys.modules.pop("core_mihoyo.api", None)
+        _mihoyo_compat.reset_mihoyo_compat_warnings()
+
+    # 注销 core_mihoyo 后，5 个旧版兜底登录 SV 必须自动重新挂载，既保生产兜底又不污染测试全局状态
+    for sv_name in ("用户管理", "用户添加", "扫码登陆", "添加CK", "用户数据管理"):
+        assert sv_name in SL.lst

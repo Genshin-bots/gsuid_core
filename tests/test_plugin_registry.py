@@ -1107,3 +1107,429 @@ def test_store_installed_tab_merges_local_failed_and_degrades_offline(
             assert "GitMirror" not in saved_cfg
 
     asyncio.run(scenario())
+
+
+def test_manifest_dep_dag_min_version_and_third_party_trust(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 Manifest 解析、min_version 合并、DAG 拓扑排序、D4 分级信任与 D7 卸载保护。"""
+    from gsuid_core.plugin_registry import (
+        PluginManifest,
+        max_min_version,
+        compare_plugin_version,
+        parse_plugin_manifest_text,
+    )
+    from gsuid_core.utils.plugins_update import _plugins as plugins_mod
+    from gsuid_core.utils.plugins_update.install_plan import (
+        StoreMap,
+        ManifestSource,
+        StorePluginInfo,
+        topo_sort_plugins,
+        build_install_plan,
+        find_plugin_dependents,
+    )
+
+    # 验证合法 TOML 多行字面量（如 black/ruff extend-exclude = '''...'''）不被破坏，非 TOML HTML 返回 None
+    multiline_toml = """
+[project]
+name = "DemoApp"
+version = "1.2.0"
+
+[tool.black]
+extend-exclude = '''
+/(
+  \\.eggs
+  | build
+)/
+'''
+
+[tool.gsuid]
+require_plugins = [
+    { id = "meta_a", min_version = "0.1.0", reason = "基础能力" },
+    { id = "meta_a", min_version = "0.2.0" },
+    "DemoApp",
+]
+require_plugin = [
+    { id = "bad_ver", min_version = "not-a-semver" },
+]
+recommend_plugins = [
+    { id = "meta_a", reason = "重复声明应以强依赖为准" },
+    { id = "opt_mail", reason = "不装无法发邮件", default_checked = true },
+    { id = "opt_custom", repo = "file:///etc/passwd", default_checked = false },
+    { id = "opt_bad_br", repo = "https://github.com/demo/opt_bad_br", branch = "../../evil" },
+]
+"""
+    from gsuid_core.plugin_registry import try_parse_plugin_manifest_text
+    from gsuid_core.utils.plugins_update.install_plan import build_store_map_from_raw
+
+    parsed_ok, parse_err = try_parse_plugin_manifest_text(multiline_toml, plugin_name="DemoApp")
+    assert parsed_ok is not None and parse_err is None
+    bad_html, html_err = try_parse_plugin_manifest_text("<html><body>502 Bad Gateway</body></html>")
+    assert bad_html is None and html_err is not None
+    case_store = build_store_map_from_raw({"genshinuid": {"link": "https://github.com/demo/GenshinUID"}})
+    assert case_store["genshinuid"].id == "GenshinUID"
+    assert case_store["genshinuid"].repo_name == "GenshinUID"
+
+    parsed = parse_plugin_manifest_text(multiline_toml, plugin_name="DemoApp")
+    assert parsed.version == "1.2.0"
+    assert [d.id for d in parsed.require_plugins] == ["meta_a", "bad_ver"]
+    assert parsed.require_plugins[0].min_version == "0.2.0"
+    assert parsed.require_plugins[0].reason == "基础能力"
+    assert parsed.require_plugins[1].version_error != ""
+    assert [d.id for d in parsed.recommend_plugins] == ["opt_mail", "opt_custom", "opt_bad_br"]
+    assert parsed.recommend_plugins[1].repo_error != ""
+    assert parsed.recommend_plugins[2].repo_error != ""
+    assert max_min_version("0.1.0", "0.10.0") == "0.10.0"
+    assert compare_plugin_version("0.1.0", "0.2.0") == "outdated"
+    assert compare_plugin_version("0.2.0", "0.2.0") == "ok"
+
+    # Kahn 拓扑排序：依赖先于被依赖者，无依赖保原序，环路检出
+    ordered, cycles = topo_sort_plugins(["A", "B", "C", "D"], {"a": ["b"], "b": ["c"], "c": [], "d": []})
+    assert ordered == ["C", "B", "A", "D"] and cycles == []
+    cyc_ord, cyc_nodes = topo_sort_plugins(["X", "Y", "Z"], {"x": ["y"], "y": ["x"], "z": []})
+    assert cyc_ord == ["Z"] and set(cyc_nodes) == {"X", "Y"}
+
+    async def scenario() -> None:
+        plugins_dir = tmp_path / "plugins"
+        plugins_dir.mkdir()
+        # 已装非 Git 旧版 meta_old + 禁用插件 _meta_disabled + 依赖 meta_core 的宿主插件
+        (plugins_dir / "meta_old").mkdir()
+        (plugins_dir / "meta_old" / "pyproject.toml").write_text(
+            '[project]\nversion = "0.1.0"\n[tool.gsuid]\nkind = "meta"\n',
+            encoding="utf-8",
+        )
+        (plugins_dir / "_meta_disabled").mkdir()
+        (plugins_dir / "meta_core").mkdir()
+        (plugins_dir / "meta_core" / "pyproject.toml").write_text(
+            '[project]\nversion = "0.5.0"\n[tool.gsuid]\nkind = "meta"\nprovides = "meta_core"\n',
+            encoding="utf-8",
+        )
+        (plugins_dir / "HostPlug").mkdir()
+        (plugins_dir / "HostPlug" / "pyproject.toml").write_text(
+            '[project]\nversion = "1.0.0"\n[tool.gsuid]\nrequire_plugins = ["meta_core"]\n',
+            encoding="utf-8",
+        )
+
+        reg = LocalPluginRegistry(
+            plugins_path=plugins_dir,
+            buildin_path=tmp_path / "buildin",
+            core_path=tmp_path / "core",
+            store_cache_path=tmp_path / "store.json",
+            allow_remote_store_fetch=False,
+        )
+        await reg.refresh_all(with_commit=False)
+
+        store_map: StoreMap = {
+            "targetplug": StorePluginInfo(id="TargetPlug", link="https://github.com/demo/TargetPlug"),
+            "meta_b": StorePluginInfo(id="meta_b", link="https://github.com/demo/meta_b", kind="meta"),
+            "meta_c": StorePluginInfo(id="meta_c", link="https://github.com/demo/meta_c", kind="meta"),
+            "rec_one": StorePluginInfo(id="rec_one", link="https://github.com/demo/rec_one"),
+            "extra_dep": StorePluginInfo(id="extra_dep", link="https://github.com/demo/extra_dep"),
+            "cycle_a": StorePluginInfo(id="cycle_a", link="https://github.com/demo/cycle_a"),
+            "cycle_b": StorePluginInfo(id="cycle_b", link="https://github.com/demo/cycle_b"),
+        }
+        manifests: dict[str, PluginManifest] = {
+            "targetplug": parse_plugin_manifest_text(
+                "[tool.gsuid]\nrequire_plugins = [\n"
+                '  "meta_b",\n'
+                '  { id = "tp_meta", repo = "https://github.com/third/tp_meta" },\n'
+                ']\nrecommend_plugins = [{ id = "rec_one", reason = "测试影响" }]\n',
+                plugin_name="TargetPlug",
+            ),
+            "meta_b": parse_plugin_manifest_text(
+                '[tool.gsuid]\nkind = "meta"\nrequire_plugins = ["meta_c"]\n',
+                plugin_name="meta_b",
+            ),
+            "meta_c": parse_plugin_manifest_text('[tool.gsuid]\nkind = "meta"\n', plugin_name="meta_c"),
+            "tp_meta": parse_plugin_manifest_text('[tool.gsuid]\nkind = "meta"\n', plugin_name="tp_meta"),
+            "rec_one": parse_plugin_manifest_text(
+                '[tool.gsuid]\nrequire_plugins = ["extra_dep"]\n',
+                plugin_name="rec_one",
+            ),
+            "extra_dep": PluginManifest(),
+            "cycle_a": parse_plugin_manifest_text(
+                '[tool.gsuid]\nrequire_plugins = ["cycle_b"]\n', plugin_name="cycle_a"
+            ),
+            "cycle_b": parse_plugin_manifest_text(
+                '[tool.gsuid]\nrequire_plugins = ["cycle_a"]\n', plugin_name="cycle_b"
+            ),
+            "diamond_root": parse_plugin_manifest_text(
+                '[tool.gsuid]\nrequire_plugins = [\n  { id = "meta_d1" },\n  { id = "meta_d2" },\n]\n',
+                plugin_name="diamond_root",
+            ),
+            "meta_d1": parse_plugin_manifest_text(
+                "[tool.gsuid]\nrequire_plugins = [\n"
+                '  { id = "tp_shared", min_version = "0.1.0", repo = "https://github.com/third/tp_shared" },\n'
+                "]\n",
+                plugin_name="meta_d1",
+            ),
+            "meta_d2": parse_plugin_manifest_text(
+                '[tool.gsuid]\nrequire_plugins = [\n  { id = "tp_shared", min_version = "not-valid-ver" },\n]\n',
+                plugin_name="meta_d2",
+            ),
+            "tp_shared": PluginManifest(),
+        }
+        store_map["diamond_root"] = StorePluginInfo(id="diamond_root", link="https://github.com/demo/diamond_root")
+        store_map["meta_d1"] = StorePluginInfo(id="meta_d1", link="https://github.com/demo/meta_d1")
+        store_map["meta_d2"] = StorePluginInfo(id="meta_d2", link="https://github.com/demo/meta_d2")
+
+        async def _fake_fetch(
+            repo_url: str,
+            branch: str,
+            *,
+            plugin_name: str,
+            in_store: bool,
+            store_info: StorePluginInfo | None,
+        ) -> tuple[PluginManifest, ManifestSource, str | None]:
+            del repo_url, branch, in_store, store_info
+            return manifests[plugin_name.lower()], "remote_toml", None
+
+        # 交互态：传递后序 [meta_c, meta_b, tp_meta]，第三方标注 is_third_party=True，推荐项带 extra_required
+        plan_ui = await build_install_plan(
+            plugin_id="TargetPlug",
+            interactive=True,
+            registry=reg,
+            store_map=store_map,
+            manifest_fetcher=_fake_fetch,
+        )
+        assert plan_ui.can_install is True and plan_ui.needs_confirmation is True
+        assert [d.id for d in plan_ui.required] == ["meta_c", "meta_b", "tp_meta"]
+        assert plan_ui.required[2].is_third_party is True and plan_ui.required[2].status == "not_installed"
+        assert len(plan_ui.recommended) == 1
+        assert [e.id for e in plan_ui.recommended[0].extra_required] == ["extra_dep"]
+
+        # 非交互态（D4）：非商店第三方强依赖被阻断
+        plan_non_ui = await build_install_plan(
+            plugin_id="TargetPlug",
+            interactive=False,
+            registry=reg,
+            store_map=store_map,
+            manifest_fetcher=_fake_fetch,
+        )
+        assert plan_non_ui.can_install is False
+        assert plan_non_ui.required[2].status == "third_party_blocked"
+
+        # 环检测阻断
+        plan_cycle = await build_install_plan(
+            plugin_id="cycle_a",
+            interactive=True,
+            registry=reg,
+            store_map=store_map,
+            manifest_fetcher=_fake_fetch,
+        )
+        assert plan_cycle.can_install is False and any("循环" in r for r in plan_cycle.blocking_reasons)
+
+        # 菱形第二条边：不丢弃第一条边的合法 repo，且不吞掉第二条边的非法 min_version 错误
+        plan_diamond = await build_install_plan(
+            plugin_id="diamond_root",
+            interactive=True,
+            registry=reg,
+            store_map=store_map,
+            manifest_fetcher=_fake_fetch,
+        )
+        assert plan_diamond.can_install is False
+        assert any("版本约束无效" in r for r in plan_diamond.blocking_reasons)
+        shared_node = next(d for d in plan_diamond.required if d.id.lower() == "tp_shared")
+        assert shared_node.link == "https://github.com/third/tp_shared"
+
+        # 反向依赖与卸载保护（D7）+ 上游仓库名别名对称性
+        _make_git_dir(plugins_dir, "AliasStoreDir", remote_url="https://github.com/demo/alias-repo-slug.git")
+        (plugins_dir / "RepoSlugConsumer").mkdir()
+        (plugins_dir / "RepoSlugConsumer" / "pyproject.toml").write_text(
+            '[project]\nversion = "1.0.0"\n[tool.gsuid]\nrequire_plugins = ["alias-repo-slug"]\n',
+            encoding="utf-8",
+        )
+        await reg.refresh_all(with_commit=False)
+        from gsuid_core.utils.plugins_update.install_plan import count_plugin_dep_gaps
+
+        assert reg.find_by_identifier("alias-repo-slug") is not None
+        consumer_meta = reg.get("RepoSlugConsumer")
+        assert consumer_meta is not None and count_plugin_dep_gaps(consumer_meta, registry=reg) == (0, 0)
+        slug_dependents = find_plugin_dependents("AliasStoreDir", registry=reg)
+        assert slug_dependents.required_by == ("RepoSlugConsumer",)
+
+        deps_info = find_plugin_dependents("meta_core", registry=reg)
+        assert deps_info.required_by == ("HostPlug",)
+        monkeypatch.setattr(plugins_mod, "plugin_registry", reg)
+        monkeypatch.setattr(
+            plugins_mod, "find_plugin_dependents", lambda name: find_plugin_dependents(name, registry=reg)
+        )
+        blocked_msg = await plugins_mod.uninstall_plugin(plugins_dir / "meta_core", force=False)
+        assert blocked_msg.startswith("❌") and "HostPlug" in blocked_msg and (plugins_dir / "meta_core").exists()
+        forced_msg = await plugins_mod.uninstall_plugin(plugins_dir / "meta_core", force=True)
+        assert "✅" in forced_msg and not (plugins_dir / "meta_core").exists()
+
+    asyncio.run(scenario())
+
+
+def test_bundle_install_orchestration_and_bot_reply_parser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证组合安装失败隔离、D4 授权校验、子模块别名加固与 Bot 推荐回复解析。"""
+    import sys
+    import importlib
+
+    from gsuid_core import meta_plugins
+    from gsuid_core.plugin_registry import PluginManifest, parse_plugin_manifest_text
+    from gsuid_core.utils.plugins_update import _plugins as plugins_mod
+    from gsuid_core.utils.plugins_update.install_plan import StoreMap, ManifestSource, StorePluginInfo
+    from gsuid_core.buildin_plugins.core_command.install_plugins import parse_recommendation_reply
+
+    # Bot 多步推荐回复解析
+    assert parse_recommendation_reply("Y", 3) == ("all", [1, 2, 3])
+    assert parse_recommendation_reply("全选", 2) == ("all", [1, 2])
+    assert parse_recommendation_reply("跳过", 2) == ("none", [])
+    assert parse_recommendation_reply("1, 3", 3) == ("indices", [1, 3])
+    assert parse_recommendation_reply("取消", 2) == ("cancel", [])
+    assert parse_recommendation_reply("9", 2) == ("invalid", [])
+
+    # meta_plugins 子模块全量别名、懒加载不污染 canonical __spec__、provides 别名及钩子对称清理
+    lazy_root = tmp_path / "lazy_meta_pkg"
+    lazy_pkg = lazy_root / "plugins" / "demo_meta_dir-dev" / "demo_meta_dir"
+    lazy_pkg.mkdir(parents=True)
+    (lazy_root / "plugins" / "__init__.py").write_text("", encoding="utf-8")
+    (lazy_root / "plugins" / "demo_meta_dir-dev" / "__init__.py").write_text("", encoding="utf-8")
+    (lazy_pkg / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (lazy_pkg / "api.py").write_text("API_V = 7\n", encoding="utf-8")
+    (lazy_pkg / "lazy_only.py").write_text("VAL = 99\n", encoding="utf-8")
+
+    hook_hits: list[tuple[str, str, str]] = []
+
+    def _on_reg(prov: str, name: str) -> None:
+        hook_hits.append(("reg", prov, name))
+
+    def _on_unreg(prov: str, name: str) -> None:
+        hook_hits.append(("unreg", prov, name))
+
+    sys.path.insert(0, str(lazy_root))
+    meta_plugins.add_meta_register_hook(_on_reg)
+    meta_plugins.add_meta_unregister_hook(_on_unreg)
+    try:
+        parent_mod = importlib.import_module("plugins.demo_meta_dir-dev.demo_meta_dir")
+        api_mod = importlib.import_module("plugins.demo_meta_dir-dev.demo_meta_dir.api")
+        meta_plugins.register_meta_plugin("demo_meta", api_mod, "demo_meta_dir-dev")
+        assert sys.modules["demo_meta"] is parent_mod
+        assert sys.modules["demo_meta.api"] is api_mod
+        lazy_alias = importlib.import_module("demo_meta.lazy_only")
+        lazy_canon = importlib.import_module("plugins.demo_meta_dir-dev.demo_meta_dir.lazy_only")
+        assert lazy_alias is lazy_canon
+        assert lazy_canon.__spec__ is not None
+        assert lazy_canon.__spec__.name == "plugins.demo_meta_dir-dev.demo_meta_dir.lazy_only"
+        assert lazy_canon.__spec__.origin is not None and lazy_canon.__spec__.origin.endswith("lazy_only.py")
+        assert hook_hits[-1] == ("reg", "demo_meta", "demo_meta_dir-dev")
+    finally:
+        meta_plugins.unregister_meta_plugin("demo_meta_dir-dev")
+        assert hook_hits[-1] == ("unreg", "demo_meta", "demo_meta_dir-dev")
+        meta_plugins.remove_meta_register_hook(_on_reg)
+        meta_plugins.remove_meta_unregister_hook(_on_unreg)
+        assert "demo_meta.lazy_only" not in sys.modules
+        assert "demo_meta.api" not in sys.modules
+        for k in list(sys.modules):
+            if k == "plugins" or k.startswith("plugins.demo_meta_dir-dev"):
+                sys.modules.pop(k, None)
+        sys.path.remove(str(lazy_root))
+
+    async def scenario() -> None:
+        plugins_dir = tmp_path / "plugins"
+        plugins_dir.mkdir()
+        reg = LocalPluginRegistry(
+            plugins_path=plugins_dir,
+            buildin_path=tmp_path / "buildin",
+            core_path=tmp_path / "core",
+            store_cache_path=tmp_path / "store.json",
+            allow_remote_store_fetch=False,
+        )
+        await reg.refresh_all(with_commit=False)
+        monkeypatch.setattr(plugins_mod, "plugin_registry", reg)
+        monkeypatch.setattr(plugins_mod, "_collect_py_deps_for_paths", lambda _paths: None)
+
+        store_map: StoreMap = {
+            "app_plug": StorePluginInfo(id="app_plug", link="https://github.com/demo/app_plug"),
+            "req_ok": StorePluginInfo(id="req_ok", link="https://github.com/demo/req_ok"),
+            "rec_ok": StorePluginInfo(id="rec_ok", link="https://github.com/demo/rec_ok"),
+            "rec_fail": StorePluginInfo(id="rec_fail", link="https://github.com/demo/rec_fail"),
+        }
+        manifests: dict[str, PluginManifest] = {
+            "app_plug": parse_plugin_manifest_text(
+                '[tool.gsuid]\nrequire_plugins = ["req_ok"]\nrecommend_plugins = ["rec_ok", "rec_fail"]\n',
+                plugin_name="app_plug",
+            ),
+            "req_ok": PluginManifest(kind="meta", provides="req_ok"),
+            "rec_ok": PluginManifest(),
+            "rec_fail": PluginManifest(),
+        }
+
+        async def _fake_fetch(
+            repo_url: str,
+            branch: str,
+            *,
+            plugin_name: str,
+            in_store: bool,
+            store_info: StorePluginInfo | None,
+        ) -> tuple[PluginManifest, ManifestSource, str | None]:
+            del repo_url, branch, in_store, store_info
+            return manifests[plugin_name.lower()], "remote_toml", None
+
+        reloaded_order: list[str] = []
+
+        async def _fake_clone(
+            _link: str,
+            *,
+            branch: str = "",
+            plugin_name_override: str | None = None,
+        ) -> plugins_mod.CloneResult:
+            del branch
+            pname = plugin_name_override or _link.rstrip("/").split("/")[-1]
+            if pname == "rec_fail":
+                return plugins_mod.CloneResult(ok=False, plugin_name=pname, path=None, msg="❌ 模拟推荐克隆失败")
+            pdir = plugins_dir / pname
+            pdir.mkdir(exist_ok=True)
+            return plugins_mod.CloneResult(ok=True, plugin_name=pname, path=pdir, msg=f"✅ {pname}")
+
+        async def _fake_reload(name: str, *, flush_deps: bool = True) -> str:
+            del flush_deps
+            reloaded_order.append(name)
+            return f"✨ 已重载插件 {name}!"
+
+        monkeypatch.setattr(plugins_mod, "clone_plugin_only", _fake_clone)
+        monkeypatch.setattr(plugins_mod, "reload_plugin_async", _fake_reload)
+
+        res = await plugins_mod.install_plugin_bundle(
+            plugin_id="app_plug",
+            selected_recommendations=["rec_ok", "rec_fail"],
+            interactive=True,
+            store_map=store_map,
+            manifest_fetcher=_fake_fetch,
+        )
+        # 主插件与强依赖成功，单个推荐失败触发 partial_failure 而不连累主插件；加载顺序强依赖在主插件前
+        assert res.target_ok is True
+        assert res.partial_failure is True
+        assert reloaded_order == ["req_ok", "app_plug", "rec_ok"]
+
+        # 已安装目标插件在 full 模式下重复安装必须按旧契约返回失败（禁止伪报成功）
+        await reg.refresh_all(with_commit=False)
+        dup_res = await plugins_mod.install_plugin_bundle(
+            plugin_id="app_plug",
+            interactive=True,
+            store_map=store_map,
+            manifest_fetcher=_fake_fetch,
+        )
+        assert dup_res.ok is False and "已经安装过了" in dup_res.msg
+
+        # 当进程内已加载旧兼容模型且 core_mihoyo 在盘上待重启时，第二个依赖它的插件也必须延后热加载
+        (plugins_dir / "core_mihoyo").mkdir()
+        (plugins_dir / "core_mihoyo" / "pyproject.toml").write_text(
+            '[project]\nversion = "0.1.0"\n[tool.gsuid]\nkind = "meta"\nprovides = "core_mihoyo"\n',
+            encoding="utf-8",
+        )
+        second_dir = plugins_dir / "SecondMihoyoApp"
+        second_dir.mkdir()
+        (second_dir / "pyproject.toml").write_text(
+            '[tool.gsuid]\nrequire_plugins = ["core_mihoyo"]\n',
+            encoding="utf-8",
+        )
+        await reg.refresh_all(with_commit=False)
+        with monkeypatch.context() as mp_conflict:
+            mp_conflict.setattr(
+                "gsuid_core.utils._mihoyo_compat.get_legacy_conflict_provides",
+                lambda: frozenset({"core_mihoyo"}),
+            )
+            assert plugins_mod.has_hot_reload_conflict(("SecondMihoyoApp",), (second_dir,)) is True
+
+    asyncio.run(scenario())

@@ -38,6 +38,7 @@
   "log.core.leftover_information_check_fail": "Leftover information check failed!",
   "log.core.leftover_information_check_ok": "Leftover information check completed!",
   "log.core.me_start": "Starting execution [Send Me a Message]",
+  "log.core.mihoyo_compat_deprecated": "[Deprecation] {caller} imports legacy {legacy}; migrate to {replacement} (planned removal: {deadline})",
   "log.core.no_signal_handler": "[GsCore] Platform does not support add_signal_handler; relying on uvicorn's shutdown flow",
   "log.core.no_ws_token": "[GsCore] WS_TOKEN not configured; all external connections will be rejected!",
   "log.core.permission_manageme": "[Core Permission Management] {p0} {p1}",

@@ -38,6 +38,7 @@
   "log.core.leftover_information_check_fail": "残留情報のチェックに失敗した！",
   "log.core.leftover_information_check_ok": "残留情報のチェックが完了した！",
   "log.core.me_start": "[メッセージ送信] を実行開始",
+  "log.core.mihoyo_compat_deprecated": "[非推奨互換] {caller} は旧パス {legacy} を使用しています。{replacement} へ移行してください（削除予定: {deadline}）",
   "log.core.no_signal_handler": "[GsCore] このプラットフォームは add_signal_handler をサポートしていないため、uvicorn のシャットダウンフローに依存します",
   "log.core.no_ws_token": "[GsCore] WS_TOKEN が未設定です。すべての外部接続は拒否されます！",
   "log.core.permission_manageme": "[Core権限管理] {p0} {p1}",

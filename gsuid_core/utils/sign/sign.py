@@ -9,10 +9,13 @@ from gsuid_core.logger import logger
 from gsuid_core.segment import MessageSegment
 from gsuid_core.utils.api.mys_api import mys_api
 from gsuid_core.utils.error_reply import get_error
+from gsuid_core.utils._mihoyo_compat import warn_mihoyo_compat
 from gsuid_core.utils.database.models import GsUser
 from gsuid_core.utils.boardcast.models import BoardCastMsg, BoardCastMsgDict
 from gsuid_core.utils.cookie_manager.add_ck import serialize_cookie, build_cn_account_cookie
 from gsuid_core.utils.plugins_config.gs_config import pass_config
+
+warn_mihoyo_compat(__name__, "*", "core_mihoyo.api.sign")
 
 GAME_NAME_MAP = {
     "gs": "原神",

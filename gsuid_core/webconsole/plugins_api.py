@@ -5,11 +5,11 @@ Plugins APIs
 
 import base64
 import hashlib
-from typing import Any, Dict, Optional, TypedDict
+from typing import Any, Dict, Literal, Optional, TypedDict
 from pathlib import Path
 
 from fastapi import Body, File, Query, Depends, Request, UploadFile
-from pydantic import BaseModel
+from pydantic import Field, BaseModel
 
 from gsuid_core.sv import SL
 from gsuid_core.i18n import t
@@ -54,8 +54,29 @@ from gsuid_core.utils.plugins_config.models import (
     GsRepeatGroupConfig,
     button_state_view,
 )
-from gsuid_core.utils.plugins_update._plugins import PLUGINS_PATH, get_plugin_commit, get_local_plugins_list
+from gsuid_core.utils.plugins_update._plugins import (
+    PLUGINS_PATH,
+    BundleInstallResultDict,
+    get_plugin_commit,
+    bundle_result_to_dict,
+    install_plugin_bundle,
+    get_local_plugins_list,
+)
 from gsuid_core.utils.plugins_config.gs_config import all_config_list
+from gsuid_core.utils.plugins_update.install_plan import (
+    InstallPlanDict,
+    InstallPlanDepDict,
+    PluginDependentsDict,
+    PluginDependenciesSnapshotDict,
+    dep_to_dict,
+    build_install_plan,
+    dependents_to_dict,
+    install_plan_to_dict,
+    count_plugin_dep_gaps,
+    find_plugin_dependents,
+    dependencies_snapshot_to_dict,
+    build_installed_plugin_dependencies,
+)
 from gsuid_core.utils.plugins_update.reload_plugin import reload_plugin_async
 
 from ._api_tags import PLUGINS, FRAMEWORK_CONFIG
@@ -240,6 +261,7 @@ async def get_plugins_list(request: Request, _user: Dict[str, Any] = Depends(req
         provides = provides_of(plugin_name)
         meta = plugin_registry.get(plugin_name, include_core=True, include_buildin=True)
         git = meta.git if meta is not None else None
+        unmet_req, missing_rec = count_plugin_dep_gaps(meta) if meta is not None else (0, 0)
         tasks.append(
             {
                 "id": name,
@@ -248,8 +270,11 @@ async def get_plugins_list(request: Request, _user: Dict[str, Any] = Depends(req
                 "enabled": plugin.enabled,
                 "status": "running",
                 "commit": get_plugin_commit(plugin_name),
-                "kind": "meta" if provides is not None else "plugin",
-                "provides": provides,
+                "version": meta.version if meta is not None else "",
+                "kind": "meta" if (provides is not None or (meta is not None and meta.is_meta)) else "plugin",
+                "provides": provides if provides is not None else (meta.meta_provides if meta is not None else None),
+                "missing_recommended_count": missing_rec,
+                "unmet_required_count": unmet_req,
                 "pages": pages_for_plugin(plugin_name),
                 "memory_mb": mem_map[plugin_name] if plugin_name in mem_map else None,
                 "is_git": bool(meta.is_git and meta.has_remote) if meta is not None else False,
@@ -261,6 +286,24 @@ async def get_plugins_list(request: Request, _user: Dict[str, Any] = Depends(req
         )
 
     return {"status": 0, "msg": "ok", "data": tasks}
+
+
+class _PluginDependenciesResp(TypedDict):
+    status: int
+    msg: str
+    data: PluginDependenciesSnapshotDict | None
+
+
+@app.get("/api/plugins/{plugin_name}/dependencies", summary="获取已安装插件的依赖与推荐状态", tags=PLUGINS)
+async def get_installed_plugin_dependencies_api(
+    plugin_name: str,
+    _user: SessionRecord = Depends(require_auth),
+) -> _PluginDependenciesResp:
+    """读取已安装插件本地 pyproject.toml，返回其必需依赖与推荐插件的实时状态。"""
+    snap = await build_installed_plugin_dependencies(plugin_name)
+    if snap is None:
+        return {"status": 1, "msg": f"插件 {plugin_name} 不存在", "data": None}
+    return {"status": 0, "msg": "ok", "data": dependencies_snapshot_to_dict(snap)}
 
 
 class _LocalPluginsDiskResp(TypedDict):
@@ -1235,11 +1278,14 @@ def _build_local_only_store_entry(
         content_label = "已禁用"
     elif upstream_url:
         info_text = upstream_url
+    unmet_req, missing_rec = count_plugin_dep_gaps(meta) if meta is not None else (0, 0)
     return {
         "id": display_name,
         "name": display_name,
         "description": info_text,
-        "version": git.short_commit if git is not None and git.short_commit else "local",
+        "version": meta.version
+        if meta is not None and meta.version
+        else (git.short_commit if git is not None and git.short_commit else "local"),
         "author": author,
         "tags": [],
         "icon": "",
@@ -1257,6 +1303,12 @@ def _build_local_only_store_entry(
         "status": "installed",
         "in_store": False,
         "is_git": is_git,
+        "kind": "meta" if meta is not None and meta.is_meta else "plugin",
+        "provides": meta.meta_provides if meta is not None else None,
+        "installed_version": meta.version if meta is not None else "",
+        "missing_recommended_count": missing_rec,
+        "unmet_required_count": unmet_req,
+        "local_plugin_name": meta.name if meta is not None else display_name,
         "local_source_kind": source_kind,
         "local_upstream_url": upstream_url,
         "local_upstream_host": upstream_host,
@@ -1356,12 +1408,36 @@ async def get_plugin_store_list(
             link_parts = raw_link.split("/") if raw_link else []
             author = link_parts[-2] if len(link_parts) >= 2 else "Unknown"
 
+            unmet_req, missing_rec = count_plugin_dep_gaps(local_meta) if local_meta is not None else (0, 0)
+            store_kind = (
+                "meta"
+                if (
+                    ("kind" in plugin_info and plugin_info["kind"] == "meta")
+                    or (local_meta is not None and local_meta.is_meta)
+                )
+                else "plugin"
+            )
+            store_provides: str | None = None
+            if (
+                "provides" in plugin_info
+                and isinstance(plugin_info["provides"], str)
+                and plugin_info["provides"].strip()
+            ):
+                store_provides = plugin_info["provides"].strip()
+            elif local_meta is not None and local_meta.meta_provides is not None:
+                store_provides = local_meta.meta_provides
+
             formatted_plugins.append(
                 {
                     "id": plugin_id,
                     "name": raw_info or plugin_id,
                     "description": raw_info,
-                    "version": "latest",
+                    "version": local_meta.version if local_meta is not None and local_meta.version else "latest",
+                    "installed_version": local_meta.version if local_meta is not None else "",
+                    "kind": store_kind,
+                    "provides": store_provides,
+                    "missing_recommended_count": missing_rec,
+                    "unmet_required_count": unmet_req,
                     "author": author,
                     "tags": raw_alias,
                     "icon": plugin_info["icon"]
@@ -1535,32 +1611,110 @@ async def get_plugin_store_list(
         return {"status": 1, "msg": f"获取插件列表失败: {str(e)}", "data": []}
 
 
+class _InstallPlanReq(BaseModel):
+    plugin_id: str = ""
+    url: str = ""
+    branch: str = ""
+
+
+class _InstallPlanResp(TypedDict):
+    status: int
+    msg: str
+    data: InstallPlanDict | None
+
+
+class _InstallBundleReq(BaseModel):
+    plugin_id: str = ""
+    url: str = ""
+    branch: str = ""
+    mode: Literal["full", "recommendations_only", "repair_required"] = "full"
+    selected_recommendations: list[str] = Field(default_factory=list)
+    approved_third_party_repos: list[str] = Field(default_factory=list)
+
+
+class _InstallBundleResp(TypedDict):
+    status: int
+    msg: str
+    data: BundleInstallResultDict | None
+
+
+class _PluginDependentsResp(TypedDict):
+    status: int
+    msg: str
+    data: PluginDependentsDict
+
+
+class _LegacyInstallReq(BaseModel):
+    repo_url: str = ""
+    selected_recommendations: list[str] = Field(default_factory=list)
+    approved_third_party_repos: list[str] = Field(default_factory=list)
+
+
+@app.post("/api/plugin-store/install-plan", summary="安装前预检（必需依赖、最低版本与推荐插件）", tags=PLUGINS)
+async def plugin_store_install_plan_api(
+    payload: _InstallPlanReq,
+    _user: SessionRecord = Depends(require_admin),
+) -> _InstallPlanResp:
+    """拉取目标插件清单并解析必需依赖 DAG、版本升级需求与作者推荐插件。"""
+    plan = await build_install_plan(
+        plugin_id=payload.plugin_id,
+        url=payload.url,
+        branch=payload.branch,
+        interactive=True,
+    )
+    return {"status": 0, "msg": "ok", "data": install_plan_to_dict(plan)}
+
+
+@app.post("/api/plugin-store/install-bundle", summary="按拓扑顺序组合安装插件与依赖/推荐", tags=PLUGINS)
+async def plugin_store_install_bundle_api(
+    payload: _InstallBundleReq,
+    _user: SessionRecord = Depends(require_admin),
+) -> _InstallBundleResp:
+    """编排安装主插件、必需依赖与已勾选推荐插件，也支持为已装插件补装推荐或修复必需依赖。"""
+    result = await install_plugin_bundle(
+        plugin_id=payload.plugin_id,
+        url=payload.url,
+        branch=payload.branch,
+        mode=payload.mode,
+        selected_recommendations=payload.selected_recommendations,
+        approved_third_party_repos=payload.approved_third_party_repos,
+        interactive=True,
+    )
+    data = bundle_result_to_dict(result)
+    success = result.ok or (payload.mode == "full" and result.target_ok)
+    return {"status": 0 if success else 1, "msg": result.msg, "data": data}
+
+
+@app.get("/api/plugin-store/dependents/{plugin_id}", summary="查询依赖该插件的其他已安装插件", tags=PLUGINS)
+async def plugin_store_dependents_api(
+    plugin_id: str,
+    _user: SessionRecord = Depends(require_auth),
+) -> _PluginDependentsResp:
+    """返回所有强制依赖或推荐了目标插件的已安装插件列表，用于卸载保护提示。"""
+    info = find_plugin_dependents(plugin_id)
+    return {"status": 0, "msg": "ok", "data": dependents_to_dict(info)}
+
+
 @app.post("/api/plugin-store/install/{plugin_id}", summary="通过插件 ID 安装（插件商店白名单）", tags=PLUGINS)
 async def install_plugin(
-    request: Request, plugin_id: str, repo_url: str = Body(embed=True), _user: Dict[str, Any] = Depends(require_admin)
+    request: Request,
+    plugin_id: str,
+    payload: _LegacyInstallReq | None = Body(default=None),
+    _user: SessionRecord = Depends(require_admin),
 ):
-    """
-    从商店安装插件
-
-    Args:
-        request: FastAPI 请求对象
-        plugin_id: 插件 ID
-        repo_url: 插件仓库 URL
-        _user: 认证用户信息
-
-    Returns:
-        status: 0成功，1失败
-        msg: 操作结果信息
-    """
+    """从商店安装插件（向后兼容旧前端，内部统一走依赖编排器自动补齐商店白名单必需依赖）。"""
     try:
-        from gsuid_core.utils.plugins_update._plugins import install_plugin as _install_plugin
-
-        # install_plugin 内部已完成「安装 + reload_plugin_async 加载」，直接复用其返回信息，
-        # 不再在此处重复 reload。失败信息统一以 ❌ 前缀标识。
-        result = await _install_plugin(plugin_id)
-        if result.lstrip().startswith("❌"):
-            return {"status": 1, "msg": result}
-        return {"status": 0, "msg": result}
+        selected_recs = payload.selected_recommendations if payload is not None else []
+        approved_repos = payload.approved_third_party_repos if payload is not None else []
+        bundle = await install_plugin_bundle(
+            plugin_id=plugin_id,
+            selected_recommendations=selected_recs,
+            approved_third_party_repos=approved_repos,
+            interactive=bool(approved_repos),
+        )
+        if not bundle.ok and not bundle.target_ok:
+            return {"status": 1, "msg": bundle.msg, "data": bundle_result_to_dict(bundle)}
+        return {"status": 0, "msg": bundle.msg, "data": bundle_result_to_dict(bundle)}
     except Exception as e:
         return {"status": 1, "msg": f"安装失败: {str(e)}"}
 
@@ -1661,6 +1815,9 @@ class _InstallUploadData(TypedDict):
     plugin_name: str
     msg: str
     installed_on_disk: bool
+    installed_dependencies: list[str]
+    post_discovered_recommendations: list[InstallPlanDepDict]
+    restart_recommended: bool
 
 
 class _InstallUploadResp(TypedDict):
@@ -1691,6 +1848,11 @@ async def install_plugin_from_upload_api(
                     "plugin_name": result.plugin_name,
                     "msg": result.msg,
                     "installed_on_disk": True,
+                    "installed_dependencies": list(result.installed_dependencies),
+                    "post_discovered_recommendations": [
+                        dep_to_dict(rec) for rec in result.post_discovered_recommendations
+                    ],
+                    "restart_recommended": result.restart_recommended,
                 }
                 if result.installed_on_disk
                 else None
@@ -1703,6 +1865,9 @@ async def install_plugin_from_upload_api(
                 "plugin_name": result.plugin_name,
                 "msg": result.msg,
                 "installed_on_disk": True,
+                "installed_dependencies": list(result.installed_dependencies),
+                "post_discovered_recommendations": [dep_to_dict(rec) for rec in result.post_discovered_recommendations],
+                "restart_recommended": result.restart_recommended,
             },
         }
     except Exception as e:
@@ -1740,22 +1905,16 @@ async def update_plugin(request: Request, plugin_id: str, _user: Dict[str, Any] 
 
 
 @app.delete("/api/plugin-store/uninstall/{plugin_id}", summary="卸载已安装插件", tags=PLUGINS)
-async def uninstall_plugin(request: Request, plugin_id: str, _user: SessionRecord = Depends(require_admin)):
-    """
-    卸载已安装的插件
-
-    Args:
-        request: FastAPI 请求对象
-        plugin_id: 插件 ID
-        _user: 认证用户信息
-
-    Returns:
-        status: 0成功，1失败
-        msg: 操作结果信息
-    """
+async def uninstall_plugin(
+    request: Request,
+    plugin_id: str,
+    force: bool = False,
+    _user: SessionRecord = Depends(require_admin),
+):
+    """卸载已安装的插件；存在强依赖插件且 force=False 时返回阻断清单。"""
     try:
         from gsuid_core.utils.path_safety import is_safe_filename
-        from gsuid_core.utils.plugins_update._plugins import uninstall_plugin
+        from gsuid_core.utils.plugins_update._plugins import uninstall_plugin as _uninstall_plugin
 
         if not is_safe_filename(plugin_id):
             return {"status": 1, "msg": "非法插件名"}
@@ -1772,12 +1931,22 @@ async def uninstall_plugin(request: Request, plugin_id: str, _user: SessionRecor
                 found = candidates[0]
         if found is None:
             return {"status": 1, "msg": f"❌ 插件 {plugin_id} 不存在!"}
-        result = await uninstall_plugin(found.path)
 
-        # 检查结果中是否包含失败标记
+        dependents = find_plugin_dependents(found.name)
+        if dependents.required_by and not force:
+            affected = "、".join(dependents.required_by)
+            return {
+                "status": 1,
+                "msg": f"❌ 无法卸载 {found.name}：以下已安装插件强制依赖它（{affected}）",
+                "data": {
+                    "blocked_by_dependents": True,
+                    "required_by": list(dependents.required_by),
+                },
+            }
+
+        result = await _uninstall_plugin(found.path, force=force)
         if "❌" in result:
             return {"status": 1, "msg": result}
-        else:
-            return {"status": 0, "msg": result}
+        return {"status": 0, "msg": result}
     except Exception as e:
         return {"status": 1, "msg": f"卸载失败: {str(e)}"}

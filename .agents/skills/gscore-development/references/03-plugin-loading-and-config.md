@@ -14,11 +14,12 @@ async def load_plugins(self, dev_mode=False):
     # 插件加载分为依赖收集、合并安装、导入注册与配置持久化四阶段
 ```
 
-四阶段流程：
-1. **收集依赖**：扫描插件目录并收集缺失依赖。
-2. **合并安装**：调用 `flush_pending_installs()` 合并执行一次安装。
-3. **分阶段导入**：先 `cached_import` 基础设施插件（meta）并挂载别名，再导入常规插件。
-4. **持久化配置**：调用 `plugin_config_store.save_all()` 与 `lazy_write_config()`。
+五阶段流程：
+1. **阶段一（磁盘发现）**：扫描 `buildin_plugins/` 与 `plugins/`，解析 `pyproject.toml`（`PluginManifest`）并收集 PyPI 依赖。
+2. **阶段 1.5（必需依赖自愈）**：汇总各启用插件声明的 `require_plugins`（按规范键归并、同 ID 取最大 `min_version`），只要声明即对官方商店白名单内的缺失依赖自动克隆（保留仓库名大小写，超时同 `GIT_CLONE_TIMEOUT` 且取消自动清理半成品目录）、对低于 `min_version` 的 Git 依赖执行安全 `git pull` 并重扫模块与新增子依赖；非商店第三方 `repo` 在启动期强制跳过不装。`--dev` 模式下若 `-dev` 插件声明了必需依赖，自愈拉取后同样会按发现结果载入以保证该插件可运行。
+3. **阶段二（合并安装 PyPI 依赖）**：调用 `flush_pending_installs()` 合并执行一次安装（覆盖刚补装的依赖插件）。
+4. **阶段三（拓扑顺序导入）**：对 `meta_groups` 与 `regular_groups` 各自按 `require_plugins` 执行 Kahn 拓扑排序（无依赖保原序、遇环打告警回退），先导入 meta 并挂全子模块别名，再导入常规插件。
+5. **阶段四（持久化配置）**：调用 `plugin_config_store.save_all()` 与 `lazy_write_config()`。
 
 > AI 总开关关闭时，`install_ai_off_heavy_gate()` 拦住 `onnxruntime` / `fastembed`（插件顶上
 > import 得到占位模块，真正调用才报错）。**`playwright` 不进闸**：插件浏览器渲染仍可用。
@@ -63,7 +64,9 @@ gsuid_core/
 3. 导入后把 `*.api` 模块登记到 `gsuid_core.meta_plugins`（`provides` 默认目录名，可在
    `[tool.gsuid] provides = "mail"` 覆盖）
 
-加载后把 `api` 挂到 `sys.modules[<目录名>]` / `sys.modules[<目录名>.api]`。
+加载后把 `api` 及其已加载的**全部子模块**同步挂到 `sys.modules[<目录名>]` / `sys.modules[<目录名>.*]`，并安装 `_MetaAliasFinder` 将运行期惰性导入的 `<目录名>.*` 重定向回真实长路径模块，避免二次执行触发 SQLModel 重复注册；卸载或热重载时由 `_drop_aliases` 统一清扫所有 `<目录名>.*` 键。`import_api()` 只查询已登记加载的元插件，不会对磁盘上未加载目录做隐式导入。
+运行期热安装/热重载（`reload_plugin_async`）在导入前自动 `flush_pending_installs()`，导入后若检测到
+`SQLModel.metadata` 新增表则自动执行 `ensure_core_database_tables()` 及该插件的 `@on_core_start_before` 钩子。
 这是**运行时别名**，不是把插件装进 site-packages。`--dev` 只给目录名以 `-dev`
 结尾的插件改模块名前缀；未带后缀的 meta 仍用 `plugins.<目录>.<目录>.*`，避免和
 `<目录>-dev` 开发副本抢键。

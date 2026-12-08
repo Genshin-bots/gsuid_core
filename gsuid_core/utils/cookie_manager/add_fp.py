@@ -1,6 +1,9 @@
 from typing import Dict, Tuple
 
 from gsuid_core.utils.api.mys_api import mys_api
+from gsuid_core.utils._mihoyo_compat import warn_mihoyo_compat
+
+warn_mihoyo_compat(__name__, "deal_fp", "core_mihoyo.api.deal_fp")
 
 _REQUIRED_DEVICE_KEYS = (
     "deviceModel",

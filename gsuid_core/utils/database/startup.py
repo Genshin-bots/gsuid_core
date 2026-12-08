@@ -307,6 +307,9 @@ async def init_plugin_databases() -> None:
 
 @on_core_start_before(priority=-90)
 async def create_core_tables():
+    from gsuid_core.utils._mihoyo_compat import register_legacy_mihoyo_compat_on_startup_async
+
+    await register_legacy_mihoyo_compat_on_startup_async()
     await ensure_core_database_tables()
 
 

@@ -10,9 +10,12 @@ from gsuid_core.utils.error_reply import get_error
 from gsuid_core.utils.fonts.fonts import core_font as cf
 from gsuid_core.utils.image.utils import download_pic_to_image
 from gsuid_core.utils.image.convert import convert_img
+from gsuid_core.utils._mihoyo_compat import warn_mihoyo_compat
 from gsuid_core.utils.image.image_tools import get_div
 
 from ...api.mys_api import mys_api
+
+warn_mihoyo_compat(__name__, "*", "core_mihoyo.api.bbs")
 
 
 async def get_post_img(post_id: str) -> Union[str, bytes]:

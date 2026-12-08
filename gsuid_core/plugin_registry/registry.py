@@ -13,8 +13,6 @@ from weakref import WeakKeyDictionary
 from dataclasses import field, replace, dataclass
 from collections.abc import Mapping, Sequence
 
-import toml
-
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.data_store import PLUGIN_STORE_INDEX_CACHE_PATH
@@ -45,6 +43,7 @@ from .source import (
     build_store_catalog,
     classify_git_source,
 )
+from .manifest import PluginManifest, read_plugin_manifest
 
 BUILDIN_PLUGINS_PATH = Path(__file__).parents[1] / "buildin_plugins"
 
@@ -72,6 +71,39 @@ def _normalize_plugin_key(name: str) -> str:
     if clean.endswith(".py"):
         clean = clean[:-3]
     return clean
+
+
+def plugin_alias_keys(
+    meta: LocalPluginMeta,
+    *,
+    include_unprefixed_disabled: bool = False,
+) -> frozenset[str]:
+    """构建本地插件的统一小写标识别名集（目录名/-dev/provides/商店ID/上游仓库名）。"""
+    keys: set[str] = set()
+    base_keys = [meta.key]
+    if include_unprefixed_disabled and meta.disabled:
+        base_keys.append(meta.key.lstrip("_"))
+    for raw_k in base_keys:
+        clean_k = raw_k.strip().lower()
+        if not clean_k:
+            continue
+        keys.add(clean_k)
+        if clean_k.endswith("-dev"):
+            keys.add(clean_k.removesuffix("-dev"))
+    if meta.meta_provides:
+        prov = meta.meta_provides.strip().lower()
+        if prov:
+            keys.add(prov)
+    if meta.git is not None:
+        if meta.git.store_plugin_id:
+            sid = meta.git.store_plugin_id.strip().lower()
+            if sid:
+                keys.add(sid)
+        if meta.git.upstream_repo:
+            urepo = meta.git.upstream_repo.strip().lower()
+            if urepo:
+                keys.add(urepo)
+    return frozenset(keys)
 
 
 def _parse_git_config_value(raw: str) -> str:
@@ -119,41 +151,14 @@ class _RegistryLoopState:
     probe_tasks: dict[tuple[PluginScope, str, str, str], asyncio.Task[MirrorProbeResult]] = field(default_factory=dict)
 
 
-def _read_pyproject_table(pyproject: Path) -> dict[str, object] | None:
-    try:
-        raw: object = toml.loads(pyproject.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, toml.TomlDecodeError) as exc:
-        logger.error(t("log.server.pyproject_parse_fail", pyproject=pyproject, error=exc))
-        return None
-    if not isinstance(raw, dict):
-        logger.error(t("log.server.pyproject_parse_fail", pyproject=pyproject, error="root is not a table"))
-        return None
-    return raw
-
-
 def read_meta_plugin_info(plugin: Path) -> PluginKindMeta | None:
     """目录是 meta plugin 则返回元数据，否则 None。"""
     if not plugin.is_dir():
         return None
-    is_meta = (plugin / "__meta_plugin__.py").is_file()
-    provides = plugin.stem
-    pyproject = plugin / "pyproject.toml"
-    if pyproject.is_file():
-        toml_data = _read_pyproject_table(pyproject)
-        if toml_data is None:
-            if not is_meta:
-                return None
-        else:
-            tool = toml_data["tool"] if "tool" in toml_data and isinstance(toml_data["tool"], dict) else {}
-            gsuid = tool["gsuid"] if "gsuid" in tool and isinstance(tool["gsuid"], dict) else {}
-            kind = gsuid["kind"] if "kind" in gsuid else None
-            if kind == "meta":
-                is_meta = True
-            raw_provides = gsuid["provides"] if "provides" in gsuid else None
-            if isinstance(raw_provides, str) and raw_provides.strip():
-                provides = raw_provides.strip()
-    if not is_meta:
+    manifest = read_plugin_manifest(plugin)
+    if manifest.kind != "meta":
         return None
+    provides = manifest.provides if manifest.provides else plugin.stem
     return PluginKindMeta(kind="meta", provides=provides, plugin_name=plugin.stem)
 
 
@@ -327,7 +332,9 @@ def _build_meta_from_disk(
     resolved = entry_path.resolve()
     name = CORE_PLUGIN_NAME if scope == "core" else (entry_path.stem if entry_path.is_file() else entry_path.name)
     layout: PluginLayout = "package" if scope == "core" else detect_plugin_layout(entry_path)
-    meta_info = None if scope == "core" else read_meta_plugin_info(entry_path)
+    manifest = PluginManifest() if scope == "core" else read_plugin_manifest(entry_path)
+    is_meta = manifest.kind == "meta"
+    meta_provides = (manifest.provides or entry_path.stem) if is_meta else None
     has_pyproject = (entry_path / "pyproject.toml").is_file() if entry_path.is_dir() else False
     icon_path: Path | None = None
     if entry_path.is_dir():
@@ -357,14 +364,17 @@ def _build_meta_from_disk(
             is_git=False,
             has_remote=False,
             git=None,
-            is_meta=meta_info is not None,
-            meta_provides=meta_info.provides if meta_info is not None else None,
+            is_meta=is_meta,
+            meta_provides=meta_provides,
             has_pyproject=has_pyproject,
             icon_path=icon_path,
             load_status=load_status,
             last_error=existing.last_error if existing is not None else None,
             updated_at=now,
             disabled=disabled,
+            version=manifest.version,
+            require_plugins=manifest.require_plugins,
+            recommend_plugins=manifest.recommend_plugins,
         )
 
     classified = classify_git_source(
@@ -407,14 +417,17 @@ def _build_meta_from_disk(
         is_git=True,
         has_remote=bool(classified.remote_url),
         git=git_meta,
-        is_meta=meta_info is not None,
-        meta_provides=meta_info.provides if meta_info is not None else None,
+        is_meta=is_meta,
+        meta_provides=meta_provides,
         has_pyproject=has_pyproject,
         icon_path=icon_path,
         load_status=load_status,
         last_error=existing.last_error if existing is not None else None,
         updated_at=now,
         disabled=disabled,
+        version=manifest.version,
+        require_plugins=manifest.require_plugins,
+        recommend_plugins=manifest.recommend_plugins,
     )
 
 
@@ -1298,6 +1311,47 @@ class LocalPluginRegistry:
         if item is None:
             return None
         return self._filter_entry_probes(item, now=time.time())
+
+    def find_by_identifier(
+        self,
+        identifier: str,
+        *,
+        include_disabled: bool = True,
+    ) -> LocalPluginMeta | None:
+        """按目录名、-dev 后缀、meta provides、store_plugin_id 或禁用目录 _name 查找用户插件。"""
+        clean = _normalize_plugin_key(identifier)
+        if not clean:
+            return None
+        now = time.time()
+        direct = self.get(clean, include_core=False, include_buildin=False)
+        if direct is not None and (include_disabled or not direct.disabled):
+            return direct
+
+        candidates = [item for item in self._entries.values() if item.scope == "plugin"]
+        if not include_disabled:
+            candidates = [item for item in candidates if not item.disabled]
+
+        # 启用态优先于禁用态，按 provides / store_plugin_id / upstream_repo / 去下划线目录名依次匹配。
+        candidates.sort(key=lambda m: (1 if m.disabled else 0, m.key))
+        for item in candidates:
+            if item.meta_provides is not None and item.meta_provides.strip().lower() == clean:
+                return self._filter_entry_probes(item, now=now)
+        for item in candidates:
+            if item.git is not None and item.git.store_plugin_id is not None:
+                if item.git.store_plugin_id.strip().lower() == clean:
+                    return self._filter_entry_probes(item, now=now)
+        for item in candidates:
+            if item.git is not None and item.git.upstream_repo:
+                if item.git.upstream_repo.strip().lower() == clean:
+                    return self._filter_entry_probes(item, now=now)
+        if include_disabled:
+            for item in candidates:
+                if not item.disabled:
+                    continue
+                unprefixed = item.key.lstrip("_")
+                if unprefixed == clean or unprefixed == f"{clean}-dev":
+                    return self._filter_entry_probes(item, now=now)
+        return None
 
     def is_git_plugin(self, name: str) -> bool:
         item = self.get(name, include_core=True, include_buildin=True)

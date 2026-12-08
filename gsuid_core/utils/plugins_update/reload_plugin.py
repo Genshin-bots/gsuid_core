@@ -867,6 +867,12 @@ def _import_plugin_modules(
     route_anchor: Optional[int],
 ) -> Optional[str]:
     """重新导入插件模块并恢复路由位置；导入失败时回滚半导入状态并返回错误文案。"""
+    is_core_mihoyo = meta_info is not None and meta_info.provides == "core_mihoyo"
+    if is_core_mihoyo:
+        from gsuid_core.buildin_plugins.core_command.user_login import deactivate_legacy_mihoyo_commands
+
+        deactivate_legacy_mihoyo_commands()
+
     import_error: Optional[str] = None
     for module_name, filepath, _type in module_list:
         try:
@@ -885,6 +891,12 @@ def _import_plugin_modules(
                 unregister_plugin_database(bind.name)
         _detach_plugin_registrations(plugin_name)
         _purge_plugin_modules(plugin_name)
+        if is_core_mihoyo:
+            from gsuid_core.buildin_plugins.core_command.user_login import (
+                reactivate_legacy_mihoyo_commands_if_needed,
+            )
+
+            reactivate_legacy_mihoyo_commands_if_needed()
         return import_error
 
     if meta_info is not None:
@@ -894,7 +906,40 @@ def _import_plugin_modules(
     return None
 
 
-async def _reload_plugin_locked(plugin_name: str) -> str:
+async def _run_plugin_start_before_hooks(plugin_name: str) -> None:
+    """运行热加载插件新注册的 @on_core_start_before 钩子（如增量补列迁移）。"""
+    from gsuid_core.server import core_start_before_def
+
+    plugin_hooks = sorted(
+        h for h in core_start_before_def if _belongs_to_plugin(_resolve_func_module(h.func), plugin_name)
+    )
+    if not plugin_hooks:
+        return
+
+    async def _invoke(hook: _DefHook) -> None:
+        if inspect.iscoroutinefunction(hook.func):
+            await hook.func()
+            return
+        await asyncio.to_thread(hook.func)
+
+    for _priority, group in groupby(plugin_hooks, key=lambda h: h.priority):
+        group_hooks = list(group)
+        results = await asyncio.gather(*(_invoke(h) for h in group_hooks), return_exceptions=True)
+        for h, res in zip(group_hooks, results):
+            if isinstance(res, asyncio.CancelledError):
+                raise res
+            if isinstance(res, BaseException):
+                logger.warning(
+                    i18n_t(
+                        "log.plugin.gscore_fail_running_startup_hook",
+                        plugin_name=plugin_name,
+                        p0=_hook_label(h.func),
+                        res=repr(res),
+                    )
+                )
+
+
+async def _reload_plugin_locked(plugin_name: str, *, flush_deps: bool = True) -> str:
     async with _get_reload_lock(plugin_name):
         logger.info(i18n_t("log.plugin.plugin_name_3", plugin_name=plugin_name))
 
@@ -902,6 +947,12 @@ async def _reload_plugin_locked(plugin_name: str) -> str:
         if isinstance(prepared, str):
             return prepared
         meta_info, module_list = prepared
+
+        from gsuid_core.utils.plugins_update._plugins import has_hot_reload_conflict
+
+        plugin_path = GsServer.resolve_plugin_path(plugin_name)
+        if has_hot_reload_conflict((plugin_name,), (plugin_path,) if plugin_path is not None else ()):
+            return f"❌ 插件 {plugin_name} 与当前进程已加载的旧版米哈游兼容模型冲突，请重启 Core 后启用!"
 
         skip_shutdown = await _cancel_and_wait_start_task(plugin_name)
         await _drain_pending_shutdown_task(plugin_name)
@@ -911,18 +962,32 @@ async def _reload_plugin_locked(plugin_name: str) -> str:
             await _run_shutdown_hooks(plugin_name, shutdown_hooks)
 
         _purge_plugin_modules(plugin_name)
+        if flush_deps:
+            from gsuid_core.server import has_pending_installs, flush_pending_installs
+
+            if has_pending_installs():
+                await asyncio.to_thread(flush_pending_installs)
+        from sqlmodel import SQLModel
+
         from gsuid_core.plugin_registry import plugin_registry
 
         await plugin_registry.refresh_one(plugin_name, with_commit=True)
+        tables_before = set(SQLModel.metadata.tables.keys())
         import_error = _import_plugin_modules(plugin_name, meta_info, module_list, route_anchor)
         if import_error is not None:
             plugin_registry.mark_load_result(plugin_name, "failed", import_error)
             return import_error
 
         from gsuid_core.utils.database.startup import (
+            ensure_core_database_tables,
             has_pending_plugin_databases,
             prepare_registered_plugin_databases,
         )
+
+        tables_after = set(SQLModel.metadata.tables.keys())
+        if tables_after - tables_before:
+            await ensure_core_database_tables()
+        await _run_plugin_start_before_hooks(plugin_name)
 
         if has_pending_plugin_databases(plugin_name):
             await prepare_registered_plugin_databases(plugin_name)
@@ -934,7 +999,7 @@ async def _reload_plugin_locked(plugin_name: str) -> str:
         return f"✨ 已重载插件 {plugin_name}!"
 
 
-async def reload_plugin_async(plugin_name: str) -> str:
+async def reload_plugin_async(plugin_name: str, *, flush_deps: bool = True) -> str:
     """异步热重载插件（推荐主入口）。
 
     按单插件锁串行化：先断流并在旧 sys.modules 仍存活时等待旧 @on_core_shutdown 完成，
@@ -944,7 +1009,7 @@ async def reload_plugin_async(plugin_name: str) -> str:
     loop = asyncio.get_running_loop()
     state = _get_loop_state(loop)
     _enter_async_reload(state, plugin_name)
-    task = loop.create_task(_reload_plugin_locked(plugin_name))
+    task = loop.create_task(_reload_plugin_locked(plugin_name, flush_deps=flush_deps))
     state.active_reload_tasks.add(task)
     task.add_done_callback(lambda t: _finish_reload_task(state, plugin_name, t))
     return await asyncio.shield(task)
@@ -965,6 +1030,12 @@ def reload_plugin(plugin_name: str) -> str:
     if isinstance(prepared, str):
         return prepared
     meta_info, module_list = prepared
+
+    from gsuid_core.utils.plugins_update._plugins import has_hot_reload_conflict
+
+    plugin_path = GsServer.resolve_plugin_path(plugin_name)
+    if has_hot_reload_conflict((plugin_name,), (plugin_path,) if plugin_path is not None else ()):
+        return f"❌ 插件 {plugin_name} 与当前进程已加载的旧版米哈游兼容模型冲突，请重启 Core 后启用!"
 
     prev_start, skip_shutdown = _cancel_start_task_sync(plugin_name)
     route_anchor, shutdown_hooks = _detach_plugin_registrations(plugin_name)

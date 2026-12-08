@@ -701,6 +701,7 @@ eval/*/results
 eval/manual/_memout/
 
 plans
+scratch/
 
 .claude
 log_test

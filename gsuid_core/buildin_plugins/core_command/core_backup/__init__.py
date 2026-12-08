@@ -8,8 +8,6 @@ from gsuid_core.logger import logger
 from gsuid_core.models import Event, Tuple
 from gsuid_core.data_store import get_res_path
 from gsuid_core.utils.database.models import (
-    GsUser,
-    GsCache,
     CoreUser,
     CoreGroup,
 )
@@ -94,8 +92,13 @@ async def clear_cache():
     """
     清除所有缓存
     """
+    from gsuid_core.meta_plugins import import_api
+    from gsuid_core.utils._mihoyo_compat import has_legacy_mihoyo_db_tables
 
-    await GsCache.delete_all_cache(GsUser)
+    if import_api("core_mihoyo") is None and has_legacy_mihoyo_db_tables():
+        from gsuid_core.utils.database._legacy_mihoyo_models import GsUser, GsCache
+
+        await GsCache.delete_all_cache(GsUser)
     await CoreDataSummary.delete_outdate()
     await CoreDataAnalysis.delete_outdate()
     logger.success(t("log.core.gscore_cache_cleanup"))

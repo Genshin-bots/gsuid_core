@@ -315,6 +315,20 @@ def _collect_admin_models() -> Dict[str, List[DatabaseTableInfo]]:
     except Exception as e:
         logger.error(t("log.db_admin.plugins_page_fail", error=e))
 
+    # 30 天向后兼容：未装 core_mihoyo 但旧表已存在于库中或已加载时，在核心组下保留原 4 张管理表。
+    from gsuid_core.meta_plugins import import_api
+    from gsuid_core.utils._mihoyo_compat import has_legacy_mihoyo_db_tables
+
+    if (
+        import_api("core_mihoyo") is None
+        and has_legacy_mihoyo_db_tables()
+        and ("core", "gsuser") not in seen_bind_tables
+    ):
+        from gsuid_core.webconsole.mount_app import get_legacy_mihoyo_admins
+
+        for legacy_admin in get_legacy_mihoyo_admins().values():
+            _add_candidate("core", legacy_admin)
+
     # 两遍收敛表键：单库独享拿裸名；跨库同名时主库占裸名，所有非主库表统一带库名前缀。
     for cand in candidates:
         collides = len(binds_by_raw_name[cand.raw_name]) > 1

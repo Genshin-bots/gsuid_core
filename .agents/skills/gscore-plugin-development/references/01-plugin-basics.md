@@ -235,6 +235,55 @@ result = await send(to="ops@example.com", subject="告警", body=text)
 `pyrightconfig.json` / `.vscode` 加 `extraPaths`，指向 `../gscore_mail`（该插件外层目录）。
 不要改 Core 工作区配置去绑某一个第三方插件。
 
+### 1.6.3 声明强制依赖与推荐安装（`[tool.gsuid]`）
+
+插件可在根目录 `pyproject.toml` 的 `[tool.gsuid]` 中声明对其他插件或元插件的依赖：
+
+```toml
+[project]
+name = "MyPlugin"
+version = "1.0.0"
+
+[tool.gsuid]
+# 强制依赖（支持 require_plugins / require_plugin；安装、更新与启动时自动补装或升级）
+require_plugins = [
+    { id = "core_mihoyo", min_version = "0.1.0", reason = "提供米游社 API、账号数据表与扫码登录" },
+]
+
+# 推荐安装（支持 recommend_plugins / recommend_plugin；不装不影响主功能，前端默认勾选且可全选/全取消）
+[[tool.gsuid.recommend_plugins]]
+id = "gscore_mail"
+min_version = "0.1.0"
+reason = "不安装时无法使用邮件提醒，仅支持群聊推送"
+default_checked = true
+```
+
+规则与约束：
+- `id`：必填，匹配商店 ID、仓库名、目录名或 meta 的 `provides`；商店安装克隆目录名默认保留仓库链接原大小写（兼容 Linux/Docker 大小写敏感嵌套插件）。
+- `min_version`：可选 PEP 440 版本号；本地版本低于要求时，Core 会执行安全 `git pull`（不覆盖本地修改）并复验版本。
+- `reason`（别名 `impact`）：说明作用或不装的影响（≤ 300 字）；推荐项省略时展示默认说明。
+- `default_checked`：仅推荐项有效，默认 `true`。
+- `repo` / `branch`：仅未上架官方商店的私有/第三方仓库才需填写；仅网页控制台弹窗经管理员显式确认后拉取，启动自愈与自动更新不会静默拉取非商店第三方仓库。
+- **元插件编写注意**：框架提供 `_MetaAliasFinder` 将短路径 `<meta>.*` 重定向至真实模块，但定义 SQLModel 表的子模块仍建议在 `api/__init__.py` 中显式急切导入，且 `import_api()` 仅查询已登记加载的元插件，不会从磁盘隐式导入未加载包。
+
+### 1.6.4 迁移至 `core_mihoyo` 元插件
+
+米哈游相关能力（`GsBind`/`GsUser`/`GsCache`/`GsPush`/`GsUID`、`SERVER`/`SR_SERVER`/`ZZZ_SERVER`、`mys_api`、`cookie_manager`、`sign`、`bbs`、`enka`/`ambr`/`akashadata`/`hakush`/`hhw`/`minigg`、`pass_config`）已拆分为独立元插件 `core_mihoyo`：
+
+1. 在插件 `pyproject.toml` 的 `[tool.gsuid]` 中声明 `require_plugins = [{ id = "core_mihoyo", min_version = "0.1.0" }]`。
+2. 改从稳定公开门面导入：
+
+```python
+from core_mihoyo.api import GsBind, GsUser, GsCache, GsPush, GsUID, SERVER, _MysApi, mys_api, sign_in, get_post_img, get_error
+# 第三方数据站既可从 core_mihoyo.api 直接导入，也可从 core_mihoyo.api.thirdparty 导入（两者指向同一模块）：
+from core_mihoyo.api import enka, ambr, akashadata, hakush, hhw, minigg
+# 细粒度响应 TypedDict / 端点 / 第三方数据站请求模块可通过短路径直接导入：
+from core_mihoyo.mys.models import IndexData, MihoyoAvatar
+from core_mihoyo.thirdparty_api.ambr.request import get_ambr_event_info
+```
+
+3. 5 张数据库表继续位于 `core_db` 且表名与列结构不变，无需任何数据迁移。旧 `gsuid_core.utils.*` 导入路径在 30 天废弃兼容期内继续可用（终端输出限频 `DeprecationWarning`）；过渡期内即使用户未安装 `core_mihoyo`，历史数据与内置登录指令仍可正常运行。
+
 ## 1.7 插件仓库的 Ruff / VS Code 配置
 
 插件是**独立仓库**，作者经常只打开 `plugins/MyPlugin/`，不会加载 Core 根目录的

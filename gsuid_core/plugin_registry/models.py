@@ -6,6 +6,8 @@ from typing import Literal, TypedDict
 from pathlib import Path
 from dataclasses import dataclass
 
+from .manifest import PluginDepSpec
+
 PluginScope = Literal["plugin", "buildin", "core"]
 PluginLayout = Literal["nested", "full", "package", "single", "unknown"]
 PluginLoadStatus = Literal["loaded", "unloaded", "failed", "disabled"]
@@ -107,6 +109,9 @@ class LocalPluginMeta:
     last_error: str | None
     updated_at: float
     disabled: bool = False
+    version: str = ""
+    require_plugins: tuple[PluginDepSpec, ...] = ()
+    recommend_plugins: tuple[PluginDepSpec, ...] = ()
 
 
 @dataclass(frozen=True)

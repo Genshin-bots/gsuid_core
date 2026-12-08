@@ -108,6 +108,8 @@ async def get_user_card(bot_id: str, ev: Event) -> Union[bytes, str]:
     for name in all_bind_model:
         user_keys: Dict[str, Dict[str, str]] = {}
         push_keys: Dict[str, Dict[str, str]] = {}
+        user_model = None
+        push_model = None
 
         bind_model = all_bind_model[name]
 

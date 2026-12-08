@@ -12,6 +12,9 @@ from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.segment import MessageSegment
 from gsuid_core.utils.api.mys_api import mys_api
+from gsuid_core.utils._mihoyo_compat import warn_mihoyo_compat
+
+warn_mihoyo_compat(__name__, "qrcode_login", "core_mihoyo.api.qrcode_login")
 
 
 async def get_qrcode_base64(url: str, path: Path, bot_id: str) -> bytes:

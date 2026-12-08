@@ -10,9 +10,12 @@ from gsuid_core.utils.api.mys_api import mys_api
 from gsuid_core.utils.error_reply import UID_HINT
 from gsuid_core.utils.fonts.fonts import core_font as cf
 from gsuid_core.utils.image.convert import convert_img
+from gsuid_core.utils._mihoyo_compat import warn_mihoyo_compat
 from gsuid_core.utils.database.utils import SERVER, SR_SERVER, ZZZ_SERVER
 from gsuid_core.utils.database.models import GsUID, GsBind, GsUser, GsCache
 from gsuid_core.utils.image.image_tools import get_v4_bg, get_status_icon
+
+warn_mihoyo_compat(__name__, "*", "core_mihoyo.api.cookie")
 
 pic_path = Path(__file__).parent / "pic"
 id_list = [
