@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import asyncio
 from typing import TYPE_CHECKING, Literal, TypedDict, NotRequired
+from datetime import datetime, timezone
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
@@ -49,15 +50,49 @@ def format_window_line(index: int, record: "ObservationRecord") -> str:
     return f"{head}: {record.raw_content}"
 
 
+_TRAILING_PAREN_ID_RE = re.compile(
+    r"[（(](?P<prefix>(?:用户ID|UID|id)\s*[:：]\s*)?(?P<uid>[^()（）]+)[）)]\s*$",
+    re.IGNORECASE,
+)
+_PLAIN_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,}$")
+_THREAD_CARD_SUMMARY_LIMIT = 60
+
+
+def _extract_bot_uid(raw: str, allowed_speaker_ids: frozenset[str] | set[str] | None) -> str:
+    """兼容纯 user_id 与模型偶尔输出的「昵称(user_id)」形态。"""
+    uid = raw.strip()
+    if not uid:
+        return ""
+    if allowed_speaker_ids is None:
+        matched = _TRAILING_PAREN_ID_RE.search(uid)
+        if matched:
+            inner = matched.group("uid").strip()
+            if inner and (matched.group("prefix") or _PLAIN_ACCOUNT_ID_RE.match(inner)):
+                return inner
+        return uid
+    if uid in allowed_speaker_ids:
+        return uid
+    matched = _TRAILING_PAREN_ID_RE.search(uid)
+    if matched:
+        inner = matched.group("uid").strip()
+        if inner in allowed_speaker_ids:
+            return inner
+    return ""
+
+
 def format_thread_cards(threads: list["AIMemThread"], now_ts: float) -> str:
     if not threads:
         return "（无）"
     lines: list[str] = []
     for i, th in enumerate(threads[:15], start=1):
-        when = th.last_at.replace(tzinfo=None).timestamp() if th.last_at.tzinfo is None else th.last_at.timestamp()
+        when = (
+            th.last_at.replace(tzinfo=timezone.utc).timestamp() if th.last_at.tzinfo is None else th.last_at.timestamp()
+        )
         hours = max(0.0, (now_ts - when) / 3600)
         alias = f" (别名: {'/'.join(th.aliases[:3])})" if th.aliases else ""
-        lines.append(f"[T{i}] {th.title or '未命名'}{alias} (上次活跃: {hours:.1f}h前)")
+        summary = " ".join((th.summary or "").split())[:_THREAD_CARD_SUMMARY_LIMIT]
+        tail = f" — {summary}" if summary else ""
+        lines.append(f"[T{i}] {th.title or '未命名'}{alias} (上次活跃: {hours:.1f}h前){tail}")
     return "\n".join(lines)
 
 
@@ -117,19 +152,22 @@ def _parse_output(
             }
         )
         used.update(lines)
-    if not clusters:
-        return None
     raw_open = data["open_lines"] if "open_lines" in data else []
     open_lines: list[int] = []
     if not force_settle and isinstance(raw_open, list):
-        candidates = sorted({n for n in raw_open if isinstance(n, int) and 0 <= n < count and n not in used})
+        # 允许模型同时把末尾未完行放进 cluster 与 open_lines；由 worker 按 defer_count 决定顺延或落库。
+        candidates = sorted({n for n in raw_open if isinstance(n, int) and 0 <= n < count})
         if candidates:
             tail_start = max(0, count - 8)
-            is_tail = all(n >= tail_start for n in candidates) and candidates == list(
-                range(candidates[0], candidates[-1] + 1)
+            is_tail = (
+                candidates[-1] == count - 1
+                and all(n >= tail_start for n in candidates)
+                and candidates == list(range(candidates[0], candidates[-1] + 1))
             )
             if is_tail:
                 open_lines = candidates
+    if not clusters and not open_lines:
+        return None
     unassigned = [n for n in range(count) if n not in used and n not in open_lines]
     if unassigned:
         # 模型漏行时按 episode_only 收进来，宁可多存原文也不静默丢消息。
@@ -146,10 +184,9 @@ def _parse_output(
     if isinstance(raw_bots, list):
         bots: list[str] = []
         for item in raw_bots:
-            uid = str(item).strip() if isinstance(item, (str, int)) and not isinstance(item, bool) else ""
+            raw_id = str(item).strip() if isinstance(item, (str, int)) and not isinstance(item, bool) else ""
+            uid = _extract_bot_uid(raw_id, allowed_speaker_ids)
             if not uid or uid in bots:
-                continue
-            if allowed_speaker_ids is not None and uid not in allowed_speaker_ids:
                 continue
             bots.append(uid)
         if bots:
@@ -213,8 +250,6 @@ async def route_window(
     if not get_config_name_for_task("low", TASK_MEMORY_WINDOW_ROUTER):
         return fallback
 
-    from datetime import datetime, timezone
-
     from gsuid_core.ai_core.memory.prompts import (
         WINDOW_ROUTE_USER,
         WINDOW_ROUTE_SYSTEM,
@@ -239,7 +274,7 @@ async def route_window(
         try:
             raw = await asyncio.wait_for(
                 agent.run(user_message=prompt, return_mode="return"),
-                timeout=25.0,
+                timeout=45.0,
             )
         finally:
             agent._session_logger.close()

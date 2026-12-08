@@ -460,6 +460,7 @@ async def run_capability_agent(
                     query=search_query,
                     limit=max(recall, 8),
                     non_category="self",
+                    user_pm=ev.user_pm if ev is not None else None,
                 )
                 from gsuid_core.ai_core.register import is_core_only_category
 

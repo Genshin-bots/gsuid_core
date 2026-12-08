@@ -40,7 +40,7 @@ def has_cjk(text: str) -> bool:
 
 
 def tokenize(text: str) -> list[str]:
-    """中文单字 + 相邻二元语法 + 拉丁/数字词。"""
+    """中文单字 + 相邻二元语法 + 拉丁/数字词（供 Qdrant 稀疏向量集合保持存量分布一致）。"""
     body = text or ""
     out: list[str] = []
     for match in _CJK_RUN_RE.finditer(body):
@@ -51,17 +51,31 @@ def tokenize(text: str) -> list[str]:
     return out
 
 
+def tokenize_tools(text: str) -> list[str]:
+    """工具池专用分词：中文多字词段只切二元语法（单字仅独立成段保留），防单字噪声泛滥。"""
+    body = text or ""
+    out: list[str] = []
+    for match in _CJK_RUN_RE.finditer(body):
+        run = match.group(0)
+        if len(run) == 1:
+            out.append(run)
+        else:
+            out.extend(run[i : i + 2] for i in range(len(run) - 1))
+    out.extend(m.group(0).lower() for m in _LATIN_RE.finditer(body))
+    return out
+
+
 def _weighted_tokens(tool: ToolLexicalDoc) -> list[str]:
     tokens: list[str] = []
-    tokens.extend(tokenize(tool.name) * int(_WEIGHT_NAME))
+    tokens.extend(tokenize_tools(tool.name) * int(_WEIGHT_NAME))
     domain = tool.capability_domain or ""
     if domain:
-        tokens.extend(tokenize(domain) * int(_WEIGHT_DOMAIN))
+        tokens.extend(tokenize_tools(domain) * int(_WEIGHT_DOMAIN))
     for cover in tool.covers:
-        tokens.extend(tokenize(cover) * int(_WEIGHT_COVER))
+        tokens.extend(tokenize_tools(cover) * int(_WEIGHT_COVER))
     for alias in tool.aliases:
-        tokens.extend(tokenize(alias) * int(_WEIGHT_ALIAS))
-    tokens.extend(tokenize(tool.description) * int(_WEIGHT_DESCRIPTION))
+        tokens.extend(tokenize_tools(alias) * int(_WEIGHT_ALIAS))
+    tokens.extend(tokenize_tools(tool.description) * int(_WEIGHT_DESCRIPTION))
     return tokens
 
 
@@ -100,7 +114,7 @@ class ToolBM25Index:
     def scores(self, query: str, allowed: set[str] | None = None) -> dict[str, float]:
         if not self._tool_names:
             return {}
-        query_terms = list(dict.fromkeys(tokenize(query)))
+        query_terms = list(dict.fromkeys(tokenize_tools(query)))
         if not query_terms:
             return {}
         n = len(self._tool_names)

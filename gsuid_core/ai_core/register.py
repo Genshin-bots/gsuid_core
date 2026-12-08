@@ -658,6 +658,17 @@ def ai_tools(
         resolved_hide_from_main = (
             bool(hide_from_main) if hide_from_main is not None else (pred_name == "visible_to_capability_only")
         )
+        from gsuid_core.ai_core.tool_risk import check_pm, check_high_risk_operator, visible_to_master_operator
+        from gsuid_core.ai_core.buildin_tools.visibility import visible_to_admin
+
+        resolved_pm = (
+            0
+            if (
+                check_func in (check_pm, check_high_risk_operator)
+                or visible_when in (visible_to_admin, visible_to_master_operator)
+            )
+            else 6
+        )
         tool_base = ToolBase(
             name=fn.__name__,
             description=tool_description,
@@ -674,6 +685,7 @@ def ai_tools(
             code_callable=False if background else code_callable,
             check_in_wrapper=True,
             skip_persist=skip_persist,
+            pm=resolved_pm,
         )
 
         # 根据 category 分类注册工具

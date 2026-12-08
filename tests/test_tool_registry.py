@@ -2353,10 +2353,167 @@ def test_call_tool_failure_freezing_and_evidence_attribution(
         _register_trigger_as_ai_tool(_test_to_ai_fail_cmd, "测试管理命令", "测试越权不冻结。", sv_admin, "command")
         _HEALTH.pop("_test_to_ai_fail_cmd", None)
         tb_admin = find_tool_base("_test_to_ai_fail_cmd")
-        assert tb_admin is not None
+        assert tb_admin is not None and tb_admin.pm == 1
+        from gsuid_core.ai_core.rag.tools import tool_allowed_for_user_pm
+
+        assert tool_allowed_for_user_pm(tb_admin, 6) is False
+        sv_admin.pm = 6
+        assert tool_allowed_for_user_pm(tb_admin, 6) is True
+        sv_admin.pm = 1
         for _ in range(4):
             assert "权限不足" in str(asyncio.run(tb_admin.tool.function(direct_ctx, "参数")))
         assert is_tool_frozen("_test_to_ai_fail_cmd") is False
+
+        # 单关键词触发器位置参数不被 command 移位，多前缀触发器经 Pydantic validator 仍能按 text 前缀切分
+        captured_cmd_text: list[tuple[str, str, str]] = []
+
+        async def _test_to_ai_single_pos(bot: Bot | MockBot, ev: Event) -> None:
+            captured_cmd_text.append((ev.command, ev.text, str(ev.image_id or "")))
+            await bot.send(f"IMG:{ev.image_id}")
+
+        _register_trigger_as_ai_tool(_test_to_ai_single_pos, "看图", "测试位置参数。", sv_stub, "prefix")
+        scratch_tools.append(("by_trigger", "_test_to_ai_single_pos"))
+        clean_health.add("_test_to_ai_single_pos")
+        try:
+            tb_pos = find_tool_base("_test_to_ai_single_pos")
+            assert tb_pos is not None
+            assert asyncio.run(tb_pos.tool.function(direct_ctx, "参数", "img_1")) == "IMG:img_1"
+        finally:
+            _MCP_TRIGGER_REGISTRY.pop("_test_to_ai_single_pos", None)
+
+        async def _test_to_ai_toggle_cmd(bot: Bot | MockBot, ev: Event) -> None:
+            captured_cmd_text.append((ev.command, ev.text, ""))
+            await bot.send(f"OK:{ev.command}:{ev.text}")
+
+        _register_trigger_as_ai_tool(
+            _test_to_ai_toggle_cmd,
+            ("开启", "关闭"),
+            "测试多前缀开关。",
+            sv_stub,
+            "prefix",
+        )
+        scratch_tools.append(("by_trigger", "_test_to_ai_toggle_cmd"))
+        clean_health.add("_test_to_ai_toggle_cmd")
+        try:
+            import inspect as _inspect
+
+            tb_toggle = find_tool_base("_test_to_ai_toggle_cmd")
+            assert tb_toggle is not None and tb_toggle.pm == 6
+            params_toggle = _inspect.signature(tb_toggle.tool.function).parameters
+            assert "command" in params_toggle and params_toggle["command"].default == ""
+            assert set(tb_toggle.tool.function_schema.json_schema["properties"]["command"]["enum"]) == {
+                "开启",
+                "关闭",
+                "",
+            }
+            validated_off = tb_toggle.tool.function_schema.validator.validate_python({"text": "关闭自动签到"})
+            assert validated_off["command"] == ""
+            assert asyncio.run(tb_toggle.tool.function(direct_ctx, **validated_off)) == "OK:关闭:自动签到"
+            with pytest.raises(Exception):
+                tb_toggle.tool.function_schema.validator.validate_python({"text": "自动签到", "command": "禁用"})
+            assert "无效" in str(asyncio.run(tb_toggle.tool.function(direct_ctx, text="自动签到", command="禁用")))
+            validated_exp = tb_toggle.tool.function_schema.validator.validate_python(
+                {"text": "自动签到", "command": "关闭"}
+            )
+            assert asyncio.run(tb_toggle.tool.function(direct_ctx, **validated_exp)) == "OK:关闭:自动签到"
+            res_on = asyncio.run(tb_toggle.tool.function(direct_ctx, text="开启自动签到", command="开启"))
+            assert res_on == "OK:开启:自动签到"
+            assert captured_cmd_text == [
+                ("看图", "参数", "img_1"),
+                ("关闭", "自动签到", ""),
+                ("关闭", "自动签到", ""),
+                ("开启", "自动签到", ""),
+            ]
+        finally:
+            _MCP_TRIGGER_REGISTRY.pop("_test_to_ai_toggle_cmd", None)
+
+        # ASCII 前缀边界防误切（"on" 不切 "online"）、大小写容错、docstring Args/Returns 放置与多正则不注入 command
+        async def _test_to_ai_ascii_toggle(bot: Bot | MockBot, ev: Event) -> None:
+            await bot.send(f"ASC:{ev.command}:{ev.text}")
+
+        _register_trigger_as_ai_tool(
+            _test_to_ai_ascii_toggle,
+            ("on", "off"),
+            "开关演示。\n\nArgs:\n    text: 目标\n\nReturns:\n    结果",
+            sv_stub,
+            "prefix",
+        )
+        scratch_tools.append(("by_trigger", "_test_to_ai_ascii_toggle"))
+        clean_health.add("_test_to_ai_ascii_toggle")
+        try:
+            tb_asc = find_tool_base("_test_to_ai_ascii_toggle")
+            assert tb_asc is not None
+            props_asc = tb_asc.tool.function_schema.json_schema["properties"]
+            assert "command" in props_asc and "description" in props_asc["command"]
+            assert asyncio.run(tb_asc.tool.function(direct_ctx, text="online")) == "ASC:on:online"
+            assert asyncio.run(tb_asc.tool.function(direct_ctx, text="off sign")) == "ASC:off:sign"
+            assert asyncio.run(tb_asc.tool.function(direct_ctx, text="sign", command="OFF")) == "ASC:off:sign"
+        finally:
+            _MCP_TRIGGER_REGISTRY.pop("_test_to_ai_ascii_toggle", None)
+
+        async def _test_to_ai_multi_regex(bot: Bot | MockBot, ev: Event) -> None:
+            await bot.send(f"RE:{ev.command}")
+
+        _register_trigger_as_ai_tool(
+            _test_to_ai_multi_regex, (r"foo(\d+)", r"bar(\d+)"), "多正则演示。", sv_stub, "regex"
+        )
+        scratch_tools.append(("by_trigger", "_test_to_ai_multi_regex"))
+        clean_health.add("_test_to_ai_multi_regex")
+        try:
+            import inspect as _inspect_re
+
+            tb_re = find_tool_base("_test_to_ai_multi_regex")
+            assert tb_re is not None and "command" not in _inspect_re.signature(tb_re.tool.function).parameters
+            assert asyncio.run(tb_re.tool.function(direct_ctx, text="bar42")) == "RE:42"
+        finally:
+            _MCP_TRIGGER_REGISTRY.pop("_test_to_ai_multi_regex", None)
+
+        # PlanRunContext 属主补全（含空 user_id 产生的 user_global: 拦截）与无属主跳过蒸馏/短事实写入
+        import importlib as _importlib
+
+        import gsuid_core.ai_core.cognition.distill as distill_mod
+        from gsuid_core.ai_core.planning.runtime import PlanRunContext, bind_plan_context, reset_plan_context
+        from gsuid_core.ai_core.planning.tool_output_helper import (
+            _scope_from_ev,
+            _distill_to_cognition,
+            _remember_short_tool_fact,
+        )
+
+        remember_mod = _importlib.import_module("gsuid_core.ai_core.cognition.remember")
+
+        ptok = bind_plan_context(PlanRunContext(task_id="t1", owner_user_id="100000001", scope_key="group:200000001"))
+        try:
+            assert _scope_from_ev(None) == ("100000001", "200000001", "group:200000001")
+            assert _scope_from_ev(Event(user_id="", group_id=None)) == ("100000001", "200000001", "group:200000001")
+        finally:
+            reset_plan_context(ptok)
+        with pytest.MonkeyPatch.context() as mp_distill:
+
+            async def _must_not_distill(**_kw: object) -> None:
+                raise AssertionError("ownerless tool_output must not invoke distill_tool_output")
+
+            async def _must_not_remember(*_a: object, **_kw: object) -> None:
+                raise AssertionError("ownerless short tool fact must not write public FACT row")
+
+            mp_distill.setattr(distill_mod, "distill_tool_output", _must_not_distill)
+            mp_distill.setattr(remember_mod, "remember", _must_not_remember)
+            asyncio.run(
+                _distill_to_cognition(
+                    "to_empty",
+                    {"summary": "内容"},
+                    "group:200000001",
+                    "",
+                    "web_search",
+                    "2026-12-08",
+                )
+            )
+            asyncio.run(_remember_short_tool_fact("web_search", "短工具返回内容", None, "sid_empty"))
+
+        # set_user_favorability 复用内置 visible_to_master_operator，无需给 @ai_tools 加新参数即可归入 pm=0
+        import gsuid_core.ai_core.buildin_tools.favorability_manager  # noqa: F401
+
+        tb_fav = find_tool_base("set_user_favorability")
+        assert tb_fav is not None and tb_fav.effective_pm() == 0 and tool_allowed_for_user_pm(tb_fav, 6) is False
     finally:
         _MCP_TRIGGER_REGISTRY.pop("_test_to_ai_fail_cmd", None)
 

@@ -334,12 +334,16 @@ search_tools_by_domain(query, domain_limit=3, per_domain_limit=6, recall=12)
 
 AI 调用时：
 
-1. **权限检查**（与用户直接触发一致）：`plugins.enabled`/`sv.enabled`、`user_pm <= sv.pm`。
-   不足则返回错误文本给 AI（配置改后实时生效）。
-2. `MockBot` 代理 `bot.send`：图片→`RM.register()` 返回资源 ID；纯文本→收集为工具返回值；
+1. **权限检查（召回 + 执行双层，实时热更）**：召回（`search_tools` / `find_tools` / 首轮种子）按 `ToolBase.effective_pm()` 动态读取 `min(sv.pm, plugin.pm)` 前置过滤高权限命令；群聊合批经 `effective_caller_pm(ev, events_by_seq)` 取批内最小 `user_pm` 作召回上界，执行期仍由 `call_tool(..., source_seq=...)` 校验 `plugins.enabled` / `sv.enabled` / `user_pm <= sv.pm`。
+2. **多前缀触发器（`command` / `prefix` / `fullmatch` 元组）**：自动在末尾暴露 `command: Literal[(*keywords, "")] = ""`（保留单关键词位置参数不变）。AI 可显式传 `command` 或留空按 `text` 前缀推断（ASCII 前缀带字母数字边界与大小写容错）；非法非空 `command` 直接拦截报错，不静默回退首项。
+3. `MockBot` 代理 `bot.send`：图片→`RM.register()` 返回资源 ID；纯文本→收集为工具返回值；
    `receive_resp` 返回 `None`（AI 不支持交互式等待）。
-3. 触发器内可 `ai_return()` 向 AI 返回纯文本中间结果。
-4. AI 据工具返回（文本摘要 + 资源 ID）决定是否 `send_message_by_ai(image_id=...)` 把图发给用户。
+4. 触发器内可 `ai_return()` 向 AI 返回纯文本中间结果。
+5. AI 据工具返回（文本摘要 + 资源 ID）决定是否 `send_message_by_ai(image_id=...)` 把图发给用户。
+
+> **工具 BM25 分词与权限隔离**：`rag/tool_lexical.py` 的 `tokenize()` 由 7 个 Qdrant `sparse_bm25_cjk_v1` 稀疏集合共享，**不可静默修改**；工具内存 BM25 独立使用 `tokenize_tools()`（≥2 字中文词段仅用 bigram 降噪）。`ensure_index(get_all_tools())` 恒基于全集建索引，权限与作用域过滤走 `lexical_scores(query, allowed)` 白名单。
+>
+> **内置 `@ai_tools` 权限规范**：不新增装饰器参数；复用 `check_func=check_pm` / `check_high_risk_operator` 或 `visible_when=visible_to_admin` / `visible_to_master_operator` 即可自动归入 `pm=0` 并在召回阶段对普通用户隐藏。
 
 > 详细 API（给插件作者）见 `gscore-ai-core-api` 的触发器桥接章。本章只描述框架侧机制。
 
@@ -354,6 +358,7 @@ RAG 的 `sync_tools` 在 MCP 注册之前跑完。启动时 `register_all_mcp_to
 工具名是 `mcp_{server}_{tool}`，插件名是 `mcp_{server}`。`find_tools` 的 `need` 等于工具名
 或该插件名时，向量库没有这个点也从注册表挂上。只把 MCP 工具传给 `sync_tools` 会删掉其它工具的向量。
 
+- **MCP 工具权限热更**：`_register_mcp_tool` 的 `ToolBase.pm_resolver` 与 `_build_mcp_check_func` 共用同一实时解析器，运行时调整 `tool_permissions` 在召回与执行两端即时对称生效。
 - **MCP 工具 ID 格式**：`{mcp_id} - {tool_name}`（如 `minimax - web_search`），用
   `parse_mcp_tool_id` / `format_mcp_tool_id` 解析组装。
 - **通用调用**：`mcp_tool_caller.call_mcp_tool(mcp_tool_id, arguments)` 不需注册为 AI 工具即可

@@ -778,9 +778,21 @@ def test_qdrant_circuit_breaker_and_search_tools_bm25_fallback(monkeypatch: pyte
         covers=["文生图"],
         aliases=["绘图工具"],
     )
-    pool = {"demo_ascension_calculator": fake_tb, "demo_image_generator": other_tb}
+    admin_tool: Tool[ToolContext] = Tool(_demo_calc, name="demo_admin_recheck", takes_ctx=False)
+    admin_tb = ToolBase(
+        name="demo_admin_recheck",
+        tool=admin_tool,
+        description="管理员批量重新执行角色突破材料缺口核查",
+        plugin="DemoPlugin",
+        covers=["突破材料批量重查", "管理员重签"],
+        pm=2,
+    )
+    pool = {
+        "demo_ascension_calculator": fake_tb,
+        "demo_image_generator": other_tb,
+        "demo_admin_recheck": admin_tb,
+    }
     monkeypatch.setattr(tool_lexical, "_INDEX", tool_lexical.ToolBM25Index())
-    tool_lexical.rebuild_index(pool)
 
     class _DeadEmbedder:
         async def aembed_query(self, _text: str) -> list[float]:
@@ -795,9 +807,46 @@ def test_qdrant_circuit_breaker_and_search_tools_bm25_fallback(monkeypatch: pyte
     monkeypatch.setattr(rag_tools, "get_all_tools", lambda: pool)
     monkeypatch.setattr(rag_tools, "get_registered_tools", lambda: {"common": pool})
 
+    # 冷启动先由普通用户触发 ensure_index，不得污染全局 BM25 索引，后续管理员仍可搜到高权限工具
     for query in ("角色突破材料缺口", "ascension gap"):
-        hits = asyncio.run(rag_tools.search_tools(query, limit=5, rerank=False))
+        hits = asyncio.run(rag_tools.search_tools(query, limit=5, rerank=False, user_pm=6))
         assert hits and hits[0].name == "demo_ascension_calculator"
+        assert all(t.name != "demo_admin_recheck" for t in hits)
+
+    admin_hits = asyncio.run(rag_tools.search_tools("管理员重签", limit=5, rerank=False, user_pm=2))
+    assert any(t.name == "demo_admin_recheck" for t in admin_hits)
+    # 合批场景取批内最高权限（最小 user_pm）作召回上界
+    from gsuid_core.models import Event
+
+    ev_norm = Event(user_id="100000002", user_pm=6)
+    ev_master = Event(user_id="100000001", user_pm=0)
+    assert rag_tools.effective_caller_pm(ev_norm, {1: ev_norm, 2: ev_master}) == 0
+    # 稀疏向量 tokenize 保持单字+二元语法向后兼容；工具专用 tokenize_tools 去单字噪声
+    assert "图" in tool_lexical.tokenize("画张图吧") and "张图" in tool_lexical.tokenize("画张图吧")
+    assert "图" not in tool_lexical.tokenize_tools("画张图吧") and "张图" in tool_lexical.tokenize_tools("画张图吧")
+    from gsuid_core.ai_core.entity_index import strip_surfaces
+    from gsuid_core.ai_core.interaction_scaffold import build_tool_search_query
+
+    assert strip_surfaces("测试人格，把我也加入自动签到里", ("测试人格",)) == "把我也加入自动签到里"
+    assert strip_surfaces("!hello 测试人格", ("测试人格",)) == "!hello"
+    assert strip_surfaces("测试人格，", ("测试人格",)) == ""
+    assert build_tool_search_query("！把我也加入自动签到里") == "把我也加入自动签到里"
+    # MCP 权限热更：召回与执行共用同一实时 pm_resolver，放宽或收紧两端对称生效
+    from gsuid_core.ai_core.mcp.startup import _build_mcp_check_func
+
+    live_pm = [0]
+    mcp_chk = _build_mcp_check_func(None, "demo_mcp_op", pm_resolver=lambda: live_pm[0])
+    assert mcp_chk is not None
+
+    async def _run_mcp_chk() -> tuple[bool, bool]:
+        r1 = mcp_chk(ev_norm)
+        ok1, _ = r1 if isinstance(r1, tuple) else await r1
+        live_pm[0] = 6
+        r2 = mcp_chk(ev_norm)
+        ok2, _ = r2 if isinstance(r2, tuple) else await r2
+        return ok1, ok2
+
+    assert asyncio.run(_run_mcp_chk()) == (False, True)
 
     # 3. 知识分页：offset+limit 恰为 100 整数倍且仍有剩余时不得过早返回 next_offset=None
     class _ScrollQdrant:

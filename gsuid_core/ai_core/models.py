@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any, Set, Dict, List, Optional, TypedDict, NotRequired
+from typing import TYPE_CHECKING, Any, Set, Dict, List, Callable, Optional, TypedDict, NotRequired
 from dataclasses import field, dataclass
 
 from gsuid_core.bot import Bot
@@ -197,6 +197,8 @@ class ToolBase:
     code_callable: bool  # 模型写的 Python 可否按名 await 本工具
     check_in_wrapper: bool  # True 表示 wrapper 内部已执行 check_func，call_tool 无需重复执行
     skip_persist: bool  # True 表示内容已有本地真身，不落 FileOS、不折叠、不回流认知层
+    pm: int  # 所需最低权限值（0=主人/超管，2=管理员，6=普通用户，越小权限越高）
+    pm_resolver: Optional[Callable[[], int]]  # 运行期动态读取所需最低 pm，支持热更
 
     def __init__(
         self,
@@ -215,6 +217,8 @@ class ToolBase:
         code_callable: bool = True,
         check_in_wrapper: bool = False,
         skip_persist: bool = False,
+        pm: int = 6,
+        pm_resolver: Optional[Callable[[], int]] = None,
     ):
         self.name = name
         self.description = description
@@ -231,6 +235,14 @@ class ToolBase:
         self.code_callable = code_callable
         self.check_in_wrapper = check_in_wrapper
         self.skip_persist = skip_persist
+        self.pm = pm
+        self.pm_resolver = pm_resolver
+
+    def effective_pm(self) -> int:
+        """返回当前生效的最低权限值，支持运行时权限热更。"""
+        if self.pm_resolver is not None:
+            return self.pm_resolver()
+        return self.pm
 
     @property
     def retrieval_text(self) -> str:

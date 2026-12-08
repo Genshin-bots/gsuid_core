@@ -421,8 +421,17 @@ async def find_tools(
     """
     try:
         from gsuid_core.ai_core.register import find_tool_base
+        from gsuid_core.ai_core.rag.tools import effective_caller_pm, tool_allowed_for_user_pm
         from gsuid_core.ai_core.agent_node.registry import owning_nodes_of_tools
         from gsuid_core.ai_core.control.outbound_detectors import EXPOSED_TOOLS_EXTRA_KEY
+
+        caller_pm = effective_caller_pm(ctx.deps.ev, ctx.deps.events_by_seq)
+
+        def _pm_ok(tname: str) -> bool:
+            if caller_pm is None:
+                return True
+            tb_chk = find_tool_base(tname)
+            return tb_chk is None or tool_allowed_for_user_pm(tb_chk, caller_pm)
 
         exclusive = set(ctx.deps.blocked_tool_names)
         offered_raw = ctx.deps.extra[EXPOSED_TOOLS_EXTRA_KEY] if EXPOSED_TOOLS_EXTRA_KEY in ctx.deps.extra else None
@@ -436,6 +445,7 @@ async def find_tools(
         _scope = ctx.deps.tool_scope
         if _scope is not None and not _scope.is_open:
             offered_hits = [h for h in offered_hits if _scope.tool_enabled(h.name)]
+        offered_hits = [h for h in offered_hits if _pm_ok(h.name)]
         visible_offered = await visible_offered_names(ctx, [h.name for h in offered_hits])
         visible_offered_set = set(visible_offered)
         offered_hits = [h for h in offered_hits if h.name in visible_offered_set]
@@ -443,6 +453,7 @@ async def find_tools(
         pinned = _identity_tools(need)
         if _scope is not None and not _scope.is_open:
             pinned = [tool for tool in pinned if _scope.tool_enabled(tool.name)]
+        pinned = [tool for tool in pinned if _pm_ok(tool.name)]
         video_tool = _read_video_tool(need)
         if video_tool is not None:
             # 未声明 video 时通道核里的 schema 是藏着的，召回后本轮要真正可调。
@@ -457,6 +468,7 @@ async def find_tools(
                 per_domain_limit=6,
                 exclude_names=search_exclude,
                 scope=ctx.deps.tool_scope,
+                user_pm=caller_pm,
             )
         except RuntimeError as e:
             if not pinned:
@@ -488,11 +500,16 @@ async def find_tools(
         merged = _prepend_tools(pinned, family_tools)
         if _alias_plugin:
             merged = await align_seeds_to_context_plugin(
-                merged, _alias_plugin, _route, ctx.deps.tool_scope, hard=_alias_hard
+                merged,
+                _alias_plugin,
+                _route,
+                ctx.deps.tool_scope,
+                hard=_alias_hard,
+                user_pm=caller_pm,
             )
         if _scope is not None and not _scope.is_open:
             merged = [tool for tool in merged if _scope.tool_enabled(tool.name)]
-        family_tools = merged
+        family_tools = [tool for tool in merged if _pm_ok(tool.name)]
         dedicated_tools: list[RankedHit] = list(offered_hits)
         generic_tools: list[RankedHit] = []
         fold_names: list[str] = []

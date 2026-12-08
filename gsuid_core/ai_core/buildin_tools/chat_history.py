@@ -37,7 +37,7 @@ def _wanted_session_id(current: Event, ref: str) -> str:
     raw = ref.strip()
     if not raw:
         return current.session_id
-    if raw.startswith("group:") or raw.startswith("private:"):
+    if raw.startswith(("group:", "private:")):
         prefix = _bot_prefix(current)
         if not prefix:
             return raw
@@ -144,15 +144,21 @@ def _radius_seconds(radius_minutes: int) -> int:
     return span * 60
 
 
-def _query_hit(rec: MessageRecord, needle: str) -> bool:
+def _query_hit(rec: MessageRecord, needle: str, *, bot_self_id: str = "") -> bool:
     if not needle:
         return True
-    hay = f"{rec.user_name or ''} {rec.content}".casefold()
     folded = needle.casefold()
-    if folded in hay:
-        return True
+    # 助手消息的 rec.user_id 存的是触发者 UID，统一用 bot_self_id 作有效说话人 ID，防串查与子串误伤
+    effective_uid = (
+        bot_self_id.strip().casefold()
+        if (rec.role == "assistant" and bot_self_id.strip())
+        else (rec.user_id or "").strip().casefold()
+    )
+    text_hay = f"{rec.user_name or ''} {rec.content}".casefold()
     parts = [part for part in folded.split() if part]
-    return len(parts) > 1 and all(part in hay for part in parts)
+    if len(parts) <= 1:
+        return (bool(effective_uid) and folded == effective_uid) or folded in text_hay
+    return all((bool(effective_uid) and part == effective_uid) or part in text_hay for part in parts)
 
 
 def _first_match_span(hay: str, needle: str) -> tuple[int, int]:
@@ -216,6 +222,7 @@ def _select_hits(
     center: float | None,
     radius_s: int,
     cap: int,
+    bot_self_id: str = "",
 ) -> tuple[list[MessageRecord], int]:
     matched = records
     if center is not None:
@@ -224,7 +231,7 @@ def _select_hits(
         matched = [rec for rec in matched if lo <= rec.timestamp <= hi]
     needle = query.strip()
     if needle:
-        matched = [rec for rec in matched if _query_hit(rec, needle)]
+        matched = [rec for rec in matched if _query_hit(rec, needle, bot_self_id=bot_self_id)]
     total = len(matched)
     if center is not None:
         nearest = sorted(matched, key=lambda rec: (abs(rec.timestamp - center), rec.timestamp))
@@ -283,6 +290,7 @@ def read_chat_history_text(
         center=center,
         radius_s=_radius_seconds(radius_minutes),
         cap=_result_cap(limit),
+        bot_self_id=str(current.bot_self_id or "").strip(),
     )
     if total == 0:
         if center is not None and not needle:

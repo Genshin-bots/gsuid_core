@@ -26,7 +26,7 @@
 - `bot.receive_resp(reply, ...)` → reply 走 `send()` 拦截，返回 `None`（AI 不支持交互式等待）
 - AI 收到工具返回值（含资源 ID）后，决定是否调用 `send_message_by_ai(image_id=...)` 发送图片、`file_ids=[...]` 发送文件
 
-**权限检查**：AI 调用触发器工具时，系统会自动检查 `plugins.pm` 和 `sv.pm` 权限，与用户直接触发一致。低权限用户通过 AI 调用高权限命令会收到 "❌ 权限不足" 错误。配置通过 webconsole 修改后实时生效。
+**权限与多前缀**：系统在**召回阶段（`search_tools` / `find_tools`）与执行阶段**都会实时读取 `plugins.pm` 和 `sv.pm`（控制台修改热生效），普通用户不会误召回高权限管理命令。对 `on_command` / `on_prefix` / `on_fullmatch` 的多关键词元组（如 `("开启", "关闭")`），框架自动暴露 `command: Literal["开启", "关闭", ""] = ""`，支持显式传动作前缀或留空按 `text` 前缀自动切换，非法动作词直接校验报错。
 
 ## 10.2 `to_ai` 的 docstring 写法规范
 

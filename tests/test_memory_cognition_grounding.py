@@ -695,7 +695,7 @@ def test_phase3_memory_cognition_grounding_and_dossier_privacy(tmp_path: Path, m
                 mp_h05_touched.extend(touched_batches[0])
             assert mp_h05_touched == ["h05_live_e1"]
 
-            # broad_summary 放开 archived 历史故事线
+            # broad_summary 放开 archived 历史故事线且近期活跃线排前、主人称谓解析与助手自身账号识别
             bag_th = _HitBag()
             await _append_thread_hits(
                 bag_th,
@@ -704,8 +704,134 @@ def test_phase3_memory_cognition_grounding_and_dossier_privacy(tmp_path: Path, m
                 matched_member_uids=set(),
                 memory_intent="broad_summary",
             )
-            th_blob = "\n".join(h.title for h in bag_th.hits.values())
+            th_titles = [bag_th.hits[tid].title for tid in bag_th.ids]
+            th_blob = "\n".join(th_titles)
             assert "去年测试湿地行程" in th_blob and "周末露营" in th_blob
+            idx_active = next(i for i, title in enumerate(th_titles) if "周末露营" in title)
+            idx_arch = next(i for i, title in enumerate(th_titles) if "去年测试湿地行程" in title)
+            assert idx_active < idx_arch
+
+            from gsuid_core.config import core_config as _core_cfg
+
+            orig_get_cfg = _core_cfg.get_config
+            with monkeypatch.context() as mp_master:
+                mp_master.setattr(
+                    _core_cfg,
+                    "get_config",
+                    lambda key: ["100000001"] if key == "masters" else orig_get_cfg(key),
+                )
+                bag_master = _HitBag()
+                master_uids = await _append_member_dossier_hits(
+                    bag_master,
+                    scope=grp_scope,
+                    search_q="主人 今天 外出 去了哪里",
+                    kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+                )
+                assert "100000001" in master_uids
+                assert any(h.kind is CogKind.FACT for h in bag_master.hits.values())
+                bag_both = _HitBag()
+                both_uids = await _append_member_dossier_hits(
+                    bag_both,
+                    scope=grp_scope,
+                    search_q="主人和老B近况",
+                    kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+                )
+                assert {"100000001", "100000002"} <= both_uids
+
+            import gsuid_core.ai_core.cognition.memory_backend as _mem_backend
+
+            self_scope = CogScope(
+                group_id="200000001",
+                user_id="100000002",
+                bot_self_id="900000001",
+                persona_name="测试人格",
+            )
+            self_ids, self_hits = await _mem_backend._search_memory(
+                "900000001 是谁",
+                kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+                scope=self_scope,
+                limit=6,
+                entity_kind="person",
+            )
+            assert self_ids and self_hits[self_ids[0]].source == "self_identity"
+            # 非纯数字 bot_self_id 不得子串误伤，且多主体/含主题/查历史/无 ENTITY kind 时不得误短路
+            short_self_scope = CogScope(
+                group_id="200000001",
+                user_id="100000002",
+                bot_self_id="s1",
+                persona_name="测试人格",
+            )
+            ps1_ids, ps1_hits = await _mem_backend._search_memory(
+                "ps1 进度",
+                kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+                scope=short_self_scope,
+                limit=6,
+            )
+            assert all(ps1_hits[i].source != "self_identity" for i in ps1_ids)
+            fact_only_ids, fact_only_hits = await _mem_backend._search_memory(
+                "900000001",
+                kinds=frozenset({CogKind.FACT}),
+                scope=self_scope,
+                limit=6,
+            )
+            assert all(fact_only_hits[i].kind is not CogKind.ENTITY for i in fact_only_ids)
+            multi_ids, multi_hits = await _mem_backend._search_memory(
+                "900000001 和 测试用户A",
+                kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+                scope=self_scope,
+                limit=10,
+                entity_kind="person",
+            )
+            assert any("测试用户A" in multi_hits[i].title for i in multi_ids)
+            # member_query 为自身 ID 但 query 含其他主题，或问「历史」时不得跳过常规检索
+            assert _mem_backend._is_self_only_query("900000001 是谁", "900000001") is True
+            assert _mem_backend._is_self_only_query("900000001 的历史", "900000001") is False
+            import gsuid_core.ai_core.memory.retrieval.dual_route as _dr_mod
+
+            dr_queries: list[str] = []
+
+            async def _spy_dr(query: str, **_kw: object) -> MemoryContext:
+                dr_queries.append(query)
+                return MemoryContext()
+
+            with pytest.MonkeyPatch.context() as mp_dr:
+                mp_dr.setattr(_dr_mod, "dual_route_retrieve", _spy_dr)
+                topic_ids, topic_hits = await _mem_backend._search_memory(
+                    "杭州 露营",
+                    kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+                    scope=self_scope,
+                    limit=10,
+                    member_query="900000001",
+                )
+                assert any(topic_hits[i].source == "self_identity" for i in topic_ids)
+                await _mem_backend._search_memory(
+                    "900000001 的历史",
+                    kinds=frozenset({CogKind.ENTITY, CogKind.EPISODE}),
+                    scope=self_scope,
+                    limit=10,
+                )
+                await _mem_backend._search_memory(
+                    "900000001",
+                    kinds=frozenset({CogKind.EPISODE}),
+                    scope=self_scope,
+                    limit=10,
+                )
+                # 双主体（含说话人自身 UID 或另传 member_query）不得在 strip_speaker 后误短路
+                await _mem_backend._search_memory(
+                    "100000002 900000001",
+                    kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+                    scope=self_scope,
+                    limit=10,
+                )
+                await _mem_backend._search_memory(
+                    "900000001",
+                    kinds=frozenset({CogKind.ENTITY, CogKind.FACT}),
+                    scope=self_scope,
+                    limit=10,
+                    member_query="测试用户A",
+                )
+            assert "杭州 露营" in dr_queries and "900000001 的历史" in dr_queries
+            assert dr_queries.count("900000001") >= 3
 
             assert normalize_entity_kind_filter("concept") == "concept"
             assert normalize_entity_kind_filter("事件") == "event"

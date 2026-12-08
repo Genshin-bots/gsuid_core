@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import enum
-from typing import Mapping, TypeVar, Protocol, Sequence, Awaitable, runtime_checkable
+from typing import Mapping, TypeVar, Sequence, Awaitable
 from pathlib import Path
 
 from qdrant_client import models as qm
@@ -188,11 +188,6 @@ def _with_names(value: bool | Sequence[str]) -> bool | list[str]:
     if isinstance(value, bool):
         return value
     return [item for item in value if isinstance(item, str)]
-
-
-@runtime_checkable
-class _SchemaObj(Protocol):
-    data_type: object
 
 
 _T = TypeVar("_T")

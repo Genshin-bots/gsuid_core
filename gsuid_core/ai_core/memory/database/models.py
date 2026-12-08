@@ -446,7 +446,11 @@ class AIMemEpisode(SQLModel, table=True):
                 episode_id=episode_id,
                 content=content,
                 scope_key=scope_key,
-                valid_at_ts=valid_at.timestamp(),
+                valid_at_ts=(
+                    valid_at.replace(tzinfo=timezone.utc).timestamp()
+                    if valid_at.tzinfo is None
+                    else valid_at.timestamp()
+                ),
                 speaker_ids=speaker_ids,
                 session_id=assignment.session_id,
                 turn_index=assignment.turn_index,
@@ -512,7 +516,11 @@ class AIMemEpisode(SQLModel, table=True):
                     "episode_id": ep.id,
                     "content": ep.content,
                     "scope_key": ep.scope_key,
-                    "valid_at_ts": ep.valid_at.timestamp(),
+                    "valid_at_ts": (
+                        ep.valid_at.replace(tzinfo=timezone.utc).timestamp()
+                        if ep.valid_at.tzinfo is None
+                        else ep.valid_at.timestamp()
+                    ),
                     "speaker_ids": ep.speaker_ids,
                     "session_id": ep.session_id,
                     "thread_id": ep.thread_id,

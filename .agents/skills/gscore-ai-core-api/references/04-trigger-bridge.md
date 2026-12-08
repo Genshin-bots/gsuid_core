@@ -100,16 +100,13 @@ AI 调用触发器时，包装函数使用 `MockBot` 代理真实 Bot：
 | `receive_resp(reply, ...)` | reply 走 `send()` 拦截，返回 `None`（AI 不支持交互式等待） |
 | 其他属性 | 代理到真实 Bot（如 `bot_self_id`） |
 
-### 4.4.1 权限检查
+### 4.4.1 权限检查与多前缀动作参数
 
-AI 调用触发器工具时，会执行与用户直接触发相同的权限检查：
+AI 召回与调用触发器工具时，会动态读取与用户直接触发一致的权限配置（控制台修改后实时生效，非注册时快照）：
 
-- `plugins.enabled` — 插件是否启用
-- `sv.enabled` — SV 是否启用
-- `user_pm <= plugins.pm` — 插件级权限
-- `user_pm <= sv.pm` — SV 级权限
-
-权限不足时返回错误文本给 AI，AI 据此向用户解释。配置通过 webconsole 修改后实时生效（运行时读取，非注册时快照）。
+- **召回前置过滤**：`search_tools` / `find_tools` / 首轮提示种子按 `min(sv.pm, plugins.pm)` 过滤，普通用户不会召回高权限管理命令（群聊多说话人合批取批内最高权限作召回上界，执行期仍按发言人逐条严审）。
+- **执行期校验**：`plugins.enabled`、`sv.enabled`、`user_pm <= plugins.pm`、`user_pm <= sv.pm`，不足时返回错误文本给 AI。
+- **多前缀触发器**：`@sv.on_prefix(("开启", "关闭"), to_ai=...)`（适用于 `command` / `prefix` / `fullmatch` 元组）会自动在参数末尾暴露 `command: Literal["开启", "关闭", ""] = ""`。AI 可显式传 `command="关闭"`，也可留空在 `text` 开头带前缀（如 `"关闭自动签到"`）；非法非空 `command` 会直接校验报错，不会静默执行首项。
 
 ## 4.5 `send_message_by_ai` 工具发送图片
 

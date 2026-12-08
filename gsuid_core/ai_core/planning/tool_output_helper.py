@@ -152,18 +152,68 @@ def should_fold_for_model(
     return len(body) >= threshold
 
 
+def _is_valid_scope_key(raw: str) -> bool:
+    """排除空串及缺少实体的半残前缀（如 ``user_global:`` / ``group:``）。"""
+    val = (raw or "").strip()
+    if not val:
+        return False
+    if ":" in val:
+        _, rest = val.split(":", 1)
+        return bool(rest.strip())
+    return True
+
+
+def _merge_scope_fallback(
+    owner: str,
+    fileos_scope: str,
+    cog_scope: str,
+    gid: str,
+    *,
+    fb_owner: str = "",
+    fb_cog: str = "",
+    fb_fileos: str = "",
+) -> tuple[str, str, str]:
+    """统一合并 PlanRunContext / AIAgentTask 兜底属主与两套作用域口径。"""
+    if not owner and fb_owner.strip():
+        owner = fb_owner.strip()
+    valid_fb_cog = fb_cog.strip() if _is_valid_scope_key(fb_cog) else ""
+    if not _is_valid_scope_key(cog_scope) and valid_fb_cog:
+        cog_scope = valid_fb_cog
+    prefer_group_fb = not gid and (bool(fb_fileos.strip()) or valid_fb_cog.startswith("group:"))
+    if not fileos_scope or prefer_group_fb:
+        cand_fileos = fb_fileos.strip() or valid_fb_cog.removeprefix("group:")
+        if cand_fileos:
+            fileos_scope = cand_fileos
+    if not _is_valid_scope_key(cog_scope) and (gid or owner):
+        cog_scope = scope_key_for_conversation(gid or None, owner)
+    return owner, fileos_scope, cog_scope
+
+
 def _scope_from_ev(ev: Optional[Event]) -> tuple[str, str, str]:
     """返回 ``(owner, fileos_scope, cognition_scope)``。
 
     两套 scope 口径故意分开：FileOS 自己存裸 ``group_id`` / ``session_id``（历史口径，
     它的检索也用同一个值）；而认知节点表查的是 ``group:{gid}`` / ``user_global:{uid}``。
-    过去把 FileOS 的裸值直接当节点 scope 写，节点永远匹配不上——表只涨不召回。
+    无 Event 或子代理缺 ``ev.user_id`` 时回退读取 ``PlanRunContext`` 补全属主与作用域。
     """
-    if ev is None:
-        return "", "", ""
-    owner = str(ev.user_id or "")
-    fileos_scope = str(ev.group_id or ev.session_id or "")
-    return owner, fileos_scope, scope_key_for_conversation(ev.group_id, owner)
+    from gsuid_core.ai_core.planning.runtime import get_plan_context
+
+    owner = str(ev.user_id or "").strip() if ev is not None else ""
+    gid = str(ev.group_id or "").strip() if ev is not None else ""
+    fileos_scope = (gid or str(ev.session_id or "").strip()) if ev is not None else ""
+    cog_scope = scope_key_for_conversation(gid or None, owner) if (gid or owner) else ""
+    if not owner or not _is_valid_scope_key(cog_scope):
+        pc = get_plan_context()
+        if pc is not None:
+            owner, fileos_scope, cog_scope = _merge_scope_fallback(
+                owner,
+                fileos_scope,
+                cog_scope,
+                gid,
+                fb_owner=pc.owner_user_id or "",
+                fb_cog=pc.scope_key or "",
+            )
+    return owner, fileos_scope, cog_scope
 
 
 def is_searchish_tool(name: str) -> bool:
@@ -265,6 +315,23 @@ async def persist_tool_return(
     if not should_persist_tool_return(tool_name, content, min_chars=min_chars):
         return None
     owner, scope, cog_scope = _scope_from_ev(ev)
+    gid = str(ev.group_id or "").strip() if ev is not None else ""
+    lookup_tid = (task_id or root_task_id or "").strip()
+    if (not owner or not _is_valid_scope_key(cog_scope)) and lookup_tid:
+        from gsuid_core.utils.database.base_models import async_maker
+
+        if async_maker is not None:
+            task_row = await AIAgentTask.get_by_id(lookup_tid)
+            if task_row is not None:
+                owner, scope, cog_scope = _merge_scope_fallback(
+                    owner,
+                    scope,
+                    cog_scope,
+                    gid,
+                    fb_owner=task_row.owner_user_id or "",
+                    fb_cog=task_row.scope_key or "",
+                    fb_fileos=str(task_row.group_id or task_row.session_id or ""),
+                )
     return await _write_record(
         rid_prefix="to",
         content=content,
@@ -386,6 +453,8 @@ async def _remember_short_tool_fact(tool_name: str, content: str, ev: Optional[E
 
     trunc = _REMEMBER_FACT_TRUNC
     owner, _fileos, cog_scope = _scope_from_ev(ev)
+    if not owner or not _is_valid_scope_key(cog_scope):
+        return
     digest = content_sha256(body)[:16]
     await remember(
         MemoryWrite(
@@ -613,6 +682,8 @@ async def _distill_to_cognition(
     session_id，而 ``AICogNode.search`` 查的是 ``group:{gid}`` / ``user_global:{uid}``。
     直接透传会让每一条 tool_output 节点永远匹配不上，表只涨不召回。
     """
+    if not (owner_user_id or "").strip():
+        return
     from gsuid_core.ai_core.cognition.distill import distill_tool_output
 
     summary = str(payload["summary"]) if "summary" in payload else ""

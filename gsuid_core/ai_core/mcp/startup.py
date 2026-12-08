@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from typing import TYPE_CHECKING, Any, Dict, Literal, Optional, TypedDict
+from typing import TYPE_CHECKING, Any, Dict, Literal, Callable, Optional, TypedDict
 from dataclasses import dataclass
 
 from pydantic_ai import RunContext
@@ -542,34 +542,34 @@ def _build_mcp_tool_function(
     return mcp_tool_wrapper
 
 
+def _make_mcp_pm_resolver(config: Optional[MCPConfig], config_id: str, tool_name: str) -> Callable[[], int]:
+    """实时读取 MCP 工具权限要求（支持控制台热改 tool_permissions）。"""
+
+    def _resolve() -> int:
+        live = mcp_config_manager.get_config(config_id) if config_id else None
+        if live is not None:
+            return live.get_tool_required_pm(tool_name)
+        return config.get_tool_required_pm(tool_name) if config is not None else 6
+
+    return _resolve
+
+
 def _build_mcp_check_func(
-    config: MCPConfig,
+    config: Optional[MCPConfig],
     tool_name: str,
+    *,
+    pm_resolver: Optional[Callable[[], int]] = None,
 ) -> Optional["CheckFunc"]:
-    """根据 MCPConfig 的 tool_permissions 为工具生成权限检查函数。
-
-    权限等级与 Event.user_pm 对比：
-    - pm=0: 仅 master 用户
-    - pm=1: superuser 及以上
-    - pm=2: 群主及以上
-    - pm=3: 群管理员及以上
-    - pm=6: 所有用户（默认，不生成检查函数）
-
-    Args:
-        config: MCP 服务器配置
-        tool_name: MCP 工具名称
-
-    Returns:
-        权限检查函数，如果不需要权限检查则返回 None
-    """
-    required_pm = config.get_tool_required_pm(tool_name)
-
-    # required_pm >= 6 表示所有人可用，无需检查
-    if required_pm >= 6:
+    """根据 MCPConfig 的 tool_permissions 为工具生成实时权限检查函数。"""
+    resolve_pm = pm_resolver or (_make_mcp_pm_resolver(config, "", tool_name) if config is not None else None)
+    if resolve_pm is None:
         return None
 
     async def _mcp_check_func(ev: Optional["Event"]) -> tuple[bool, str]:
-        """MCP 工具权限检查函数"""
+        """MCP 工具实时权限检查函数"""
+        required_pm = resolve_pm()
+        if required_pm >= 6:
+            return True, ""
         if ev is None:
             return False, (f"❌ 权限不足：MCP 工具 '{tool_name}' 需要 pm<={required_pm}，当前无用户上下文。")
         if ev.user_pm > required_pm:
@@ -620,18 +620,18 @@ def _register_mcp_tool(
             if candidate.name == tool_name:
                 tool_def = candidate
                 break
-    # 根据 tool_permissions 生成权限检查函数
-    check_func = None
-    if config is not None:
-        check_func = _build_mcp_check_func(config, tool_name)
-        if check_func is not None:
-            logger.info(
-                t(
-                    "log.mcp.registered_name_permission_check",
-                    registered_name=registered_name,
-                    p0=config.get_tool_required_pm(tool_name),
-                )
+    # 召回与执行共用同一实时 pm_resolver，确保热改 tool_permissions 两端对称生效
+    pm_resolver = _make_mcp_pm_resolver(config, config_id, tool_name) if (config is not None or config_id) else None
+    required_pm = pm_resolver() if pm_resolver is not None else 6
+    check_func = _build_mcp_check_func(config, tool_name, pm_resolver=pm_resolver)
+    if check_func is not None and required_pm < 6:
+        logger.info(
+            t(
+                "log.mcp.registered_name_permission_check",
+                registered_name=registered_name,
+                p0=required_pm,
             )
+        )
 
     wrapper_func = _build_mcp_tool_function(
         client,
@@ -668,6 +668,8 @@ def _register_mcp_tool(
         category=MCP_CATEGORY,
         covers=covers or [],
         check_in_wrapper=True,
+        pm=required_pm,
+        pm_resolver=pm_resolver,
     )
 
     if MCP_CATEGORY not in tool_registry:

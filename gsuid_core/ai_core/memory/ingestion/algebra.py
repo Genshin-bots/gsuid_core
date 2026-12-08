@@ -440,6 +440,9 @@ async def _resolve_thread(
     threads: list[AIMemThread],
     thread_ref: str | None,
     topic_title: str,
+    *,
+    first_at: datetime | None = None,
+    last_at: datetime | None = None,
 ) -> str | None:
     """解耦日常抽边与建长线故事线：仅 thread_ref='T<k>' 续写或 thread_ref='new' 才建线。"""
     if thread_ref is not None and thread_ref.startswith("T"):
@@ -452,6 +455,8 @@ async def _resolve_thread(
     if thread_ref != "new" or not topic_title.strip():
         return None
     now = datetime.now(timezone.utc)
+    init_first = _utc_dt(first_at) if first_at is not None else now
+    init_last = _utc_dt(last_at) if last_at is not None else init_first
     thread = AIMemThread(
         id=str(uuid.uuid4()),
         scope_key=scope_key,
@@ -459,8 +464,8 @@ async def _resolve_thread(
         aliases=[],
         summary="",
         status="active",
-        first_at=now,
-        last_at=now,
+        first_at=init_first,
+        last_at=init_last,
         n_sessions=1,
         milestone_count=0,
         episode_count=0,
@@ -517,6 +522,14 @@ async def _resolve_target_edge(
     return None
 
 
+def _utc_dt(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _utc_ts(dt: datetime) -> float:
+    return _utc_dt(dt).timestamp()
+
+
 async def apply_algebra_output(
     scope_key: str,
     records: list["ObservationRecord"],
@@ -551,9 +564,10 @@ async def apply_algebra_output(
     affected_threads: set[str] = set()
     written_edges = 0
     written_entities = 0
-    latest_valid_at = datetime.now(timezone.utc)
     is_group_scope = scope_key.startswith("group:")
     cluster_recs = [records[i] for i in lines if 0 <= i < len(records)]
+    earliest_valid_at = min((_utc_dt(r.timestamp) for r in cluster_recs), default=datetime.now(timezone.utc))
+    latest_valid_at = max((_utc_dt(r.timestamp) for r in cluster_recs), default=earliest_valid_at)
     cluster_persona = next((r.persona_name for r in cluster_recs if r.persona_name), "")
     blocked_surfaces = {
         _normalize_surface(s) for s in collect_scope_persona_surfaces(scope_key, cluster_persona) if s.strip()
@@ -571,7 +585,15 @@ async def apply_algebra_output(
     recent_thread_facts: list[str] = []
 
     async with sqlite_write_gate, async_maker() as session:
-        thread_id = await _resolve_thread(session, scope_key, thread_list, thread_ref, topic_title)
+        thread_id = await _resolve_thread(
+            session,
+            scope_key,
+            thread_list,
+            thread_ref,
+            topic_title,
+            first_at=earliest_valid_at,
+            last_at=latest_valid_at,
+        )
         window_speaker_ids = {
             r.speaker_id
             for r in cluster_recs
@@ -719,8 +741,7 @@ async def apply_algebra_output(
         ]
         anchor_lookup: dict[str, AIMemEntity] = {**scope_non_spk_by_id, **entity_by_id}
 
-        def _to_utc(dt: datetime) -> datetime:
-            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        _to_utc = _utc_dt
 
         async def _make_edge_vector_payload(
             edge_vec_id: str,
@@ -802,12 +823,12 @@ async def apply_algebra_output(
                 session.add(old)
                 if old.id in edge_payload_by_id:
                     edge_payload_by_id[old.id]["resolution_state"] = "retracted"
-                    edge_payload_by_id[old.id]["invalid_at_ts"] = valid_at.timestamp()
+                    edge_payload_by_id[old.id]["invalid_at_ts"] = _utc_ts(valid_at)
                 elif old.qdrant_id:
                     lifecycle_updates.append(
                         {
                             "edge_id": old.qdrant_id,
-                            "invalid_at_ts": valid_at.timestamp(),
+                            "invalid_at_ts": _utc_ts(valid_at),
                             "resolution_state": "retracted",
                         }
                     )
@@ -932,12 +953,12 @@ async def apply_algebra_output(
                     session.add(old)
                     if old.id in edge_payload_by_id:
                         edge_payload_by_id[old.id]["resolution_state"] = "superseded"
-                        edge_payload_by_id[old.id]["invalid_at_ts"] = valid_at.timestamp()
+                        edge_payload_by_id[old.id]["invalid_at_ts"] = _utc_ts(valid_at)
                     elif old.qdrant_id:
                         lifecycle_updates.append(
                             {
                                 "edge_id": old.qdrant_id,
-                                "invalid_at_ts": valid_at.timestamp(),
+                                "invalid_at_ts": _utc_ts(valid_at),
                                 "resolution_state": "superseded",
                             }
                         )
@@ -954,7 +975,7 @@ async def apply_algebra_output(
                     lifecycle_updates.append(
                         {
                             "edge_id": old.qdrant_id,
-                            "invalid_at_ts": old.invalid_at.timestamp() if old.invalid_at else None,
+                            "invalid_at_ts": _utc_ts(old.invalid_at) if old.invalid_at else None,
                             "resolution_state": "contradicted",
                         }
                     )
@@ -978,8 +999,9 @@ async def apply_algebra_output(
             written_edges += 1
             if thread_id:
                 recent_thread_facts.append(spec["fact"])
-            if valid_at > latest_valid_at:
-                latest_valid_at = valid_at
+            valid_utc = _utc_dt(valid_at)
+            if valid_utc > latest_valid_at:
+                latest_valid_at = valid_utc
 
         if thread_id and (written_edges or output["thread_summary"]):
             affected_threads.add(thread_id)
@@ -1005,7 +1027,10 @@ async def apply_algebra_output(
                             merged_uids.append(uid)
                     th_row.set_participant_uids(merged_uids)
                     th_row.status = "active"
-                    th_row.last_at = latest_valid_at
+                    row_last = _utc_dt(th_row.last_at)
+                    cand_last = _utc_dt(latest_valid_at)
+                    if cand_last > row_last:
+                        th_row.last_at = cand_last
                     th_row.last_mentioned_at = datetime.now(timezone.utc)
                     if output["thread_summary"]:
                         th_row.summary = output["thread_summary"][:120]
@@ -1032,7 +1057,7 @@ async def apply_algebra_output(
         await update_edge_lifecycle_payloads(lifecycle_updates)
 
     # 双轨外号佐证与晋升（后台抽取一律按 caller_pm=6 严防受保护权力称谓提权与假 msg_id 污染）
-    win_tag = episode_id or str(int(latest_valid_at.timestamp()))
+    win_tag = episode_id or str(int(_utc_ts(latest_valid_at)))
     for alias_spec in output["aliases"]:
         alias_uid = (alias_spec["user_id"] or "").strip()
         if not alias_uid or not is_human_speaker_id(alias_uid) or _is_known_bot_speaker(alias_uid, ""):

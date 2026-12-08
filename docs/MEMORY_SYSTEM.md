@@ -90,10 +90,10 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 
 `memory/ingestion/window_router.py`
 
-- 输入：本窗对话 + 最近活跃 Thread 卡片。
-- 输出：`clusters[]`（行号区间、`action=discard|episode_only|extract`、`thread_ref`、`topic_title`）与 `open_lines[]`。
-- 规则：`open_lines` 只能是窗口尾部最多 8 行；模型漏行按 `episode_only` 收口，不静默丢消息。
-- LLM 不可用 / 超时 / 非法输出 → 整窗 `episode_only`，**不会**回退到固定 JSON 抽取。
+- 输入：本窗对话 + 最近活跃 Thread 卡片（含标题、最多 60 字滚动摘要与按 UTC 计算的距今活跃小时数）。
+- 输出：`clusters[]`（行号区间、`action=discard|episode_only|extract`、`thread_ref`、`topic_title`）、`open_lines[]` 与可选 `suspected_bots[]`（兼容「昵称(user_id)」形态提取纯 ID）。
+- 规则：`open_lines` 只能是窗口尾部最多 8 行连续行（允许与 `clusters` 重叠，由 `worker` 按 `defer_count` 顺延）；模型漏行按 `episode_only` 收口，不静默丢消息；独立话题须拆成不同 cluster，禁止仅凭泛词或 `[图片]` 占位强并无关故事线。
+- LLM 不可用 / 超时（45s）/ 非法输出 → 整窗 `episode_only`，**不会**回退到固定 JSON 抽取。
 
 ### 4.3 Pass 2 Algebra
 
@@ -109,8 +109,8 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 3. 边向量统一通过 `vector/ops.py::build_edge_vector_payload` 富化非说话人锚点实体摘要与上位词（展示仍保留原 `fact`）。
 4. `provenance_tier`：本人自述或 `subject_user_id` 为空 → `active`；他人转述 → `staging`。
 5. 偏好写入 `USER_GLOBAL` scope。
-6. `milestone` 边绑定 `thread_id`、`event_at`、`source_episode_id`，并推进 Thread 的 `milestone_count / last_at`。
-7. Pass 2 整体受 `sqlite_write_gate` 保护，单条坏输出只丢该条。
+6. `milestone` 边绑定 `thread_id`、`event_at`、`source_episode_id`，并按消息真实 UTC 时间初始化新建故事线 `first_at / last_at` 与单调推进 `last_at / mention_count / n_sessions / milestone_count`。
+7. Pass 2 整体受 `sqlite_write_gate` 保护，单条坏输出只丢该条；全链路 Qdrant `valid_at_ts / invalid_at_ts` 统一按 UTC 转换。
 
 ---
 
@@ -133,7 +133,9 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 
 - **联邦按需工具 `search_cognition`（`cognition/facade.py`）**：
   - 传 `entity_kind` 时按实体大类跨任意时间跨度检索（非空 `query` 时 Qdrant 下推 `target_entity_kind` / `entity_kind` 并抑制非记忆后端与无关偏好，无 `query` 时全时段近期 + 等距抽样）；
-  - 支持 `archived` 故事线与 `CogKind.JOURNAL` 当前分片及月度归档检索；
+  - 群成员档案按 SQL 直查 `masters` 称谓并与普通成员解析合并，多成员场景按人独立配额（近期保鲜 + 高频核心），避免高活跃群友挤空沉默成员；
+  - 自身账号 ID 识别基于剥离说话人前的原句与 `member_query`，仅纯身份自查且含 `CogKind.ENTITY` 时短路（问历史/多主体继续常规检索）；
+  - `broad_summary` 在由新到旧故事线上等距抽样并隔离至兜底池，`timeline_order` 维持由旧到新；支持 `archived` 故事线与 `CogKind.JOURNAL` 当前分片及月度归档检索；
   - 召回正文统一经 `wrap_untrusted("memory_recall", ...)` 包裹，遵循 `contradicted` / `staging` / `superseded` / `retracted` 标记。
 
 ---

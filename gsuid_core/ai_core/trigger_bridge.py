@@ -11,7 +11,7 @@ import json
 import inspect
 import contextvars
 from copy import deepcopy
-from typing import Any, Dict, List, Tuple, Union, Optional, TypeGuard
+from typing import Any, Dict, List, Tuple, Union, Literal, Optional, Protocol, TypeGuard, runtime_checkable
 
 from pydantic_ai import RunContext
 from pydantic_ai.tools import Tool
@@ -23,6 +23,20 @@ from gsuid_core.models import Event, Message
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import _TOOL_REGISTRY, ToolBase, _get_plugin_name_from_module
 from gsuid_core.utils.resource_manager import RM
+
+
+@runtime_checkable
+class _Subscriptable(Protocol):
+    def __getitem__(self, item: object) -> object: ...
+
+
+def _make_command_literal(keywords: tuple[str, ...]) -> object:
+    """动态构造 Literal[(*keywords, "")]，让工具 Schema 原生带 enum 校验。"""
+    lit_form: object = Literal
+    if isinstance(lit_form, _Subscriptable):
+        return lit_form[(*keywords, "")]
+    return str
+
 
 # ─── ContextVar ───────────────────────────────────────────────────────────────
 # AI 调用时为 dict（收集 send 内容），普通用户调用时为 None
@@ -179,13 +193,7 @@ class MockBot:
 def _is_image_string(s: str) -> bool:
     """检查字符串是否为图片数据（base64 编码或 data URI）。"""
     stripped = s.strip()
-    return (
-        stripped.startswith("link://")
-        or stripped.startswith("base64://")
-        or stripped.startswith("data:image/")
-        or stripped.startswith("http://")
-        or stripped.startswith("https://")
-    )
+    return stripped.startswith(("link://", "base64://", "data:image/", "http://", "https://"))
 
 
 def _message_to_text(message: Any) -> str:
@@ -343,11 +351,51 @@ def _register_trigger_as_ai_tool(
     except Exception:
         pass
 
-    # 取第一个 keyword 作为命令（用于填充 ev.command）
-    primary_keyword = keyword[0] if isinstance(keyword, tuple) else keyword
+    # 规范化多关键词元组（仅 command/prefix/fullmatch 暴露动作前缀，避免误切 regex/keyword）
+    raw_keywords = keyword if isinstance(keyword, tuple) else (keyword,)
+    keywords: tuple[str, ...] = tuple(dict.fromkeys(k for k in raw_keywords if isinstance(k, str) and k))
+    primary_keyword = keywords[0] if keywords else ""
+    multi_keywords = len(keywords) > 1 and trigger_type in ("command", "prefix", "fullmatch")
+    sorted_keywords = tuple(sorted(keywords, key=len, reverse=True))
+    ascii_kw_map = {kw.lower(): kw for kw in keywords if kw.isascii()}
 
     # 工具函数名：使用原函数名
     tool_func_name = func.__name__
+
+    def _matches_prefix(stripped: str, kw: str) -> bool:
+        if kw.isascii():
+            if not stripped[: len(kw)].lower() == kw.lower():
+                return False
+            if kw[-1].isalnum() and len(stripped) > len(kw):
+                nxt = stripped[len(kw)]
+                if nxt.isascii() and nxt.isalnum():
+                    return False
+            return True
+        return stripped.startswith(kw)
+
+    def _resolve_command_and_text(raw_command: str, raw_text: str) -> tuple[str, str, str]:
+        cmd = (raw_command or "").strip()
+        body = raw_text
+        if multi_keywords:
+            if cmd:
+                matched_cmd = (
+                    cmd if cmd in keywords else (ascii_kw_map[cmd.lower()] if cmd.lower() in ascii_kw_map else "")
+                )
+                if not matched_cmd:
+                    return (
+                        "",
+                        body,
+                        f"❌ 参数 command='{cmd}' 无效，可选值：{' / '.join(keywords)}（或留空按 text 前缀推断）",
+                    )
+                stripped = body.lstrip()
+                if _matches_prefix(stripped, matched_cmd):
+                    body = stripped[len(matched_cmd) :].lstrip()
+                return matched_cmd, body, ""
+            stripped = body.lstrip()
+            for kw in sorted_keywords:
+                if _matches_prefix(stripped, kw):
+                    return kw, stripped[len(kw) :].lstrip(), ""
+        return primary_keyword, body, ""
 
     def _check_sv_access(ctx: RunContext[ToolContext]) -> Tuple[bool, str]:
         ev = ctx.deps.ev
@@ -369,6 +417,7 @@ def _register_trigger_as_ai_tool(
         image_id: str = "",
         audio_id: str = "",
         at_user_id: str = "",
+        command: str = "",
     ) -> str:
         from gsuid_core.ai_core.register import execute_guarded_tool
 
@@ -378,10 +427,13 @@ def _register_trigger_as_ai_tool(
             assert real_bot is not None, "触发器 AI 工具调用时 bot 不能为 None"
             assert ev is not None, "触发器 AI 工具调用时 ev 不能为 None"
 
+            chosen_command, effective_text, cmd_err = _resolve_command_and_text(command, text)
+            if cmd_err:
+                return cmd_err
             fake_ev = deepcopy(ev)
-            fake_ev.text = text
-            fake_ev.command = primary_keyword
-            fake_ev.raw_text = f"{primary_keyword} {text}".strip()
+            fake_ev.text = effective_text
+            fake_ev.command = chosen_command
+            fake_ev.raw_text = f"{chosen_command} {effective_text}".strip()
             if image_id:
                 fake_ev.image_id = image_id
             if audio_id:
@@ -397,7 +449,13 @@ def _register_trigger_as_ai_tool(
                 fake_ev.sender = {}
 
             if trigger_type == "regex":
-                match = re.search(primary_keyword, text)
+                match: Optional[re.Match[str]] = None
+                for pat in keywords or (chosen_command,):
+                    if not pat:
+                        continue
+                    match = re.search(pat, effective_text)
+                    if match:
+                        break
                 if match:
                     fake_ev.regex_dict = match.groupdict()
                     fake_ev.regex_group = match.groups()
@@ -405,25 +463,29 @@ def _register_trigger_as_ai_tool(
                 else:
                     fake_ev.regex_dict = {}
                     fake_ev.regex_group = ()
-                    fake_ev.command = text
+                    fake_ev.command = effective_text
 
             try:
                 out = await run_trigger_via_mockbot(real_bot, fake_ev, func, run_ctx.deps.extra)
             except Exception as e:
-                logger.exception(t("log.ai.trigger_ai_primary_keyword_fail", primary_keyword=primary_keyword, e=e))
-                return f"❌ 执行命令 [{primary_keyword}] 时发生错误: {e}。请尝试其他方式或检查输入参数。"
+                logger.exception(t("log.ai.trigger_ai_primary_keyword_fail", primary_keyword=chosen_command, e=e))
+                return f"❌ 执行命令 [{chosen_command}] 时发生错误: {e}。请尝试其他方式或检查输入参数。"
             if out:
                 return out
-            return f"命令 [{primary_keyword}] 已执行，但没有产出可发送的文本或图片。不要对用户说已经发出。"
+            return f"命令 [{chosen_command}] 已执行，但没有产出可发送的文本或图片。不要对用户说已经发出。"
 
         async def _call() -> str:
             return await _call_with_ctx(ctx)
 
-        norm_text = text.strip()
+        resolved_cmd, resolved_text, cmd_err = _resolve_command_and_text(command, text)
+        if cmd_err:
+            return cmd_err
+        norm_text = resolved_text.strip()
         clean_at = _clean_target_uid(at_user_id)
+        key_cmd = resolved_cmd if multi_keywords else ""
         args_key = (
-            json.dumps((norm_text, image_id, audio_id, clean_at), ensure_ascii=False)
-            if (norm_text or image_id or audio_id or clean_at)
+            json.dumps((key_cmd, norm_text, image_id, audio_id, clean_at), ensure_ascii=False)
+            if (key_cmd or norm_text or image_id or audio_id or clean_at)
             else ""
         )
         res = await execute_guarded_tool(
@@ -437,19 +499,30 @@ def _register_trigger_as_ai_tool(
             raw_passthrough=True,
             background=background,
             background_grace=background_grace,
-            background_label=primary_keyword,
+            background_label=resolved_cmd or primary_keyword,
             background_args_key=args_key,
         )
         return res if isinstance(res, str) else str(res)
+
+    effective_doc = to_ai_doc
+    if multi_keywords and "command:" not in effective_doc:
+        opts = "/".join(keywords)
+        cmd_line = f"    command: 动作前缀（可选：{opts}；留空按 text 前缀推断，默认 {primary_keyword}）"
+        if "\nReturns:" in effective_doc and "Args:" in effective_doc:
+            effective_doc = effective_doc.replace("\nReturns:", f"\n{cmd_line}\n\nReturns:", 1)
+        elif "Args:" in effective_doc:
+            effective_doc = f"{effective_doc.rstrip()}\n{cmd_line}"
+        else:
+            effective_doc = f"{effective_doc.rstrip()}\n\nArgs:\n{cmd_line}"
 
     # 手动设置元数据，使 PydanticAI 能正确解析
     _ai_tool_wrapper.__name__ = tool_func_name
     _ai_tool_wrapper.__qualname__ = func.__qualname__
     _ai_tool_wrapper.__module__ = func.__module__
-    _ai_tool_wrapper.__doc__ = to_ai_doc
+    _ai_tool_wrapper.__doc__ = effective_doc
 
-    # 构造 __annotations__ 和 __signature__
-    _ai_tool_wrapper.__annotations__ = {
+    # 构造 __annotations__ 和 __signature__（command 置于末尾且默认 ""，避免单关键词位置移位或 Pydantic 回填首项）
+    annotations: dict[str, object] = {
         "ctx": RunContext[ToolContext],
         "text": str,
         "image_id": str,
@@ -457,7 +530,6 @@ def _register_trigger_as_ai_tool(
         "at_user_id": str,
         "return": str,
     }
-
     text_default = "" if trigger_type == "fullmatch" else inspect.Parameter.empty
     new_params = [
         inspect.Parameter(
@@ -490,6 +562,19 @@ def _register_trigger_as_ai_tool(
             default="",
         ),
     ]
+    if multi_keywords:
+        # 动态构造 Literal[(*keywords, "")]，让 JSON Schema 原生带 enum 并在参数校验阶段拦截非法动作词
+        cmd_annotation = _make_command_literal(keywords)
+        annotations["command"] = cmd_annotation
+        new_params.append(
+            inspect.Parameter(
+                "command",
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                annotation=cmd_annotation,
+                default="",
+            )
+        )
+    _ai_tool_wrapper.__annotations__ = annotations
     # FunctionType 静态无 __signature__ 字段; 改 setattr 动态写入, pyright 不再标红
     # （与 register.py 的 @ai_tools 装饰器同款写法保持一致）。
     setattr(
@@ -508,9 +593,12 @@ def _register_trigger_as_ai_tool(
 
     merged_covers = covers_from_trigger_keywords(keyword, covers)
 
+    def _resolve_sv_pm() -> int:
+        return min(int(sv.pm), int(sv.plugins.pm) if sv.plugins is not None else 6)
+
     tool_base = ToolBase(
         name=tool_func_name,
-        description=to_ai_doc,
+        description=effective_doc,
         plugin=plugin_name,
         tool=tool_obj,
         category="by_trigger",
@@ -519,6 +607,8 @@ def _register_trigger_as_ai_tool(
         check_func=_check_sv_access,
         code_callable=not background,
         check_in_wrapper=True,
+        pm=_resolve_sv_pm(),
+        pm_resolver=_resolve_sv_pm,
     )
 
     if "by_trigger" not in _TOOL_REGISTRY:

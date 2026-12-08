@@ -188,6 +188,8 @@ async def admin_tool(ctx: RunContext[ToolContext], uid: str) -> str:
 
 `CheckFunc` 类型定义见 [§10.7 `CheckFunc`](./10-registry-and-types.md)。
 
+> **内置管理员/主人守卫自动联动召回过滤**：无需额外参数，若 `@ai_tools` 传入内置 `check_func=check_pm` / `check_high_risk_operator` 或 `visible_when=visible_to_admin` / `visible_to_master_operator`，框架会自动将该工具标为 `pm=0`，在召回与 `find_tools` 阶段对普通用户隐藏。
+
 ## 2.6 返回值类型
 
 | 返回类型 | 处理方式 |

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Callable, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 
 from gsuid_core.i18n import t as i18n_t
@@ -475,8 +475,8 @@ async def _fetch_temporal_episodes(
     topic = temporal_search_query(query)
     if len(topic) < 8:
         return []
-    start_ts = start.timestamp()
-    end_ts = end.timestamp()
+    start_ts = start.replace(tzinfo=timezone.utc).timestamp() if start.tzinfo is None else start.timestamp()
+    end_ts = end.replace(tzinfo=timezone.utc).timestamp() if end.tzinfo is None else end.timestamp()
     span = (end_ts - start_ts) / max(buckets, 1)
 
     async def _one_bucket(i: int) -> list[Episode]:

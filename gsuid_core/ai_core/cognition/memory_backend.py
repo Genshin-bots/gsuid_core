@@ -434,6 +434,58 @@ async def _resolve_memory_scope_keys(scope: CogScope) -> list[str]:
     return keys
 
 
+async def _resolve_master_speaker_entities(
+    scope_key: str,
+    search_q: str,
+    scope: CogScope,
+    *,
+    limit: int = 3,
+) -> list[AIMemEntity]:
+    """query 提到「主人」或当前人格自定义 master_title 时，按 SQL 直查本群 masters 成员实体。"""
+    from sqlmodel import col, select
+
+    from gsuid_core.config import core_config
+    from gsuid_core.ai_core.persona.settings import DEFAULT_MASTER_TITLE, get_master_title
+    from gsuid_core.utils.database.base_models import async_maker
+    from gsuid_core.ai_core.memory.database.models import AIMemEntity
+
+    q_cf = (search_q or "").strip().casefold()
+    if not q_cf or not scope_key or async_maker is None:
+        return []
+    titles = {DEFAULT_MASTER_TITLE.casefold()}
+    if scope.persona_name:
+        custom = get_master_title(scope.persona_name).strip()
+        if len(custom) >= 2:
+            titles.add(custom.casefold())
+    if not any(len(title) >= 2 and title in q_cf for title in titles):
+        return []
+    raw_masters: object = core_config.get_config("masters")
+    if not isinstance(raw_masters, list):
+        return []
+    master_uids = sorted({str(item).strip() for item in raw_masters if str(item).strip()})
+    if not master_uids:
+        return []
+    async with async_maker() as session:
+        matched = list(
+            (
+                await session.execute(
+                    select(AIMemEntity).where(
+                        col(AIMemEntity.scope_key) == scope_key,
+                        col(AIMemEntity.is_speaker).is_(True),
+                        col(AIMemEntity.user_id).in_(master_uids),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    if not matched:
+        return []
+    cur_uid = (scope.user_id or "").strip()
+    matched.sort(key=lambda ent: (0 if (cur_uid and ent.user_id == cur_uid) else 1, ent.id))
+    return matched[:limit]
+
+
 async def _append_member_dossier_hits(
     bag: _HitBag,
     *,
@@ -441,7 +493,7 @@ async def _append_member_dossier_hits(
     search_q: str,
     kinds: FrozenSet[CogKind],
 ) -> set[str]:
-    """群聊下原生按外号/昵称/UID 解析被提及群成员并补充结构化实体与事实边。"""
+    """群聊下原生按外号/昵称/UID/主人称谓解析被提及群成员并补充结构化实体与事实边。"""
     if not scope.group_id:
         return set()
     from sqlmodel import col, desc, select
@@ -459,9 +511,16 @@ async def _append_member_dossier_hits(
     if async_maker is None:
         return set()
     scope_key = make_scope_key(ScopeType.GROUP, scope.group_id)
-    members = await resolve_member_entities(scope_key, search_q, limit=3) or await resolve_member_by_query(
+    primary_members = await resolve_member_entities(scope_key, search_q, limit=3) or await resolve_member_by_query(
         scope_key, search_q, limit=3
     )
+    master_members = await _resolve_master_speaker_entities(scope_key, search_q, scope, limit=3)
+    members = list(primary_members)
+    seen_mids = {m.id for m in members}
+    for ent in master_members:
+        if ent.id not in seen_mids and len(members) < 3:
+            members.append(ent)
+            seen_mids.add(ent.id)
     if not members:
         return set()
 
@@ -494,25 +553,54 @@ async def _append_member_dossier_hits(
         extra_sensitive = _get_sensitive_extra_terms()
         member_by_id = {m.id: m for m in members}
         now_utc = _scope_clock_naive_utc(scope)
+        per_cap = max(8, 24 // len(member_by_id))
+        per_recent = max(2, 4 // len(member_by_id))
+        edge_rows: list[AIMemEdge] = []
+        seen_eids: set[str] = set()
+        # 按被提及成员独立配额（近期保鲜 + 高频核心），防止活跃群友挤空沉默群友的事实边
         async with async_maker() as session:
-            edge_rows = list(
-                (
-                    await session.execute(
-                        select(AIMemEdge)
-                        .where(
-                            col(AIMemEdge.scope_key) == scope_key,
-                            col(AIMemEdge.source_entity_id).in_(list(member_by_id)),
-                            col(AIMemEdge.invalid_at).is_(None),
-                            or_(col(AIMemEdge.expired_at).is_(None), col(AIMemEdge.expired_at) > now_utc),
-                            col(AIMemEdge.resolution_state).in_(["active", "staging", "contradicted"]),
-                        )
-                        .order_by(desc(col(AIMemEdge.mention_count)), desc(col(AIMemEdge.valid_at)))
-                        .limit(24)
-                    )
+            for mid in member_by_id:
+                base_stmt = select(AIMemEdge).where(
+                    col(AIMemEdge.scope_key) == scope_key,
+                    col(AIMemEdge.source_entity_id) == mid,
+                    col(AIMemEdge.invalid_at).is_(None),
+                    or_(col(AIMemEdge.expired_at).is_(None), col(AIMemEdge.expired_at) > now_utc),
+                    col(AIMemEdge.resolution_state).in_(["active", "staging", "contradicted"]),
                 )
-                .scalars()
-                .all()
-            )
+                recent_rows = list(
+                    (
+                        await session.execute(
+                            base_stmt.order_by(desc(col(AIMemEdge.valid_at)), desc(col(AIMemEdge.mention_count))).limit(
+                                per_cap
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                freq_rows = list(
+                    (
+                        await session.execute(
+                            base_stmt.order_by(desc(col(AIMemEdge.mention_count)), desc(col(AIMemEdge.valid_at))).limit(
+                                per_cap
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                added = 0
+                for bucket in (recent_rows[:per_recent], freq_rows, recent_rows[per_recent:]):
+                    for row in bucket:
+                        if row.id in seen_eids:
+                            continue
+                        seen_eids.add(row.id)
+                        edge_rows.append(row)
+                        added += 1
+                        if added >= per_cap:
+                            break
+                    if added >= per_cap:
+                        break
         for edge in edge_rows:
             owner = member_by_id[edge.source_entity_id] if edge.source_entity_id in member_by_id else None
             is_self = bool(owner is not None and owner.user_id and owner.user_id == scope.user_id)
@@ -994,6 +1082,7 @@ async def _append_thread_hits(
     search_q: str,
     matched_member_uids: set[str],
     memory_intent: str = "point_latest",
+    fallback_bag: _HitBag | None = None,
 ) -> None:
     """检索全状态长线故事线（含 archived；私聊严格仅放行本人参与线）。"""
     from gsuid_core.utils.database.base_models import async_maker
@@ -1026,24 +1115,33 @@ async def _append_thread_hits(
         scored_hits.append((0.72 + min(0.2, tok_hits * 0.06) + (0.12 if member_hit else 0.0) + fresh_bonus, th))
     scored_hits.sort(key=lambda pair: pair[0], reverse=True)
     cap = 10 if memory_intent in ("broad_summary", "timeline_order") else 6
-    picked: list[tuple[float, AIMemThread]] = list(scored_hits[:cap])
-    # 跨期总结/时间线问法常无具体话题词：按全时段等距抽样补齐含 archived 的历史故事线。
-    if memory_intent in ("broad_summary", "timeline_order") and len(picked) < cap and eligible_threads:
-        seen_tids = {th.id for _, th in picked}
-        rest = [th for th in reversed(eligible_threads) if th.id not in seen_tids]
-        picked.extend((0.70, th) for th in _sample_equidistant(rest, cap - len(picked)))
-    for sc, th in picked:
-        bag.add(
-            CognitiveHit(
-                kind=CogKind.THREAD,
-                id=f"thread_{th.id}",
-                title=f"[{th.status}] {_render_scoped_text(scope, th.scope_key, th.title)}",
-                summary=th.summary or f"共 {th.episode_count} 条记录",
-                score=round(sc, 4),
-                as_of=th.last_at.strftime("%Y-%m-%d") if th.last_at else "",
-                source="memory_thread",
+    direct_picked: list[tuple[float, AIMemThread]] = list(scored_hits[:cap])
+    fallback_picked: list[tuple[float, AIMemThread]] = []
+    # 跨期总结/时间线问法常无具体话题词：按全时段等距抽样补齐含 archived 的历史故事线；
+    # broad_summary 在「新→旧」序列上抽样（仅剩 1 槽也能稳选最新活跃线），timeline_order 保持由旧到新。
+    if memory_intent in ("broad_summary", "timeline_order") and len(direct_picked) < cap and eligible_threads:
+        seen_tids = {th.id for _, th in direct_picked}
+        ordered_pool = eligible_threads if memory_intent == "broad_summary" else list(reversed(eligible_threads))
+        rest = [th for th in ordered_pool if th.id not in seen_tids]
+        sampled = _sample_equidistant(rest, cap - len(direct_picked))
+        fallback_picked = [(0.70, th) for th in sampled]
+
+    def _emit_threads(target: _HitBag, items: Sequence[tuple[float, AIMemThread]]) -> None:
+        for sc, th in items:
+            target.add(
+                CognitiveHit(
+                    kind=CogKind.THREAD,
+                    id=f"thread_{th.id}",
+                    title=f"[{th.status}] {_render_scoped_text(scope, th.scope_key, th.title)}",
+                    summary=th.summary or f"共 {th.episode_count} 条记录",
+                    score=round(sc, 4),
+                    as_of=th.last_at.strftime("%Y-%m-%d") if th.last_at else "",
+                    source="memory_thread",
+                )
             )
-        )
+
+    _emit_threads(bag, direct_picked)
+    _emit_threads(fallback_bag if fallback_bag is not None else bag, fallback_picked)
 
 
 def _append_edge_hits(
@@ -1127,6 +1225,15 @@ def _append_entity_hits(bag: _HitBag, entities: Sequence[Entity], scope: CogScop
         )
 
 
+_SELF_QUERY_FILLER_RE = re.compile(r"(?:的|信息|资料|档案|是谁|谁|账号|本人|自己|\s|[，,。？！?!:：])+")
+
+
+def _is_self_only_query(text: str, bot_self_id: str) -> bool:
+    """去除自身账号 ID 与身份泛词后不再含其他实体/主题（如历史/话题）时，才视为纯身份自查。"""
+    stripped = re.sub(_speaker_boundary_pattern(bot_self_id), " ", text or "")
+    return not _SELF_QUERY_FILLER_RE.sub("", stripped).strip()
+
+
 async def _search_memory(
     query: str,
     *,
@@ -1141,12 +1248,39 @@ async def _search_memory(
     from gsuid_core.ai_core.memory.config import memory_config
     from gsuid_core.ai_core.memory.retrieval.dual_route import dual_route_retrieve
 
+    raw_q = strip_clock_lines(query).strip()
     stripped_speaker = strip_speaker_from_query(query, scope.user_id, speaker_names=speaker_names)
     search_q = strip_clock_lines(stripped_speaker) or stripped_speaker
     dossier_q = strip_clock_lines(member_query or query) or search_q
 
     bag = _HitBag()
     speaker_ids = {scope.user_id} if scope.user_id else set()
+    bot_self_id = (scope.bot_self_id or "").strip()
+    if bot_self_id:
+        self_pat = _speaker_boundary_pattern(bot_self_id)
+        if re.search(self_pat, raw_q) or re.search(self_pat, dossier_q):
+            if CogKind.ENTITY in kinds:
+                label = (scope.persona_name or "本助手").strip()
+                bag.add(
+                    CognitiveHit(
+                        kind=CogKind.ENTITY,
+                        id=f"self_bot_{bot_self_id}",
+                        title=f"{label}（当前助手自身账号）",
+                        summary=(
+                            f"UID:{bot_self_id} · 这是你自己的机器人账号；"
+                            "如需回看自己的近期发言，请查 read_chat_history。"
+                        ),
+                        score=0.98,
+                        source="self_identity",
+                    )
+                )
+            # 在剥离说话人前的原句与 member_query 上判纯自查，避免双主体查询误丢说话人或另一对象记忆
+            if (
+                CogKind.ENTITY in kinds
+                and (not raw_q or _is_self_only_query(raw_q, bot_self_id))
+                and (not member_query.strip() or _is_self_only_query(dossier_q, bot_self_id))
+            ):
+                return bag.result(limit * 2)
     if not search_q:
         if entity_kind and (CogKind.ENTITY in kinds or CogKind.FACT in kinds):
             await _append_entity_kind_hits(bag, scope=scope, entity_kind=entity_kind, search_q="", kinds=kinds)
@@ -1177,6 +1311,7 @@ async def _search_memory(
     kind_ent_hits: list[tuple[CognitiveHit, str]] = []
     seed_ep_ids: set[str] = set()
     neighbor_ep_ids: set[str] = set()
+    fallback_thread_bag = _HitBag()
     if entity_kind:
         if entity_kind == "person" and scope.group_id and (CogKind.ENTITY in kinds or CogKind.FACT in kinds):
             await _append_member_dossier_hits(bag, scope=scope, search_q=dossier_q, kinds=kinds)
@@ -1207,12 +1342,15 @@ async def _search_memory(
                 search_q=search_q,
                 matched_member_uids=matched_member_uids,
                 memory_intent=memory_intent,
+                fallback_bag=fallback_thread_bag,
             )
 
     if CogKind.FACT in kinds:
         _append_edge_hits(bag, ctx.edges, scope, speaker_ids, keep_versions=memory_intent == "version_diff")
         for miss_hit, miss_key in miss_hits:
             bag.add(miss_hit, dedup_key=miss_key)
+    for fid in fallback_thread_bag.ids:
+        bag.add(fallback_thread_bag.hits[fid])
     if not entity_kind and CogKind.EPISODE in kinds:
         _append_episode_hits(
             bag,

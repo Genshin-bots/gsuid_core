@@ -23,6 +23,7 @@ from gsuid_core.ai_core.register import find_tool_base, get_tools_by_capability_
 from gsuid_core.ai_core.thinking import _normalize_thinking_tags
 from gsuid_core.ai_core.rag.tools import (
     ToolList,
+    effective_caller_pm,
     get_main_agent_tools,
     get_scope_context_tags,
     pin_trigger_keyword_hits,
@@ -158,6 +159,7 @@ async def recall_turn_seeds(
     scope: "ToolScope",
     scope_key: str = "",
     ignore_surfaces: tuple[str, ...] = (),
+    user_pm: int | None = None,
 ) -> TurnSeedRecall:
     """生产装配与 assemble_preview 共用：实体路由召回 → 触发词置顶 → 插件锁对齐。"""
     from gsuid_core.ai_core.entity_index import lock_plugin, strip_surfaces
@@ -171,12 +173,20 @@ async def recall_turn_seeds(
         ignore_surfaces=ignore_surfaces,
         exclude_names=exclude_names,
         scope=scope,
+        user_pm=user_pm,
     )
-    seeds = pin_trigger_keyword_hits(route_text, found, limit=_TURN_SEED_CAP, scope=scope)
+    seeds = pin_trigger_keyword_hits(route_text, found, limit=_TURN_SEED_CAP, scope=scope, user_pm=user_pm)
     scan = strip_surfaces(utterance, ignore_surfaces) if ignore_surfaces else utterance
     lock = lock_plugin(scan, background)
     if lock.plugin:
-        seeds = await align_seeds_to_context_plugin(seeds, lock.plugin, scan or route_text, scope, hard=lock.explicit)
+        seeds = await align_seeds_to_context_plugin(
+            seeds,
+            lock.plugin,
+            scan or route_text,
+            scope,
+            hard=lock.explicit,
+            user_pm=user_pm,
+        )
     return TurnSeedRecall(found=found, seeds=seeds, lock=lock, scan_text=scan)
 
 
@@ -188,8 +198,10 @@ async def select_turn_hint_names(
     query: str,
     bot_id: str,
     user_id: str,
+    user_pm: int | None = None,
 ) -> tuple[list[str], list[str]]:
-    """挑本轮只提示、不进 tools[] 的种子，返回 (状态种子, 检索种子)；私有 MCP 过预推门控。"""
+    """挑本轮只提示、不进 tools[] 的种子，返回 (状态种子, 检索种子)；私有 MCP 与权限过门控。"""
+    from gsuid_core.ai_core.rag.tools import tool_allowed_for_user_pm
     from gsuid_core.ai_core.mcp.node_profile import mcp_hint_allowed_for_turn
 
     exclusive = _capability_exclusive_tool_names()
@@ -206,6 +218,8 @@ async def select_turn_hint_names(
         for name in names:
             tb = find_tool_base(name)
             if tb is None:
+                continue
+            if not tool_allowed_for_user_pm(tb, user_pm):
                 continue
             if tb.category == "mcp" and not await mcp_hint_allowed_for_turn(
                 name, query, bot_id=bot_id, user_id=user_id
@@ -363,7 +377,12 @@ class TurnAssemblyPreview:
     hint_cap: int = _TURN_SEED_CAP
 
 
-async def preview_main_turn_assembly(query: str, persona_name: str | None = None) -> TurnAssemblyPreview:
+async def preview_main_turn_assembly(
+    query: str,
+    persona_name: str | None = None,
+    *,
+    user_pm: int | None = None,
+) -> TurnAssemblyPreview:
     """无会话状态的首轮 Chat 装配：与生产共用核心构建、检索、提示挑选，供控制台与评测。
 
     不含随会话状态变化的部分（闲聊跳检索、在途任务 / 审批状态种子、群语境标签、私有 MCP 凭据）。
@@ -395,8 +414,11 @@ async def preview_main_turn_assembly(query: str, persona_name: str | None = None
         exclude_names=core_names,
         scope=get_tool_scope(persona_name),
         ignore_surfaces=collect_persona_surfaces(persona_name) if persona_name else (),
+        user_pm=user_pm,
     )
-    _, hinted = await select_turn_hint_names(core, [], recall.seeds, query=query, bot_id="", user_id="")
+    _, hinted = await select_turn_hint_names(
+        core, [], recall.seeds, query=query, bot_id="", user_id="", user_pm=user_pm
+    )
     return TurnAssemblyPreview(core=core, seeds=recall.seeds, hinted=hinted, recall_limit=recall_limit)
 
 
@@ -643,6 +665,7 @@ async def _recall_turn_seeds_stage(
             session_id=st.ev.session_id,
             bot_id=str(st.ev.bot_id or ""),
         )
+    turn_pm = effective_caller_pm(st.ev, st.context.events_by_seq if st.context is not None else None)
     recall = await recall_turn_seeds(
         search_query=search_query,
         route_text=query,
@@ -653,6 +676,7 @@ async def _recall_turn_seeds_stage(
         scope=scope,
         scope_key=ctx_scope_key,
         ignore_surfaces=ignore,
+        user_pm=turn_pm,
     )
     if recall.lock.plugin:
         st.run_extra[ALIAS_PLUGIN_EXTRA_KEY] = recall.lock.plugin
@@ -800,6 +824,7 @@ async def _inject_progressive_exposure(
             st.tools.append(ct.tool)
     if st.expose_dynamic:
         logger.debug(i18n_t("log.agent.find_tools_progressive_exposure"))
+        turn_pm = effective_caller_pm(st.ev, st.context.events_by_seq if st.context is not None else None)
         prio_picked, rag_picked = await select_turn_hint_names(
             st.tools,
             priority_seeds,
@@ -807,6 +832,7 @@ async def _inject_progressive_exposure(
             query=query,
             bot_id=str(st.ev.bot_id) if st.ev is not None else "",
             user_id=str(st.ev.user_id) if st.ev is not None else "",
+            user_pm=turn_pm,
         )
         hint_picked = [*prio_picked, *rag_picked]
         if hint_picked:

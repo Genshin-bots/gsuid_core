@@ -847,6 +847,36 @@ def test_ingest_window_deferral_fallback_and_freeze(tmp_path: Path, monkeypatch:
         asyncio.run(worker_mod.ingest_window([r1], "group:200000001", deferred_out=deferred_second))
         assert not deferred_second and len(created) == 2 and "十分钟后" in created[1]
 
+    # 3b) format_thread_cards UTC 时区+摘要、open_lines 与 clusters 重叠不丢失、suspected_bots 括号提取
+    now_utc = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
+    th_card = AIMemThread(
+        id="th_card_1",
+        scope_key="group:200000001",
+        title="测试主题线",
+        summary="围绕测试项目A的阶段进展",
+        last_at=datetime(2026, 6, 15, 11, 0),
+        first_at=datetime(2026, 6, 15, 10, 0),
+    )
+    rendered_cards = window_router.format_thread_cards([th_card], now_utc.timestamp())
+    assert "1.0h前" in rendered_cards and "围绕测试项目A的阶段进展" in rendered_cards
+    parsed_route = window_router._parse_output(
+        '{"clusters":[{"lines":[0,1],"action":"extract","thread_ref":"T1","topic_title":"测试"}],'
+        '"open_lines":[1],"suspected_bots":["测试外部机器人(100000099)","外部号(ID:100000098)"]}',
+        count=2,
+        force_settle=False,
+        allowed_speaker_ids=frozenset({"100000001", "100000099", "100000098"}),
+    )
+    assert parsed_route is not None
+    assert parsed_route["open_lines"] == [1]
+    assert "suspected_bots" in parsed_route and parsed_route["suspected_bots"] == ["100000099", "100000098"]
+    assert window_router._extract_bot_uid("测试用户(群管)", None) == "测试用户(群管)"
+    parsed_mid_open = window_router._parse_output(
+        '{"clusters":[{"lines":[0,1,2],"action":"episode_only","thread_ref":null,"topic_title":""}],"open_lines":[1]}',
+        count=3,
+        force_settle=False,
+    )
+    assert parsed_mid_open is not None and parsed_mid_open["open_lines"] == []
+
     # 4) 摄入循环在 extract 前复查冻结：首个 cluster 冻结后，第二个 cluster 不再落库
     async def _verify_mid_loop_freeze() -> None:
         from gsuid_core.ai_core.memory.database import fts as fts_mod
@@ -913,6 +943,36 @@ def test_ingest_window_deferral_fallback_and_freeze(tmp_path: Path, monkeypatch:
             finally:
                 guard.unfreeze(["alpha"], shared=False)
             assert extract_calls["n"] == 1 and w_stats["episodes"] == 1
+
+            # 5) _touch_thread_activity 首次不重复加倍，跨 session 间隔累加 mention_count 与 n_sessions
+            async with maker() as s:
+                th_act = AIMemThread(
+                    id="th_act_1",
+                    scope_key="group:200000001",
+                    title="活跃测试线",
+                    summary="",
+                    status="active",
+                    first_at=t0,
+                    last_at=t0,
+                    n_sessions=1,
+                    mention_count=1,
+                    episode_count=0,
+                    last_mentioned_at=t0,
+                )
+                s.add(th_act)
+                await s.commit()
+            monkeypatch.setattr(worker_mod, "async_maker", maker)
+            await worker_mod._touch_thread_activity("th_act_1", {"100000001"}, t0, inc_episodes=1)
+            await worker_mod._touch_thread_activity(
+                "th_act_1",
+                {"100000002"},
+                t0 + timedelta(seconds=memory_config.session_gap_seconds + 60),
+                inc_episodes=1,
+            )
+            async with maker() as s:
+                reloaded = await s.get(AIMemThread, "th_act_1")
+                assert reloaded is not None
+                assert (reloaded.episode_count, reloaded.mention_count, reloaded.n_sessions) == (2, 2, 2)
 
     asyncio.run(_verify_mid_loop_freeze())
 
@@ -1424,10 +1484,18 @@ def test_read_chat_history_and_record_filtering() -> None:
     ev_dm_b = Event(bot_id="b1", bot_self_id="s1", user_id="100000002", group_id=None, user_type="direct")
     hm.add_message(ev_ga, role="user", content="测试用户A的项目A秘密", user_name="A")
     hm.add_message(ev_ga_b, role="user", content="测试用户B的私密财务", user_name="B")
+    hm.add_message(ev_ga, role="assistant", content="助手本轮已回应项目A", user_name="测试助手")
     hm.add_message(ev_gb, role="user", content="群B闲聊", user_name="B")
     hm.add_message(ev_dm_b, role="user", content="用户B私聊绝密", user_name="B")
     assert "无权读取" in read_chat_history_text(hm, ev_gb, "group:group_a", query="秘密", is_master=True)
     assert "项目A秘密" in read_chat_history_text(hm, ev_dm_a, "group:group_a", query="项目A", is_master=False)
+    uid_hit = read_chat_history_text(hm, ev_ga, "group:group_a", query="100000001", is_master=False)
+    assert "项目A秘密" in uid_hit and "助手本轮已回应项目A" not in uid_hit
+    assert "没有命中" in read_chat_history_text(hm, ev_ga, "group:group_a", query="1000", is_master=False)
+    assert "助手本轮已回应项目A" in read_chat_history_text(hm, ev_ga, "group:group_a", query="s1", is_master=False)
+    assert "助手本轮已回应项目A" in read_chat_history_text(
+        hm, ev_ga, "group:group_a", query="s1 项目A", is_master=False
+    )
     dm_other = read_chat_history_text(hm, ev_dm_a, "group:group_a", query="财务", is_master=True)
     assert "没有命中" in dm_other and "search_cognition" in dm_other and "私密财务" not in dm_other
     assert "无权读取" in read_chat_history_text(hm, ev_dm_a, "private:100000002", query="绝密", is_master=True)

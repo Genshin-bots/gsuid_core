@@ -173,13 +173,21 @@ async def _touch_thread_activity(
             if uid and uid not in merged:
                 merged.append(uid)
         row.set_participant_uids(merged)
+        was_existing = row.episode_count > 0
         if inc_episodes > 0:
             row.episode_count = max(0, row.episode_count) + inc_episodes
         if row.status == "dormant":
             row.status = "active"
         row_last = row.last_at if row.last_at.tzinfo is not None else row.last_at.replace(tzinfo=timezone.utc)
         cand = latest_ts if latest_ts.tzinfo is not None else latest_ts.replace(tzinfo=timezone.utc)
-        if cand > row_last:
+        if was_existing:
+            row.mention_count = max(1, row.mention_count) + 1
+            if (cand - row_last).total_seconds() >= memory_config.session_gap_seconds:
+                row.n_sessions = max(1, row.n_sessions) + 1
+        else:
+            row.mention_count = max(1, row.mention_count)
+            row.n_sessions = max(1, row.n_sessions)
+        if not was_existing or cand > row_last:
             row.last_at = cand
         row.last_mentioned_at = datetime.now(timezone.utc)
         session.add(row)

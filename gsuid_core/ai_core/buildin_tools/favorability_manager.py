@@ -14,6 +14,7 @@ from gsuid_core.models import Event
 from gsuid_core.ai_core.utils import _is_master_user
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
+from gsuid_core.ai_core.tool_risk import visible_to_master_operator
 
 
 def _bot_id(ctx: RunContext[ToolContext]) -> str:
@@ -32,6 +33,7 @@ def _set_favor_master_only(ev: Optional[Event]) -> tuple[bool, str]:
     category="common",
     capability_domain="用户档案",
     check_func=_set_favor_master_only,
+    visible_when=visible_to_master_operator,
     code_callable=False,
 )
 async def set_user_favorability(

@@ -350,7 +350,9 @@ def build_tool_search_query(
 
     include_recent 仅省略跟进时打开：拼近轮用户句 + 群语境标签。超长截尾留当前句。
     """
-    cur = (current or "").strip()
+    from gsuid_core.ai_core.entity_index import LEADING_NOISE_PUNCT
+
+    cur = (current or "").strip().lstrip(LEADING_NOISE_PUNCT + " ")
     if not include_recent:
         return cur or (current or "")
     parts: list[str] = []

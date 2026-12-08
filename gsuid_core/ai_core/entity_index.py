@@ -154,6 +154,10 @@ def _scan_order() -> List[str]:
     return _SCAN_ORDER
 
 
+LEADING_NOISE_PUNCT = "，,、：:；;！!？?~～·•"
+_DANGLING_LEAD_PUNCT_RE = re.compile(rf"^[{re.escape(LEADING_NOISE_PUNCT)}\s]+")
+
+
 def strip_surfaces(text: str, surfaces: Sequence[str]) -> str:
     """从文本拿掉一组 surface（最长优先）。边界规则与 ``_contains`` 相同。
 
@@ -172,7 +176,10 @@ def strip_surfaces(text: str, surfaces: Sequence[str]) -> str:
             out = re.sub(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", " ", out, flags=re.IGNORECASE)
         else:
             out = out.replace(raw, " ").replace(key, " ")
-    return re.sub(r"\s+", " ", out).strip()
+    collapsed = re.sub(r"\s+", " ", out).strip()
+    if out != body and not _DANGLING_LEAD_PUNCT_RE.match(body.lstrip()):
+        return _DANGLING_LEAD_PUNCT_RE.sub("", collapsed)
+    return collapsed
 
 
 def text_mentions_surface(text: str, surface: str) -> bool:
