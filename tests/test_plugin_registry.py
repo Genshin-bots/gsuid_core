@@ -1533,3 +1533,145 @@ def test_bundle_install_orchestration_and_bot_reply_parser(tmp_path: Path, monke
             assert plugins_mod.has_hot_reload_conflict(("SecondMihoyoApp",), (second_dir,)) is True
 
     asyncio.run(scenario())
+
+
+def test_server_load_plugins_ignores_stale_core_command_and_preserves_same_name_groups(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """残留 plugins/core_command 不得遮蔽内置 core_command，同名插件组拓扑排序不得互覆。"""
+    import sys
+
+    import gsuid_core.server as server_mod
+    from gsuid_core.plugin_registry import PluginKindMeta
+
+    buildin_dir = tmp_path / "buildin_plugins"
+    plugins_dir = tmp_path / "plugins"
+    core_dir = tmp_path / "core"
+    buildin_dir.mkdir()
+    plugins_dir.mkdir()
+    core_dir.mkdir()
+
+    # 真实内置 core_command（__full__.py 布局）与单文件内置插件
+    bi_core = buildin_dir / "core_command"
+    (bi_core / "core_restart").mkdir(parents=True)
+    (bi_core / "__full__.py").write_text("", encoding="utf-8")
+    (bi_core / "core_restart" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (buildin_dir / "gs_test.py").write_text("Y = 1\n", encoding="utf-8")
+    (buildin_dir / "only_builtin.py").write_text("Z = 1\n", encoding="utf-8")
+
+    # 历史残留空壳 plugins/core_command（仅 __pycache__，无 .py）、空壳同名目录、独立空目录
+    stale_core = plugins_dir / "core_command"
+    (stale_core / "core_restart" / "__pycache__").mkdir(parents=True)
+    (stale_core / "core_restart" / "__pycache__" / "restart.cpython-312.pyc").write_bytes(b"")
+    (plugins_dir / "only_builtin").mkdir()
+    (plugins_dir / "stale_empty").mkdir()
+
+    # 同名可加载用户插件（与 buildin_plugins/gs_test.py 同名）+ 拓扑依赖对（AppConsumer 依赖 ZDepTarget）
+    user_gs_test = plugins_dir / "gs_test"
+    user_gs_test.mkdir()
+    (user_gs_test / "__init__.py").write_text("U = 1\n", encoding="utf-8")
+
+    app_consumer = plugins_dir / "AppConsumer"
+    app_consumer.mkdir()
+    (app_consumer / "__init__.py").write_text("", encoding="utf-8")
+    (app_consumer / "pyproject.toml").write_text(
+        '[project]\nversion = "1.0.0"\n[tool.gsuid]\nrequire_plugins = ["ZDepTarget"]\n',
+        encoding="utf-8",
+    )
+    z_dep = plugins_dir / "ZDepTarget"
+    z_dep.mkdir()
+    (z_dep / "__init__.py").write_text("", encoding="utf-8")
+    (z_dep / "pyproject.toml").write_text('[project]\nversion = "1.0.0"\n', encoding="utf-8")
+
+    reg = LocalPluginRegistry(
+        plugins_path=plugins_dir,
+        buildin_path=buildin_dir,
+        core_path=core_dir,
+        store_cache_path=tmp_path / "store.json",
+        allow_remote_store_fetch=False,
+    )
+
+    monkeypatch.setattr(server_mod, "BUILDIN_PLUGIN_PATH", buildin_dir)
+    monkeypatch.setattr(server_mod, "PLUGIN_PATH", plugins_dir)
+    monkeypatch.setattr(server_mod, "plugin_registry", reg)
+    monkeypatch.setattr(server_mod, "refresh_installed_dependencies", lambda: None)
+    monkeypatch.setattr(server_mod, "flush_pending_installs", lambda: None)
+    monkeypatch.setattr(server_mod.plugin_config_store, "save_all", lambda: None)
+    monkeypatch.setattr(server_mod.core_config, "lazy_write_config", lambda: None)
+
+    # 1. resolve_plugin_path 必须跳过残留 plugins/core_command 与空壳同名目录，同时保留孤立空目录供报错
+    assert server_mod.GsServer.resolve_plugin_path("core_command") == bi_core
+    assert server_mod.GsServer.resolve_plugin_path("only_builtin") == buildin_dir / "only_builtin.py"
+    assert server_mod.GsServer.resolve_plugin_path("gs_test") == user_gs_test
+    assert server_mod.GsServer.resolve_plugin_path("stale_empty") == plugins_dir / "stale_empty"
+
+    # 2. load_plugins 全链路：core_command 正常导入、同名常规插件不互覆、依赖先于消费方导入
+    imported_modules: list[str] = []
+    srv = server_mod.GsServer()
+
+    def _record_import(modules: list[tuple[str, Path, str]]) -> None:
+        for mod_name, _filepath, _typ in modules:
+            imported_modules.append(mod_name)
+
+    monkeypatch.setattr(srv, "_import_module_list", _record_import)
+
+    orig_sys_path = list(sys.path)
+    orig_added_paths = set(server_mod._added_paths)
+    try:
+        asyncio.run(srv.load_plugins(dev_mode=False))
+    finally:
+        sys.path[:] = orig_sys_path
+        server_mod._added_paths.clear()
+        server_mod._added_paths.update(orig_added_paths)
+
+    assert "buildin_plugins.core_command.core_restart" in imported_modules
+    assert "buildin_plugins.gs_test" in imported_modules
+    assert "plugins.gs_test" in imported_modules
+    assert imported_modules.index("plugins.ZDepTarget") < imported_modules.index("plugins.AppConsumer")
+
+    # 3. _topo_order_regular_groups / _topo_order_meta_groups 即使收到同名不同路径也不得丢组
+    dup_reg = srv._topo_order_regular_groups(
+        [
+            (
+                bi_core,
+                [("buildin_plugins.core_command.core_restart", bi_core / "core_restart" / "__init__.py", "module")],
+            ),
+            (stale_core, []),
+        ]
+    )
+    assert [p for p, _m in dup_reg] == [bi_core, stale_core]
+
+    meta_a = tmp_path / "m1" / "shared_meta"
+    meta_b = tmp_path / "m2" / "shared_meta"
+    meta_a.mkdir(parents=True)
+    meta_b.mkdir(parents=True)
+    meta_consumer = tmp_path / "m3" / "meta_consumer"
+    meta_consumer.mkdir(parents=True)
+    (meta_consumer / "pyproject.toml").write_text(
+        '[tool.gsuid]\nkind = "meta"\nrequire_plugins = ["shared_meta"]\n',
+        encoding="utf-8",
+    )
+    dup_meta = srv._topo_order_meta_groups(
+        [
+            (
+                meta_consumer,
+                [("m3.meta_consumer", meta_consumer / "__init__.py", "plugin")],
+                PluginKindMeta("meta", "mc", "meta_consumer"),
+            ),
+            (
+                meta_a,
+                [("m1.shared_meta", meta_a / "__init__.py", "plugin")],
+                PluginKindMeta("meta", "sm", "shared_meta"),
+            ),
+            (
+                meta_b,
+                [("m2.shared_meta", meta_b / "__init__.py", "plugin")],
+                PluginKindMeta("meta", "sm", "shared_meta"),
+            ),
+        ]
+    )
+    ordered_meta_paths = [p for p, _m, _i in dup_meta]
+    assert set(ordered_meta_paths) == {meta_a, meta_b, meta_consumer}
+    assert ordered_meta_paths.index(meta_a) < ordered_meta_paths.index(meta_consumer)
+    assert ordered_meta_paths.index(meta_b) < ordered_meta_paths.index(meta_consumer)

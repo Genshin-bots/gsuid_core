@@ -167,7 +167,8 @@ def is_valid_plugin_entry(entry: Path, *, scope: PluginScope) -> bool:
     name = entry.name
     if not name or name.startswith(".") or name.startswith("__"):
         return False
-    if scope == "plugin" and name.lower() == "core_command":
+    key = (entry.stem if entry.is_file() else name).lower()
+    if scope == "plugin" and key == "core_command":
         return False
     if entry.is_dir():
         return True

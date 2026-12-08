@@ -39,6 +39,7 @@ from gsuid_core.config import core_config, plugin_config_store
 from gsuid_core.logger import logger, hl_plugin
 from gsuid_core.gs_logger import GsLogger
 from gsuid_core.plugin_registry import (
+    PluginScope,
     PluginDepSpec,
     PluginKindMeta,
     max_min_version,
@@ -46,8 +47,10 @@ from gsuid_core.plugin_registry import (
     plugin_alias_keys,
     scan_disk_plugins,
     read_plugin_manifest,
+    is_valid_plugin_entry,
     read_meta_plugin_info,
     compare_plugin_version,
+    is_loadable_plugin_dir,
 )
 from gsuid_core.utils.plugins_config.gs_config import core_plugins_config
 
@@ -341,18 +344,25 @@ class GsServer:
     def resolve_plugin_path(plugin_name: str) -> Optional[Path]:
         """按插件名解析磁盘路径：先 ``plugins/``，再 ``buildin_plugins/``。
 
-        支持目录插件与单文件插件（如 ``gs_test.py``）。热重载 ``reload_plugin`` 只传
-        字符串名，若不解析 buildin 路径，会先清理 SL/定时任务再因「插件不存在」加载失败，
-        导致 ``core_command`` 等内置插件从列表中消失直至重启。
+        支持目录插件与单文件插件（如 ``gs_test.py``），跳过非法保留条目（如历史残留
+        ``plugins/core_command``），并优先返回可加载布局，避免空壳目录遮蔽内置插件。
         """
-        for base in (PLUGIN_PATH, BUILDIN_PLUGIN_PATH):
+        roots: tuple[tuple[Path, PluginScope], ...] = (
+            (PLUGIN_PATH, "plugin"),
+            (BUILDIN_PLUGIN_PATH, "buildin"),
+        )
+        fallback: Optional[Path] = None
+        for base, scope in roots:
             candidate = base / plugin_name
-            if candidate.exists():
-                return candidate
+            if candidate.exists() and is_valid_plugin_entry(candidate, scope=scope):
+                if candidate.is_file() or is_loadable_plugin_dir(candidate):
+                    return candidate
+                if fallback is None:
+                    fallback = candidate
             single = base / f"{plugin_name}.py"
-            if single.is_file():
+            if single.is_file() and is_valid_plugin_entry(single, scope=scope):
                 return single
-        return None
+        return fallback
 
     def load_plugin(self, plugin: Union[str, Path], dev_mode: bool = False):
         if isinstance(plugin, str):
@@ -535,40 +545,60 @@ class GsServer:
         if len(meta_groups) <= 1:
             return meta_groups
 
-        by_key: Dict[str, Tuple[Path, List[Tuple[str, Path, str]], PluginKindMeta]] = {}
-        alias_to_key: Dict[str, str] = {}
-        names: List[str] = []
-        for entry in meta_groups:
+        by_node: Dict[str, Tuple[Path, List[Tuple[str, Path, str]], PluginKindMeta]] = {}
+        display_names: Dict[str, str] = {}
+        alias_to_nodes: Dict[str, List[str]] = {}
+        node_keys: List[str] = []
+
+        def _bind_alias(alias: str, node: str) -> None:
+            norm = alias.strip().lower()
+            if not norm:
+                return
+            if norm not in alias_to_nodes:
+                alias_to_nodes[norm] = [node]
+            elif node not in alias_to_nodes[norm]:
+                alias_to_nodes[norm].append(node)
+
+        for idx, entry in enumerate(meta_groups):
             plugin_path, _mods, info = entry
-            key = plugin_path.name.lower()
-            by_key[key] = entry
-            names.append(key)
-            alias_to_key[key] = key
-            if key.endswith("-dev"):
-                alias_to_key[key.removesuffix("-dev")] = key
+            raw_name = plugin_path.name
+            node = f"n{idx}"
+            by_node[node] = entry
+            display_names[node] = raw_name
+            node_keys.append(node)
+            low = raw_name.lower()
+            _bind_alias(low, node)
+            if low.endswith("-dev"):
+                _bind_alias(low.removesuffix("-dev"), node)
             if info.provides:
-                alias_to_key[info.provides.lower()] = key
-            meta_entry = plugin_registry.get(plugin_path.name)
+                _bind_alias(info.provides, node)
+            meta_entry = plugin_registry.get(raw_name)
             if meta_entry is not None:
                 for alias in plugin_alias_keys(meta_entry):
-                    if alias not in alias_to_key:
-                        alias_to_key[alias] = key
+                    _bind_alias(alias, node)
 
         deps_map: Dict[str, List[str]] = {}
-        for key, (plugin_path, _mods, _info) in by_key.items():
+        for node, (plugin_path, _mods, _info) in by_node.items():
             manifest = read_plugin_manifest(plugin_path)
             resolved_deps: List[str] = []
             for spec in manifest.require_plugins:
                 dep_key = spec.id.lower()
-                if dep_key in alias_to_key:
-                    resolved_deps.append(alias_to_key[dep_key])
-            deps_map[key] = resolved_deps
+                if dep_key in alias_to_nodes:
+                    for target_node in alias_to_nodes[dep_key]:
+                        if target_node != node:
+                            resolved_deps.append(target_node)
+            deps_map[node] = resolved_deps
 
-        ordered, cycle_nodes = topo_sort_plugins(names, deps_map)
+        ordered, cycle_nodes = topo_sort_plugins(node_keys, deps_map)
         if cycle_nodes:
-            logger.warning(t("log.server.dep_cycle_detected", plugins=", ".join(cycle_nodes)))
+            logger.warning(
+                t(
+                    "log.server.dep_cycle_detected",
+                    plugins=", ".join(display_names[k] for k in cycle_nodes),
+                )
+            )
             ordered.extend(cycle_nodes)
-        return [by_key[k] for k in ordered if k in by_key]
+        return [by_node[k] for k in ordered if k in by_node]
 
     def _topo_order_regular_groups(
         self,
@@ -579,42 +609,61 @@ class GsServer:
         if len(regular_groups) <= 1:
             return regular_groups
 
-        by_key: Dict[str, Tuple[Path, List[Tuple[str, Path, str]]]] = {}
-        alias_to_key: Dict[str, str] = {}
-        names: List[str] = []
-        for entry in regular_groups:
+        by_node: Dict[str, Tuple[Path, List[Tuple[str, Path, str]]]] = {}
+        display_names: Dict[str, str] = {}
+        alias_to_nodes: Dict[str, List[str]] = {}
+        node_keys: List[str] = []
+
+        def _bind_alias(alias: str, node: str) -> None:
+            norm = alias.strip().lower()
+            if not norm:
+                return
+            if norm not in alias_to_nodes:
+                alias_to_nodes[norm] = [node]
+            elif node not in alias_to_nodes[norm]:
+                alias_to_nodes[norm].append(node)
+
+        for idx, entry in enumerate(regular_groups):
             plugin_path, _mods = entry
             raw_name = plugin_path.stem if plugin_path.is_file() else plugin_path.name
-            key = raw_name.lower()
-            by_key[key] = entry
-            names.append(key)
-            alias_to_key[key] = key
-            if key.endswith("-dev"):
-                alias_to_key[key.removesuffix("-dev")] = key
+            node = f"n{idx}"
+            by_node[node] = entry
+            display_names[node] = raw_name
+            node_keys.append(node)
+            low = raw_name.lower()
+            _bind_alias(low, node)
+            if low.endswith("-dev"):
+                _bind_alias(low.removesuffix("-dev"), node)
             reg_entry = plugin_registry.get(raw_name, include_buildin=True)
             if reg_entry is not None:
                 for alias in plugin_alias_keys(reg_entry):
-                    if alias not in alias_to_key:
-                        alias_to_key[alias] = key
+                    _bind_alias(alias, node)
 
         deps_map: Dict[str, List[str]] = {}
-        for key, (plugin_path, _mods) in by_key.items():
+        for node, (plugin_path, _mods) in by_node.items():
             if not plugin_path.is_dir():
-                deps_map[key] = []
+                deps_map[node] = []
                 continue
             manifest = read_plugin_manifest(plugin_path)
             resolved_deps: List[str] = []
             for spec in manifest.require_plugins:
                 dep_key = spec.id.lower()
-                if dep_key in alias_to_key:
-                    resolved_deps.append(alias_to_key[dep_key])
-            deps_map[key] = resolved_deps
+                if dep_key in alias_to_nodes:
+                    for target_node in alias_to_nodes[dep_key]:
+                        if target_node != node:
+                            resolved_deps.append(target_node)
+            deps_map[node] = resolved_deps
 
-        ordered, cycle_nodes = topo_sort_plugins(names, deps_map)
+        ordered, cycle_nodes = topo_sort_plugins(node_keys, deps_map)
         if cycle_nodes:
-            logger.warning(t("log.server.dep_cycle_detected", plugins=", ".join(cycle_nodes)))
+            logger.warning(
+                t(
+                    "log.server.dep_cycle_detected",
+                    plugins=", ".join(display_names[k] for k in cycle_nodes),
+                )
+            )
             ordered.extend(cycle_nodes)
-        return [by_key[k] for k in ordered if k in by_key]
+        return [by_node[k] for k in ordered if k in by_node]
 
     async def _heal_required_plugins_on_startup(
         self,
@@ -822,12 +871,25 @@ class GsServer:
             sys.path.append(root_path)
 
         # 预填磁盘插件初始快照，后续导入成败即时写回 load_status
-        plugin_registry.seed_sync(scan_disk_plugins(include_buildin=True, include_core=True))
+        plugin_registry.seed_sync(
+            scan_disk_plugins(
+                include_buildin=True,
+                include_core=True,
+                plugins_path=PLUGIN_PATH,
+                buildin_path=BUILDIN_PLUGIN_PATH,
+            )
+        )
 
-        plug_path_list = [
+        scan_roots: tuple[tuple[Path, PluginScope], ...] = (
+            (BUILDIN_PLUGIN_PATH, "buildin"),
+            (PLUGIN_PATH, "plugin"),
+        )
+        plug_path_list: List[Path] = [
             p
-            for p in list(BUILDIN_PLUGIN_PATH.iterdir()) + list(PLUGIN_PATH.iterdir())
-            if p.is_dir() or (p.is_file() and p.suffix == ".py")
+            for base, scope in scan_roots
+            if base.is_dir()
+            for p in base.iterdir()
+            if is_valid_plugin_entry(p, scope=scope)
         ]
 
         # 阶段一：发现插件 + 收集缺失依赖（不立即安装）
@@ -845,6 +907,8 @@ class GsServer:
                 if d.lstrip().startswith("❌"):
                     plugin_key = plugin.stem if plugin.is_file() else plugin.name
                     plugin_registry.mark_load_result(plugin_key, "failed", d)
+                continue
+            if not d:
                 continue
             discovered_paths.append(plugin)
             info = read_meta_plugin_info(plugin)
