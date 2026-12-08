@@ -28,9 +28,10 @@ from gsuid_core.ai_core.buildin_tools.visibility import (
     visible_to_capability_only,
 )
 
-# 每页结构化事实/偏好在前（≤6），对话片段在后（≤6），整页受字符硬帽约束。
+# 每页结构化事实/偏好在前（≤6，故事线单页至多占 3 槽以免挤空事实），片段在后（≤6）。
 EPISODE_PAGE = 6
 OTHER_PAGE = 6
+THREAD_PER_PAGE = 3
 KNOWLEDGE_CATALOG = 5
 _COGNITION_PAGE_MAX_CHARS = 2000
 PREVIEW_LINES = 3
@@ -149,27 +150,39 @@ def _line_source(hits: list[CognitiveHit]) -> list[CognitiveHit]:
 
 
 def line_pages(hits: list[CognitiveHit]) -> list[list[CognitiveHit]]:
-    """结构化事实/偏好在前（≤6），片段在后（≤6），并按单页字符上限整条分页。"""
+    """结构化事实/偏好在前（≤6，故事线单页至多 3 槽让位事实），片段在后（≤6），按字符上限分页。"""
     source = _line_source(hits)
     others = [hit for hit in source if hit.kind is not CogKind.EPISODE]
     episodes = [hit for hit in source if hit.kind is CogKind.EPISODE]
     pages: list[list[CognitiveHit]] = []
-    other_at = 0
+    other_pending = list(others)
     episode_at = 0
-    while other_at < len(others) or episode_at < len(episodes):
+    while other_pending or episode_at < len(episodes):
         page: list[CognitiveHit] = []
         used_chars = 0
         other_taken = 0
         ep_taken = 0
-        while other_at < len(others) and other_taken < OTHER_PAGE:
-            cand = others[other_at]
+        thread_taken = 0
+        non_thread_left = sum(1 for h in other_pending if h.kind is not CogKind.THREAD)
+        thread_cap = OTHER_PAGE - min(non_thread_left, OTHER_PAGE - THREAD_PER_PAGE)
+        next_pending: list[CognitiveHit] = []
+        for idx, cand in enumerate(other_pending):
+            if other_taken >= OTHER_PAGE:
+                next_pending.extend(other_pending[idx:])
+                break
+            if cand.kind is CogKind.THREAD and thread_taken >= thread_cap:
+                next_pending.append(cand)
+                continue
             cost = len(cand.render_line(len(page) + 1)) + 1
             if page and used_chars + cost > _COGNITION_PAGE_MAX_CHARS:
+                next_pending.extend(other_pending[idx:])
                 break
             page.append(cand)
             used_chars += cost
-            other_at += 1
             other_taken += 1
+            if cand.kind is CogKind.THREAD:
+                thread_taken += 1
+        other_pending = next_pending
         while episode_at < len(episodes) and ep_taken < EPISODE_PAGE:
             cand = episodes[episode_at]
             cost = len(cand.render_line(len(page) + 1)) + 1
@@ -409,11 +422,12 @@ async def search_cognition(
     entity_kind: Optional[str] = None,
     source_seq: int = 0,
 ) -> str:
-    """回想过往记忆、故事线、手账归档、偏好、知识库与落盘产物（不查外网；知识库全文用 read_handle）。
+    """回想过往记忆、故事线、手账归档、偏好、知识库与落盘产物（不查外网；知识库与故事线全文用 read_handle）。
 
     遇到隐含/指代/猜谜式问句时，先把 query 改写成声明式检索词（对象/地点/事件/类别）再查；
     需要按类别跨时间排查（无论几天前还是一年前）可填 entity_kind（location/person/project/item/org/concept/event）；
-    跨月或年度回顾填 intent="broad_summary"。
+    跨月或阶段话题回顾填 intent="broad_summary"，返回的 ``thread:...`` 句柄可用 ``read_handle`` 展开里程碑与原文片段；
+    如需跨时间段的整体活跃统计、排行或宏观故事线总览，请用 ``find_tools`` 调 ``get_period_overview``。
 
     Args:
         ctx: 上下文

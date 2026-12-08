@@ -164,6 +164,7 @@ from gsuid_core.ai_core.buildin_tools import (
     render_html_to_image,       # media；主路径经 create_subagent(render_agent)
 
     # --- Common 工具 (category="common") --- 向量检索按需
+    get_period_overview, lookup_person_memory,
     search_image, get_self_persona_info, set_user_favorability, create_subagent,
     collect_meme, search_meme,
     list_scheduled_tasks, query_scheduled_task, modify_scheduled_task,

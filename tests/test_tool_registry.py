@@ -194,14 +194,42 @@ def test_tool_keywords_ranking_and_orchestration_prompt() -> None:
     assert units.count("提醒") == 1
     pinned_sched = _pin_core_state_tools([RankedHit(name="modify_scheduled_task", label="修改提醒", score=0.61)])
     assert "modify_scheduled_task" in pinned_sched
-    agent_only_plan = build_find_tools_plan(
+    pinned_mem = _pin_core_state_tools(
+        [
+            RankedHit(name="get_period_overview", label="周期概览", score=0.9),
+            RankedHit(name="lookup_person_memory", label="人物档案", score=0.85),
+            RankedHit(name="search_turns", label="搜索历史发言", score=0.8),
+        ]
+    )
+    assert set(pinned_mem) == {"get_period_overview", "lookup_person_memory", "search_turns"}
+    sched_plan = build_find_tools_plan(
         dedicated_agents=[RankedHit(name="demo_plugin_agent", label="插件专职")],
         dedicated_tools=[],
         generic_agents=[],
         generic_tools=[RankedHit(name="modify_scheduled_task", label="修改提醒", score=0.61)],
         pinned_names=tuple(pinned_sched),
     )
-    assert "modify_scheduled_task" in agent_only_plan.loadable_tool_names()
+    assert "modify_scheduled_task" in sched_plan.loadable_tool_names()
+    agent_only_plan = build_find_tools_plan(
+        dedicated_agents=[RankedHit(name="demo_plugin_agent", label="插件专职")],
+        dedicated_tools=[],
+        generic_agents=[],
+        generic_tools=[RankedHit(name="get_period_overview", label="周期概览", score=0.9)],
+        pinned_names=tuple(pinned_mem),
+    )
+    assert "get_period_overview" in agent_only_plan.loadable_tool_names()
+    mixed_text = format_find_tools_plan(agent_only_plan)
+    assert "群聊记忆、档案或周期统计" in mixed_text
+    from gsuid_core.ai_core.agent_node.registry import get_node, match_capability_node
+    from gsuid_core.ai_core.agent_node.tool_packs import INTERNAL_DATA_PACK, resolve_pack_tool_names
+    from gsuid_core.ai_core.capability_agents.profiles import register_builtin_profiles
+
+    register_builtin_profiles()
+    assert get_node("internal_reporter") is None
+    assert match_capability_node("看看招商银行的年报") == ""
+    assert match_capability_node("查一下某公司三季报") == ""
+    internal_tools = set(resolve_pack_tool_names([INTERNAL_DATA_PACK]))
+    assert {"get_period_overview", "lookup_person_memory", "search_turns", "read_session"} <= internal_tools
 
 
 def test_tool_error_formatting_and_arg_canonicalization() -> None:
@@ -4317,7 +4345,7 @@ def test_chinese_skills_and_compact_roster_contracts(tmp_path: Path, monkeypatch
         skills.clear()
         skills.update(old_skills)
 
-    # 2) 花名册只常驻 4 核心内置 + 1 行插件聚合摘要 + tool_packs 反查 + 当轮动态代理补提示
+    # 2) 花名册只常驻 3 核心内置 + 1 行插件聚合摘要 + tool_packs 反查 + 当轮动态代理补提示
     register_builtin_profiles()
 
     @ai_tools(category="common", capability_domain="演示专属域")

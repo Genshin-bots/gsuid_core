@@ -111,7 +111,11 @@ class ObservationRecord:
 
 Flush：`create_episode()` → Pass 1 `WindowRouter`（携带故事线 60 字滚动摘要与 UTC 活跃时长，分诊 `discard|episode_only|extract`、`thread_ref`、末尾 `open_lines` 及 `suspected_bots` 纯 ID 提取，超时 45s）→ Pass 2 五态 `Algebra`（抽取 7 类 `entity_kind` + 非说话人开放 `tags` + 摘要封顶；`ADD`/`MERGE`/`SUPERSEDE`/`RETRACT`/`CONTRADICT` 边写入 + `build_edge_vector_payload` 富化边向量；`USER_GLOBAL` 偏好规则）→ `AIMemThread` 里程碑追加与真实 UTC `first_at`/`last_at` 单调推进。
 
-- **按需检索要点（`cognition/memory_backend.py` & `chat_history.py`）**：`broad_summary` 在由新到旧故事线上等距抽样并进兜底池；多成员档案按人独立配额防高活跃成员挤空沉默成员，并支持 SQL 直查 `masters` 称谓；自身账号 ID 短路基于原句与 `member_query`（不丢双主体与历史查询）；`read_chat_history` 将说话人 ID 精确匹配与正文搜索分离，`role == "assistant"` 归属 `bot_self_id`。
+- **按需检索与跨期概览要点（`cognition/memory_backend.py`、`buildin_tools/memory_period.py`、`planning/handle_resolver.py`）**：
+  - `broad_summary` 在由新到旧故事线上等距抽样并优先有里程碑/摘要主干线；故事线命中批量附带最新里程碑（空摘要自动用里程碑或关联事实兜底）并带 `thread:<id>` 句柄，经 `read_handle("thread:<id>")` 按同群 / 私聊参与人 ACL 展开里程碑、事实与代表性片段（私聊读群线自动过滤非本人关联边、隐去群级摘要并裁剪他人发言）；
+  - 分页渲染（`rag_search.py::line_pages`）将单页故事线占比限制为 `THREAD_PER_PAGE=3`（存在非故事线命中时），防止旧故事线占满 `OTHER_PAGE=6` 挤掉近期事实；
+  - 跨期统计与宏观盘点统一走 `get_period_overview`（纯 SQL 聚合 `AIGroupUserActivityStats`、`CoreDataAnalysis`、`AIMemThread` 重要度排序含里程碑、`AIMemEntity` 连接度与手账归档索引；群内查单人跳过无 `group_id` 隔离的 `CoreDataAnalysis(USER)` 防跨群泄露）；`sleep_extract.transition_threads` 在休眠/归档流转时自动合成空摘要并分批自愈存量空摘要线；
+  - 多成员档案按人独立配额防高活跃成员挤空沉默成员，并支持 SQL 直查 `masters` 称谓；自身账号 ID 短路基于原句与 `member_query`；`read_chat_history` 将说话人 ID 精确匹配与正文搜索分离，`role == "assistant"` 归属 `bot_self_id`。
 
 - **Entity 两阶段去重**（`models.py::AIMemEntity.extract_and_upsert`）：Phase 1 精确名称 + `are_entity_kinds_compatible` 兼容矩阵匹配（禁止 `speaker`/`person` 与非人物实体合并）；未命中 Phase 2 Qdrant `name_dense` 向量相似，`similarity >= dedup_similarity_threshold(0.92)` 合并。**Phase 2 在写锁外** `prefetch_hybrid_name_ids`，锁内只 SQL 写（防持锁做 embed）。
 - **Edge 五态与写锁**（`algebra.py`）：语义等价只 `MERGE` 累加 `mention_count` 并同步最新富化边向量与 `expired_at_ts`；有依据变更走 `SUPERSEDE`；明确取消无替代走 `RETRACT`；矛盾/本人否认传闻走 `CONTRADICT` 双边互相挂接。

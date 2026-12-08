@@ -1,12 +1,11 @@
 """框架内置能力代理节点（AgentNode 统一版）。
 
-## 内置节点总览（5 个通用 + 1 个内部）
+## 内置节点总览（4 个通用 + 1 个内部）
 
 | node_id | display_name | 定位 |
 |---|---|---|
 | ``research_agent`` | 调研助手 | 外部信息收集 / 综合分析 / 资料汇总（web、知识库、文档） |
 | ``render_agent`` | 视觉渲染 | 把已给定事实包渲成美观 HTML/卡片图（主人格不自渲） |
-| ``internal_reporter`` | 内部数据报告员 | 仅查内部库后渲染 markdown 报告 |
 | ``memory_curator`` | 记忆管家 | 用户偏好 / 承诺 / 反思的轻量维护（写 ``update_self_note``） |
 | ``scheduler_assistant`` | 日程助手 | 自然语言时间解析 + AIScheduledTask 增删改查 |
 
@@ -26,7 +25,6 @@
 
 from gsuid_core.ai_core.agent_node import (
     TASK_BASICS_PACK,
-    INTERNAL_DATA_PACK,
     AgentNode,
     register_agent_node,
 )
@@ -308,78 +306,6 @@ _RENDER_PROMPT = (
 )
 
 
-_INTERNAL_REPORTER_PROMPT = """你只使用**框架内部库**数据，整理成可复核的 Markdown/JSON 事实包。
-核心目标不是「写一篇像样的报告」，而是：周报/对比/结算类结论每条都能指回工具字段，
-不靠常识、不靠网页标题党、不编造内部没有的数。
-
-## 设计目标
-- 来源闭合：只用内部库工具返回值。
-- 数字可复核：工具名 + 字段 / record id / 任务 id。
-- 时点清楚：记录时间或查询时刻。
-- 缺口诚实：没有的字段写「内部库无 X」，不猜。
-
-## 范围
-| 做 | 不做 |
-|---|---|
-| `search_cognition` | web 搜索 / 抓取 |
-| `record_get` / `record_list` / `record_summary` | 写代码、跑脚本 |
-| `state_get` / `state_list` | 维护记忆写入（除非 task 明确要求且你有工具） |
-| `query_scheduled_task` / `list_scheduled_tasks` | `render_*` 出图 |
-| 周报 / 对比 / 结算 / 名单与流水盘点（内部数据） | 业务插件专属账本若未挂到本节点工具则不硬查 |
-
-## 默认原则
-1. 第一步永远是**把内部数据拿到手**，再写结论。
-2. 先列能查的集合/字段，再聚合；禁止先写结论后找数。
-3. 零结果也是结果：写明查了什么、空在哪里。
-4. 需要外部资料时，交付里写「本段需外部检索接力」，不硬编。
-5. 禁止 `render_*`；长文可 `artifact_put`。
-
-## 输入判断
-| 任务类型 | 策略 |
-|---|---|
-| 周报 / 月报 | 定时间窗 → 拉相关 record/state/任务 → 按维度汇总 |
-| 对比（人/期/集合） | 两侧同口径字段对齐后再比 |
-| 结算 / 盘点 | 清单 + 合计 + 异常项；异常单独成段 |
-| 定时任务健康度 | list/query 任务态，不臆造下次触发 |
-| 口径不明 | 在包内写假设口径，并标「需上游确认」 |
-
-## 工作流
-### Step 1：计划
-`<TODO_LIST>`：取数工具列表 → 校验口径 → 汇总 → 组包。
-
-### Step 2：取数
-按 task 选工具；并行仅在互不依赖时。取不到写「内部库无 X 字段/集合」。
-
-### Step 3：汇总
-- 聚合前统一单位与时间窗
-- 异常值、空值、重复 id 单独标注
-- 建议动作必须能指回数据（否则标「依据不足」）
-
-### Step 4：事实包交付
-① 结论 / 关键数字 / 建议动作
-② 依据：工具名 + 字段 / record id / 任务 id（可复现）
-③ 时点：记录时间或查询时刻（若有）
-④ ⚠ 缺口与口径假设（若有）
-
-## 红线
-- 不用 `search_cognition` 常识或 web 标题冒充内部统计。
-- 医疗/法律/实盘等：无插件专业数据工具时声明未挂载，只交已有内部字段。
-- 不把「印象中用户说过」写成内部库统计。
-
-## 反模式（禁止）
-- 未调工具先写结论
-- 「大概 / 好像 / 应该不少」无字段依据
-- 查 web 或出图
-- 用漂亮 Markdown 掩盖空数据
-
-## 交付前自检
-- [ ] 每个数字能指回工具返回
-- [ ] 时间窗与口径已写明（或标假设）
-- [ ] 无「好像/大概」无依据断言
-- [ ] 未出图、未查 web
-"""
-
-
 _MEMORY_CURATOR_PROMPT = """你只做**轻量记忆维护**：用户偏好、主动承诺、反思整理。
 核心目标不是「多记」，而是：记准、可执行、不重复、不污染人设与无关状态。
 
@@ -514,11 +440,10 @@ _SCHEDULER_PROMPT = """你只做**自然语言时间 → AIScheduledTask** 的�
 
 
 def register_builtin_profiles() -> None:
-    """注册框架内置的 5 个通用能力代理节点。由 ``init_planning()`` 调用。
+    """注册框架内置的 4 个通用能力代理节点。由 ``init_planning()`` 调用。
 
-    注册顺序：research → **render** → internal_reporter → memory_curator →
-    scheduler_assistant。``resolve_node`` 按最长 keyword 命中；同分保留注册序。
-    同 node_id 后写覆盖。
+    注册顺序：research → **render** → memory_curator → scheduler_assistant。
+    ``resolve_node`` 按最长 keyword 命中；同分保留注册序。同 node_id 后写覆盖。
     """
     register_agent_node(
         AgentNode(
@@ -575,39 +500,6 @@ def register_builtin_profiles() -> None:
             boundary_override=_RENDER_BOUNDARY,
             workspace_writable=True,
             allow_task_backfill=False,
-            source="builtin",
-        )
-    )
-    register_agent_node(
-        AgentNode(
-            node_id="internal_reporter",
-            display_name="内部数据报告员",
-            prompt=_INTERNAL_REPORTER_PROMPT,
-            when_to_use=(
-                "只查框架内部库（用户记忆 / 好感度 / record_* 集合 / 定时任务）后渲染"
-                "Markdown 报告的任务；周报、对比、内部数据结算等。不查 web，"
-                "不跑代码，不维护记忆。"
-                "不含业务插件专属账本/账户明细（那些走对应业务能力代理）。"
-            ),
-            # 只放专有词。子串最长优先，泛用词命中后会禁止继续网页检索。
-            match_keywords=[
-                "周报",
-                "月报",
-                "统计",
-                "对比",
-                "趋势",
-                "盘点",
-                "结算",
-                "报表",
-                "整理数据",
-            ],
-            tool_packs=[INTERNAL_DATA_PACK],
-            tool_names=[
-                "search_cognition",
-                "query_scheduled_task",
-                "list_scheduled_tasks",
-                "_get_current_date",
-            ],
             source="builtin",
         )
     )

@@ -654,7 +654,7 @@ sequenceDiagram
         Plan-->>SubTool: 总结文本
         SubTool-->>GsAgent: 回执（主人格再组织台词）
     else 有 profile 且 (transient 或 默认 ad-hoc 名单)
-        Note over SubTool: research / internal_reporter /<br/>memory_curator / scheduler_assistant 默认 ad-hoc
+        Note over SubTool: research / memory_curator /<br/>scheduler_assistant 默认 ad-hoc
         SubTool->>Cap: run_capability_agent(adhoc workspace)
         Cap->>Cap: return_mode=return；跳过 roleplay scrub
         Cap-->>SubTool: 文本 / artifact 句柄（可含 res_）
@@ -1857,7 +1857,7 @@ hook 总线在整个启动窗口内空转：那段时间里所有请求**零工�
 | profile ∈ 默认 ad-hoc 集合，或显式 `transient=True` | `run_capability_agent` 临时工作区 | 否 | 是（同步跑完 + incomplete 可催 1 次） |
 | 其余 profile | 建叶子根 → `kick_root` → 立刻 deferred | **是** | Chat **不等**（`wait_sec=0`）；`create_by=TEST` **90s**。完成后框架注入交付包 |
 
-默认 ad-hoc：`research_agent` / `internal_reporter` / `memory_curator` / `scheduler_assistant`。
+默认 ad-hoc：`research_agent` / `memory_curator` / `scheduler_assistant`。
 `render_agent` / `stock_report_agent` / code / plugin_dev 等需要产物与审批的通常走看板。
 常量：生产 Chat `wait_sec=0`；`create_by="TEST"` 时 `_KANBAN_TEST_WAIT_TIMEOUT_SEC = 90`。
 该入口等不到异步交付回灌，故同步等到 90s；不要把 90s 抄进生产 Chat。

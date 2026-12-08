@@ -12,7 +12,7 @@
 import json
 import uuid
 import asyncio
-from typing import List, TypeVar, Optional, Sequence, TypedDict
+from typing import List, TypeVar, Optional, Sequence, TypedDict, Collection
 from datetime import datetime, timezone, timedelta
 from collections.abc import Mapping
 
@@ -35,6 +35,7 @@ from sqlalchemy import (
     delete,
     exists,
     insert,
+    union_all as sql_union_all,
 )
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -875,6 +876,37 @@ class AIMemEpisode(SQLModel, table=True):
 
     @classmethod
     @with_read_session
+    async def get_period_stats(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        start_at: datetime,
+        end_at: datetime,
+    ) -> tuple[Optional[datetime], Optional[datetime], int]:
+        """统计时间窗内非助手 Episode 的实际覆盖起止时间与条数。"""
+        valid = [sk for sk in scope_keys if sk]
+        if not valid:
+            return None, None, 0
+        stmt = select(
+            func.min(col(cls.valid_at)),
+            func.max(col(cls.valid_at)),
+            func.count(),
+        ).where(
+            col(cls.scope_key).in_(valid),
+            col(cls.valid_at) >= _naive_utc(start_at),
+            col(cls.valid_at) < _naive_utc(end_at),
+            _exclude_assistant_turns(_as_str_col(_model_table(cls).c.content)),
+        )
+        row = (await session.execute(stmt)).first()
+        if row is None:
+            return None, None, 0
+        min_dt = row[0] if isinstance(row[0], datetime) else None
+        max_dt = row[1] if isinstance(row[1], datetime) else None
+        cnt = int(row[2] or 0)
+        return min_dt, max_dt, cnt
+
+    @classmethod
+    @with_read_session
     async def list_ingested_documents(
         cls,
         session: AsyncSession,
@@ -1142,6 +1174,67 @@ class AIMemEntity(SQLModel, table=True):
             .limit(limit)
         )
         return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def list_top_topics_in_period(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        start_at: datetime,
+        end_at: datetime,
+        *,
+        limit: int = 10,
+        only_touching_entity_ids: Sequence[str] | None = None,
+    ) -> list[tuple["AIMemEntity", int]]:
+        """按时间窗内活跃边连接度返回高频非说话人实体（话题/项目/地点/物件）。"""
+        valid = [sk for sk in scope_keys if sk]
+        if not valid or limit <= 0:
+            return []
+        edge_conds: list[ColumnElement[bool]] = [
+            _as_bool_expr(col(AIMemEdge.scope_key).in_(valid)),
+            _as_bool_expr(col(AIMemEdge.valid_at) >= _naive_utc(start_at)),
+            _as_bool_expr(col(AIMemEdge.valid_at) < _naive_utc(end_at)),
+            _as_bool_expr(col(AIMemEdge.invalid_at).is_(None)),
+            _as_bool_expr(col(AIMemEdge.resolution_state).notin_(["superseded", "retracted"])),
+        ]
+        if only_touching_entity_ids is not None:
+            touch_ids = [eid for eid in only_touching_entity_ids if eid]
+            if not touch_ids:
+                return []
+            edge_conds.append(
+                _as_bool_expr(
+                    or_(
+                        col(AIMemEdge.source_entity_id).in_(touch_ids),
+                        col(AIMemEdge.target_entity_id).in_(touch_ids),
+                    )
+                )
+            )
+        # 先 UNION ALL 合并端点再 JOIN 过滤非说话人，避免大群说话人占满 LIMIT 挤掉热议话题。
+        src_sel = select(col(AIMemEdge.source_entity_id).label("eid")).where(*edge_conds)
+        tgt_sel = select(col(AIMemEdge.target_entity_id).label("eid")).where(
+            *edge_conds, col(AIMemEdge.target_entity_id) != col(AIMemEdge.source_entity_id)
+        )
+        endpoints = sql_union_all(src_sel, tgt_sel).subquery()
+        deg_cnt = func.count()
+        top_stmt = (
+            select(col(cls.id), deg_cnt)
+            .join(endpoints, col(cls.id) == endpoints.c.eid)
+            .where(col(cls.is_speaker).is_(False))
+            .group_by(col(cls.id))
+            .order_by(deg_cnt.desc())
+            .limit(limit)
+        )
+        counts: dict[str, int] = {}
+        for eid, cnt in (await session.execute(top_stmt)).all():
+            if isinstance(eid, str) and eid:
+                counts[eid] = int(cnt or 0)
+        if not counts:
+            return []
+        ent_stmt = select(cls).where(col(cls.id).in_(list(counts.keys())))
+        ents = list((await session.execute(ent_stmt)).scalars().all())
+        ents.sort(key=lambda e: (counts[e.id] if e.id in counts else 0, e.updated_at), reverse=True)
+        return [(ent, counts[ent.id] if ent.id in counts else 0) for ent in ents[:limit]]
 
     episodes: List["AIMemEpisode"] = Relationship(
         back_populates="mentioned_entities",
@@ -1645,6 +1738,43 @@ class AIMemThread(SQLModel, table=True):
 
     @classmethod
     @with_read_session
+    async def get_by_id(cls, session: AsyncSession, thread_id: str) -> Optional["AIMemThread"]:
+        tid = (thread_id or "").strip()
+        if not tid:
+            return None
+        stmt = select(cls).where(col(cls.id) == tid).limit(1)
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    @classmethod
+    @with_read_session
+    async def list_in_period(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        start_at: datetime,
+        end_at: datetime,
+        limit: int = 200,
+    ) -> list["AIMemThread"]:
+        """返回与时间窗 [start_at, end_at) 有交集的全部状态故事线（含 archived）。"""
+        valid = [sk for sk in scope_keys if sk]
+        if not valid or limit <= 0:
+            return []
+        # SQL 侧按重要度排序，确保超全年长周期(>240条线)下年初核心主线不被近期琐碎线挤掉。
+        importance = col(cls.milestone_count) * 3 + col(cls.episode_count) + col(cls.n_sessions) * 2
+        stmt = (
+            select(cls)
+            .where(
+                col(cls.scope_key).in_(valid),
+                col(cls.first_at) < _naive_utc(end_at),
+                col(cls.last_at) >= _naive_utc(start_at),
+            )
+            .order_by(importance.desc(), col(cls.last_at).desc())
+            .limit(limit)
+        )
+        return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    @with_read_session
     async def list_by_scope(cls, session: AsyncSession, scope_key: str, limit: int = 80) -> list["AIMemThread"]:
         if not scope_key or limit <= 0:
             return []
@@ -1822,6 +1952,128 @@ class AIMemEdge(SQLModel, table=True):
             .limit(limit)
         )
         return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    def _dm_group_touch_cond(
+        cls,
+        dm_group_touch_entity_ids: Collection[str] | None,
+    ) -> ColumnElement[bool] | None:
+        if dm_group_touch_entity_ids is None:
+            return None
+        touch_ids = [eid for eid in dm_group_touch_entity_ids if eid]
+        not_group = _as_bool_expr(not_(col(cls.scope_key).startswith("group:")))
+        if not touch_ids:
+            return not_group
+        return _as_bool_expr(
+            or_(
+                not_group,
+                col(cls.source_entity_id).in_(touch_ids),
+                col(cls.target_entity_id).in_(touch_ids),
+            )
+        )
+
+    @classmethod
+    @with_read_session
+    async def list_milestones_for_threads(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        thread_ids: Sequence[str],
+        *,
+        per_thread: int = 3,
+        dm_group_touch_entity_ids: Collection[str] | None = None,
+    ) -> dict[str, list["AIMemEdge"]]:
+        """单条窗口函数查询批量取多条故事线的最新里程碑（每条线内按时间升序返回）。
+
+        含 staging/contradicted 边（仅剔除 superseded/retracted），调用方渲染时必须带状态前缀。
+        私聊传 ``dm_group_touch_entity_ids`` 将按人过滤下推至窗口分区前，避免他人边挤占本人配额。
+        """
+        valid_scopes = [sk for sk in scope_keys if sk]
+        valid_tids = list(dict.fromkeys(tid for tid in thread_ids if tid))
+        if not valid_scopes or not valid_tids or per_thread <= 0:
+            return {}
+        stamp = func.coalesce(col(cls.event_at), col(cls.valid_at))
+        rn = func.row_number().over(
+            partition_by=col(cls.thread_id),
+            order_by=[stamp.desc(), col(cls.turn_index).desc()],
+        )
+        conds: list[ColumnElement[bool]] = [
+            _as_bool_expr(col(cls.scope_key).in_(valid_scopes)),
+            _as_bool_expr(col(cls.thread_id).in_(valid_tids)),
+            _as_bool_expr(col(cls.edge_kind) == "milestone"),
+            _as_bool_expr(col(cls.invalid_at).is_(None)),
+            _as_bool_expr(col(cls.resolution_state).notin_(["superseded", "retracted"])),
+        ]
+        dm_cond = cls._dm_group_touch_cond(dm_group_touch_entity_ids)
+        if dm_cond is not None:
+            conds.append(dm_cond)
+        inner = select(col(cls.id).label("rid"), rn.label("rn")).where(*conds).subquery()
+        keep = select(inner.c.rid).where(inner.c.rn <= per_thread)
+        stmt = select(cls).where(col(cls.id).in_(keep)).order_by(stamp.desc(), col(cls.turn_index).desc())
+        grouped: dict[str, list[AIMemEdge]] = {}
+        for row in (await session.execute(stmt)).scalars().all():
+            tid = row.thread_id or ""
+            if not tid:
+                continue
+            bucket = grouped[tid] if tid in grouped else []
+            if len(bucket) < per_thread:
+                bucket.append(row)
+                grouped[tid] = bucket
+        for tid, bucket in grouped.items():
+            bucket.reverse()
+            grouped[tid] = bucket
+        return grouped
+
+    @classmethod
+    @with_read_session
+    async def list_active_facts_for_threads(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        thread_ids: Sequence[str],
+        *,
+        per_thread: int = 2,
+        dm_group_touch_entity_ids: Collection[str] | None = None,
+    ) -> dict[str, list["AIMemEdge"]]:
+        """单条窗口函数查询批量取多条故事线关联的非里程碑事实（供空摘要兜底与故事线展开）。
+
+        含 staging/contradicted 边（仅剔除 superseded/retracted），调用方渲染时必须带状态前缀。
+        私聊传 ``dm_group_touch_entity_ids`` 将按人过滤下推至窗口分区前，避免他人边挤占本人配额。
+        """
+        valid_scopes = [sk for sk in scope_keys if sk]
+        valid_tids = list(dict.fromkeys(tid for tid in thread_ids if tid))
+        if not valid_scopes or not valid_tids or per_thread <= 0:
+            return {}
+        now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+        stamp = func.coalesce(col(cls.event_at), col(cls.valid_at))
+        rn = func.row_number().over(
+            partition_by=col(cls.thread_id),
+            order_by=[stamp.desc(), col(cls.turn_index).desc()],
+        )
+        conds: list[ColumnElement[bool]] = [
+            _as_bool_expr(col(cls.scope_key).in_(valid_scopes)),
+            _as_bool_expr(col(cls.thread_id).in_(valid_tids)),
+            _as_bool_expr(col(cls.edge_kind) != "milestone"),
+            _as_bool_expr(col(cls.invalid_at).is_(None)),
+            _as_bool_expr(or_(col(cls.expired_at).is_(None), col(cls.expired_at) > now_naive)),
+            _as_bool_expr(col(cls.resolution_state).notin_(["superseded", "retracted"])),
+        ]
+        dm_cond = cls._dm_group_touch_cond(dm_group_touch_entity_ids)
+        if dm_cond is not None:
+            conds.append(dm_cond)
+        inner = select(col(cls.id).label("rid"), rn.label("rn")).where(*conds).subquery()
+        keep = select(inner.c.rid).where(inner.c.rn <= per_thread)
+        stmt = select(cls).where(col(cls.id).in_(keep)).order_by(stamp.desc(), col(cls.turn_index).desc())
+        grouped: dict[str, list[AIMemEdge]] = {}
+        for row in (await session.execute(stmt)).scalars().all():
+            tid = row.thread_id or ""
+            if not tid:
+                continue
+            bucket = grouped[tid] if tid in grouped else []
+            if len(bucket) < per_thread:
+                bucket.append(row)
+                grouped[tid] = bucket
+        return grouped
 
     @classmethod
     @with_read_session

@@ -972,6 +972,29 @@ def test_cognition_rendering_and_hub_selection(tmp_path: Path, monkeypatch: pyte
         assert len(ordered_pages) >= 2 and all(
             sum(len(h.render_line(i + 1)) for i, h in enumerate(p)) <= 2050 for p in ordered_pages
         )
+        # 故事线单页至多让位至少 3 槽给事实/偏好，避免旧故事线占满 OTHER_PAGE=6 挤掉近期事实
+        six_threads = [
+            CognitiveHit(
+                kind=CogKind.THREAD, id=f"th_{i}", title=f"旧线{i}", summary="摘要", score=0.8, high_confidence=True
+            )
+            for i in range(6)
+        ]
+        two_facts = [
+            CognitiveHit(
+                kind=CogKind.FACT,
+                id=f"f_recent_{i}",
+                title=f"近期事实{i}",
+                summary="",
+                score=0.75,
+                high_confidence=True,
+            )
+            for i in range(2)
+        ]
+        mixed_pages = line_pages([*six_threads, *two_facts])
+        p1_ids = [h.id for h in mixed_pages[0]]
+        assert "f_recent_0" in p1_ids and "f_recent_1" in p1_ids and len(p1_ids) == 6
+        only_th_pages = line_pages(six_threads)
+        assert len(only_th_pages) == 1 and len(only_th_pages[0]) == 6
 
         clear_entity_index()
         try:

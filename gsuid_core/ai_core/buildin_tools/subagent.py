@@ -1,7 +1,7 @@
 """Subagent 委派工具模块。
 
 - ``create_subagent(task=..., agent_profile=...)``：
-  * 内部轻量节点（``internal_reporter`` / ``memory_curator`` / ``scheduler_assistant``）
+  * 内部轻量节点（``memory_curator`` / ``scheduler_assistant``）
     同步直跑，避免在看板堆无产物查询卡；
   * 其余能力代理转为单节点 Kanban 叶子根树（生产路径异步回灌主人格，``TEST`` 同步等到终态）。
 - ``summarize_long_input``：内核超长用户输入纯文本摘要防护。

@@ -29,6 +29,10 @@ _INTERNAL_DATA_TOOLS: List[str] = [
     "record_list",
     "record_summary",
     "search_cognition",
+    "get_period_overview",
+    "lookup_person_memory",
+    "search_turns",
+    "read_session",
     "read_handle",
     "list_persisted_outputs",
 ]

@@ -268,14 +268,15 @@ def read_chat_history_text(
     if not records:
         return (
             f"{label} 最近12小时没有留下发言。"
-            "如需查看更早历史或跨天/跨月回顾，请改用 search_cognition(intent='broad_summary') 或 search_turns。"
+            "如需查看更早历史或跨期统计，请改用 get_period_overview、"
+            "search_cognition(intent='broad_summary') 或 search_turns。"
         )
     needle = query.strip()
     clock = at.strip()
     if not needle and not clock:
         return (
             f"{label} · 最近12小时 {len(records)} 条。用 query 搜原文，或 at=HH:MM 看前后一段时间。"
-            "超过12小时的历史请用 search_cognition 或 search_turns。"
+            "超过12小时的历史请用 get_period_overview、search_cognition 或 search_turns。"
         )
     moment = time.time() if now is None else now
     center: float | None = None
@@ -296,11 +297,11 @@ def read_chat_history_text(
         if center is not None and not needle:
             return (
                 f"{label} 这个时间附近没有发言（本工具仅保留最近12小时内存缓冲，"
-                "查更早记录请用 search_cognition(intent='broad_summary') 或 search_turns）。"
+                "查更早记录请用 get_period_overview、search_cognition(intent='broad_summary') 或 search_turns）。"
             )
         return (
             f"{label} 最近12小时内没有命中。换个词、用 at=HH:MM 指定时间，"
-            "或改用 search_cognition / search_turns 查更早历史。"
+            "或改用 get_period_overview / search_cognition / search_turns 查更早历史。"
         )
     shown = [_clip_hit_record(rec, needle) for rec in picked]
     body = render_window(shown, session_id=target.session_id, bot_id=str(target.bot_id or ""))
@@ -325,8 +326,8 @@ async def read_chat_history(
 ) -> str:
     """仅在内存里最近 12 小时的群或私聊记录中搜索，不一次读出全部。
 
-    超过 12 小时的过往聊天、跨天/跨月回顾或年度总结请改用 ``search_cognition(intent="broad_summary")``
-    或 ``search_turns``，不要反复用本工具翻找历史日期。
+    超过 12 小时的过往聊天、跨期统计或阶段回顾请改用 ``get_period_overview``、
+    ``search_cognition(intent="broad_summary")`` 或 ``search_turns``，不要反复用本工具翻找历史日期。
     session_id 留空是当前会话。``list`` 只列会话和条数。
     ``group:群号`` / ``private:用户ID`` 指定会话。群聊仅查本群，私聊仅查本人私聊及各群与本人相关片段。
     query 按原文搜；at 用 HH:MM 或 YYYY-MM-DD HH:MM，看该时刻前后 radius_minutes 分钟。

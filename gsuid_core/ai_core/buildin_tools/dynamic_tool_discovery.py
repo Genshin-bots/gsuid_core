@@ -17,7 +17,11 @@ from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 from gsuid_core.ai_core.rag.tools import search_tools_by_domain
 from gsuid_core.ai_core.control.lines import FIND_TOOLS_GAP_NOTE
-from gsuid_core.ai_core.buildin_tools.visibility import mark_find_tools_recalled
+from gsuid_core.ai_core.buildin_tools.visibility import (
+    mark_find_tools_recalled,
+    exit_call_tool_direct_invoke,
+    enter_call_tool_direct_invoke,
+)
 from gsuid_core.ai_core.buildin_tools.find_tools_rank import (
     RankedHit,
     tool_brief,
@@ -287,15 +291,20 @@ async def _matched_capability_node_ids(need: str, *, limit: int = 5) -> list[str
     return ids
 
 
+_CORE_PINNABLE_MEMORY_DOMAINS: frozenset[str] = frozenset({"记忆概览", "记忆时间线", "用户档案"})
+_TIMELINE_RECALL_TOOLS: frozenset[str] = frozenset({"search_turns", "read_session", "recall_session"})
+
+
 def _pin_core_state_tools(generic_tools: Sequence[RankedHit]) -> list[str]:
-    """未锁定业务插件时，保底已词面命中的核心状态域工具，避免被弱相关插件误吞。"""
+    """未锁定业务插件时，保底已词面命中的核心状态/记忆域工具，避免被弱相关插件误吞。"""
     from gsuid_core.ai_core.register import find_tool_base
     from gsuid_core.ai_core.tool_health import STATE_DRIVEN_FAMILY_DOMAINS
 
+    pinnable_domains = STATE_DRIVEN_FAMILY_DOMAINS | _CORE_PINNABLE_MEMORY_DOMAINS
     matched = [
         hit
         for hit in generic_tools
-        if (tb := find_tool_base(hit.name)) is not None and tb.capability_domain in STATE_DRIVEN_FAMILY_DOMAINS
+        if (tb := find_tool_base(hit.name)) is not None and tb.capability_domain in pinnable_domains
     ]
     matched.sort(key=lambda h: h.score, reverse=True)
     return [h.name for h in matched[:3]]
@@ -543,11 +552,16 @@ async def find_tools(
                 )
             except TypeError:
                 run_ctx = ctx
+            # 时间线工具仅在探活时临时绕过 visible_when，真正入 plan 后再解锁，避免误暴露。
+            probe_token = enter_call_tool_direct_invoke() if tool.name in _TIMELINE_RECALL_TOOLS else None
             try:
                 tool_def = await tool.prepare_tool_def(run_ctx)
             except Exception as e:
                 logger.debug(t("log.ai.find_tools_prepare_treated_unavailable_fail", p0=tool.name, e=e))
                 tool_def = None
+            finally:
+                if probe_token is not None:
+                    exit_call_tool_direct_invoke(probe_token)
             if not tool_def:
                 hidden_names.append(tool.name)
                 continue
@@ -670,6 +684,9 @@ async def find_tools(
             return miss
 
         loaded_names = plan.loadable_tool_names()
+        for lname in loaded_names:
+            if lname in _TIMELINE_RECALL_TOOLS:
+                mark_find_tools_recalled(ctx.deps, lname)
         ctx.deps.dynamic_tool_names.update(loaded_names)
         stale = _record_find_tools_round(ctx.deps.extra, plan.fingerprint())
         logger.info(

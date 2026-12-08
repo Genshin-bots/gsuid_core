@@ -597,6 +597,54 @@ class CoreDataAnalysis(BaseIDModel, table=True):
         return {str(name): int(total or 0) for name, total in rows if name}
 
     @classmethod
+    @with_read_session
+    async def get_target_period_commands(
+        cls,
+        session: AsyncSession,
+        data_type: DataType,
+        target_id: str,
+        start_date: ymddate,
+        end_date: ymddate,
+        limit: int = 10,
+    ) -> Tuple[str, str, int, List[Tuple[str, int]]]:
+        """按群或个人汇总区间内高频插件指令及实际覆盖起止日期。"""
+        tid = (target_id or "").strip()
+        if not tid or limit <= 0:
+            return "", "", 0, []
+        conds = (
+            col(cls.data_type) == data_type,
+            col(cls.target_id) == tid,
+            col(cls.date) >= start_date,
+            col(cls.date) <= end_date,
+        )
+        span_row = (
+            await session.execute(
+                select(
+                    func.min(col(cls.date)),
+                    func.max(col(cls.date)),
+                    func.coalesce(func.sum(col(cls.command_count)), 0),
+                ).where(*conds)
+            )
+        ).first()
+        if span_row is None or span_row[0] is None:
+            return "", "", 0, []
+        min_d = span_row[0].strftime("%Y-%m-%d") if isinstance(span_row[0], ymddate) else str(span_row[0])[:10]
+        max_d = span_row[1].strftime("%Y-%m-%d") if isinstance(span_row[1], ymddate) else str(span_row[1])[:10]
+        total_cnt = int(span_row[2] or 0)
+        cmd_sum = func.coalesce(func.sum(col(cls.command_count)), 0)
+        top_stmt = (
+            select(col(cls.command_name), cmd_sum)
+            .where(*conds)
+            .group_by(col(cls.command_name))
+            .order_by(cmd_sum.desc())
+            .limit(limit)
+        )
+        top_cmds: List[Tuple[str, int]] = [
+            (str(name), int(cnt or 0)) for name, cnt in (await session.execute(top_stmt)).all() if name
+        ]
+        return min_d, max_d, total_cnt, top_cmds
+
+    @classmethod
     @with_session
     async def purge_uuid4_command_names(
         cls,

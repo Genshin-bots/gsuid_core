@@ -63,13 +63,12 @@ register_agent_node(
 > 旧 `CapabilityAgentProfile` / `register_capability_agent` 仍兼容但已废弃（下个大版本移除）；新代码只用 `AgentNode`。
 > 预算不在节点上：全局 `task_max_iterations` / `task_max_tokens`。
 
-## 14.3 框架内置节点（5 通用 + 内部评估器）
+## 14.3 框架内置节点（4 通用 + 内部评估器）
 
 | node_id | 职责 | 出图？ |
 |---------|------|--------|
 | `research_agent` | 外部检索 → **事实包**（来源+时点） | 否 → 主人格再派 `render_agent` |
 | **`render_agent`** | 已给定事实包 → 美观 HTML/卡片图 | **是**（持有 `render_*`） |
-| `internal_reporter` | 内部库报告 | 可短 md 图 |
 | `memory_curator` | 记忆维护 | 否 |
 | `scheduler_assistant` | 定时任务 | 否 |
 | `capability_evaluator` | 仅评估用 | — |

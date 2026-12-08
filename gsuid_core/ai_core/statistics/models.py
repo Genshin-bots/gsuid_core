@@ -18,9 +18,10 @@ AI Core Statistics 数据库模型
 import time
 from typing import List, Optional
 from datetime import datetime
+from dataclasses import dataclass
 
 from sqlmodel import Field, col, and_, select
-from sqlalchemy import Index, UniqueConstraint, func
+from sqlalchemy import Index, UniqueConstraint, func, select as sa_select, distinct
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gsuid_core.utils.database.base_models import BaseIDModel, with_session, with_read_session
@@ -381,6 +382,20 @@ class AITokenUsageByModel(BaseIDModel, table=True):
         return True
 
 
+@dataclass(frozen=True)
+class ActivityPeriodSummary:
+    """时间窗内的群组或个人活跃聚合结果（纯 SQL 汇总）。"""
+
+    min_date: str
+    max_date: str
+    active_days: int
+    active_users: int
+    total_messages: int
+    total_ai_interactions: int
+    monthly_totals: list[tuple[str, int, int]]
+    top_users: list[tuple[str, int, int]]
+
+
 class AIGroupUserActivityStats(BaseIDModel, table=True):
     """
     群组/用户活跃统计
@@ -457,6 +472,82 @@ class AIGroupUserActivityStats(BaseIDModel, table=True):
         for group_id, user_id, ai_cnt, msg_cnt in result.all():
             rows.append((str(group_id or ""), str(user_id or ""), int(ai_cnt or 0), int(msg_cnt or 0)))
         return rows
+
+    @classmethod
+    @with_read_session
+    async def get_period_summary(
+        cls,
+        session: AsyncSession,
+        start_date: str,
+        end_date: str,
+        *,
+        group_id: str = "",
+        user_id: str = "",
+        top_n: int = 10,
+    ) -> ActivityPeriodSummary:
+        """闭区间内按群组或个人做纯 SQL 周期汇总（覆盖区间、按月趋势与活跃榜）。"""
+        if not group_id and not user_id:
+            return ActivityPeriodSummary("", "", 0, 0, 0, 0, [], [])
+        conds = [col(cls.date) >= start_date, col(cls.date) <= end_date]
+        if group_id:
+            conds.append(col(cls.group_id) == group_id)
+        if user_id:
+            conds.append(col(cls.user_id) == user_id)
+
+        tot_stmt = sa_select(
+            func.min(col(cls.date)),
+            func.max(col(cls.date)),
+            func.count(distinct(col(cls.date))),
+            func.count(distinct(col(cls.user_id))),
+            func.coalesce(func.sum(col(cls.message_count)), 0),
+            func.coalesce(func.sum(col(cls.ai_interaction_count)), 0),
+        ).where(and_(*conds))
+        tot_row = (await session.execute(tot_stmt)).first()
+        if tot_row is None or not tot_row[0]:
+            return ActivityPeriodSummary("", "", 0, 0, 0, 0, [], [])
+
+        month_col = func.substr(col(cls.date), 1, 7)
+        month_stmt = (
+            select(
+                month_col,
+                func.coalesce(func.sum(col(cls.message_count)), 0),
+                func.coalesce(func.sum(col(cls.ai_interaction_count)), 0),
+            )
+            .where(and_(*conds))
+            .group_by(month_col)
+            .order_by(month_col.asc())
+        )
+        monthly: list[tuple[str, int, int]] = [
+            (str(m or ""), int(mc or 0), int(ac or 0)) for m, mc, ac in (await session.execute(month_stmt)).all() if m
+        ]
+
+        top_users: list[tuple[str, int, int]] = []
+        if group_id and not user_id and top_n > 0:
+            msg_sum = func.coalesce(func.sum(col(cls.message_count)), 0)
+            ai_sum = func.coalesce(func.sum(col(cls.ai_interaction_count)), 0)
+            top_stmt = (
+                select(col(cls.user_id), msg_sum, ai_sum)
+                .where(and_(*conds))
+                .group_by(col(cls.user_id))
+                .order_by(msg_sum.desc(), ai_sum.desc())
+                .limit(top_n)
+            )
+            top_users = [
+                (str(uid or ""), int(mc or 0), int(ac or 0))
+                for uid, mc, ac in (await session.execute(top_stmt)).all()
+                if uid
+            ]
+
+        return ActivityPeriodSummary(
+            min_date=str(tot_row[0] or ""),
+            max_date=str(tot_row[1] or ""),
+            active_days=int(tot_row[2] or 0),
+            active_users=int(tot_row[3] or 0),
+            total_messages=int(tot_row[4] or 0),
+            total_ai_interactions=int(tot_row[5] or 0),
+            monthly_totals=monthly,
+            top_users=top_users,
+        )
 
     @classmethod
     @with_session

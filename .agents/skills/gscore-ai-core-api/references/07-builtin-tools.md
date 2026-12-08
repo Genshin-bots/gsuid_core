@@ -202,7 +202,7 @@ async def read_handle(
 
 实现在 `planning/tool_output_tools.py`，启动时随 planning 注册，**不是**
 `read_persisted_output` 别名。`to_` / `sa_` / `res_` / `img_` / `dlg_` /
-`kb_plugin` / `kb_kbdoc` 都走这里；落盘属主 ACL 在句柄解析层。
+`note:` / `journal:` / `thread:` / `kb_plugin:` / `kb_kbdoc:` 都走这里；落盘属主、手账与故事线 ACL 在句柄解析层（私聊读群 `thread:` 仅限参与人并自动裁剪他人原话）。
 列举 / grep 落盘、`search_image`、`search_meme`、`artifact_get` 对主人格
 `visible_when=visible_to_capability_only`；主人格深读只留 `read_handle`。
 
@@ -381,6 +381,34 @@ async def set_user_favorability(
 
 主人格没有 `send_meme` 工具。要发表情，在回复里单独写一行 `<meme:情绪>` 或 `<meme:情绪 场景>`。
 呈现层解析标记、选图并发送。历史写成 `[表情:情绪]`。
+
+### `get_period_overview` — 通用周期概览（纯 SQL 聚合）
+
+```python
+@ai_tools(category="common", capability_domain="记忆概览", code_callable=True)
+async def get_period_overview(
+    ctx: RunContext[ToolContext],
+    start_date: str = "",          # YYYY-MM-DD，留空默认 end_date 往前 30 天
+    end_date: str = "",            # YYYY-MM-DD，留空默认今天
+    user_id: str = "",             # 可选，本群某成员 UID 或昵称；私聊仅限本人
+    top_n: int = 10,               # 榜单上限（1–20）
+) -> str
+```
+
+纯 SQL 汇总时间窗内各数据源真实覆盖区间、活跃趋势与成员排行（`AIGroupUserActivityStats`）、高频指令（`CoreDataAnalysis`，群内查单人自动跳过防跨群泄露）、按重要度排序的核心故事线与里程碑（附 `thread:<id>` 句柄）、高频热议实体及手账归档索引（附 `journal:` 句柄）。同时纳入 `INTERNAL_DATA_PACK` 供需要内部只读数据的插件节点复用。
+
+### `lookup_person_memory` — 群成员 / 个人长期档案
+
+```python
+@ai_tools(category="common", capability_domain="用户档案", code_callable=True)
+async def lookup_person_memory(
+    ctx: RunContext[ToolContext],
+    person_query: str,             # 昵称、外号、UID 或「我」
+    include_history: bool = False, # 是否含已更新/已撤回记录与归档故事线
+) -> str
+```
+
+群聊仅查本群成员（附近一年活跃统计、属性/关系/传闻及关联故事线里程碑与 `thread:` 句柄）；私聊仅查本人跨群档案；查询机器人自身账号 ID 时返回自身账号说明。
 
 ### `collect_meme` — 收藏表情包
 
@@ -605,8 +633,8 @@ Persona 与能力代理**同构为一个 `AgentNode` 定义**（`gsuid_core.ai_c
 评估节点覆盖，再调 `register_kanban_task` 创建根 + 子任务；每个子任务由
 `agent_profile`（即 `node_id`）指定的节点推进，完成后回灌主人格会话统一交付。
 
-框架内置 **5** 个通用节点：`research_agent` / **`render_agent`** /
-`internal_reporter` / `memory_curator` / `scheduler_assistant`。
+框架内置 **4** 个通用节点：`research_agent` / **`render_agent`** /
+`memory_curator` / `scheduler_assistant`。
 `capability_evaluator` 仅服务评估，插件勿覆盖。代码工程节点（如 `GsCoder` 的 `coder_agent`）
 与业务节点（如 `stock_agent` / `stock_report_agent`）均由插件注册。
 

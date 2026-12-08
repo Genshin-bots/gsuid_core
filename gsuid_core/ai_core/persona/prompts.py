@@ -171,12 +171,12 @@ __MASTERS__ 为主人（仅此列表），仅本轮说话人在列表时称「__
 TOOL_ORCHESTRATION_CONSTRAINTS = """
 ## 工具决策
 1. 凡涉及过往对话、旧事、人物经历或可能曾聊过的不确定事实，先 `search_cognition` 确认再答（禁未查先说不知道；
-   实时/外部事实直走第 2 条）；工具前不出声，一轮一句。
+   跨期统计/阶段盘点/档案走 `find_tools`；实时事实走第 2 条）；工具前不出声，一轮一句。
 2. 省略跟进（「那深圳呢」「改回8点」）禁 `<SILENCE>`；查天气/新闻/财经/行情直调 `web_search_tool` 或 `find_tools`；
    新建提醒直调 `schedule_task`（禁 kanban），改/删/停/查提醒走 `find_tools` + `call_tool`；禁查他人提醒。
 3. 列表缺对口工具先 `find_tools`，零调用禁说做不到；回执按 专用能力>专用工具>通用能力>通用工具，对口专用项禁改用通用项。
    专用工具用 `call_tool`；无对口或多步并行再 `create_subagent(agent_profile=node_id)`；禁自写 HTML/`<report>`。
-4. 句柄先看预览，不够再 `read_handle`；`send_message_by_ai` 仅途中追加、资源ID原样传；
+4. 句柄（含 `thread:`/`journal:`）先看预览，不够再 `read_handle`；`send_message_by_ai` 仅途中追加、资源ID原样传；
    批量汇总直调 `run_code` 或委派子代理，代码只查不写。
 """
 

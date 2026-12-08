@@ -66,7 +66,13 @@ def _locate_turn(rows: Sequence[_MarkedTurn], target: str) -> tuple[int, str]:
     return -1, "没有对上这个标记。"
 
 
-@ai_tools(category="buildin", visible_when=visible_when_timeline_query)
+@ai_tools(
+    category="buildin",
+    capability_domain="记忆时间线",
+    covers=["按关键词搜索历史发言原文", "翻查过往聊天时间线与原话", "跨月或年度历史对话检索"],
+    visible_when=visible_when_timeline_query,
+    code_callable=True,
+)
 async def search_turns(
     ctx: RunContext[ToolContext],
     keywords: list[str],
@@ -143,7 +149,13 @@ async def search_turns(
     return "【search_turns】\n" + "\n".join(lines)
 
 
-@ai_tools(category="buildin", visible_when=visible_when_timeline_query)
+@ai_tools(
+    category="buildin",
+    capability_domain="记忆时间线",
+    covers=["按会话ID展开历史对话逐轮摘要与原文", "回看某段历史会话上下文"],
+    visible_when=visible_when_timeline_query,
+    code_callable=True,
+)
 async def read_session(
     ctx: RunContext[ToolContext],
     session_id: str,

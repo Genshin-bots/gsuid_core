@@ -23,6 +23,7 @@ from gsuid_core.ai_core.memory.retrieval.lexical_query import (
     query_overlaps_text,
     text_has_query_needles,
 )
+from gsuid_core.ai_core.memory.retrieval.thread_recall import sample_equidistant as _sample_equidistant
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,14 +61,6 @@ class _HitBag:
 
     def result(self, limit: int | None = None) -> _BackendResult:
         return (self.ids[:limit] if limit is not None else self.ids), self.hits
-
-
-def _sample_equidistant(items: Sequence[_ItemT], cap: int) -> list[_ItemT]:
-    """按序列长度等距抽样至多 ``cap`` 项，保留首尾覆盖。"""
-    if len(items) <= cap:
-        return list(items)
-    step = (len(items) - 1) / max(1, cap - 1)
-    return [items[i] for i in sorted({int(round(j * step)) for j in range(cap)}) if 0 <= i < len(items)]
 
 
 def _speaker_boundary_pattern(uid: str) -> str:
@@ -1085,9 +1078,15 @@ async def _append_thread_hits(
     fallback_bag: _HitBag | None = None,
 ) -> None:
     """检索全状态长线故事线（含 archived；私聊严格仅放行本人参与线）。"""
+    from gsuid_core.ai_core.memory.privacy import resolve_user_entity_ids
     from gsuid_core.utils.database.base_models import async_maker
-    from gsuid_core.ai_core.memory.database.models import AIMemThread
+    from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemThread
     from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens
+    from gsuid_core.ai_core.memory.retrieval.thread_recall import (
+        format_utc_local_day,
+        compose_thread_summary,
+        filter_dm_thread_edges,
+    )
 
     if async_maker is None:
         return
@@ -1123,19 +1122,70 @@ async def _append_thread_hits(
         seen_tids = {th.id for _, th in direct_picked}
         ordered_pool = eligible_threads if memory_intent == "broad_summary" else list(reversed(eligible_threads))
         rest = [th for th in ordered_pool if th.id not in seen_tids]
-        sampled = _sample_equidistant(rest, cap - len(direct_picked))
+        # 优先抽样有里程碑/摘要/多条片段的主干线，不足时再用其余线补齐。
+        rich = [th for th in rest if th.milestone_count > 0 or th.summary.strip() or th.episode_count >= 2]
+        pool = rich if len(rich) >= cap - len(direct_picked) else rest
+        sampled = _sample_equidistant(pool, cap - len(direct_picked))
         fallback_picked = [(0.70, th) for th in sampled]
+
+    all_picked = [*direct_picked, *fallback_picked]
+    picked_tids = [th.id for _, th in all_picked]
+    picked_scopes = list(dict.fromkeys(th.scope_key for _, th in all_picked if th.scope_key))
+    dm_touch_filter: frozenset[str] | None = None
+    if scope.is_private:
+        dm_group_scopes = [sk for sk in picked_scopes if sk.startswith("group:")]
+        dm_user_eids = await resolve_user_entity_ids(uid, dm_group_scopes) if uid and dm_group_scopes else frozenset()
+        dm_touch_filter = dm_user_eids
+    else:
+        dm_user_eids = frozenset()
+    milestones_by_tid = await AIMemEdge.list_milestones_for_threads(
+        picked_scopes, picked_tids, per_thread=2, dm_group_touch_entity_ids=dm_touch_filter
+    )
+    if scope.is_private and milestones_by_tid:
+        milestones_by_tid = {
+            tid: filter_dm_thread_edges(edges, user_entity_ids=dm_user_eids, user_scope=user_scope)
+            for tid, edges in milestones_by_tid.items()
+        }
+    need_fb_tids = [
+        th.id
+        for _, th in all_picked
+        if (not th.summary.strip() or (scope.is_private and th.scope_key.startswith("group:")))
+        and (th.id not in milestones_by_tid or not milestones_by_tid[th.id])
+    ]
+    fallback_facts_by_tid = (
+        await AIMemEdge.list_active_facts_for_threads(
+            picked_scopes, need_fb_tids, per_thread=2, dm_group_touch_entity_ids=dm_touch_filter
+        )
+        if need_fb_tids
+        else {}
+    )
+    if scope.is_private and fallback_facts_by_tid:
+        fallback_facts_by_tid = {
+            tid: filter_dm_thread_edges(edges, user_entity_ids=dm_user_eids, user_scope=user_scope)
+            for tid, edges in fallback_facts_by_tid.items()
+        }
 
     def _emit_threads(target: _HitBag, items: Sequence[tuple[float, AIMemThread]]) -> None:
         for sc, th in items:
+            ms_list = milestones_by_tid[th.id] if th.id in milestones_by_tid else ()
+            fb_list = fallback_facts_by_tid[th.id] if th.id in fallback_facts_by_tid else ()
+            hide_group_summary = scope.is_private and th.scope_key.startswith("group:")
+            rich_summary = compose_thread_summary(
+                "" if hide_group_summary else th.summary,
+                milestones=ms_list,
+                fallback_facts=fb_list,
+                episode_count=th.episode_count,
+                max_chars=220,
+            )
             target.add(
                 CognitiveHit(
                     kind=CogKind.THREAD,
                     id=f"thread_{th.id}",
                     title=f"[{th.status}] {_render_scoped_text(scope, th.scope_key, th.title)}",
-                    summary=th.summary or f"共 {th.episode_count} 条记录",
+                    summary=rich_summary,
                     score=round(sc, 4),
-                    as_of=th.last_at.strftime("%Y-%m-%d") if th.last_at else "",
+                    as_of=format_utc_local_day(th.last_at),
+                    handle=f"thread:{th.id}",
                     source="memory_thread",
                 )
             )

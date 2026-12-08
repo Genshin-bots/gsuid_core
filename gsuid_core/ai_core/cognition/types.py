@@ -125,7 +125,14 @@ class CognitiveHit:
         # 片段无 title：40 字会切掉专名，800 字会把邻条闲聊整段摊开。
         # 入库文档摘录要留表格换行，240 字从开头切会把问到的行切掉。
         ingested = self.kind is CogKind.EPISODE and "【文档" in f"{self.title}{self.summary}"
-        body_budget = 3200 if ingested else (EPISODE_BODY_BUDGET if self.kind is CogKind.EPISODE else 160)
+        if ingested:
+            body_budget = 3200
+        elif self.kind is CogKind.EPISODE:
+            body_budget = EPISODE_BODY_BUDGET
+        elif self.kind is CogKind.THREAD:
+            body_budget = 220
+        else:
+            body_budget = 160
         raw_head = self.summary if ingested and self.summary else (self.title or self.summary)
         head_src = raw_head.strip() if ingested else raw_head.replace("\n", " ").strip()
         parts = [f"{index}. [{self.label}] {head_src[:body_budget]}"]

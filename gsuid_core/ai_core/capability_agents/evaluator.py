@@ -252,8 +252,8 @@ _EVALUATOR_PROMPT = """你是「能力评估代理（capability_evaluator）」�
      - ②周期执行（每次 fire 做一次）：对应业务画像，无业务画像时用 `research_agent`；
        关键工具为业务工具 + `record_append` / `record_update`；
        recurring_trigger **必填**（cron / interval）；not_before 空。
-     - ③期末汇总：`internal_reporter`；
-       关键工具 `record_list` + `record_summary` + `render_markdown_to_image`；
+     - ③期末汇总：`research_agent`；
+       关键工具 `record_list` + `record_summary`（仅查内部产出事实包，如需出图后续交 `render_agent`）；
        recurring_trigger 空；not_before **必填**（结算时刻 ISO）。
 
    **关于 recurring_trigger 怎么定**：必须**从用户描述的时段反推 cron**，不要

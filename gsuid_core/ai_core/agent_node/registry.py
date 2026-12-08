@@ -269,7 +269,6 @@ BUILTIN_ROSTER_NODE_IDS: frozenset[str] = frozenset(
     {
         "research_agent",
         "render_agent",
-        "internal_reporter",
         "scheduler_assistant",
     }
 )

@@ -308,9 +308,8 @@ async def register_kanban_task(
         register_kanban_task(  # ⓒ 一次性：截止日后用 not_before 自动派出
             goal="<任务简称> 最终汇总",
             subtasks=[
-                {"description": "record_list 拉流水 + record_summary 算关键指标 "
-                                "→ create_subagent(render_agent) 出报告图",
-                 "agent_profile": "internal_reporter",
+                {"description": "仅查内部 record_list 拉流水 + record_summary 算关键指标产出事实包",
+                 "agent_profile": "research_agent",
                  "not_before": "<结算时刻 ISO>"},
             ],
         )

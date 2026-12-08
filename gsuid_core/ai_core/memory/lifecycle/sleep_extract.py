@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone, timedelta
 
-from sqlmodel import col, select
+from sqlmodel import col, or_, select
+from sqlalchemy import exists
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,9 +14,55 @@ from gsuid_core.logger import logger
 from gsuid_core.ai_core.memory.identity import is_human_speaker_id
 
 _SLEEP_BATCH = 20
+_EMPTY_SUMMARY_BACKFILL_BATCH = 30
 # 故事线状态机流转阈值（唯一定义源，供 sleep_extract / consolidation_worker / v2.1 迁移共用）
 THREAD_DORMANT_HOURS = 72
 THREAD_ARCHIVE_DAYS = 14
+
+
+async def _synthesize_thread_summary(
+    session: AsyncSession,
+    scope_key: str,
+    thread_id: str,
+    *,
+    now_naive: datetime | None = None,
+) -> str:
+    """用最新里程碑优先、其次未过期活跃事实为无摘要故事线补全简介，仅取 active 边防传闻结晶。"""
+    from gsuid_core.ai_core.memory.database.models import AIMemEdge
+
+    cutoff = now_naive if now_naive is not None else datetime.now(timezone.utc).replace(tzinfo=None)
+    common_conds = (
+        col(AIMemEdge.scope_key) == scope_key,
+        col(AIMemEdge.thread_id) == thread_id,
+        col(AIMemEdge.invalid_at).is_(None),
+        col(AIMemEdge.resolution_state) == "active",
+        or_(col(AIMemEdge.expired_at).is_(None), col(AIMemEdge.expired_at) > cutoff),
+    )
+    ms_rows = (
+        (
+            await session.execute(
+                select(col(AIMemEdge.fact))
+                .where(*common_conds, col(AIMemEdge.edge_kind) == "milestone")
+                .order_by(col(AIMemEdge.valid_at).desc())
+                .limit(2)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    facts = [str(f).strip() for f in ms_rows if isinstance(f, str) and f.strip()]
+    if not facts:
+        edge_rows = (
+            (
+                await session.execute(
+                    select(col(AIMemEdge.fact)).where(*common_conds).order_by(col(AIMemEdge.valid_at).desc()).limit(2)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        facts = [str(f).strip() for f in edge_rows if isinstance(f, str) and f.strip()]
+    return "；".join(facts)[:140] if facts else ""
 
 
 async def _apply_thread_status_transition(
@@ -27,31 +74,22 @@ async def _apply_thread_status_transition(
     archive_cutoff: datetime,
 ) -> str:
     """对单条故事线执行 active→dormant(72h)→archived(14d) 状态流转；返回新状态或空串。"""
-    from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemThread
+    from gsuid_core.ai_core.memory.database.models import AIMemThread
 
     if not isinstance(th, AIMemThread):
         return ""
     if last_at < archive_cutoff:
         if not (th.summary or "").strip():
-            facts = [
-                str(f).strip()
-                for f in (
-                    await session.execute(
-                        select(col(AIMemEdge.fact))
-                        .where(col(AIMemEdge.thread_id) == th.id, col(AIMemEdge.invalid_at).is_(None))
-                        .order_by(col(AIMemEdge.valid_at).desc())
-                        .limit(2)
-                    )
-                )
-                .scalars()
-                .all()
-                if isinstance(f, str) and f.strip()
-            ]
-            if facts:
-                th.summary = "；".join(facts)[:120]
+            synthesized = await _synthesize_thread_summary(session, th.scope_key, th.id)
+            if synthesized:
+                th.summary = synthesized
         th.status = "archived"
         return "archived"
     if th.status == "active" and last_at < dormant_cutoff:
+        if not (th.summary or "").strip():
+            synthesized = await _synthesize_thread_summary(session, th.scope_key, th.id)
+            if synthesized:
+                th.summary = synthesized
         th.status = "dormant"
         return "dormant"
     return ""
@@ -61,9 +99,10 @@ async def transition_threads(scope_key: str | None = None) -> tuple[int, int]:
     """统一故事线状态机流转（零物理删除）；返回 ``(to_dormant, to_archived)``。"""
     from gsuid_core.utils.database.write_gate import sqlite_write_gate
     from gsuid_core.utils.database.base_models import async_maker
-    from gsuid_core.ai_core.memory.database.models import AIMemThread
+    from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemThread
 
     now_utc = datetime.now(timezone.utc)
+    now_naive = now_utc.replace(tzinfo=None)
     dormant_cutoff = now_utc - timedelta(hours=THREAD_DORMANT_HOURS)
     archive_cutoff = now_utc - timedelta(days=THREAD_ARCHIVE_DAYS)
     to_dormant = 0
@@ -89,7 +128,36 @@ async def transition_threads(scope_key: str | None = None) -> tuple[int, int]:
             elif new_state == "dormant":
                 session.add(th)
                 to_dormant += 1
-        if to_dormant or to_archived:
+        # 仅回填存在可合成活跃边的空摘要线，避免无边老线永久队头阻塞。
+        has_active_edge = exists(
+            select(col(AIMemEdge.id)).where(
+                col(AIMemEdge.scope_key) == col(AIMemThread.scope_key),
+                col(AIMemEdge.thread_id) == col(AIMemThread.id),
+                col(AIMemEdge.invalid_at).is_(None),
+                col(AIMemEdge.resolution_state) == "active",
+                or_(col(AIMemEdge.expired_at).is_(None), col(AIMemEdge.expired_at) > now_naive),
+            )
+        )
+        empty_stmt = (
+            select(AIMemThread)
+            .where(
+                col(AIMemThread.status).in_(["dormant", "archived"]),
+                col(AIMemThread.summary) == "",
+                has_active_edge,
+            )
+            .order_by(col(AIMemThread.last_at).desc())
+            .limit(_EMPTY_SUMMARY_BACKFILL_BATCH)
+        )
+        if scope_key:
+            empty_stmt = empty_stmt.where(col(AIMemThread.scope_key) == scope_key)
+        backfilled = 0
+        for th in (await session.execute(empty_stmt)).scalars().all():
+            synthesized = await _synthesize_thread_summary(session, th.scope_key, th.id, now_naive=now_naive)
+            if synthesized:
+                th.summary = synthesized
+                session.add(th)
+                backfilled += 1
+        if to_dormant or to_archived or backfilled:
             await session.commit()
     return to_dormant, to_archived
 

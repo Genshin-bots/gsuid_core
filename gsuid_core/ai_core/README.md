@@ -197,7 +197,7 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 
 | 文件 | 职责 |
 |---|---|
-| `profiles.py` | 内置节点（`research_agent` / `render_agent` / `internal_reporter` / `memory_curator` / `scheduler_assistant`）。 |
+| `profiles.py` | 内置节点（`research_agent` / `render_agent` / `memory_curator` / `scheduler_assistant`）。 |
 | `runner.py` | **`run_capability_agent(profile_id, task, ev, bot, session_id_suffix)`**：task-mode 实例化——身份核+交付边界叠加、packs+白名单装配、全局任务档预算（`task_max_iterations/tokens`）、绑 PlanRunContext、写 capability_agent 日志。 |
 | `delegation_contracts.py` | 主人格 / 能力代理 / render 的 **POST_TOOL 契约**（工具通道 vs 聊天通道）与 `tool_call_targets_render_agent`。 |
 | `evaluator.py` | "evaluate_agent_mesh_capability" 工具的实现——告诉主人格当前任务谁能干。 |

@@ -136,6 +136,9 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
   - 群成员档案按 SQL 直查 `masters` 称谓并与普通成员解析合并，多成员场景按人独立配额（近期保鲜 + 高频核心），避免高活跃群友挤空沉默成员；
   - 自身账号 ID 识别基于剥离说话人前的原句与 `member_query`，仅纯身份自查且含 `CogKind.ENTITY` 时短路（问历史/多主体继续常规检索）；
   - `broad_summary` 在由新到旧故事线上等距抽样并隔离至兜底池，`timeline_order` 维持由旧到新；支持 `archived` 故事线与 `CogKind.JOURNAL` 当前分片及月度归档检索；
+  - 故事线命中批量附带最新里程碑（空摘要自动用里程碑或关联事实兜底）并附 `thread:<id>` 句柄，可经 `read_handle("thread:<id>")` 按同群/私聊参与人隔离鉴权展开完整里程碑、关联事实与代表性片段（私聊读群线自动过滤非本人关联边、隐去群级摘要并裁剪他人发言）；
+  - 分页渲染将单页故事线占比限制为 `THREAD_PER_PAGE = 3`（有非故事线命中时），防止旧故事线占满 `OTHER_PAGE = 6` 挤掉近期事实；
+  - 跨期宏观统计与阶段回顾走按需工具 `get_period_overview`（`buildin_tools/memory_period.py`），纯 SQL 聚合 `AIGroupUserActivityStats`、`CoreDataAnalysis`、`AIMemThread`（按重要度排序含里程碑）、`AIMemEntity` 连接度与手账归档索引，明确声明各数据源实际覆盖日期区间并严守群/私隐私边界；
   - 召回正文统一经 `wrap_untrusted("memory_recall", ...)` 包裹，遵循 `contradicted` / `staging` / `superseded` / `retracted` 标记。
 
 ---
@@ -184,6 +187,9 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 | `classifier/turn_router.py` | `TurnRouteDecision` + 前置路由调用 + 结构退化 |
 | `kits/memory.py` | H05 极简事实注入与纯寒暄短路、`touch_accessed` 触发 |
 | `cognition/facade.py` | `search_cognition` 联邦检索、`entity_kind` 跨期图谱、`JOURNAL` 手账检索 |
+| `buildin_tools/memory_period.py` | `get_period_overview` 通用周期概览（纯 SQL 活跃/指令/故事线里程碑/热议实体/手账索引） |
+| `buildin_tools/memory_dossier.py` | `lookup_person_memory` 成员长期档案（含活跃统计、里程碑与 `thread:` 句柄） |
+| `planning/handle_resolver.py` | 统一句柄解析（含 `thread:<id>` 故事线深读与私聊发言裁剪） |
 | `memory/observer.py` | 富元数据观察、噪声/命令门控、环形窗口 |
 | `memory/ingestion/window_router.py` | Pass 1 话题分诊 |
 | `memory/ingestion/algebra.py` | Pass 2 五态代数 + 开放标签 + 偏好 + 线程里程碑 |
@@ -196,7 +202,7 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 | `memory/retrieval/relevance.py` | `is_pure_chitchat_query` 与统一相关度门 |
 | `memory/retrieval/thread_recall.py` | Thread / session 时间轴召回 |
 | `migrations/memory_entity_grounding_v1.py` | 存量实体开放标签接地、摘要压缩与边向量重嵌 |
-| `memory/lifecycle/sleep_extract.py` | 睡眠期补线程：无 Thread 的 session 归入故事线 |
+| `memory/lifecycle/sleep_extract.py` | 睡眠期维护故事线统计、休眠/归档流转及空摘要里程碑自愈回填 |
 | `memory/lifecycle/consolidation_worker.py` | 衰减、遗忘、容量裁剪、孤儿 GC、向量对账 |
 | `webconsole/ai_memory_api.py` & `ai_memory_curation.py` | 记忆控制台 API（虚拟分类 / 线程 / 五态边 / 实体治理） |
 

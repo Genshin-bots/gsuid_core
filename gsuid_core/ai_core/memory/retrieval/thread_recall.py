@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING, TypeVar, Sequence
+from datetime import datetime, timezone
 
 from gsuid_core.ai_core.memory.retrieval.types import Episode, MemoryEventCue
 from gsuid_core.ai_core.memory.retrieval.event_time import (
@@ -10,6 +12,21 @@ from gsuid_core.ai_core.memory.retrieval.event_time import (
     query_only_item_cap,
     temporal_search_query,
 )
+
+if TYPE_CHECKING:
+    from gsuid_core.ai_core.memory.database.models import AIMemEdge
+
+_SampleT = TypeVar("_SampleT")
+
+
+def sample_equidistant(items: Sequence[_SampleT], cap: int) -> list[_SampleT]:
+    """按序列长度等距抽样至多 ``cap`` 项，保留首尾覆盖。"""
+    if cap <= 0 or not items:
+        return []
+    if len(items) <= cap:
+        return list(items)
+    step = (len(items) - 1) / max(1, cap - 1)
+    return [items[i] for i in sorted({int(round(j * step)) for j in range(cap)}) if 0 <= i < len(items)]
 
 
 def _topic_query(query: str) -> str:
@@ -370,3 +387,98 @@ async def recall_span_threads(
     if episodes:
         episodes.sort(key=effective_event_at)
     return episodes, cues
+
+
+def format_utc_local_day(
+    dt: datetime | None,
+    *,
+    fmt: str = "%Y-%m-%d",
+    preserve_midnight: bool = False,
+) -> str:
+    """将库内 naive/aware UTC 时间转为本地时区日期串；纯零点日历日期按需保留原日。"""
+    if dt is None:
+        return ""
+    if (
+        preserve_midnight
+        and dt.tzinfo is None
+        and dt.hour == 0
+        and dt.minute == 0
+        and dt.second == 0
+        and dt.microsecond == 0
+    ):
+        return dt.strftime(fmt)
+    utc_dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return utc_dt.astimezone().strftime(fmt)
+
+
+def filter_dm_thread_edges(
+    edges: Sequence[AIMemEdge],
+    *,
+    user_entity_ids: frozenset[str],
+    user_scope: str = "",
+) -> list[AIMemEdge]:
+    """私聊读群故事线时仅保留连接本人实体的事实边，防同群他人事实泄露。"""
+    out: list[AIMemEdge] = []
+    for edge in edges:
+        sk = edge.scope_key or ""
+        if user_scope and sk == user_scope:
+            out.append(edge)
+        elif sk.startswith("group:"):
+            if edge.source_entity_id in user_entity_ids or edge.target_entity_id in user_entity_ids:
+                out.append(edge)
+        else:
+            out.append(edge)
+    return out
+
+
+def edge_state_tag(resolution_state: str) -> str:
+    """非 active 事实边的统一存疑/矛盾前缀；active 与未知态返回空。"""
+    from gsuid_core.ai_core.control.lines import MEMORY_RUMOR_DENIED_TAG, MEMORY_RUMOR_UNCONFIRMED_TAG
+
+    if resolution_state == "staging":
+        return MEMORY_RUMOR_UNCONFIRMED_TAG
+    if resolution_state == "contradicted":
+        return MEMORY_RUMOR_DENIED_TAG
+    return ""
+
+
+def compose_thread_summary(
+    summary: str,
+    *,
+    milestones: Sequence[AIMemEdge] = (),
+    fallback_facts: Sequence[AIMemEdge] = (),
+    episode_count: int = 0,
+    max_chars: int = 220,
+) -> str:
+    """合成故事线摘要：优先原摘要+里程碑；空摘要用里程碑或关联事实边兜底。非 active 边带存疑/矛盾前缀。"""
+    base = " ".join((summary or "").split()).strip()
+    ms_parts: list[str] = []
+    for edge in milestones:
+        fact = " ".join((edge.fact or "").split()).strip()
+        if not fact:
+            continue
+        if edge.event_at is not None:
+            stamp = format_utc_local_day(edge.event_at, fmt="%m-%d", preserve_midnight=True)
+        else:
+            stamp = format_utc_local_day(edge.valid_at, fmt="%m-%d")
+        tagged = f"{edge_state_tag(edge.resolution_state)}{fact}"
+        ms_parts.append(f"[{stamp}]{tagged}" if stamp else tagged)
+    if not base:
+        if ms_parts:
+            base = "；".join(ms_parts)
+            ms_parts = []
+        else:
+            fb_parts = [
+                f"{edge_state_tag(e.resolution_state)}{fact}"
+                for e in fallback_facts
+                if (fact := " ".join((e.fact or "").split()).strip())
+            ]
+            if fb_parts:
+                base = "；".join(fb_parts)
+    if base and ms_parts:
+        joined_ms = "；".join(ms_parts)
+        if joined_ms not in base:
+            return f"{base}｜里程碑: {joined_ms}"[:max_chars]
+    if base:
+        return base[:max_chars]
+    return f"共 {episode_count} 条记录"

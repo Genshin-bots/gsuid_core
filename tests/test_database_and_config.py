@@ -394,7 +394,7 @@ def test_task_model_override_routing(monkeypatch: pytest.MonkeyPatch) -> None:
             "meme_tagger": ["openai++Deleted", ""],
             "capability_agent": ["@low", ""],
             "capability_agent:render_agent": ["openai++Vision", ""],
-            "capability_agent:internal_reporter": ["openai++Deleted", ""],
+            "capability_agent:scheduler_assistant": ["openai++Deleted", ""],
             "broken": "not-a-list",
         },
     )
@@ -407,7 +407,7 @@ def test_task_model_override_routing(monkeypatch: pytest.MonkeyPatch) -> None:
         # 层级回退：独立覆盖优先；未覆盖或覆盖失效时回退父级 capability_agent
         ("high", "capability_agent:render_agent", ("openai++Vision", "", "config", None, None)),
         ("high", "capability_agent:research_agent", ("openai++Low", "", "level", "low", "capability_agent")),
-        ("high", "capability_agent:internal_reporter", ("openai++Low", "", "level", "low", "capability_agent")),
+        ("high", "capability_agent:scheduler_assistant", ("openai++Low", "", "level", "low", "capability_agent")),
     ]
     for level, kind, expected in route_cases:
         route = models.resolve_task_route(level, kind)

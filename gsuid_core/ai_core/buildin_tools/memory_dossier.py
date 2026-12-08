@@ -8,8 +8,8 @@
 
 from __future__ import annotations
 
-from typing import Sequence
-from datetime import datetime, timezone
+from typing import Mapping, Sequence
+from datetime import datetime, timezone, timedelta
 
 from sqlmodel import col, or_, desc, select
 from pydantic_ai import RunContext
@@ -28,6 +28,7 @@ from gsuid_core.ai_core.memory.privacy import (
     resolve_user_group_scopes,
 )
 from gsuid_core.ai_core.memory.identity import resolve_member_by_query
+from gsuid_core.ai_core.statistics.models import ActivityPeriodSummary, AIGroupUserActivityStats
 from gsuid_core.utils.database.base_models import async_maker
 from gsuid_core.ai_core.memory.database.models import (
     AIMemEdge,
@@ -38,8 +39,12 @@ from gsuid_core.ai_core.memory.retrieval.prompt_render import (
     _sensitive_fact_hit,
     _get_sensitive_extra_terms,
 )
+from gsuid_core.ai_core.memory.retrieval.thread_recall import (
+    compose_thread_summary,
+    filter_dm_thread_edges,
+)
 
-_SELF_QUERY_WORDS: frozenset[str] = frozenset({"我", "我自己", "自己", "本人", "me", "myself", "self"})
+SELF_QUERY_WORDS: frozenset[str] = frozenset({"我", "我自己", "自己", "本人", "me", "myself", "self"})
 
 
 def _fmt_date(edge: AIMemEdge) -> str:
@@ -56,6 +61,8 @@ def _render_entity_dossier(
     include_history: bool,
     is_private: bool,
     extra_sensitive: Sequence[str],
+    activity: ActivityPeriodSummary | None = None,
+    milestones_by_tid: Mapping[str, Sequence[AIMemEdge]] | None = None,
 ) -> str:
     aliases = entity.get_aliases()
     pending = [p["alias"] for p in entity.get_pending_aliases()]
@@ -68,6 +75,12 @@ def _render_entity_dossier(
         lines.append(f"- 外号/曾用名：{'、'.join(aliases)}")
     if pending:
         lines.append(f"- 待证实称呼：{'、'.join(pending)}")
+    if activity is not None and (activity.total_messages > 0 or activity.total_ai_interactions > 0):
+        lines.append(
+            f"- 近期活跃（{activity.min_date}~{activity.max_date}）："
+            f"活跃 {activity.active_days} 天，发言 {activity.total_messages} 条，"
+            f"AI 互动 {activity.total_ai_interactions} 次"
+        )
 
     attrs: list[str] = []
     rels: list[str] = []
@@ -120,10 +133,19 @@ def _render_entity_dossier(
         lines.append("- 历史变更/已撤回记录：\n" + "\n".join(histories[:8]))
 
     matched_threads: list[str] = []
+    ms_map = milestones_by_tid if milestones_by_tid is not None else {}
     for th in threads:
         if th.id in linked_tids or (uid and uid in th.get_participant_uids()):
-            summary = f" — {th.summary.strip()}" if th.summary.strip() else ""
-            matched_threads.append(f"  · [{th.status}] {th.title}{summary}")
+            ms_list = ms_map[th.id] if th.id in ms_map else ()
+            hide_group_summary = is_private and th.scope_key.startswith("group:")
+            digest = compose_thread_summary(
+                "" if hide_group_summary else th.summary,
+                milestones=ms_list,
+                episode_count=th.episode_count,
+                max_chars=180,
+            )
+            title = prefix_group_tag(th.scope_key, th.title) if is_private else th.title
+            matched_threads.append(f"  · [{th.status}] {title} — {digest}（深读: read_handle('thread:{th.id}')）")
             if len(matched_threads) >= 5:
                 break
     if matched_threads:
@@ -137,6 +159,12 @@ def _render_entity_dossier(
 @ai_tools(
     category="common",
     capability_domain="用户档案",
+    covers=[
+        "查询群成员或个人长期档案与外号",
+        "按昵称或用户ID总结某人历史发言与近况",
+        "查看某人参与的故事线与活跃统计",
+    ],
+    aliases=["人物档案", "群友档案", "发言总结", "个人画像"],
     code_callable=True,
 )
 async def lookup_person_memory(
@@ -144,9 +172,10 @@ async def lookup_person_memory(
     person_query: str,
     include_history: bool = False,
 ) -> str:
-    """按昵称、外号或账号查询群成员的结构化长期档案、外号表、传闻与关联故事线。
+    """按昵称、外号或账号查询群成员的结构化长期档案、活跃统计、外号表、传闻与关联故事线。
 
     群聊内仅查询本群成员（与他群物理隔离）；私聊内仅允许查询当前说话人本人的跨群自身档案。
+    返回的故事线 ``thread:...`` 句柄可用 ``read_handle`` 展开完整里程碑与代表性片段。
 
     Args:
         ctx: 工具执行上下文
@@ -165,11 +194,28 @@ async def lookup_person_memory(
 
     current_uid = str(ev.user_id).strip()
     group_id = str(ev.group_id).strip() if ev.group_id else ""
+    bot = ctx.deps.bot
+    bot_self_id = str(ev.bot_self_id or "").strip() or (str(bot.bot_self_id).strip() if bot is not None else "")
+    if bot_self_id and q == bot_self_id:
+        extra = ctx.deps.extra
+        pname = (
+            extra["persona_name"].strip()
+            if "persona_name" in extra and isinstance(extra["persona_name"], str) and extra["persona_name"].strip()
+            else "当前助手"
+        )
+        return (
+            f"【自身账号说明】\n"
+            f"- {pname}（UID: {bot_self_id}）是你自己的机器人账号，不在群成员档案表中。\n"
+            "- 如需回看自己的近期发言请查 read_chat_history；如需看生活手账请调 read_life_journal。"
+        )
     extra_sensitive = _get_sensitive_extra_terms()
+    today = datetime.now().date()
+    act_start = (today - timedelta(days=364)).strftime("%Y-%m-%d")
+    act_end = today.strftime("%Y-%m-%d")
 
     if group_id:
         scope_key = make_scope_key(ScopeType.GROUP, group_id)
-        if q.casefold() in _SELF_QUERY_WORDS:
+        if q.casefold() in SELF_QUERY_WORDS:
             me = await AIMemEntity.find_by_user_id(scope_key, current_uid)
             targets = [me] if me is not None else []
         else:
@@ -197,10 +243,22 @@ async def lookup_person_memory(
             if include_history
             else await AIMemThread.list_active_or_dormant(scope_key, limit=30)
         )
+        ms_by_tid = (
+            await AIMemEdge.list_milestones_for_threads([scope_key], [th.id for th in threads], per_thread=2)
+            if threads
+            else {}
+        )
 
         blocks: list[str] = []
         for ent in targets:
             ent_edges = [e for e in all_edges if e.source_entity_id == ent.id or e.target_entity_id == ent.id]
+            ent_act = (
+                await AIGroupUserActivityStats.get_period_summary(
+                    act_start, act_end, group_id=group_id, user_id=str(ent.user_id).strip(), top_n=0
+                )
+                if ent.user_id
+                else None
+            )
             blocks.append(
                 _render_entity_dossier(
                     ent,
@@ -210,6 +268,8 @@ async def lookup_person_memory(
                     include_history=include_history,
                     is_private=False,
                     extra_sensitive=extra_sensitive,
+                    activity=ent_act,
+                    milestones_by_tid=ms_by_tid,
                 )
             )
         return "【人物档案】\n" + "\n\n".join(blocks)
@@ -232,7 +292,7 @@ async def lookup_person_memory(
             .scalars()
             .all()
         )
-    own_surfaces = {current_uid.casefold()} | _SELF_QUERY_WORDS
+    own_surfaces = {current_uid.casefold()} | SELF_QUERY_WORDS
     for row in own_rows:
         own_surfaces.add(row.name.casefold())
         for al in row.get_aliases():
@@ -290,6 +350,20 @@ async def lookup_person_memory(
         qdrant_id=primary.qdrant_id or primary.id,
     )
     proxy.set_aliases(merged_aliases)
+    own_eids_set = frozenset(own_ids)
+    own_ms_by_tid = (
+        await AIMemEdge.list_milestones_for_threads(
+            all_scopes, [th.id for th in own_threads], per_thread=2, dm_group_touch_entity_ids=own_eids_set
+        )
+        if own_threads
+        else {}
+    )
+    if own_ms_by_tid:
+        own_ms_by_tid = {
+            tid: filter_dm_thread_edges(edges, user_entity_ids=own_eids_set, user_scope=ug_scope)
+            for tid, edges in own_ms_by_tid.items()
+        }
+    own_act = await AIGroupUserActivityStats.get_period_summary(act_start, act_end, user_id=current_uid, top_n=0)
     return "【个人跨群档案】\n" + _render_entity_dossier(
         proxy,
         edge_rows,
@@ -298,6 +372,8 @@ async def lookup_person_memory(
         include_history=include_history,
         is_private=True,
         extra_sensitive=extra_sensitive,
+        activity=own_act,
+        milestones_by_tid=own_ms_by_tid,
     )
 
 

@@ -19,6 +19,7 @@ from gsuid_core.ai_core.planning.handle_resolver import (
     ResolvedHandle,
     resolve_handle,
     format_resolved,
+    resolve_thread_handle,
 )
 from gsuid_core.ai_core.planning.tool_output_store import AIToolOutputRecord, load_payload_text
 
@@ -103,6 +104,25 @@ async def _handle_access_allowed(
             target_uid = resolved.scope_key[len("user:") :].strip()
             return not ev.group_id and bool(ev.user_id) and str(ev.user_id).strip() == target_uid
         return bool(ev.group_id) and str(ev.group_id) == resolved.scope_key
+    if resolved.source == "thread":
+        ev = ctx.deps.ev
+        if ev is None:
+            return True
+        sk = (resolved.scope_key or "").strip()
+        cur_gid = str(ev.group_id).strip() if ev.group_id else ""
+        cur_uid = str(ev.user_id).strip() if ev.user_id else ""
+        if sk.startswith("self:"):
+            return True
+        if sk.startswith("group:"):
+            target_gid = sk[len("group:") :].strip()
+            if cur_gid:
+                return cur_gid == target_gid
+            participants = {u.strip() for u in resolved.owner_user_id.split(",") if u.strip()}
+            return bool(cur_uid and cur_uid in participants)
+        if sk.startswith("user_global:"):
+            target_uid = sk[len("user_global:") :].strip()
+            return not cur_gid and bool(cur_uid) and cur_uid == target_uid
+        return False
     if resolved.source == "image" and resolved.id.startswith("img_"):
         return True
     if resolved.source in {"artifact", "image"}:
@@ -190,7 +210,13 @@ async def _read_single_handle(
         if query:
             return _extract_query_snippets(formatted, query)
         return formatted
-    resolved = await resolve_handle(hid)
+    if hid.startswith("thread:"):
+        ev = ctx.deps.ev
+        viewer_uid = str(ev.user_id).strip() if ev is not None and ev.user_id else ""
+        is_priv = ev is not None and not ev.group_id
+        resolved = await resolve_thread_handle(hid, viewer_user_id=viewer_uid, is_private=is_priv)
+    else:
+        resolved = await resolve_handle(hid)
     if resolved is None:
         return f"⚠️ 句柄不存在: {hid}"
     if not await _handle_access_allowed(resolved, ctx):
@@ -221,9 +247,9 @@ async def read_handle(
     query: str = "",
     source_seq: int = 0,
 ) -> str:
-    """读取句柄全文（to_/sa_/res_/img_/dlg_/note:/journal:/kb_*；支持 handle_ids 批量与 query 关键词窗口）。
+    """读取句柄全文（to_/sa_/res_/img_/dlg_/note:/journal:/thread:/kb_*；支持 handle_ids 批量与 query 关键词窗口）。
 
-    折叠产物须用本工具取全文，禁空口说只有句柄；长文按字符 offset/limit 分页；dlg_ 返子任务状态与产物。
+    折叠产物与故事线须用本工具取全文，禁空口说只有句柄；长文按字符 offset/limit 分页；dlg_ 返子任务状态与产物。
     """
     from gsuid_core.ai_core.buildin_tools.call_tool import bind_run_context_caller
 

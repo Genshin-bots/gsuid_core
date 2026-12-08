@@ -194,6 +194,9 @@ def test_phase3_memory_cognition_grounding_and_dossier_privacy(tmp_path: Path, m
         bot_id="b1", bot_self_id="s1", user_id="100000001", group_id="200000001", text="帮我做个今年群聊的年度总结"
     )
     assert visible_when_timeline_query(make_run_ctx(ev=ev_annual)) is True
+    for report_msg in ("来一份本群年报", "做一下测试用户A的发言总结", "看一下月报活动统计"):
+        ev_r = Event(bot_id="b1", bot_self_id="s1", user_id="100000001", group_id="200000001", text=report_msg)
+        assert visible_when_timeline_query(make_run_ctx(ev=ev_r)) is True, report_msg
     ev_recap = Event(bot_id="b1", bot_self_id="s1", user_id="100000001", group_id="200000001", text="我们之前聊过什么")
     assert visible_when_timeline_query(make_run_ctx(ev=ev_recap)) is True
     ev_plain = Event(bot_id="b1", bot_self_id="s1", user_id="100000001", group_id="200000001", text="随便聊聊")
@@ -1347,3 +1350,525 @@ def test_phase3_memory_cognition_grounding_and_dossier_privacy(tmp_path: Path, m
 
     grounding_bak_path = asyncio.run(scenario())
     assert Path(grounding_bak_path).is_file()
+
+
+def test_period_overview_thread_handle_milestones_and_backfill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """通用周期概览、故事线句柄与隔离鉴权、里程碑透出、档案活跃统计及休眠/归档空摘要自愈。"""
+    import json
+
+    import gsuid_core.ai_core.journal.storage as j_storage
+    import gsuid_core.ai_core.memory.identity as identity_mod
+    import gsuid_core.ai_core.memory.database.models as mem_models
+    import gsuid_core.ai_core.buildin_tools.memory_period as period_mod
+    import gsuid_core.ai_core.buildin_tools.memory_dossier as dossier_mod
+    import gsuid_core.ai_core.memory.lifecycle.sleep_extract as sleep_mod
+    from gsuid_core.ai_core.control.lines import MEMORY_RUMOR_DENIED_TAG, MEMORY_RUMOR_UNCONFIRMED_TAG
+    from gsuid_core.ai_core.cognition.types import CogScope
+    from gsuid_core.ai_core.statistics.models import AIGroupUserActivityStats
+    from gsuid_core.ai_core.memory.database.models import (
+        AIMemEdge,
+        AIMemEntity,
+        AIMemThread,
+        AIMemEpisode,
+    )
+    from gsuid_core.ai_core.cognition.memory_backend import _HitBag, _append_thread_hits
+    from gsuid_core.utils.database.global_val_models import DataType, CoreDataAnalysis
+    from gsuid_core.ai_core.planning.tool_output_tools import read_handle
+
+    async def scenario() -> None:
+        async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="period_overview.db") as (_engine, maker):
+            monkeypatch.setattr(identity_mod, "async_maker", maker)
+            monkeypatch.setattr(mem_models, "async_maker", maker)
+            monkeypatch.setattr(dossier_mod, "async_maker", maker)
+            monkeypatch.setattr(j_storage, "JOURNAL_DIR", tmp_path / "journals")
+
+            async def _fake_user_groups(_uid: str, **_kw: object) -> list[str]:
+                return ["group:200000001"]
+
+            monkeypatch.setattr(dossier_mod, "resolve_user_group_scopes", _fake_user_groups)
+            monkeypatch.setattr(period_mod, "resolve_user_group_scopes", _fake_user_groups)
+            monkeypatch.setattr("gsuid_core.ai_core.memory.privacy.resolve_user_group_scopes", _fake_user_groups)
+
+            now = datetime.now(timezone.utc)
+            d_today = now.date()
+            d_10 = d_today - timedelta(days=10)
+            d_40 = d_today - timedelta(days=40)
+            d_5 = now - timedelta(days=5)
+            d_20 = now - timedelta(days=20)
+
+            async with maker() as session:
+                session.add_all(
+                    [
+                        AIMemEntity(
+                            id="ent_u1",
+                            scope_key="group:200000001",
+                            name="测试用户A",
+                            summary="群内开发成员",
+                            user_id="100000001",
+                            is_speaker=True,
+                            entity_kind="speaker",
+                            qdrant_id="ent_u1",
+                        ),
+                        AIMemEntity(
+                            id="ent_u2",
+                            scope_key="group:200000001",
+                            name="测试用户B",
+                            summary="群内测试成员",
+                            user_id="100000002",
+                            is_speaker=True,
+                            entity_kind="speaker",
+                            qdrant_id="ent_u2",
+                        ),
+                        AIMemEntity(
+                            id="ent_proj",
+                            scope_key="group:200000001",
+                            name="测试项目X",
+                            summary="核心框架升级项目",
+                            is_speaker=False,
+                            entity_kind="project",
+                            qdrant_id="ent_proj",
+                        ),
+                        AIMemThread(
+                            id="th_empty_ms",
+                            scope_key="group:200000001",
+                            title="测试项目X发布推进",
+                            summary="",
+                            status="archived",
+                            episode_count=4,
+                            milestone_count=2,
+                            n_sessions=2,
+                            participant_uids_json='["100000001"]',
+                            first_at=d_20,
+                            last_at=d_5,
+                        ),
+                        AIMemThread(
+                            id="th_to_dormant",
+                            scope_key="group:200000001",
+                            title="文档整理线",
+                            summary="",
+                            status="active",
+                            episode_count=2,
+                            milestone_count=1,
+                            n_sessions=1,
+                            participant_uids_json='["100000001"]',
+                            first_at=d_5,
+                            last_at=d_5,
+                        ),
+                        AIMemThread(
+                            id="th_other_grp",
+                            scope_key="group:200000002",
+                            title="他群私密议题",
+                            summary="严禁跨群泄露",
+                            status="active",
+                            episode_count=3,
+                            milestone_count=1,
+                            n_sessions=1,
+                            participant_uids_json='["100000009"]',
+                            first_at=d_5,
+                            last_at=d_5,
+                        ),
+                        AIMemEdge(
+                            id="ed_ms_1",
+                            scope_key="group:200000001",
+                            fact="测试项目X完成首轮架构评审",
+                            source_entity_id="ent_u1",
+                            target_entity_id="ent_proj",
+                            edge_kind="milestone",
+                            thread_id="th_empty_ms",
+                            resolution_state="active",
+                            valid_at=d_20,
+                            qdrant_id="ed_ms_1",
+                        ),
+                        AIMemEdge(
+                            id="ed_ms_2",
+                            scope_key="group:200000001",
+                            fact="测试项目X发布公开测试版本",
+                            source_entity_id="ent_u1",
+                            target_entity_id="ent_proj",
+                            edge_kind="milestone",
+                            thread_id="th_empty_ms",
+                            resolution_state="active",
+                            valid_at=d_5,
+                            qdrant_id="ed_ms_2",
+                        ),
+                        AIMemEdge(
+                            id="ed_ms_dormant",
+                            scope_key="group:200000001",
+                            fact="完成接口手册初稿修订",
+                            source_entity_id="ent_u1",
+                            target_entity_id="ent_proj",
+                            edge_kind="milestone",
+                            thread_id="th_to_dormant",
+                            resolution_state="active",
+                            valid_at=d_5,
+                            qdrant_id="ed_ms_dormant",
+                        ),
+                        AIMemEdge(
+                            id="ed_ms_rumor",
+                            scope_key="group:200000001",
+                            fact="据传测试项目X已完成性能翻倍优化",
+                            source_entity_id="ent_u2",
+                            target_entity_id="ent_proj",
+                            edge_kind="milestone",
+                            thread_id="th_empty_ms",
+                            resolution_state="staging",
+                            valid_at=now - timedelta(days=3),
+                            qdrant_id="ed_ms_rumor",
+                        ),
+                        AIMemEdge(
+                            id="ed_fact_conflict",
+                            scope_key="group:200000001",
+                            fact="测试项目X曾在预发环境整体回滚",
+                            source_entity_id="ent_u1",
+                            target_entity_id="ent_proj",
+                            edge_kind="relation",
+                            thread_id="th_empty_ms",
+                            resolution_state="contradicted",
+                            valid_at=now - timedelta(days=4),
+                            qdrant_id="ed_fact_conflict",
+                        ),
+                        AIMemEpisode(
+                            id="ep_th_u1",
+                            scope_key="group:200000001",
+                            content="测试用户A(100000001): 测试项目X今晚发测",
+                            speaker_ids=["100000001"],
+                            thread_id="th_empty_ms",
+                            session_id="sess_demo_1",
+                            turn_index=1,
+                            valid_at=d_5,
+                            qdrant_id="ep_th_u1",
+                        ),
+                        AIMemEpisode(
+                            id="ep_th_u2",
+                            scope_key="group:200000001",
+                            content="测试用户B(100000002): 我这边验证通过了但有内部备注",
+                            speaker_ids=["100000002"],
+                            thread_id="th_empty_ms",
+                            session_id="sess_demo_1",
+                            turn_index=2,
+                            valid_at=d_5,
+                            qdrant_id="ep_th_u2",
+                        ),
+                        AIGroupUserActivityStats(
+                            date=d_40.strftime("%Y-%m-%d"),
+                            group_id="200000001",
+                            user_id="100000001",
+                            message_count=50,
+                            ai_interaction_count=12,
+                        ),
+                        AIGroupUserActivityStats(
+                            date=d_10.strftime("%Y-%m-%d"),
+                            group_id="200000001",
+                            user_id="100000001",
+                            message_count=30,
+                            ai_interaction_count=8,
+                        ),
+                        AIGroupUserActivityStats(
+                            date=d_10.strftime("%Y-%m-%d"),
+                            group_id="200000001",
+                            user_id="100000002",
+                            message_count=15,
+                            ai_interaction_count=3,
+                        ),
+                        AIGroupUserActivityStats(
+                            date=d_10.strftime("%Y-%m-%d"),
+                            group_id="200000002",
+                            user_id="100000009",
+                            message_count=999,
+                            ai_interaction_count=99,
+                        ),
+                        CoreDataAnalysis(
+                            data_type=DataType.GROUP,
+                            target_id="200000001",
+                            command_name="测试查询命令",
+                            command_count=42,
+                            date=d_10,
+                            bot_id="b1",
+                            bot_self_id="s1",
+                        ),
+                        CoreDataAnalysis(
+                            data_type=DataType.USER,
+                            target_id="100000001",
+                            command_name="私聊专属指令",
+                            command_count=9,
+                            date=d_10,
+                            bot_id="b1",
+                            bot_self_id="s1",
+                        ),
+                    ]
+                )
+                await session.commit()
+
+            # 归档手账文件
+            arch_dir = j_storage._archives_dir("测试人格")
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            m_key = d_10.strftime("%Y-%m")
+            (arch_dir / f"{m_key}.jsonl").write_text(
+                json.dumps(
+                    {
+                        "date": d_10.strftime("%Y-%m-%d"),
+                        "shard": "200000001",
+                        "kind": "daily",
+                        "entries": ["- [12:00 | 群聊] 大家一起完成了测试项目X里程碑"],
+                        "ts": 1.0,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 补充同群他人在同一故事线上的里程碑与事实边，验证私聊跨群时绝不泄露他人事实
+            async with maker() as session:
+                session.add_all(
+                    [
+                        AIMemEdge(
+                            id="ed_ms_u2_other",
+                            scope_key="group:200000001",
+                            fact="测试用户B私下推进子模块重构",
+                            source_entity_id="ent_u2",
+                            target_entity_id="ent_proj",
+                            edge_kind="milestone",
+                            thread_id="th_empty_ms",
+                            resolution_state="active",
+                            valid_at=d_5 - timedelta(minutes=1),
+                            qdrant_id="ed_ms_u2_other",
+                        ),
+                        AIMemEdge(
+                            id="ed_fact_u2_other",
+                            scope_key="group:200000001",
+                            fact="测试用户B昨晚通宵联调网关",
+                            source_entity_id="ent_u2",
+                            target_entity_id="ent_proj",
+                            edge_kind="relation",
+                            thread_id="th_empty_ms",
+                            resolution_state="active",
+                            valid_at=d_5 + timedelta(minutes=1),
+                            qdrant_id="ed_fact_u2_other",
+                        ),
+                        AIMemEdge(
+                            id="ed_fact_expired",
+                            scope_key="group:200000001",
+                            fact="短期过期临时占位记录",
+                            source_entity_id="ent_u1",
+                            target_entity_id="ent_proj",
+                            edge_kind="relation",
+                            thread_id="th_empty_ms",
+                            resolution_state="active",
+                            valid_at=d_5,
+                            expired_at=now - timedelta(days=1),
+                            qdrant_id="ed_fact_expired",
+                        ),
+                    ]
+                )
+                await session.commit()
+
+            # 1) _append_thread_hits 透出里程碑与 thread: 句柄，不再只返回「共 4 条记录」
+            bag = _HitBag()
+            await _append_thread_hits(
+                bag,
+                scope=CogScope(user_id="100000001", group_id="200000001"),
+                search_q="测试项目X",
+                matched_member_uids=set(),
+                memory_intent="broad_summary",
+            )
+            th_hit = bag.hits["thread_th_empty_ms"]
+            assert "发布公开测试版本" in th_hit.summary and th_hit.handle == "thread:th_empty_ms"
+            assert "read_handle('thread:th_empty_ms')" in th_hit.render_line(1)
+            # staging 里程碑透出必须带传闻标记，严禁洗白为实锤
+            assert MEMORY_RUMOR_UNCONFIRMED_TAG in th_hit.summary
+            # 私聊 _append_thread_hits 仅保留本人关联里程碑，绝不泄露同群他人里程碑
+            dm_bag = _HitBag()
+            await _append_thread_hits(
+                dm_bag,
+                scope=CogScope(user_id="100000001", group_id=None),
+                search_q="测试项目X",
+                matched_member_uids=set(),
+                memory_intent="broad_summary",
+            )
+            dm_th_hit = dm_bag.hits["thread_th_empty_ms"]
+            assert "发布公开测试版本" in dm_th_hit.summary and "子模块重构" not in dm_th_hit.summary
+
+            # 2) get_period_overview：群聊全量、群内单人、Bot 自查、私聊跨群及私聊拒查他人
+            ev_g1 = Event(bot_id="b1", bot_self_id="s1", user_id="100000001", group_id="200000001", user_type="group")
+            ctx_g1 = make_run_ctx(ev=ev_g1, extra={"persona_name": "测试人格"})
+            ov = await period_mod.get_period_overview(
+                ctx_g1,
+                start_date=(d_today - timedelta(days=60)).strftime("%Y-%m-%d"),
+                end_date=d_today.strftime("%Y-%m-%d"),
+            )
+            assert "数据覆盖口径" in ov and "测试用户A(UID:100000001)" in ov and "发言 80 条" in ov
+            assert "测试查询命令(42次)" in ov and "测试项目X发布推进" in ov and "发布公开测试版本" in ov
+            assert "read_handle('thread:th_empty_ms')" in ov and "测试项目X（关联" in ov
+            assert f"journal:测试人格:200000001:{d_10.strftime('%Y-%m-%d')}" in ov
+            assert "他群私密议题" not in ov and "999" not in ov
+
+            ov_self_bot = await period_mod.get_period_overview(ctx_g1, user_id="s1")
+            assert "当前助手自身账号" in ov_self_bot
+            # 群内查单人严禁泄露跨群/私聊混合的 CoreDataAnalysis(USER) 指令统计
+            ov_member = await period_mod.get_period_overview(
+                ctx_g1,
+                start_date=(d_today - timedelta(days=60)).strftime("%Y-%m-%d"),
+                end_date=d_today.strftime("%Y-%m-%d"),
+                user_id="测试用户A",
+            )
+            assert "累计消息：80 条" in ov_member and "私聊专属指令" not in ov_member
+
+            ev_dm_u1 = Event(bot_id="b1", bot_self_id="s1", user_id="100000001", group_id=None, user_type="direct")
+            ov_dm_deny = await period_mod.get_period_overview(make_run_ctx(ev=ev_dm_u1), user_id="100000002")
+            assert "只能查看你本人" in ov_dm_deny
+            ov_dm_self = await period_mod.get_period_overview(
+                make_run_ctx(ev=ev_dm_u1),
+                start_date=(d_today - timedelta(days=60)).strftime("%Y-%m-%d"),
+                end_date=d_today.strftime("%Y-%m-%d"),
+            )
+            assert (
+                "[群:200000001] 测试项目X发布推进" in ov_dm_self
+                and "[群:200000001] 测试项目X（关联" in ov_dm_self
+                and "私聊专属指令(9次)" in ov_dm_self
+                and "他群私密议题" not in ov_dm_self
+                and "子模块重构" not in ov_dm_self
+                and "通宵联调网关" not in ov_dm_self
+            )
+
+            # 3) read_handle('thread:<id>') 同群读全文、他群拒读、私聊参与人裁剪他人发言与他人事实、非参与人拒读
+            th_full = await read_handle(ctx_g1, handle_id="thread:th_empty_ms")
+            assert "首轮架构评审" in th_full and "发布公开测试版本" in th_full and "测试项目X今晚发测" in th_full
+            assert "子模块重构" in th_full and "短期过期临时占位记录" not in th_full
+            # 深读时间轴/关联事实必须带存疑与矛盾状态标记
+            assert MEMORY_RUMOR_UNCONFIRMED_TAG in th_full and MEMORY_RUMOR_DENIED_TAG in th_full
+            ev_g2 = Event(bot_id="b1", bot_self_id="s1", user_id="100000009", group_id="200000002", user_type="group")
+            assert "无权限读取" in await read_handle(make_run_ctx(ev=ev_g2), handle_id="thread:th_empty_ms")
+            th_dm_ok = await read_handle(make_run_ctx(ev=ev_dm_u1), handle_id="thread:th_empty_ms")
+            assert (
+                "测试项目X今晚发测" in th_dm_ok
+                and "发布公开测试版本" in th_dm_ok
+                and "有内部备注" not in th_dm_ok
+                and "子模块重构" not in th_dm_ok
+                and "通宵联调网关" not in th_dm_ok
+            )
+            ev_dm_u9 = Event(bot_id="b1", bot_self_id="s1", user_id="100000009", group_id=None, user_type="direct")
+            assert "无权限读取" in await read_handle(make_run_ctx(ev=ev_dm_u9), handle_id="thread:th_empty_ms")
+
+            # 4) lookup_person_memory 含近期活跃统计、里程碑与自身账号说明；私聊不泄露他人里程碑
+            dossier_u1 = await dossier_mod.lookup_person_memory(ctx_g1, "测试用户A", include_history=True)
+            assert "发言 80 条" in dossier_u1 and "发布公开测试版本" in dossier_u1
+            assert "read_handle('thread:th_empty_ms')" in dossier_u1
+            dossier_dm = await dossier_mod.lookup_person_memory(make_run_ctx(ev=ev_dm_u1), "我", include_history=True)
+            assert "[群:200000001] 测试项目X发布推进" in dossier_dm and "子模块重构" not in dossier_dm
+            dossier_bot = await dossier_mod.lookup_person_memory(ctx_g1, "s1")
+            assert "你自己的机器人账号" in dossier_bot
+
+            # 5) sleep_extract.transition_threads 休眠流转补摘要 + 无边空线不队头阻塞存量自愈
+            async with maker() as session:
+                session.add_all(
+                    [
+                        AIMemThread(
+                            id=f"th_empty_noedge_{i}",
+                            scope_key="group:200000001",
+                            title=f"无边空线{i}",
+                            summary="",
+                            status="archived",
+                            episode_count=1,
+                            milestone_count=0,
+                            n_sessions=1,
+                            first_at=now - timedelta(days=2),
+                            last_at=now - timedelta(days=1),
+                        )
+                        for i in range(32)
+                    ]
+                )
+                await session.commit()
+            to_dormant, _to_archived = await sleep_mod.transition_threads("group:200000001")
+            assert to_dormant == 1
+            async with maker() as session:
+                th_d = await session.get(AIMemThread, "th_to_dormant")
+                th_a = await session.get(AIMemThread, "th_empty_ms")
+                assert th_d is not None and th_d.status == "dormant" and "接口手册初稿修订" in th_d.summary
+                assert th_a is not None and "发布公开测试版本" in th_a.summary
+                # 传闻不得结晶进持久化权威摘要（虽 ed_ms_rumor 更新但为 staging）
+                assert "性能翻倍优化" not in th_a.summary
+            # 群级摘要已回填后，私聊读群故事线仍不直接透出含他人内容的群级摘要
+            th_dm_after = await read_handle(make_run_ctx(ev=ev_dm_u1), handle_id="thread:th_empty_ms")
+            assert "子模块重构" not in th_dm_after and "- 摘要：" not in th_dm_after
+
+            # 6) 分区限额 + 大群 >60 说话人不挤掉非说话人热议话题 + UTC 日历格式化回归
+            async with maker() as session:
+                crowd_ents = [
+                    AIMemEntity(
+                        id=f"ent_crowd_{i}",
+                        scope_key="group:200000001",
+                        name=f"群友{i}",
+                        user_id=f"100001{i:03d}",
+                        is_speaker=True,
+                        entity_kind="speaker",
+                        qdrant_id=f"ent_crowd_{i}",
+                    )
+                    for i in range(65)
+                ]
+                crowd_edges = [
+                    AIMemEdge(
+                        id=f"ed_crowd_{i}_{k}",
+                        scope_key="group:200000001",
+                        fact=f"群友{i}互动{k}",
+                        source_entity_id=f"ent_crowd_{i}",
+                        target_entity_id=f"ent_crowd_{(i + 1) % 65}",
+                        edge_kind="relation",
+                        resolution_state="active",
+                        valid_at=d_5,
+                        qdrant_id=f"ed_crowd_{i}_{k}",
+                    )
+                    for i in range(65)
+                    for k in range(3)
+                ]
+                session.add_all(crowd_ents + crowd_edges)
+                await session.commit()
+            topics_after_crowd = await AIMemEntity.list_top_topics_in_period(
+                ["group:200000001"], now - timedelta(days=30), now + timedelta(days=1), limit=5
+            )
+            assert any(ent.id == "ent_proj" for ent, _deg in topics_after_crowd)
+            from gsuid_core.ai_core.memory.retrieval.thread_recall import format_utc_local_day
+
+            assert format_utc_local_day(datetime(2026, 6, 1, 0, 0, 0), preserve_midnight=True) == "2026-06-01"
+            async with maker() as session:
+                session.add_all(
+                    [
+                        AIMemEdge(
+                            id=f"ed_hot_{i}",
+                            scope_key="group:200000001",
+                            fact=f"热线程事实{i}",
+                            source_entity_id="ent_u1",
+                            target_entity_id="ent_proj",
+                            edge_kind="relation",
+                            thread_id="th_hot_starve",
+                            resolution_state="active",
+                            valid_at=now - timedelta(days=1),
+                            turn_index=i,
+                            qdrant_id=f"ed_hot_{i}",
+                        )
+                        for i in range(85)
+                    ]
+                    + [
+                        AIMemEdge(
+                            id=f"ed_cold_{i}",
+                            scope_key="group:200000001",
+                            fact=f"冷线程事实{i}",
+                            source_entity_id="ent_u1",
+                            target_entity_id="ent_proj",
+                            edge_kind="relation",
+                            thread_id="th_cold_starve",
+                            resolution_state="active",
+                            valid_at=now - timedelta(days=30),
+                            turn_index=i,
+                            qdrant_id=f"ed_cold_{i}",
+                        )
+                        for i in range(2)
+                    ]
+                )
+                await session.commit()
+            fb_map = await AIMemEdge.list_active_facts_for_threads(
+                ["group:200000001"], ["th_hot_starve", "th_cold_starve"], per_thread=2
+            )
+            assert len(fb_map["th_hot_starve"]) == 2 and len(fb_map["th_cold_starve"]) == 2
+
+    asyncio.run(scenario())

@@ -7,7 +7,7 @@ AgentNode 统一后，本包 = "task-mode 实例化 + 内置节点定义 + 用�
 
 - ``registry``    : **插件兼容层**——旧 ``CapabilityAgentProfile`` dataclass +
                     ``register_capability_agent``（转注册到 agent_node）。
-- ``profiles``    : 框架内置节点（research_agent / render_agent / internal_reporter /
+- ``profiles``    : 框架内置节点（research_agent / render_agent /
                     memory_curator / scheduler_assistant）。
 - ``evaluator``   : 框架内部 ``capability_evaluator`` 节点 + 评估缓存。
 - ``runner``      : ``run_capability_agent()``——task-mode 实例化：身份核 +

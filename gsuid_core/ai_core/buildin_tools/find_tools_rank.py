@@ -1,6 +1,6 @@
 """find_tools 分档：专用能力 > 专用工具 > 通用能力 > 通用工具。
 
-代码做分层；回执分组列出。通用节点（调研/记忆/日报/日程）不得压过插件专用工具。
+代码做分层；回执分组列出。通用节点（调研/记忆/日程）不得压过插件专用工具。
 exclusive 工具不出现在可调用名单，折叠成所属专用能力。
 """
 
@@ -14,7 +14,6 @@ GENERIC_CAPABILITY_NODE_IDS: frozenset[str] = frozenset(
     {
         "research_agent",
         "memory_curator",
-        "internal_reporter",
         "scheduler_assistant",
     }
 )
@@ -330,7 +329,13 @@ def format_find_tools_plan(
         for h in plan.generic_tools:
             parts.append(_tool_line(h))
     if plan.has_dedicated():
-        parts.append("有对口专用项时禁止改用通用项。")
+        if plan.generic_tools:
+            parts.append(
+                "仅当业务对象明确匹配专用项时优先用专用项；若需求属于上方通用工具对应的框架内部能力"
+                "（如提醒/状态/群聊记忆、档案或周期统计），请用上方通用工具。"
+            )
+        else:
+            parts.append("有对口专用项时禁止改用通用项。")
     return "\n".join(parts)
 
 

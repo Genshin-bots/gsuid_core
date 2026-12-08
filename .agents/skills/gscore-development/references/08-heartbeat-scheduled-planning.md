@@ -189,8 +189,8 @@ current_task；引用类工具用自然语言句柄（`resolver.resolve_task_ref
 > **后台 kanban 定时 tick**（无主人格在场）从不登记 → 照常自动播报。句柄禁止写进给用户看的话
 > （配合 `send_chat_result._strip_resource_handles`，见 [§7.13](./07-tool-registry-and-agent.md)）。
 
-内置 5 画像：`research_agent` / `render_agent` / `internal_reporter` /
-`memory_curator` / `scheduler_assistant` + 内部 `capability_evaluator`。代码工程画像
+内置 4 画像：`research_agent` / `render_agent` / `memory_curator` /
+`scheduler_assistant` + 内部 `capability_evaluator`。代码工程画像
 （如 `GsCoder` 的 `coder_agent`）与业务画像（如 `finance_agent`）由插件注册（`source` 三态
 builtin/plugin/user，用户画像落 `data/ai_core/capability_agents/<id>.json` 启动自动挂回）。
 

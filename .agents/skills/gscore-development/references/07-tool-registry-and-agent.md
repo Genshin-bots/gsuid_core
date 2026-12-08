@@ -86,7 +86,7 @@ worker 子进程，脚本在那些 worker 里跑，不在 Core 的 Python 解释
 |------|----------|----------|
 | `self` | 仅主 Agent 可执行；**不一定进通道核** | `send_message_by_ai`、`schedule_task`（一次性/周期创建统一入口）钉核，列出/改/删等经 `find_tools` + `call_tool` 按需调用（白名单拦插件滥用 `self`） |
 | `buildin` | 可检索；核内只留通道能力 | 核：`search_cognition`、`read_handle`、`read_life_journal`、`web_search_tool`、`read_image`、`run_code`、`record_meme`、`dispute_directive`。`web_fetch_tool` / `read_video` / `get_self_info` / `get_self_persona_info` / `state_*` 经 `find_tools` + `call_tool` 按需调用 |
-| `common` | 向量检索按需 | `create_subagent`、`collect_meme`、Kanban 管理类、`state_list`/`state_delete`/`state_append`。`search_image`/`search_meme`/`list_persisted_outputs`/`grep_persisted_outputs`/`artifact_get` 对主人格 `visible_to_capability_only`（回想走 `search_cognition`，深读走 `read_handle`） |
+| `common` | 向量检索按需 | `create_subagent`、`get_period_overview`、`lookup_person_memory`、`collect_meme`、Kanban 管理类、`state_list`/`state_delete`/`state_append`。未锁业务插件时，`find_tools` 保底核心状态域与记忆域（`记忆概览`/`记忆时间线`/`用户档案`）工具不被弱相关插件专用项误吞，并自动解锁 `search_turns`/`read_session` 的 `visible_when`。上述只读周期与档案工具同步纳入 `INTERNAL_DATA_PACK` 供插件节点按需复用。`search_image`/`search_meme`/`list_persisted_outputs`/`grep_persisted_outputs`/`artifact_get` 对主人格 `visible_to_capability_only`（回想走 `search_cognition`，深读走 `read_handle`） |
 | `media` | 向量检索按需；**主人格 exclusive 剥离** | `render_html_to_image`、`render_card`、`render_markdown_to_image`、**`render_chart_spec`**（声明式 SVG 图表；由 **`render_agent`** 白名单持有） |
 | `by_trigger` | 向量检索按需 | 插件 `to_ai` 自动注册的触发器工具 |
 | `mcp` | 启动按已保存清单注册，不连接；注册、注销、重载后用完整注册表同步向量。`find_tools` 的 `need` 等于工具名或插件名时直接挂上 | `mcp_{server}_{tool}`，插件名 `mcp_{server}` |
@@ -236,7 +236,7 @@ step2  tools[] 完全不变（KV 前缀缓存零击穿）
       向量检索报未启用时，已经按名字挂上的工具仍进入分档。
    1. 向量召族 + 节点匹配，代码分层后一组回执。exclusive 工具折叠成所属专用能力，不回灌主人格。
       折叠所属节点同样过对口检查。
-   2. 通用节点（research / memory_curator / internal_reporter / scheduler）不得压过插件专用工具。
+   2. 通用节点（research / memory_curator / scheduler）不得压过插件专用工具。
    3. **专用节点入档前必须对口**（`need_matches_node_text`：when_to_use / covers / ≥4 字窗口）。
       短关键词或语义邻居不算命中。对口专用才丢掉通用档；不对口保留通用调研/网页搜索。
       缺口文案禁止教模型「做不到」。系统提示只陈述分档，不写「优先 subagent」。
@@ -479,7 +479,7 @@ generated_profile 由 `mcp/profile_generator.py` 用 `task_level="high"` 异步�
 记 unsent，从 `new_messages` 尾部剥掉；工具结果回来后，无 ToolCall 的回复才开口（hosted 搜索不当函数工具）。
 - **三层解耦**：`create_subagent`、`@ai_tools(background=True)` 与即时 `register_kanban_task` 的 `ToolReturnPart` 只写永久为真的静态事实（避免污染持久 `history` 或被 FileOS 长卡折叠吞掉规则），并调用 `note_async_dispatch_user` 记录触发用户 ID；
 - **并发屏障与多人合批隔离**：`send_message_by_ai` 与主通道发送按用户维度登记 `sent_user_ids`。等整批并发工具全部执行完、FileOS 折叠完成后，由 `ToolCircuitBreaker.inject_post_return_nudges` 比较 `async_dispatch_uids - sent_user_ids`：若发起人尚未收到本轮回复且非框架回灌轮，向当轮 `UserPromptPart` 注入 `ASYNC_DISPATCH_ACK_NUDGE`（提示角色简短应一声），否则注入 `ASYNC_DISPATCH_SILENCE_NUDGE`（提示 `<SILENCE>`），落盘前由 `_relean_user_turn` 自动剥除；
-- **出图在途标记**：`create_subagent` 目标为 `render_agent` 时置位 `delegated_render + pending_async_delivery`（派发前拒派且无在途时回滚）；内部轻量节点（`memory_curator` / `scheduler_assistant` / `internal_reporter`）同步直跑，其余节点走看板后台。
+- **出图在途标记**：`create_subagent` 目标为 `render_agent` 时置位 `delegated_render + pending_async_delivery`（派发前拒派且无在途时回滚）；内部轻量节点（`memory_curator` / `scheduler_assistant`）同步直跑，其余节点走看板后台。
 **委派并列（2026-09-25）**：同一次模型回复里的多个 `create_subagent` 由运行时一起开工。
 框架不会把一条任务自动拆成多次调用；模型没在这一次里并列发出的，deferred 回执之后
 同 run 再补会被挡住，等回灌再决定自己答还是 `render_agent`。
