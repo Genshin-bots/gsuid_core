@@ -34,6 +34,7 @@ from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.ai_core.proactive import emit_proactive_message
 from gsuid_core.ai_core.control.lines import MEDIA_HANDLE_RE
+from gsuid_core.ai_core.journal.sanitizer import NO_BROADCAST_TOKEN, is_silent_payload
 
 from . import kanban
 from .models import AIAgentTask, AIAgentTaskLog, AIAgentArtifact, RecurringStatus
@@ -321,8 +322,8 @@ async def _notify(
     return bool(sent)
 
 
-# 子任务播报静默信号 能力代理在最终输出里以本标记单独成段/作行首前缀，声明"本轮没有值得播报的
-KANBAN_NO_BROADCAST_MARK = "<<NO_BROADCAST>>"
+# 子任务播报静默信号：复用 journal.sanitizer.NO_BROADCAST_TOKEN 单一真源
+KANBAN_NO_BROADCAST_MARK = NO_BROADCAST_TOKEN
 # 只认行首位置（大小写不敏感）：正文中途提及该字面串不触发静默、也不被剥离
 _NO_BROADCAST_PATTERN = re.compile(
     rf"^[ \t]*{re.escape(KANBAN_NO_BROADCAST_MARK)}[ \t]*",
@@ -1100,7 +1101,7 @@ async def _run_one_task_node(root: AIAgentTask, child: AIAgentTask) -> None:
                 content=raw_result,
                 task=fresh,
                 res_handle=output_id or "",
-                is_silent_check=no_broadcast,
+                is_silent_check=no_broadcast and is_silent_payload(raw_result),
             )
         except Exception as _pe:
             logger.debug(t("log.ai.persist_subagent_result_skip", e=_pe))

@@ -151,11 +151,8 @@ def _is_known_bot_speaker(speaker_id: str, bot_self_id: str) -> bool:
 
 def _is_system_or_error_echo(stripped: str) -> bool:
     from gsuid_core.ai_core.control.lines import (
-        INNER_OS_PREFIX,
-        OOC_JUDGE_MARKER,
-        FUND_CLAIM_PREFIX,
+        GATE_NUDGE_MARKERS,
         SYSTEM_ECHO_PREFIXES,
-        TOOL_NAME_LEAK_PREFIX,
     )
     from gsuid_core.ai_core.persona.settings import (
         DEFAULT_ERROR_QUOTA,
@@ -176,9 +173,7 @@ def _is_system_or_error_echo(stripped: str) -> bool:
         return True
     if stripped.startswith(SYSTEM_ECHO_PREFIXES):
         return True
-    return stripped.startswith(
-        (FUND_CLAIM_PREFIX[:10], OOC_JUDGE_MARKER[:12], TOOL_NAME_LEAK_PREFIX[:12], INNER_OS_PREFIX[:12])
-    )
+    return any(stripped.startswith(m[:12]) for m in GATE_NUDGE_MARKERS)
 
 
 def is_external_bot_speaker(speaker_id: str, group_id: Optional[str] = None) -> bool:

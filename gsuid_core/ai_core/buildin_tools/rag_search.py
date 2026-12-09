@@ -552,10 +552,10 @@ async def search_cognition(
     if start > 0 and not page and not card:
         return f"（{_NO_MORE}。换槽位词再搜，或据已有片段作答。）"
     parts: list[str] = []
-    if card:
-        parts.append(card)
     if trusted_block:
         parts.append(trusted_block)
+    if card:
+        parts.append(card)
     if others:
         parts.append(wrap_untrusted("memory_recall", hits_block))
     elif not trusted and not card and not catalog:

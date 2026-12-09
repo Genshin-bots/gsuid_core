@@ -140,8 +140,8 @@ def _group_item_values(item: Dict[str, GSC]) -> Dict[str, Any]:
     return out
 
 
-def _build_config_item(config: GSC, key: str = "") -> Dict[str, Any]:
-    """构建单个配置项的响应数据。``key`` 用于按字段名识别密钥。"""
+def _build_config_item(config: GSC, key: str = "", default: Optional[GSC] = None) -> Dict[str, Any]:
+    """构建单个配置项的响应数据。``key`` 用于按字段名识别密钥；``default`` 为默认值模板。"""
     config_type = type(config).__name__.replace("Config", "").lower()
 
     # GsRepeatGroupConfig: template 给字段描述(递归 _build_config_item), value 给各项的值
@@ -193,7 +193,7 @@ def _build_config_item(config: GSC, key: str = "") -> Dict[str, Any]:
 
     item: Dict[str, Any] = {
         "value": value,
-        "default": config.data,
+        "default": default.data if default is not None else config.data,
         "type": config_type,
         "title": config.title,
         "desc": config.desc,
@@ -530,7 +530,7 @@ async def get_plugin_detail(request: Request, plugin_name: str, _user: Dict[str,
                 if cfg_name not in config_obj.config:
                     continue
                 config = config_obj.config[cfg_name]
-                item = _build_config_item(config, cfg_name)
+                item = _build_config_item(config, cfg_name, config_obj.config_default[cfg_name])
 
                 group_config[cfg_name] = item
                 # 保持平铺结构兼容旧前端
@@ -687,7 +687,7 @@ async def get_framework_config_detail(
         if key not in config_obj.config:
             continue
         config = config_obj.config[key]
-        item = _build_config_item(config, key)
+        item = _build_config_item(config, key, config_obj.config_default[key])
         config_data[key] = item
 
     # 简化显示名称（去掉 GsCore 前缀）

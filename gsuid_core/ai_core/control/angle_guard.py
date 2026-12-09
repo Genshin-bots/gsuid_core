@@ -93,7 +93,7 @@ _ANGLE_TAG_RE = re.compile(r"</?#?[A-Za-z][\w:.-]*(?:\s[^<>]*?)?/?>")
 _NON_ASCII_ANGLE_TAG_RE = re.compile(r"</?[^\W\d_A-Za-z][^<>]{0,80}>")
 # 内嵌思考块：出站前连同内部思考正文一并本地剥除，防思考文本泄露到群聊。
 _EMBEDDED_THINK_BLOCK_RE = re.compile(
-    r"<\s*(?:think|thinking)\s*>.*?<\s*/\s*(?:think|thinking)\s*>",
+    r"<\s*(?:think|thinking|thought|reasoning)\s*>.*?<\s*/\s*(?:think|thinking|thought|reasoning)\s*>",
     re.DOTALL | re.IGNORECASE,
 )
 
@@ -346,7 +346,8 @@ def _sanitize_region(text: str) -> str:
     if not text or ("<" not in text and "＜" not in text):
         return text
     text = fold_protocol_tag_homoglyphs(text)
-    if "think" in text.lower():
+    low_text = text.lower()
+    if "think" in low_text or "thought" in low_text or "reasoning" in low_text:
         text = _EMBEDDED_THINK_BLOCK_RE.sub("", text)
 
     def _sub(m: re.Match[str]) -> str:

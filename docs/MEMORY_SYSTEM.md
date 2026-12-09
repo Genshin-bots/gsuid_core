@@ -118,7 +118,7 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 
 - **H05 自动注入（`kits/memory.py`）**：
   - 旁听与 `is_pure_chitchat_query()`（零问号纯寒暄/应答）直接跳过检索；
-  - 实义轮仅查结构化事实边（`include_episodes=False, include_entities=False, inject_preferences=False`）；
+  - 实义轮并发查询结构化事实边（`include_episodes=False, include_entities=False, inject_preferences=False`）与近 48h 词面相关自身出站记录（`OutboundAudit.search_recent_scored`，按 `group_id`/`direct:{user_id}` 与 `bot_self_id` 双重隔离，跳过已出现在当前线程视图中的记录）；
   - `format_retrieved_memory()` 通过 `to_prompt_text(..., dense_only_floor=0.55, max_facts=min(5, fact_max_inject), include_episodes=False)` 仅注入最多 5 条高置信事实，单说话人偏好独立走 `speaker_preference` 尾块；
   - `MemoryKit.retrieve()` 仅对实际进入 Prompt 的 `mem.injected_edge_ids` 后台刷新 `last_accessed`。
 - **深度检索 `dual_route_retrieve(..., memory_intent=...)`（`memory/retrieval/dual_route.py`）**：
@@ -139,6 +139,7 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
   - 故事线命中批量附带最新里程碑（空摘要自动用里程碑或关联事实兜底）并附 `thread:<id>` 句柄，可经 `read_handle("thread:<id>")` 按同群/私聊参与人隔离鉴权展开完整里程碑、关联事实与代表性片段（私聊读群线自动过滤非本人关联边、隐去群级摘要并裁剪他人发言）；
   - 分页渲染将单页故事线占比限制为 `THREAD_PER_PAGE = 3`（有非故事线命中时），防止旧故事线占满 `OTHER_PAGE = 6` 挤掉近期事实；
   - 跨期宏观统计与阶段回顾走按需工具 `get_period_overview`（`buildin_tools/memory_period.py`），纯 SQL 聚合 `AIGroupUserActivityStats`、`CoreDataAnalysis`、`AIMemThread`（按重要度排序含里程碑）、`AIMemEntity` 连接度与手账归档索引，明确声明各数据源实际覆盖日期区间并严守群/私隐私边界；
+  - `DEFAULT_RECALL_KINDS` 包含 `CogKind.OUTBOUND`，由 `OutboundAudit` 审计后端单路径召回（按 `bot_self_id` 隔离，`_search_nodes` 显式排除 `OUTBOUND` 防双命中）并在首页前排预留槽位，`search_cognition` 将 `出站（可信）` 渲染在长路径卡之前；
   - 召回正文统一经 `wrap_untrusted("memory_recall", ...)` 包裹，遵循 `contradicted` / `staging` / `superseded` / `retracted` 标记。
 
 ---

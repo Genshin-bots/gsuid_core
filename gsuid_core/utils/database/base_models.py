@@ -102,6 +102,9 @@ sqlite_read_semaphore = None
 # 建连超时。journal_mode 只在启动时设一次，避免每条连接在别人持写锁时立刻失败。
 _SQLITE_BUSY_MS = 5000
 _SQLITE_TIMEOUT_S = 5.0
+# 分页步进备份：大库在线快照期间在页批间让出，避免长读快照长时间卡住 WAL checkpoint。
+_SQLITE_BACKUP_PAGES = 500
+_SQLITE_BACKUP_SLEEP_S = 0.05
 _UPSERT_CHUNK = 400
 
 
@@ -269,7 +272,7 @@ def sqlite_consistent_snapshot(src: Path, dest: Path) -> None:
     try:
         src_conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_MS}")
         out = sqlite3.connect(str(dest))
-        src_conn.backup(out)
+        src_conn.backup(out, pages=_SQLITE_BACKUP_PAGES, sleep=_SQLITE_BACKUP_SLEEP_S)
     except Exception:
         # 先关句柄再删，Windows 上文件仍被连接占用时 unlink 会失败。
         if out is not None:

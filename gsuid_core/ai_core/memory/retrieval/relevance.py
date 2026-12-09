@@ -249,6 +249,37 @@ def _is_proper_long_token(tok: str) -> bool:
     return len(tok) >= 4
 
 
+def lexical_match_ratio(
+    query: str,
+    text: str,
+    *,
+    speaker_names: Sequence[str] = (),
+    persona_surfaces: Sequence[str] = (),
+    tokens: Sequence[str] | None = None,
+) -> float:
+    """词面匹配覆盖率：未过相关度门返回 0.0，通过时返回命中实词占比 (0, 1]。"""
+    if not text.strip():
+        return 0.0
+    toks = (
+        list(tokens)
+        if tokens is not None
+        else extract_query_content_tokens(
+            query,
+            speaker_names=speaker_names,
+            persona_surfaces=persona_surfaces,
+        )
+    )
+    if not toks:
+        return 0.0
+    blob = text.casefold()
+    matched: list[str] = [tok for tok in toks if token_in_text(tok, blob)]
+    if not matched:
+        return 0.0
+    if len(matched) >= 2 or len(toks) == 1 or any(_is_proper_long_token(tok) for tok in matched):
+        return len(matched) / len(toks)
+    return 0.0
+
+
 def has_lexical_relevance(
     query: str,
     text: str,
@@ -259,20 +290,15 @@ def has_lexical_relevance(
     """词面相关判定：命中 ≥ 2 个不同实词、≥ 1 个专名，或单实词查询唯一核心词命中。"""
     if not query.strip() or not text.strip():
         return False
-    tokens = extract_query_content_tokens(
-        query,
-        speaker_names=speaker_names,
-        persona_surfaces=persona_surfaces,
+    return (
+        lexical_match_ratio(
+            query,
+            text,
+            speaker_names=speaker_names,
+            persona_surfaces=persona_surfaces,
+        )
+        > 0.0
     )
-    if not tokens:
-        return False
-    blob = text.casefold()
-    matched: list[str] = [tok for tok in tokens if token_in_text(tok, blob)]
-    if len(matched) >= 2:
-        return True
-    if len(tokens) == 1 and len(matched) == 1:
-        return True
-    return any(_is_proper_long_token(tok) for tok in matched)
 
 
 _CHITCHAT_STRIP_RE = re.compile(r"[\s,，.。!！?？~～、…·\-_—\"'“”‘’()（）\[\]【】]+")

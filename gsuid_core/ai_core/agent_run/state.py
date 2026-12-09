@@ -80,6 +80,8 @@ class RunOnceState:
     failed_tools: set[str] = field(default_factory=set)
     fail_fuse_nudged: bool = False
     thinking_segments: list[str] = field(default_factory=list)
+    #: 本 ModelRequest 实际发出的思考档位，用于检测「要求思考但缺失 ThinkingPart」
+    last_request_thinking_effort: str = ""
     #: 本 ModelRequest 已从流式 event 推过 thinking_delta，CallTools 勿再整段重放
     thinking_streamed: bool = False
     #: 本 ModelRequest 流式已见函数 ToolCall；中间 OS 不再入出站流

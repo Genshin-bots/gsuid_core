@@ -453,7 +453,7 @@ BEAM-10M / LongMemEval 这类"单题灌数百~上千 turn"的大语料，会撞�
 | 主输出（`gs_agent` TextPart） | `pre_send_gate(channel="main")` | 尖括号 REWRITE/FUSE；软 OOC 注入系统提醒，提醒后放行下一句；无下一轮 → 自判发送；machine_dump → REWRITE+defer（同 never-release 走人格重说）；delivery_narration → FUSE |
 | 工具发送（`send_message_by_ai`） | `pre_send_gate(channel="tool")` | 软 OOC 系统提醒、不二次放行（改用正文）；尖括号与 never-release 持续打回 |
 | 无重说通道（proactive 等默认 `send_chat_result`） | 末端 `inspect_outbound_ooc` + 尖括号 sanitize | 丢弃台词 / 删非法标签，**不发罐头** |
-| run 末 never-release 恢复 | `_ooc_recover_persona_voice` | 当前人格重说一句 → 复检 → 再给一次「只许结论」；两次都不干净：人格/一致性类**原样发送**（`LAST_RESORT_SEND_ORIGINAL_CATEGORIES`），`fund_claim`/`machine_dump` 与模型主动沉默才丢弃（`_ooc_safe_outbound` / settle return 出口同此口径） |
+| run 末 never-release 恢复 | `_ooc_recover_persona_voice` | 当前人格重说一句 → 复检 → 再给一次「只许结论」；两次都不干净：人格/一致性类**原样发送**（`LAST_RESORT_SEND_ORIGINAL_CATEGORIES`），`fund_claim`/`machine_dump`/`thinking_leak` 与模型主动沉默才丢弃（`_ooc_safe_outbound` / settle return 出口同此口径） |
 
 - **DELIVERED 终局态（2026-08-10）在 gate 之前**：`send_message_by_ai` 带台词成功交付 →
   本 run `speech_policy="delivered"`，`should_block_user_visible_text` 对非 SILENCE 一律拦
@@ -565,7 +565,7 @@ BEAM-10M / LongMemEval 这类"单题灌数百~上千 turn"的大语料，会撞�
   （工具 return 天然是反馈通道）。**出戏拦截没有罐头兜底**（2026-09）：`fallback_ooc` /
   `fallback_machine` 键与 `PERSONA_FALLBACK_TEXT` 已删除，命中一律让当前人格重说一句。
   两次都不干净时也别再写"人格中性但仍是罐头"的句子（唔/呼/zzz/卷轴 更不行）：
-  人格/一致性类原样发送，只有 `fund_claim` / `machine_dump` 走沉默。
+  人格/一致性类原样发送，只有 `fund_claim` / `machine_dump` / `thinking_leak` 走沉默。
 - 口癖配额从当前人格卡 Tone Markers 解析，禁止 `endswith(("zzz","呼","唔"))`。
 - 意图分类 / 规划词表禁止收插件专属域词（圣遗物/命座/模拟盘/研报）。垂直能力靠插件
   `covers` / 带前缀 `aliases` / `ai_entity` 自描述。

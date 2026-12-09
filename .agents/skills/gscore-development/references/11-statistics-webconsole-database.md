@@ -214,6 +214,8 @@ MySQL / PostgreSQL 不套这道预算。收尾宽限内协程若已正常返回�
 - 控制台管理表（`admin_api` 两遍收敛键：跨库同名时主库占裸名、所有非主库表统一带 `bind.name:`
   前缀，与遍历顺序无关；+ `csv_import`）与在线热备/延迟还原（`is_live_sqlite` /
   `.restore-pending`）均按模型所属 `DatabaseBind` 自动路由。
+- 在线热备 `sqlite_consistent_snapshot` 采用步进式 `Connection.backup(out, pages=500, sleep=0.05)`，
+  大库导出一致快照期间在页批间让出，避免长时间持读快照卡住 WAL checkpoint 与并发写入。
 
 ## 11.5 帮助系统
 

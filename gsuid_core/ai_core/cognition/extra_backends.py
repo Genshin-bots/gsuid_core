@@ -222,33 +222,39 @@ async def search_meme_knowledge_backend(query: str, *, scope: CogScope, limit: i
 async def search_outbound(query: str, *, scope: CogScope, limit: int) -> _BackendResult:
     from datetime import datetime
 
+    from gsuid_core.ai_core.outbound import ledger_group_key
     from gsuid_core.ai_core.database.outbound import OutboundAudit
 
-    gid = str(scope.group_id) if scope.group_id else (f"direct:{scope.user_id}" if scope.user_id else "")
+    gid = ledger_group_key(None, group_id=str(scope.group_id or ""), user_id=str(scope.user_id or ""))
     if not gid:
         return _EMPTY
     from sqlalchemy.exc import OperationalError, ProgrammingError
 
     try:
-        rows = await OutboundAudit.search_recent(group_id=gid, query=query, limit=limit)
+        rows = await OutboundAudit.search_recent_scored(
+            group_id=gid,
+            query=query,
+            limit=limit,
+            bot_self_id=(scope.bot_self_id or "").strip(),
+        )
     except (OperationalError, ProgrammingError) as e:
         logger.debug(t("log.ai.cognition_backend_fail", backend="outbound", e=e))
         return _EMPTY
     ids: List[str] = []
     hits: Dict[str, CognitiveHit] = {}
-    for row in rows:
+    for row, score in rows:
         hid = f"ob_{row.id}"
         as_of = datetime.fromtimestamp(row.ts).strftime("%Y-%m-%d %H:%M") if row.ts else ""
         title = row.topic or "出站"
-        summary = (row.text or title)[:120]
+        summary = " ".join((row.text or title).split())[:160]
         if row.image_handles:
-            summary = f"{summary} {row.image_handles}".strip()[:160]
+            summary = f"{summary} {row.image_handles}".strip()[:180]
         hits[hid] = CognitiveHit(
             kind=CogKind.OUTBOUND,
             id=hid,
             title=title,
             summary=summary,
-            score=0.7,
+            score=score,
             as_of=as_of,
             handle=row.image_handles.split(",", 1)[0] if row.image_handles else "",
             source="outbound",

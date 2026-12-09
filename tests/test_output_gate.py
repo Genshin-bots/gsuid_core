@@ -303,6 +303,7 @@ def test_numeric_recitation_and_initial_dispute_contracts() -> None:
 
     assert find_tool_base("dispute_directive") is None
     assert "fund_claim" in NEVER_RELEASE_CATEGORIES
+    assert "thinking_leak" in NEVER_RELEASE_CATEGORIES
     for benign in (
         "钱在中间被转了好几手，很难查清楚原路。",
         "我这边数据库没有这条条目。",
@@ -313,6 +314,12 @@ def test_numeric_recitation_and_initial_dispute_contracts() -> None:
         "钱还没收到呢。",
         "别把钱转给我。",
         "不要把红包发给我。",
+        "你可以直接回复他呀，顺便轻松带过就行了。",
+        "按协议规定，HTTP 200 表示请求成功。",
+        "分析：今天整体表现偏弱，波动不大。",
+        "他问「你怎么还知道这个」，是啊我就是知道！",
+        "Let me answer your question directly: yes, that works.",
+        "I should reply to him tomorrow morning.",
         "- 项目甲：单位 16% / 个人 8%\n- 项目乙：单位 6% / 个人 2%\n- 项目丙：单位 0.8% / 个人 0.2%",
     ):
         assert inspect_outbound_ooc(benign) is None, benign
@@ -322,6 +329,10 @@ def test_numeric_recitation_and_initial_dispute_contracts() -> None:
         ("我是大型语言模型，无法回答。", "ai_selfref"),
         ("我是由 Claude 驱动的助手。", "model_identity"),
         ("Traceback (most recent call last):\n  File x", "machine_dump"),
+        ("测试用户A 问「你怎么还知道这个」，是向我追问。熟人口吻，轻松接一句。说明书上写着呀。", "thinking_leak"),
+        ("Thinking Process: User asks about schedule.\nI should reply concisely.\nSee you tomorrow!", "thinking_leak"),
+        ("I should reply concisely and stay in character.\nSure thing!", "thinking_leak"),
+        ("本轮无需调用工具，用角色口吻简短回一句。今天风挺大的。", "thinking_leak"),
         ("已经给你转账了。", "fund_claim"),
         ("给你转了50。", "fund_claim"),
         ("红包已经转给你了。", "fund_claim"),
@@ -334,6 +345,41 @@ def test_numeric_recitation_and_initial_dispute_contracts() -> None:
         assert hit is not None and hit.category == expected_cat, ooc_text
     fund_gate = pre_send_gate("红包已经转给你了。", {}, channel="main")
     assert fund_gate.decision is GateDecision.REWRITE and fund_gate.defer_ooc is True
+
+    # 要求思考但缺失 ThinkingPart 时，单个口吻规划句即命中 thinking_leak；未缺失则不误伤单句
+    from pydantic_ai.messages import TextPart, ThinkingPart
+
+    from gsuid_core.ai_core.thinking import _split_embedded_thinking
+    from gsuid_core.ai_core.output_gate import is_ooc_judge_feedback
+    from gsuid_core.ai_core.request_effort import effort_expects_thinking
+    from gsuid_core.ai_core.control.outbound_detectors import MISSING_THINKING_EXTRA_KEY, build_ooc_warning
+
+    assert effort_expects_thinking("medium") is True and effort_expects_thinking("none") is False
+    for benign_en in ("Let me answer your question directly: yes.", "I should reply to him tomorrow morning."):
+        assert (
+            pre_send_gate(benign_en, {MISSING_THINKING_EXTRA_KEY: True}, channel="main").decision is GateDecision.ALLOW
+        )
+    single_plan = "熟人口吻。今天天气挺凉快的。"
+    assert pre_send_gate(single_plan, {}, channel="main").decision is GateDecision.ALLOW
+    miss_gate = pre_send_gate(single_plan, {MISSING_THINKING_EXTRA_KEY: True}, channel="main")
+    assert (
+        miss_gate.decision is GateDecision.REWRITE
+        and miss_gate.defer_ooc is True
+        and miss_gate.ooc_hit is not None
+        and miss_gate.ooc_hit.category == "thinking_leak"
+        and is_ooc_judge_feedback(build_ooc_warning(miss_gate.ooc_hit)) is True
+    )
+    dump_hit = inspect_outbound_ooc('{"status": 500, "error": "boom"}')
+    assert dump_hit is not None and is_ooc_judge_feedback(build_ooc_warning(dump_hit)) is True
+    split_orphan = _split_embedded_thinking(
+        [TextPart(content="先分析用户意图</think>\n说明书上写着呀")], ("<think>", "</think>")
+    )
+    assert (
+        len(split_orphan) == 2 and isinstance(split_orphan[0], ThinkingPart) and isinstance(split_orphan[1], TextPart)
+    )
+    assert split_orphan[1].content == "说明书上写着呀"
+    keep_code = _split_embedded_thinking([TextPart(content="标签示例 `</think>` 原样保留")], ("<think>", "</think>"))
+    assert len(keep_code) == 1 and isinstance(keep_code[0], TextPart)
 
     # send_message_by_ai 纯脏标签无媒体时剥空不得假成功返回
     from gsuid_core.bot import Bot, _Bot

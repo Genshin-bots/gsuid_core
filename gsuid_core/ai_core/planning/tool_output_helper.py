@@ -405,7 +405,7 @@ async def persist_subagent_result(
             node = get_node(profile)
             raw_tag = (node.display_name if node else profile) or "后台任务"
             tag = clean_journal_tag(raw_tag, max_chars=18)
-            silent_flag = is_silent_check or ("<<NO_BROADCAST>>" in content) or is_silent_payload(body)
+            silent_flag = is_silent_check or is_silent_payload(body)
             raw_summary = extract_info_summary(body, max_len=160)
             clean_summary = (
                 SILENT_CHECK_SUMMARY if silent_flag else sanitize_journal_summary(raw_summary, max_chars=110)

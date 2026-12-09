@@ -138,8 +138,8 @@ Flush：`create_episode()` → Pass 1 `WindowRouter`（携带故事线 60 字滚
 
 - **System-1**（`system1.py`）：对 `memory_episodes` / `memory_entities` / `memory_edges` 分别执行 Dense + BM25 混合检索（支持 `entity_kinds` / `target_entity_kinds` 下推过滤）与私聊跨群属主下推。
 - **合并 + Reranker**（`dual_route.py`）：`dual_route_retrieve()` 合并 S1 + FTS5 + 线程时间轴（`thread_recall.py`）→ Reranker 重排（`route_helpers.py`，边精排读取富化 `index_text`）→ `MemoryContext`。
-  - **生产 H05 自动注入**（`kits/memory.py::format_retrieved_memory`）：`is_pure_chitchat_query()` 零问号纯寒暄直接跳过；实义轮传 `include_episodes=False, include_entities=False, inject_preferences=False`，经 `to_prompt_text(..., dense_only_floor=0.55, max_facts=min(5, fact_max_inject))` 仅注 `≤5` 条高置信结构化事实；**仅对实际进入 Prompt 的 `mem.injected_edge_ids` 后台调用 `AIMemEdge.touch_accessed`**。
-  - **按需深度检索**（`cognition/facade.py::search_cognition`）：传 `entity_kind` 时关闭非记忆后端并联合 Qdrant `target_entity_kind` + SQL 全时段采样；支持 `archived` 故事线与 `CogKind.JOURNAL` 分片/归档检索。
+  - **生产 H05 自动注入**（`kits/memory.py::format_retrieved_memory`）：`is_pure_chitchat_query()` 零问号纯寒暄直接跳过；实义轮传 `include_episodes=False, include_entities=False, inject_preferences=False`，经 `to_prompt_text(..., dense_only_floor=0.55, max_facts=min(5, fact_max_inject))` 仅注 `≤5` 条高置信结构化事实，并并发检索近 48h 同账号（`bot_self_id`）词面相关自身出站审计（已在当前线程视图的跳过）；**仅对实际进入 Prompt 的 `mem.injected_edge_ids` 后台调用 `AIMemEdge.touch_accessed`**。
+  - **按需深度检索**（`cognition/facade.py::search_cognition`）：传 `entity_kind` 时关闭非记忆后端并联合 Qdrant `target_entity_kind` + SQL 全时段采样；支持 `archived` 故事线与 `CogKind.JOURNAL` 分片/归档检索；`DEFAULT_RECALL_KINDS` 含 `CogKind.OUTBOUND`（唯一走 `OutboundAudit` 审计后端并按 `bot_self_id` 隔离，`_search_nodes` 显式排除 `OUTBOUND` 防双命中）。
   - 排序 / 摘要问句走 **thread recall**（`thread_recall.py`）：混合检索给 session 打分后 SQL 展开用户原文，按 `chrono_diverse` 取样并以编号骨架渲染。
 
 ```python

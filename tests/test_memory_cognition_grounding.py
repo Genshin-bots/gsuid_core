@@ -961,6 +961,142 @@ def test_phase3_memory_cognition_grounding_and_dossier_privacy(tmp_path: Path, m
             gt_self = await dream_mod.collect_ground_truth("测试人格", "__self__", now.timestamp())
             assert not gt_self.memory_highlights
 
+            # 出站审计词面召回 + 多 Bot 账号隔离 + 历史 outbound 节点去重 + H05 自动召回 + 日期/边排序回归
+            from gsuid_core.ai_core.kits.memory import _retrieve_recent_outbound
+            from gsuid_core.ai_core.cognition.nodes import AICogNode
+            from gsuid_core.ai_core.cognition.types import DEFAULT_RECALL_KINDS as _DEF_KINDS
+            from gsuid_core.ai_core.database.outbound import OutboundAudit
+            from gsuid_core.ai_core.memory.ingestion.algebra import sanitize_event_date
+
+            ob_ts = int(now.timestamp()) - 3600
+            await OutboundAudit.record(
+                session_id="ws:b1:s1:group:200000001",
+                group_id="200000001",
+                text="行动播报：已买入示例标的(600001) 1000份，成交均价 30.50。",
+                image_handles="",
+                topic="行动播报",
+                target_user="",
+                target_name="",
+                owner_user_id="100000001",
+                ts=ob_ts,
+            )
+            await OutboundAudit.record(
+                session_id="ws:b1:s2:group:200000001",
+                group_id="200000001",
+                text="行动播报：已卖出示例标的(600001) 500份，成交均价 31.20。",
+                image_handles="",
+                topic="行动播报",
+                target_user="",
+                target_name="",
+                owner_user_id="100000001",
+                ts=ob_ts + 60,
+            )
+            await OutboundAudit.record(
+                session_id="ws:b1:s1:private:100000001",
+                group_id="direct:100000001",
+                text="私聊行动播报：已完成示例标的(600001)持仓核对。",
+                image_handles="",
+                topic="行动播报",
+                target_user="100000001",
+                target_name="",
+                owner_user_id="100000001",
+                ts=ob_ts + 90,
+            )
+            await AICogNode.upsert(
+                kind=CogKind.OUTBOUND,
+                ref="ob:legacy_dup:600001",
+                scope_key="group:200000001",
+                owner_user_id="100000001",
+                title="行动播报",
+                summary="行动播报：已买入示例标的(600001) 1000份",
+                source="outbound",
+            )
+            scored_s1 = await OutboundAudit.search_recent_scored(
+                group_id="200000001",
+                query="我以为你刚刚买了示例标的",
+                limit=4,
+                bot_self_id="s1",
+            )
+            assert len(scored_s1) == 1 and "已买入示例标的(600001)" in scored_s1[0][0].text and scored_s1[0][1] > 0.5
+            assert (
+                await OutboundAudit.search_recent_scored(
+                    group_id="direct:100000001",
+                    query="示例标的持仓核对",
+                    limit=4,
+                    bot_self_id="s2",
+                )
+                == []
+            )
+            assert CogKind.OUTBOUND in _DEF_KINDS
+            scope_s1 = CogScope(
+                user_id="100000001",
+                bot_id="b1",
+                bot_self_id="s1",
+                group_id="200000001",
+                persona_name="测试人格",
+            )
+            fed_ob = await _fac_mod.search_cognition(
+                "你刚刚买了示例标的吗",
+                kinds=_DEF_KINDS,
+                scope=scope_s1,
+                limit=8,
+            )
+            ob_hits = [h for h in fed_ob if h.kind is CogKind.OUTBOUND]
+            assert (
+                len(ob_hits) == 1 and ob_hits[0].id.startswith("ob_") and "已买入示例标的(600001)" in ob_hits[0].summary
+            )
+            assert fed_ob[0].kind is CogKind.OUTBOUND
+            h05_ctx = AgentHookContext(
+                point=AgentHookPoint.RETRIEVE_CONTEXT,
+                ev=ev_bad_kind,
+                query="我以为你刚刚买了示例标的",
+                persona_name="测试人格",
+                clock_at=now,
+                thread_view_text="这里只有较晚的日常闲聊记录。",
+            )
+            h05_ob = await _retrieve_recent_outbound(h05_ctx, "我以为你刚刚买了示例标的")
+            assert "已买入示例标的(600001)" in h05_ob and "已卖出示例标的" not in h05_ob
+            h05_ctx_dup = AgentHookContext(
+                point=AgentHookPoint.RETRIEVE_CONTEXT,
+                ev=ev_bad_kind,
+                query="我以为你刚刚买了示例标的",
+                persona_name="测试人格",
+                clock_at=now,
+                thread_view_text="行动播报：已买入示例标的(600001) 1000份，成交均价 30.50。",
+            )
+            assert await _retrieve_recent_outbound(h05_ctx_dup, "我以为你刚刚买了示例标的") == ""
+
+            ref_dt = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+            assert sanitize_event_date("2026-12-19", ref_dt, "今天完成了示例标的买入") is None
+            kept_plan = sanitize_event_date("2026-12-19", ref_dt, "计划 12月19日 出发")
+            assert kept_plan is not None and kept_plan.strftime("%Y-%m-%d") == "2026-12-19"
+
+            ed_stale = _mk_edge("ed_stale_rumor", "group:200000001")
+            ed_stale["fact"] = "测试用户A三周前随口提过示例项目"
+            ed_stale["source_name"] = "测试用户A"
+            ed_stale["target_name"] = "示例项目"
+            ed_stale["valid_at_ts"] = (now - timedelta(days=21)).timestamp()
+            ed_stale["resolution_state"] = "staging"
+            ed_stale["score"] = 0.62
+            ed_stale["dense_score"] = 0.62
+            ed_fresh = _mk_edge("ed_fresh_active", "group:200000001")
+            ed_fresh["fact"] = "测试用户B今天确认示例项目已上线"
+            ed_fresh["source_name"] = "测试用户B"
+            ed_fresh["target_name"] = "示例项目"
+            ed_fresh["valid_at_ts"] = (now - timedelta(hours=2)).timestamp()
+            ed_fresh["resolution_state"] = "active"
+            ed_fresh["score"] = 0.78
+            ed_fresh["dense_score"] = 0.78
+            ranked_prompt = MemoryContext(edges=[ed_stale, ed_fresh]).to_prompt_text(
+                max_chars=400,
+                query="示例项目进展",
+                priority_speakers={"测试用户A"},
+                now=now,
+                max_facts=1,
+                include_episodes=False,
+            )
+            assert "测试用户B今天确认示例项目已上线" in ranked_prompt and "三周前" not in ranked_prompt
+
             # P3 存量无损迁移：
             # 1) LLM 返回「执行出错」/非法 JSON/空压缩文本时严禁静默硬截断或误标 done；
             # 2) 双候选实体（含换行与竖线）压缩后进入接地阶段不反写旧膨胀摘要，保留 created_at_ts；

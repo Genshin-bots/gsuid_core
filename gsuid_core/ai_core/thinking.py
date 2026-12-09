@@ -139,10 +139,22 @@ def _split_embedded_thinking(
     start_tag, end_tag = _normalize_thinking_tags(thinking_tags)
     result: List[ModelResponsePart] = []
     for part in parts:
-        if not isinstance(part, TextPart) or start_tag not in part.content:
+        if not isinstance(part, TextPart):
             result.append(part)
             continue
         content = part.content
+        if start_tag not in content:
+            # 网关吞掉起始标签但保留闭合标签时，将闭合标签之前视为思考段
+            if end_tag and end_tag in content and "```" not in content and f"`{end_tag}`" not in content:
+                thought, tail = content.split(end_tag, 1)
+                if thought.strip():
+                    result.append(ThinkingPart(content=thought))
+                clean_tail = tail.lstrip("\r\n")
+                if clean_tail:
+                    result.append(TextPart(content=clean_tail))
+            else:
+                result.append(part)
+            continue
         start_index = content.find(start_tag)
         while start_index >= 0:
             before, content = content[:start_index], content[start_index + len(start_tag) :]

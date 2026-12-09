@@ -19,9 +19,20 @@ SCHEDULED_TASK_FOOTER_PREFIX = "\n⏰ 定时任务"
 ANGLE_NUDGE_MARKER = "（系统校验：发送内容含非法尖括号标签"
 OOC_JUDGE_MARKER = "（系统校验：刚才要发的内容可能出戏"
 FUND_CLAIM_PREFIX = "⛔ 你要发送的内容命中"
+MACHINE_DUMP_PREFIX = "⛔ 内容像技术堆栈/状态 JSON"
+THINKING_LEAK_PREFIX = "⛔ 你刚才把内心思考/规划草稿直接写进了回复正文"
 TOOL_NAME_LEAK_PREFIX = "（系统校验：内容可能含内部工具名"
 INNER_OS_PREFIX = "（系统校验：删除（心想："
 
+FUND_CLAIM_NUDGE = (
+    f"{FUND_CLAIM_PREFIX}【真实资金/转账声称】。禁止声称已转账、已收款或索要真实转账；用角色口吻改写或拒绝。"
+)
+MACHINE_DUMP_NUDGE = f"{MACHINE_DUMP_PREFIX}，禁止当台词。用角色短句说稍后再试，不要复述 Traceback、status、错误码。"
+THINKING_LEAK_NUDGE = (
+    THINKING_LEAK_PREFIX
+    + "（如旁白分析对方提问、规划口吻/策略或未闭合思考标签）。"
+    + "禁止把分析过程发给用户；请把思考留在思考通道，直接用当前角色口吻输出要说给用户的台词。"
+)
 TOOL_NAME_LEAK_NUDGE = (
     TOOL_NAME_LEAK_PREFIX + " / 句柄 / 编排文案。"
     "请判断后用角色口吻只说结论；不要对用户念工具、句柄或内部提示。"
@@ -32,16 +43,24 @@ HANDLE_IMAGE_LEAK_NUDGE = (
     "不要把 img_/res_ 等资源 ID 写进回复正文；图片请用 send_message_by_ai(image_ids=[...]) 发送，"
     "正文只用角色口吻简短回应，直接输出重写后的内容。）"
 )
-INNER_OS_NUDGE = INNER_OS_PREFIX + "…）段落，只保留角色台词）"
 
 PURE_MEME_NO_MATCH_OBSERVATION = (
     "你刚才打算仅用一张表情包回复，但表情库里当前没有匹配的图（没有发出去）。"
     "现在请直接用当前角色口吻回一句简短台词回应对方，不要再写 `<meme:...>`，也不要只输出 `<SILENCE>`。"
 )
 
+OOC_FEEDBACK_PREFIXES: tuple[str, ...] = (
+    FUND_CLAIM_PREFIX,
+    MACHINE_DUMP_PREFIX,
+    THINKING_LEAK_PREFIX,
+    TOOL_NAME_LEAK_PREFIX,
+)
+
 GATE_NUDGE_MARKERS: tuple[str, ...] = (
     ANGLE_NUDGE_MARKER,
     FUND_CLAIM_PREFIX,
+    MACHINE_DUMP_PREFIX,
+    THINKING_LEAK_PREFIX,
     OOC_JUDGE_MARKER,
     TOOL_NAME_LEAK_PREFIX,
     INNER_OS_PREFIX,
@@ -455,6 +474,7 @@ MEMORY_SPEAKER_ISOLATION_NOTE = (
     "严禁将其归为群内任何当前说话人的特征或昵称；涉及他人事实必须核对明确的用户账号。）"
 )
 MEMORY_H05_FACTS_HEADER = "【高置信线索（局部片段，未覆盖内容或旧事请调 search_cognition）】"
+MEMORY_H05_OUTBOUND_HEADER = "[近期你发过的相关记录（事实基准）]"
 MEMORY_RUMOR_UNCONFIRMED_TAG = "[群友传闻·本人未证实] "
 MEMORY_RUMOR_DENIED_TAG = "⚠️[存在未消解矛盾/已被否认] "
 MEMORY_RETRACTED_EDGE_TAG = "[已撤回/取消] "

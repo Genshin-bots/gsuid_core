@@ -248,9 +248,7 @@ class DeliveryGuard:
                     )
                     return ab_attempt_counted
                 gate_why = (
-                    f"output_gate_{gr.policy}"
-                    if gr.policy in ("angle_bracket", "ooc", "inner_os")
-                    else "output_gate_rewrite"
+                    f"output_gate_{gr.policy}" if gr.policy in ("angle_bracket", "ooc") else "output_gate_rewrite"
                 )
                 st.last_block_reason = gate_why
                 record_output_block(st, session_logger, gate_why, text)

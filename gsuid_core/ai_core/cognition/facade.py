@@ -58,7 +58,7 @@ _HIGH_CONF_FUSED_CAP = 4
 _KNOWLEDGE_HI_CAP = 8
 # 专名对得上的知识条预留名额。片段先占满 limit 时，已挂载资料会整路消失。
 _KNOWLEDGE_SLOT_RESERVE = 8
-_FUSED_CAP_KINDS = KNOWLEDGE_KINDS | WORK_KINDS | MEDIA_KINDS | frozenset({CogKind.JOURNAL})
+_FUSED_CAP_KINDS = KNOWLEDGE_KINDS | WORK_KINDS | MEDIA_KINDS | frozenset({CogKind.JOURNAL, CogKind.OUTBOUND})
 # 目录预览只用片头。全文走 read_handle，不把整片塞进回执。
 _KNOWLEDGE_HEAD_CHARS = 280
 _HANDLE_PREFIXES = ("res_", "aud_", "img_", "to_", "sa_")
@@ -302,11 +302,13 @@ def _fuse_ids(
         if rid in merged and merged[rid].kind is CogKind.KNOWLEDGE and _knowledge_mentions_query(merged[rid], query)
     ]
     journal_ids = [rid for rid in other_ids if rid in merged and merged[rid].kind is CogKind.JOURNAL]
-    # 记忆很多时仍给知识与手账留位，避免片段占满 limit 后整路饿死。
+    outbound_ids = [rid for rid in other_ids if rid in merged and merged[rid].kind is CogKind.OUTBOUND]
+    # 近期自身出站事实优先留位，再为知识与手账保底，防历史片段占满 limit 后整路饿死。
     room = max(1, limit // 3)
+    ob_reserve = min(3, len(outbound_ids), max(1, limit // 8)) if outbound_ids else 0
     kb_reserve = min(_KNOWLEDGE_SLOT_RESERVE, len(knowledge_ids), room)
     j_reserve = min(4, len(journal_ids), max(1, limit // 6)) if journal_ids else 0
-    mem_cap = max(1, limit - kb_reserve - j_reserve)
+    mem_cap = max(1, limit - ob_reserve - kb_reserve - j_reserve)
     out: List[str] = []
     seen: Set[str] = set()
 
@@ -317,8 +319,11 @@ def _fuse_ids(
         out.append(rid)
         return len(out) >= limit
 
+    for rid in outbound_ids[:ob_reserve]:
+        if _take(rid):
+            return out
     for rid in mem_ids:
-        if len(out) >= mem_cap:
+        if len(out) >= ob_reserve + mem_cap:
             break
         if _take(rid):
             return out
@@ -788,12 +793,16 @@ async def _search_nodes(
         for key in self_scope_read_keys(scope.bot_self_id, scope.persona_name):
             if key not in scope_keys:
                 scope_keys.append(key)
+    # 出站记录唯一走 OutboundAudit 审计后端，不从 AICogNode 重复召回（避免双命中与跨账号串号）。
+    node_kinds = [k.value for k in kinds if k is not CogKind.OUTBOUND]
+    if not node_kinds:
+        return _EMPTY_RESULT
     search_q = await _knowledge_query_for_scope(query, scope)
     rows = await AICogNode.search(
         search_q,
         scope_keys=scope_keys,
         owner_user_id=scope.user_id,  # 必填：只按 scope_key 会把 ACL 降成 group 级
-        kinds=[k.value for k in kinds],
+        kinds=node_kinds,
         limit=limit,
         self_min_created_at=int(await ensure_isolation_watermark_ts()),
         private_strict_owner_for_groups=scope.is_private,

@@ -114,7 +114,7 @@ uv run --dev basedpyright
 禁止引入或传播 `Any`（含 `list[Any]`、`dict[str, Any]`、`Callable[..., Any]`、裸 `dict`/`list`/`object` 万能袋）。结构化字典用 `TypedDict`，状态用 `@dataclass`，接口用 `Protocol`；第三方返回 `Any`（如 SQLAlchemy `Result[Any]`）必须在调用点立刻用 `isinstance` 收窄。测试假对象用 `Protocol` 或显式 stub 类，禁止 `MagicMock` + `Any`。
 
 ### 1.9 禁止人格锁定 / 能力锁定（通用框架）
-- **人格锁定（禁止）**：框架代码、闸门、脚手架、分类器、提示词**不得**写死特定角色姓名、口癖、自称或梗；口癖从当前人格卡动态解析。**框架不替人格说话**：命中闸门一律让当前人格重说，**严禁任何预设罐头文案**；两次仍不净时人格/一致性类原样发送，`fund_claim` / `machine_dump` 与主动沉默才发 `<SILENCE>`。
+- **人格锁定（禁止）**：框架代码、闸门、脚手架、分类器、提示词**不得**写死特定角色姓名、口癖、自称或梗；口癖从当前人格卡动态解析。**框架不替人格说话**：命中闸门一律让当前人格重说，**严禁任何预设罐头文案**；两次仍不净时人格/一致性类原样发送，`fund_claim` / `machine_dump` / `thinking_leak` 与主动沉默才发 `<SILENCE>`。
 - **能力锁定（禁止）**：框架路由 / 规划 / 提示词**不得**内置业务垂直词表（如游戏圣遗物/命座、股票模拟盘等）。垂直能力只由插件通过 `@ai_tools(covers=..., aliases=..., capability_domain=...)` / `ai_entity` / `ai_alias` 自声明。
 
 ### 1.10 未过交付闸禁止宣告完成

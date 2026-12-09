@@ -328,7 +328,8 @@ def test_plugin_sqlite_live_backup_restore_and_hint(
         assert base_models.is_live_sqlite_sidecar(plugin_dir / "sample.db-wal") is True
         assert base_models.is_live_sqlite_sidecar(data / "keep" / "sample.db-wal") is False
 
-        # 3) 打包目录：走 sqlite_consistent_snapshot，跳过 -wal/-shm，且快照可读到 WAL 数据
+        # 3) 打包目录：走步进式 sqlite_consistent_snapshot，跳过 -wal/-shm，且快照可读到 WAL 数据
+        assert base_models._SQLITE_BACKUP_PAGES > 0 and base_models._SQLITE_BACKUP_SLEEP_S > 0
         code = backup_core.copy_and_rebase_paths([plugin_dir], file_id="PLG")
         assert code == 0
         zpath = backup / f"PLG-{_today()}.zip"

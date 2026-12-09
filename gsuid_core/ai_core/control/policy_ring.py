@@ -187,7 +187,7 @@ def run_outbound_gate(
     channel: str,
     is_group: bool,
     speech_ctx: Optional[SpeechContext],
-    eval_ooc: Callable[[OutboundTextView], Optional[GateResult]],
+    eval_ooc: Callable[[OutboundTextView, str], Optional[GateResult]],
 ) -> GateResult:
     """出站统一闸门：群 PII 脱敏 → 本地剥除脏标签/句柄 → 极窄硬底线检查。"""
     if not text or not str(text).strip():
@@ -216,7 +216,7 @@ def run_outbound_gate(
         blocked, reason = evaluate_speech_ring(speech_ctx, view.raw)
         if blocked:
             return GateResult(decision=GateDecision.REWRITE, policy="speech_policy", detail=reason)
-    ooc_res = eval_ooc(view)
+    ooc_res = eval_ooc(view, channel)
     if ooc_res is not None and ooc_res.decision is not GateDecision.ALLOW:
         return ooc_res
     return GateResult(decision=GateDecision.ALLOW, send_text=cleaned if cleaned != original else "")
@@ -240,6 +240,7 @@ def evaluate_ooc_gate(
     channel: str,
     exposed_tool_names: Sequence[str],
     hooks: OocGateHooks,
+    missing_expected_thinking: bool = False,
     view: Optional[OutboundTextView] = None,
     only_always_enforced: bool = False,
 ) -> Optional[GateResult]:
@@ -248,6 +249,7 @@ def evaluate_ooc_gate(
         text,
         user_text=user_text,
         exposed_tool_names=exposed_tool_names,
+        missing_expected_thinking=missing_expected_thinking,
         view=view,
         only_always_enforced=only_always_enforced,
     )

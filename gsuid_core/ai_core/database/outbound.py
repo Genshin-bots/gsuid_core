@@ -7,10 +7,10 @@
 from __future__ import annotations
 
 import time
-from typing import List, Optional
+from typing import List, Tuple, Optional, Sequence
 from dataclasses import dataclass
 
-from sqlmodel import Field, col, and_, delete, select
+from sqlmodel import Field, col, or_, and_, delete, select
 from sqlalchemy import Text, Column, UniqueConstraint
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.engine import CursorResult
@@ -25,6 +25,16 @@ from gsuid_core.utils.database.base_models import (
 )
 
 _TTL_SEC = 7 * 24 * 3600
+_SESSION_TARGET_KINDS: tuple[str, ...] = ("group", "private", "channel", "sub_channel")
+
+
+def session_bot_self_id(session_id: str) -> str:
+    """从标准 5 段 session_id 提取 bot_self_id；非标准或占位 '0' 返回空串。"""
+    parts = (session_id or "").strip().split(":", 4)
+    if len(parts) < 5 or parts[3] not in _SESSION_TARGET_KINDS:
+        return ""
+    sid = parts[2].strip()
+    return "" if (not sid or sid == "0") else sid
 
 
 def match_text_exact_or_prefix(bodies: List[str], needle: str) -> int:
@@ -49,6 +59,22 @@ def match_text_exact_or_prefix(bodies: List[str], needle: str) -> int:
 class DeliveryHit:
     ts: int
     session_id: str
+
+
+def _score_outbound_row(query_low: str, tokens: Sequence[str], row: "OutboundAudit") -> float:
+    from gsuid_core.ai_core.memory.retrieval.relevance import lexical_match_ratio
+
+    blob = f"{row.text} {row.topic} {row.image_handles} {row.target_name}".strip()
+    if not blob:
+        return 0.0
+    low_blob = blob.casefold()
+    if tokens:
+        ratio = lexical_match_ratio("", blob, tokens=tokens)
+        if ratio > 0.0:
+            exact_bonus = 0.08 if query_low in low_blob else 0.0
+            return min(0.95, 0.55 + 0.35 * ratio + exact_bonus)
+        return 0.85 if len(query_low) >= 2 and query_low in low_blob else 0.0
+    return 0.75 if query_low in low_blob else 0.0
 
 
 class OutboundAudit(BaseIDModel, table=True):
@@ -136,29 +162,51 @@ class OutboundAudit(BaseIDModel, table=True):
 
     @classmethod
     @with_read_session
-    async def search_recent(
+    async def search_recent_scored(
         cls,
         session: AsyncSession,
         *,
         group_id: str,
         query: str,
         limit: int = 8,
-    ) -> List["OutboundAudit"]:
+        since_ts: int | None = None,
+        scan_limit: int = 160,
+        bot_self_id: str = "",
+    ) -> List[Tuple["OutboundAudit", float]]:
+        from gsuid_core.ai_core.memory.retrieval.relevance import extract_query_content_tokens
+
         gid = (group_id or "").strip()
-        q = (query or "").strip().lower()
-        if not gid or not q:
+        raw_q = (query or "").strip()
+        q_low = raw_q.casefold()
+        if not gid or not q_low:
             return []
         n = max(1, min(int(limit), 20))
-        stmt = select(cls).where(col(cls.group_id) == gid).order_by(col(cls.ts).desc()).limit(80)
+        scan = max(n, min(int(scan_limit), 240))
+        target_self = (bot_self_id or "").strip()
+        if target_self == "0":
+            target_self = ""
+        cond = col(cls.group_id) == gid
+        if since_ts is not None:
+            cond = and_(cond, col(cls.ts) >= int(since_ts))
+        if target_self:
+            cond = and_(
+                cond,
+                or_(*(col(cls.session_id).contains(f":{target_self}:{kind}:") for kind in _SESSION_TARGET_KINDS)),
+            )
+        stmt = select(cls).where(cond).order_by(col(cls.ts).desc()).limit(scan)
         rows = list((await session.execute(stmt)).scalars().all())
-        hits: List[OutboundAudit] = []
+        if not rows:
+            return []
+        tokens = extract_query_content_tokens(raw_q)
+        scored: List[Tuple[OutboundAudit, float]] = []
         for row in rows:
-            blob = f"{row.text} {row.topic} {row.image_handles} {row.target_name}".lower()
-            if q in blob:
-                hits.append(row)
-            if len(hits) >= n:
-                break
-        return hits
+            if target_self and session_bot_self_id(row.session_id) != target_self:
+                continue
+            sc = _score_outbound_row(q_low, tokens, row)
+            if sc > 0.0:
+                scored.append((row, sc))
+        scored.sort(key=lambda item: (-item[1], -int(item[0].ts)))
+        return scored[:n]
 
     @classmethod
     @with_session

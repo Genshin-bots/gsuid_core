@@ -28,6 +28,13 @@ class EffortCapture:
 
 
 _CURRENT: ContextVar[EffortCapture | None] = ContextVar("gscore_request_thinking_effort", default=None)
+_DISABLED_EFFORTS: frozenset[str] = frozenset({"none", "off", "disabled", "budget:0"})
+
+
+def effort_expects_thinking(effort: str | None) -> bool:
+    """该思考档位是否要求模型启用思考通道（用于出站思考泄露信号）。"""
+    token = (effort or "").strip().lower()
+    return bool(token) and token not in _DISABLED_EFFORTS
 
 
 @contextmanager

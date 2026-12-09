@@ -62,9 +62,9 @@ KNOWLEDGE_KINDS: FrozenSet[CogKind] = frozenset({CogKind.KNOWLEDGE})
 WORK_KINDS: FrozenSet[CogKind] = frozenset({CogKind.TOOL_OUTPUT, CogKind.ARTIFACT})
 MEDIA_KINDS: FrozenSet[CogKind] = frozenset({CogKind.IMAGE, CogKind.MEME})
 ALL_KINDS: FrozenSet[CogKind] = frozenset(CogKind)
-# 工具未声明 kinds 时的默认面：记忆+知识+落盘。图片/表情/出站/业务记录须显式打开。
+# 工具未声明 kinds 时的默认面：记忆+知识+落盘+手账+出站。图片/表情/业务记录须显式打开。
 DEFAULT_RECALL_KINDS: FrozenSet[CogKind] = (
-    MEMORY_KINDS | KNOWLEDGE_KINDS | WORK_KINDS | frozenset({CogKind.SELF_NOTE, CogKind.JOURNAL})
+    MEMORY_KINDS | KNOWLEDGE_KINDS | WORK_KINDS | frozenset({CogKind.SELF_NOTE, CogKind.JOURNAL, CogKind.OUTBOUND})
 )
 # query 点名当前说话人 ID：只查身上的记忆（片段+实体+事实+故事线+偏好）。
 # 不开放知识库/落盘/近窗。近窗只在 DEFAULT_RECALL_KINDS ⊆ kinds 时开，加 EPISODE 不会误开。

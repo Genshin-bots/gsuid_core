@@ -404,7 +404,12 @@ async def emit_proactive_message(
         apply_turn_shock(_hs, _traits, time.time())
         await save_homeostasis(pname, _hs)
 
-        if source in ("heartbeat", "scheduled_task"):
+        _proactive_journal_tags: Dict[str, str] = {
+            "heartbeat": "主动搭话",
+            "scheduled_task": "定时提醒",
+            "tool": "行动播报",
+        }
+        if source in _proactive_journal_tags:
             _is_priv_j = event.user_type == "direct" or not event.group_id
             _j_gid = "" if _is_priv_j else str(event.group_id).strip()
             _j_uid = str(event.user_id or "").strip() if _is_priv_j else ""
@@ -426,7 +431,7 @@ async def emit_proactive_message(
                             timestamp=_now_dt.timestamp(),
                             date_str=_now_dt.strftime("%Y-%m-%d"),
                             time_str=_now_dt.strftime("%H:%M"),
-                            tag="主动搭话" if source == "heartbeat" else "定时提醒",
+                            tag=_proactive_journal_tags[source],
                             summary=_j_summary,
                             group_id=_j_gid,
                             requested_by=_j_uid,

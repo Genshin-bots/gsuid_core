@@ -699,11 +699,18 @@ class MemoryContext:
         fact_budget = int(max_chars * (0.15 if intent == "timeline_order" else 0.45))
         edges = list(self.edges[: memory_config.search_edge_count])
 
+        now_ts = clock_utc_ts(now)
+
         def _edge_rank(e: Edge) -> tuple[int, int, float, float]:
-            is_priority = 0 if (priority_speakers and e["source_name"] in priority_speakers) else 1
             is_trivia = 1 if _TRIVIA_FACT_RE.search(e["fact"] or "") else 0
+            state = e["resolution_state"] if "resolution_state" in e else "active"
+            is_staging = 1 if state == "staging" else 0
             score = float(e["score"]) if "score" in e and e["score"] else 0.0
-            return (is_priority, is_trivia, -round(score, 3), -coalesce_ts(e))
+            ts = coalesce_ts(e)
+            age_days = max(0.0, (now_ts - ts) / 86400.0) if ts > 0 and now_ts > 0 else 999.0
+            recency_boost = 0.04 if age_days <= 2.0 else (0.02 if age_days <= 7.0 else 0.0)
+            speaker_boost = 0.03 if (priority_speakers and e["source_name"] in priority_speakers) else 0.0
+            return (is_trivia, is_staging, -round(score + recency_boost + speaker_boost, 3), -ts)
 
         if intent == "timeline_order":
             edges.sort(key=coalesce_ts)
@@ -721,7 +728,6 @@ class MemoryContext:
             or looks_like_count_query(query)
             or looks_like_sum_query(query, memory_intent=intent)
         )
-        now_ts = clock_utc_ts(now)
         extra_sensitive = _get_sensitive_extra_terms()
 
         # 收集矛盾边及其配对边 ID：仅当矛盾对中至少一条与本轮相关时成对保留。

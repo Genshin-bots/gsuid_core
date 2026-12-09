@@ -15,7 +15,10 @@ H05 极简自动注入直接调用 ``dual_route_retrieve``（仅查结构化事�
 评测 ``create_by`` 必须是 Chat；TEST 会改装配/闸门，不能当评测入口。
 """
 
+import time
+import asyncio
 from typing import TYPE_CHECKING, Set, List, TypedDict
+from datetime import datetime
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
@@ -68,6 +71,55 @@ def _speaker_surfaces_from_ctx(ctx: AgentHookContext) -> tuple[str, ...]:
 
 H05_MAX_FACTS = 5
 H05_DENSE_ONLY_FLOOR = 0.55
+H05_OUTBOUND_WINDOW_SEC = 48 * 3600
+H05_OUTBOUND_LIMIT = 3
+
+
+async def _retrieve_recent_outbound(ctx: AgentHookContext, search_q: str) -> str:
+    """检索近 48h 与本轮提问词面相关的自身出站审计记录（防短历史截断后遗忘刚做过的事）。"""
+    q = (search_q or "").strip()
+    if not q:
+        return ""
+    from sqlalchemy.exc import OperationalError, ProgrammingError
+
+    from gsuid_core.ai_core.outbound import _db_ready, ledger_group_key
+    from gsuid_core.ai_core.control.lines import MEMORY_H05_OUTBOUND_HEADER
+    from gsuid_core.ai_core.database.outbound import OutboundAudit
+
+    gid = ledger_group_key(ctx.ev, group_id=ctx.group_id or "", user_id=ctx.user_id or "")
+    if not gid or not _db_ready():
+        return ""
+    bot_self_id = (
+        ctx.bot_self_id or (str(ctx.ev.bot_self_id) if ctx.ev is not None and ctx.ev.bot_self_id else "")
+    ).strip()
+    now_ts = int(ctx.clock_at.timestamp()) if ctx.clock_at is not None else int(time.time())
+    since_ts = max(0, now_ts - H05_OUTBOUND_WINDOW_SEC)
+    try:
+        rows = await OutboundAudit.search_recent_scored(
+            group_id=gid,
+            query=q,
+            limit=H05_OUTBOUND_LIMIT,
+            since_ts=since_ts,
+            bot_self_id=bot_self_id,
+        )
+    except (OperationalError, ProgrammingError):
+        return ""
+    if not rows:
+        return ""
+    thread_flat = " ".join((ctx.thread_view_text or "").split())
+    lines: List[str] = []
+    for row, _score in rows:
+        body = " ".join((row.text or row.topic or "").split()).strip()
+        if not body:
+            continue
+        if thread_flat and body[:40] in thread_flat:
+            continue
+        ts_str = datetime.fromtimestamp(row.ts).strftime("%m-%d %H:%M") if row.ts else ""
+        prefix = f"[{ts_str}] " if ts_str else ""
+        lines.append(f"- {prefix}{body[:140]}")
+    if not lines:
+        return ""
+    return "\n".join([MEMORY_H05_OUTBOUND_HEADER, *lines])
 
 
 def format_retrieved_memory(ctx: AgentHookContext, mem: "MemoryContext") -> str:
@@ -345,24 +397,29 @@ class MemoryKit(AgentKit):
         search_q = retrieve_query_for_search(ctx.query, persona_name=ctx.persona_name or "")
         scope = cog_scope_from_ctx(ctx)
         top_k = int(memory_config.retrieval_top_k)
-        mem = await dual_route_retrieve(
-            search_q,
-            ctx.user_id,
-            enable_system2=scope.enable_system2,
-            group_id=scope.group_id,
-            top_k=top_k,
-            enable_user_global=scope.enable_user_global,
-            inject_preferences=False,
-            preference_contexts=None,
-            bot_id=scope.bot_id,
-            bot_self_id=scope.bot_self_id,
-            include_self=True,
-            persona_name=scope.persona_name,
-            memory_intent="point_latest",
-            clock_at=ctx.clock_at,
-            include_episodes=False,
-            include_entities=False,
+        mem, outbound_block = await asyncio.gather(
+            dual_route_retrieve(
+                search_q,
+                ctx.user_id,
+                enable_system2=scope.enable_system2,
+                group_id=scope.group_id,
+                top_k=top_k,
+                enable_user_global=scope.enable_user_global,
+                inject_preferences=False,
+                preference_contexts=None,
+                bot_id=scope.bot_id,
+                bot_self_id=scope.bot_self_id,
+                include_self=True,
+                persona_name=scope.persona_name,
+                memory_intent="point_latest",
+                clock_at=ctx.clock_at,
+                include_episodes=False,
+                include_entities=False,
+            ),
+            _retrieve_recent_outbound(ctx, search_q),
         )
+        if outbound_block:
+            ctx.stash_retrieved("recent_outbound", outbound_block)
         text = format_retrieved_memory(ctx, mem)
         if text:
             ctx.stash_retrieved("memory", text)
@@ -412,6 +469,9 @@ class MemoryKit(AgentKit):
     async def inject(self, ctx: AgentHookContext) -> None:
         """把 H05 暂存的检索结果写成正式 ``memory`` 块（预算已在检索侧生效）。"""
         parts: List[str] = []
+        outbound_text = ctx.retrieved["recent_outbound"] if "recent_outbound" in ctx.retrieved else ""
+        if outbound_text:
+            parts.append(outbound_text)
         text = ctx.retrieved["memory"] if "memory" in ctx.retrieved else ""
         if text:
             parts.append(f"[长期记忆]\n{text}")

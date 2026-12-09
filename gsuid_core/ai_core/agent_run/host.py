@@ -96,7 +96,13 @@ class RunOnceHost(Protocol):
 
     async def _lightweight_text_rewrite(self, rewrite_message: str, *, max_tokens: int | None = None) -> str: ...
 
-    def _ooc_hard_hit(self, text: str, ev: Event | None) -> FirewallHit | None: ...
+    def _ooc_hard_hit(
+        self,
+        text: str,
+        ev: Event | None,
+        *,
+        missing_expected_thinking: bool = False,
+    ) -> FirewallHit | None: ...
 
     async def _ooc_recover_persona_voice(
         self,

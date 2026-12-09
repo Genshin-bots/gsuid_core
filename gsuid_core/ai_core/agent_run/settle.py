@@ -66,6 +66,7 @@ from gsuid_core.ai_core.control.policy_ring import (
 )
 from gsuid_core.ai_core.agent_run.budget_ctx import reset_user_turn_id, _current_budget_scope
 from gsuid_core.ai_core.control.outbound_detectors import (
+    MISSING_THINKING_EXTRA_KEY,
     is_tech_dump,
     inspect_outbound_ooc,
     is_ooc_firewall_enabled,
@@ -972,9 +973,12 @@ async def _finalize_settle_text(
             if is_tech_dump(match_msg):
                 result_msg = "⚠️ 子任务返回技术错误堆栈，已屏蔽。请主人格换路或重试（勿向用户念本句）。"
         else:
+            ctx_extra = st.context.extra if st.context is not None else {}
+            missing_thinking = MISSING_THINKING_EXTRA_KEY in ctx_extra and ctx_extra[MISSING_THINKING_EXTRA_KEY] is True
             hit = inspect_outbound_ooc(
                 match_msg,
                 user_text=st.ev.raw_text if st.ev is not None and st.ev.raw_text else "",
+                missing_expected_thinking=missing_thinking,
             )
             if hit is not None:
                 logger.warning(i18n_t("log.agent.firewall_run_return_value_hit", p0=hit.category))

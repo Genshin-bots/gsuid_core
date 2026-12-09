@@ -10,14 +10,11 @@ from typing import TYPE_CHECKING, List, Optional, Sequence
 from dataclasses import field, dataclass
 from collections.abc import MutableMapping
 
-from gsuid_core.i18n import t as i18n_t
-from gsuid_core.logger import logger
 from gsuid_core.ai_core.control import angle_guard as _ab
 from gsuid_core.ai_core.control.lines import (
     OOC_JUDGE_MARKER,
-    FUND_CLAIM_PREFIX,
     GATE_NUDGE_MARKERS as GATE_NUDGE_MARKERS,
-    TOOL_NAME_LEAK_PREFIX,
+    OOC_FEEDBACK_PREFIXES,
 )
 from gsuid_core.ai_core.control.directive import GateResult
 from gsuid_core.ai_core.control.policy_ring import (
@@ -27,6 +24,7 @@ from gsuid_core.ai_core.control.policy_ring import (
 )
 from gsuid_core.ai_core.control.outbound_detectors import (
     EXPOSED_TOOLS_EXTRA_KEY,
+    MISSING_THINKING_EXTRA_KEY,
     OutboundTextView,
     is_ooc_firewall_enabled,
 )
@@ -139,9 +137,7 @@ def ooc_reminder_delivered(extra: ExtraMap) -> bool:
 
 
 def is_ooc_judge_feedback(text: str) -> bool:
-    return bool(text) and (
-        OOC_JUDGE_MARKER in text or text.startswith(FUND_CLAIM_PREFIX) or text.startswith(TOOL_NAME_LEAK_PREFIX)
-    )
+    return bool(text) and (OOC_JUDGE_MARKER in text or text.startswith(OOC_FEEDBACK_PREFIXES))
 
 
 # ── 收尾规划 ─────────────────────────────────────────────────────────
@@ -215,11 +211,13 @@ def _eval_ooc(view: OutboundTextView, extra: ExtraMap, *, user_text: str, channe
         raw_names = extra[EXPOSED_TOOLS_EXTRA_KEY]
         if isinstance(raw_names, (list, tuple, set, frozenset)):
             names = [str(x) for x in raw_names if str(x)]
+    missing_thinking = MISSING_THINKING_EXTRA_KEY in extra and extra[MISSING_THINKING_EXTRA_KEY] is True
     return evaluate_ooc_gate(
         view.raw,
         user_text=user_text,
         channel=channel,
         exposed_tool_names=names,
+        missing_expected_thinking=missing_thinking,
         view=view,
         only_always_enforced=not fw_on,
         hooks=OocGateHooks(
@@ -239,14 +237,11 @@ def pre_send_gate(
     speech_ctx: "SpeechContext | None" = None,
 ) -> GateResult:
     """对即将发出的 agent 台词做发送前闸门（由 ``control.policy_ring`` 单表执行）。"""
-    if channel not in ("main", "tool"):
-        logger.warning(i18n_t("log.ai.output_gate_unknown_channel", channel=repr(channel)))
-        channel = "main"
     bag_extra: ExtraMap = extra if extra is not None else {}
     return run_outbound_gate(
         text,
         channel=channel,
         is_group=is_group,
         speech_ctx=speech_ctx,
-        eval_ooc=lambda v: _eval_ooc(v, bag_extra, user_text=user_text, channel=channel),
+        eval_ooc=lambda v, ch: _eval_ooc(v, bag_extra, user_text=user_text, channel=ch),
     )

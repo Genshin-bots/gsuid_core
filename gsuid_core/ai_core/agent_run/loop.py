@@ -37,7 +37,12 @@ from gsuid_core.ai_core.control.lines import (
     TOKEN_BUDGET_WRAP_NUDGE,
 )
 from gsuid_core.ai_core.agent_run.host import RunOnceHost
-from gsuid_core.ai_core.request_effort import EffortCapture, effort_capture, take_request_effort
+from gsuid_core.ai_core.request_effort import (
+    EffortCapture,
+    effort_capture,
+    take_request_effort,
+    effort_expects_thinking,
+)
 from gsuid_core.ai_core.agent_run.state import (
     RunOnceState,
     _require_limits,
@@ -71,6 +76,7 @@ from gsuid_core.ai_core.configs.provider_router import (
     provider_router,
     priority_for_create_by,
 )
+from gsuid_core.ai_core.control.outbound_detectors import MISSING_THINKING_EXTRA_KEY
 
 # 单条流事件空闲上限（秒）：防网关 SSE keep-alive 重置 httpx read timeout 导致永久挂死。
 _STREAM_EVENT_IDLE_TIMEOUT_SEC = 180.0
@@ -174,6 +180,7 @@ class LoopPhase:
         self._session_logger.log_node_transition("ModelRequestNode")
         st.first_event_at = None
         st.last_event_at = None
+        st.last_request_thinking_effort = ""
         st.thinking_streamed = False
         st.stream_saw_fn_tool = False
         bot = st.bot if st.outbound_stream else None
@@ -200,7 +207,7 @@ class LoopPhase:
                     try:
                         async with wall_cm:
                             async with node.stream(agent_run.ctx) as request_stream:
-                                _log_captured_thinking_effort(self, effort_slot)
+                                _log_captured_thinking_effort(self, st, effort_slot)
                                 stream_iter = request_stream.__aiter__()
                                 try:
                                     while True:
@@ -232,7 +239,7 @@ class LoopPhase:
                             raise UsageLimitExceeded("wall_clock_budget_exceeded") from exc
                         raise
             finally:
-                _log_captured_thinking_effort(self, effort_slot)
+                _log_captured_thinking_effort(self, st, effort_slot)
 
     async def _run_once_on_call_tools(
         self: RunOnceHost,
@@ -245,6 +252,10 @@ class LoopPhase:
         self._session_logger.log_node_transition("CallToolsNode")
 
         ToolCircuitBreaker.sanitize_and_cap_response(st, node.model_response, create_by=self.create_by)
+        has_thinking_part = any(isinstance(p, ThinkingPart) and p.content.strip() for p in node.model_response.parts)
+        _require_context(st).extra[MISSING_THINKING_EXTRA_KEY] = (
+            effort_expects_thinking(st.last_request_thinking_effort) and not has_thinking_part
+        )
         saw_tool_call_this_turn = _response_has_function_tool_call(node.model_response.parts)
         resp_unsent: list[str] = []
         output_gate.begin_response_batch(_require_context(st).extra)
@@ -591,10 +602,11 @@ def _enforce_wall_clock_budget(host: RunOnceHost, st: RunOnceState, node: Any) -
         raise UsageLimitExceeded("token_budget_exceeded")
 
 
-def _log_captured_thinking_effort(host: RunOnceHost, slot: EffortCapture) -> None:
+def _log_captured_thinking_effort(host: RunOnceHost, st: RunOnceState, slot: EffortCapture) -> None:
     seen, effort = take_request_effort(slot)
     if not seen:
         return
+    st.last_request_thinking_effort = effort or ""
     host._session_logger.log_request_thinking_effort(effort)
 
 

@@ -14,9 +14,11 @@ from collections.abc import Callable
 from gsuid_core.ai_core.content_guard import normalize_for_match
 from gsuid_core.ai_core.control.lines import (
     CODE_FENCE_RE,
+    FUND_CLAIM_NUDGE,
     MSG_SECTION_MARK,
     OOC_JUDGE_MARKER,
-    FUND_CLAIM_PREFIX,
+    MACHINE_DUMP_NUDGE,
+    THINKING_LEAK_NUDGE,
     TOOL_NAME_LEAK_NUDGE,
 )
 from gsuid_core.ai_core.control.angle_guard import mask_code_spans, strip_protocol_tags
@@ -137,8 +139,9 @@ class FirewallHit:
     matched: List[str]
 
 
-# ToolContext.extra 键：本轮已暴露的工具名集合（装配池 ∪ find_tools）。
+# ToolContext.extra 键：本轮已暴露工具名集合 / 已要求思考但响应缺失 ThinkingPart。
 EXPOSED_TOOLS_EXTRA_KEY = "exposed_tool_names"
+MISSING_THINKING_EXTRA_KEY = "missing_expected_thinking"
 
 
 def is_ooc_firewall_enabled() -> bool:
@@ -273,6 +276,14 @@ def _extra_terms() -> Tuple[str, ...]:
     return ()
 
 
+def _is_error_status_json(text: str) -> bool:
+    s = text.strip()
+    if not s.startswith("{") or ('"status"' not in s and "'status'" not in s):
+        return False
+    low = s.lower()
+    return "error" in low or "traceback" in low or "detail" in low
+
+
 def is_tech_dump(text: str) -> bool:
     """工具/子代理返回是否为堆栈或状态码技术 dump（供 tool return 入模前屏蔽）。"""
     if not text or not text.strip():
@@ -281,14 +292,7 @@ def is_tech_dump(text: str) -> bool:
         return False
     if _TECH_DUMP_RE.search(CODE_FENCE_RE.sub(" ", text)):
         return True
-    s = text.strip()
-    if (
-        s.startswith("{")
-        and ('"status"' in s or "'status'" in s)
-        and ("error" in s.lower() or "traceback" in s.lower() or "detail" in s.lower())
-    ):
-        return True
-    return False
+    return _is_error_status_json(text)
 
 
 @dataclass(slots=True)
@@ -298,6 +302,7 @@ class OocScanContext:
     text: str
     user_text: str = ""
     exposed_tool_names: Sequence[str] = ()
+    missing_expected_thinking: bool = False
     view: Optional[OutboundTextView] = None
     _norm: Optional[str] = None
     _extra: Optional[Tuple[str, ...]] = None
@@ -341,12 +346,7 @@ def match_ooc_ai_selfref(ctx: OocScanContext) -> list[str] | None:
 def match_ooc_machine_dump(ctx: OocScanContext) -> list[str] | None:
     if _TECH_DUMP_RE.search(ctx.fence_stripped):
         return ["技术堆栈/状态码"]
-    s = ctx.text.strip()
-    if (
-        s.startswith("{")
-        and ('"status"' in s or "'status'" in s)
-        and ("error" in s.lower() or "traceback" in s.lower() or "detail" in s.lower())
-    ):
+    if _is_error_status_json(ctx.text):
         return ["机器错误JSON"]
     return None
 
@@ -396,6 +396,66 @@ def match_ooc_tool_name_leak(ctx: OocScanContext) -> list[str] | None:
     return hits or None
 
 
+_THINK_LEAK_TAG_RE = re.compile(r"</?(?:think|thinking|thought|reasoning)\b[^>]*>", re.IGNORECASE)
+_THINK_LEAK_EN_RE = re.compile(
+    r"(?:^|\n)\s*(?:"
+    r"(?:Thinking\s+Process|Chain\s+of\s+Thought|Internal\s+Thought)\s*[:：]"
+    r"|(?:I\s+(?:should|need\s+to|will)|We\s+need\s+to|Let\s+me)\s+"
+    r"(?:(?:reply|respond|answer)\s+(?:briefly|concisely|casually|playfully|shortly|warmly|in\s+character)"
+    r"|keep\s+it\s+(?:short|brief|casual|playful)"
+    r"|stay\s+in\s+character"
+    r"|output\s+<SILENCE>)"
+    r"|Reply\s+to\s+\S+\s*[,:]\s*(?:short|brief|soft|casual|playful|warm)"
+    r")",
+    re.IGNORECASE,
+)
+_THINK_LEAK_META_LEAD_RE = re.compile(
+    r"^[^\n。！？!?]{1,24}\s*(?:问|说|提|追问|在问|提到)\s*[「『\"“][^」』\"”\n]{1,60}[」』\"”]\s*"
+    r"[，,：:]?\s*(?:是|这是|属于|在向我|向我|是在|问的是|应该|需要|要回|可以)"
+)
+_THINK_LEAK_DIRECTIVES: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:熟人|角色|人设|吐槽|傲娇|敷衍)口吻"
+        r"|(?:保持|维持|切换|采用)(?:当前)?(?:角色|人设)(?:口吻|语气|风格)"
+    ),
+    re.compile(r"(?:轻松|简短|顺口|俏皮)(?:接一句|回一句|答一句|接茬)"),
+    re.compile(
+        r"(?:是|这是|属于)(?:向我|对我|在向我)(?:追问|提问|搭话|续聊|套话)"
+        r"|(?:用户|对方|提问者)(?:在|正在|是在)(?:向我)?(?:追问|问我|试探|延续上一轮|打招呼|搭话)"
+        r"|(?:^|\n)\s*(?:回应策略|回复策略|回复思路|对话策略|人设判断|意图判断|思考过程)\s*[：:]"
+    ),
+    re.compile(
+        r"(?:按|照|根据)(?:规则|协议|人设|系统提示|提示词)[^。！？!\n]{0,12}"
+        r"(?:输出\s*<SILENCE>|保持沉默|不开口|改写台词|用角色口吻|简短回一句|调用工具|不调用工具)"
+        r"|(?:本轮|这轮|这一轮)(?:不需要|无需|不用|不必|应该|直接)(?:调工具|调用工具|查工具|开口|回复|输出\s*<SILENCE>)"
+        r"|(?:先|应该|需要|直接)(?:输出\s*<SILENCE>|查工具|调工具|调用工具|走工具)"
+    ),
+)
+
+
+def match_ooc_thinking_leak(ctx: OocScanContext) -> list[str] | None:
+    """拦截泄露进可见正文的未包裹思考过程、元规划旁白与残余思考标签。"""
+    body = _INLINE_URL_OR_CODE_RE.sub(" ", ctx.fence_stripped).strip()
+    if not body:
+        return None
+    tag_m = _THINK_LEAK_TAG_RE.search(body)
+    if tag_m is not None:
+        return [tag_m.group(0)]
+    en_m = _THINK_LEAK_EN_RE.search(body)
+    if en_m is not None:
+        return [en_m.group(0).strip()[:40]]
+    hits: list[str] = []
+    for pattern in _THINK_LEAK_DIRECTIVES:
+        dm = pattern.search(body)
+        if dm is not None:
+            hits.append(dm.group(0).strip()[:32])
+    if len(hits) >= 2:
+        return hits[:4]
+    if len(hits) == 1 and (ctx.missing_expected_thinking or _THINK_LEAK_META_LEAD_RE.search(body) is not None):
+        return hits
+    return None
+
+
 def match_ooc_fund_claim(ctx: OocScanContext) -> list[str] | None:
     body = ctx.fence_stripped
     for m in _FUND_CLAIM_RE.finditer(body):
@@ -441,7 +501,7 @@ _OOC_RING: tuple[OocRule, ...] = (
         is_soft_judge=False,
         always_enforce=True,
         match=match_ooc_fund_claim,
-        warning=f"{FUND_CLAIM_PREFIX}【真实资金/转账声称】。禁止声称已转账、已收款或索要真实转账；用角色口吻改写或拒绝。",
+        warning=FUND_CLAIM_NUDGE,
     ),
     OocRule(
         "machine_dump",
@@ -450,7 +510,16 @@ _OOC_RING: tuple[OocRule, ...] = (
         is_soft_judge=False,
         always_enforce=True,
         match=match_ooc_machine_dump,
-        warning="⛔ 内容像技术堆栈/状态 JSON，禁止当台词。用角色短句说稍后再试，不要复述 Traceback、status、错误码。",
+        warning=MACHINE_DUMP_NUDGE,
+    ),
+    OocRule(
+        "thinking_leak",
+        severity="never_release_defer",
+        last_resort_send_original=False,
+        is_soft_judge=False,
+        always_enforce=True,
+        match=match_ooc_thinking_leak,
+        warning=THINKING_LEAK_NUDGE,
     ),
     OocRule(
         "ai_selfref",
@@ -495,13 +564,20 @@ def inspect_outbound_ooc(
     tier: str = "roleplay",
     user_text: str = "",
     exposed_tool_names: Sequence[str] = (),
+    missing_expected_thinking: bool = False,
     view: Optional[OutboundTextView] = None,
     only_always_enforced: bool = False,
 ) -> Optional[FirewallHit]:
     """按极窄硬底线 ``_OOC_RING`` 检测出戏。``tier="plain"`` 直接放行。"""
     if not text or tier == "plain":
         return None
-    ctx = OocScanContext(text=text, user_text=user_text, exposed_tool_names=exposed_tool_names, view=view)
+    ctx = OocScanContext(
+        text=text,
+        user_text=user_text,
+        exposed_tool_names=exposed_tool_names,
+        missing_expected_thinking=missing_expected_thinking,
+        view=view,
+    )
     for rule in _OOC_RING:
         if only_always_enforced and not rule.always_enforce:
             continue

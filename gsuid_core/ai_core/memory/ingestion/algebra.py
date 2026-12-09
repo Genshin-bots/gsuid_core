@@ -186,6 +186,31 @@ def _parse_date(raw: object) -> datetime | None:
         return None
 
 
+def sanitize_event_date(raw: object, valid_at: datetime, raw_line: str) -> datetime | None:
+    """校验抽取的 event_date：原话未显式提及该未来日期时，丢弃晚于说话日+1天的幻觉日期。"""
+    parsed = _parse_date(raw)
+    if parsed is None:
+        return None
+    ref_date = _utc_dt(valid_at).date()
+    if parsed.date() <= ref_date + timedelta(days=1):
+        return parsed
+    line = raw_line or ""
+    m, d = parsed.month, parsed.day
+    explicit_markers = (
+        f"{parsed.year:04d}-{m:02d}-{d:02d}",
+        f"{parsed.year:04d}/{m:02d}/{d:02d}",
+        f"{m}月{d}",
+        f"{m:02d}月{d:02d}",
+        f"{m:02d}-{d:02d}",
+        f"{m}/{d}",
+        f"{d}号",
+        f"{d}日",
+    )
+    if any(tok in line for tok in explicit_markers):
+        return parsed
+    return None
+
+
 def _as_entity_kind(raw: object) -> EntityKind:
     if raw == "speaker":
         return "speaker"
@@ -888,7 +913,7 @@ async def apply_algebra_output(
             effective_kind: EdgeKind = (
                 "attribute" if (spec["edge_kind"] == "milestone" and not thread_id) else spec["edge_kind"]
             )
-            event_at = _parse_date(spec["event_date"])
+            event_at = sanitize_event_date(spec["event_date"], valid_at, line_rec.raw_content)
             ttl_days = infer_short_term_ttl_days(spec["ttl_days"])
             expired_at = (valid_at + timedelta(days=ttl_days)) if (ttl_days and effective_kind == "attribute") else None
 
@@ -1141,7 +1166,12 @@ async def extract_cluster(
             th = thread_list[index]
             thread_card = f"[{thread_ref}] {th.title} | {th.summary}"
 
+    ref_dt = max(
+        (_utc_dt(records[i].timestamp) for i in lines if 0 <= i < len(records)),
+        default=datetime.now(timezone.utc),
+    )
     prompt = ALGEBRA_USER.format(
+        reference_date=ref_dt.strftime("%Y-%m-%d"),
         thread_card=thread_card,
         known_edges=_format_known_edges(known_edges, names),
         dialogue=_format_dialogue(records, lines),

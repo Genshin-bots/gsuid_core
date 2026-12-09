@@ -18,7 +18,7 @@ from gsuid_core.models import Event
 
 if TYPE_CHECKING:
     from gsuid_core.message_history.manager import EventLink, MessageRecord
-    from gsuid_core.ai_core.database.outbound import DeliveryHit
+    from gsuid_core.ai_core.database.outbound import DeliveryHit, OutboundAudit
 
 
 @dataclass
@@ -236,10 +236,11 @@ async def record_outbound(
     target_user: str,
     target_name: str = "",
 ) -> None:
-    from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
-    from gsuid_core.ai_core.cognition.types import CogKind
-    from gsuid_core.ai_core.database.outbound import OutboundAudit, purge_outbound_expired
-    from gsuid_core.ai_core.cognition.remember import MemoryWrite, remember
+    from gsuid_core.ai_core.database.outbound import (
+        OutboundAudit,
+        session_bot_self_id,
+        purge_outbound_expired,
+    )
 
     gid = ledger_group_key(ev)
     if not gid:
@@ -249,6 +250,8 @@ async def record_outbound(
     if not _db_ready():
         return
     sid = session_id or (ev.session_id if ev is not None else "")
+    if ev is not None and ev.bot_self_id and ev.bot_self_id != "0" and not session_bot_self_id(sid):
+        sid = ev.session_id
     owner = str(ev.user_id) if ev is not None and ev.user_id else target_user
     handles = (image_id or "").strip()
     topic_s = _clean_topic_head(topic, 12)
@@ -277,29 +280,6 @@ async def record_outbound(
     except (OperationalError, ProgrammingError) as e:
         logger.debug(i18n_t("log.ai.outbound_read_skip", e=e))
         return
-    scope_key = (
-        make_scope_key(ScopeType.GROUP, gid)
-        if not gid.startswith("direct:")
-        else make_scope_key(ScopeType.USER_GLOBAL, owner)
-    )
-    title = topic_s or ("图片" if handles else "台词")
-    summary = (text or title).strip().replace("\n", " ")[:80]
-    if handles:
-        summary = f"{title} {handles} {summary}".strip()[:80]
-    ref = f"ob:{sid}:{int(time.time())}:{handles or 't'}"[:160]
-    await remember(
-        MemoryWrite(
-            kind=CogKind.OUTBOUND,
-            ref=ref,
-            scope_key=scope_key,
-            owner_user_id=owner,
-            title=title[:60],
-            summary=summary,
-            as_of=datetime.now().strftime("%Y-%m-%d %H:%M"),
-            source="outbound",
-            handle=handles,
-        )
-    )
     try:
         await purge_outbound_expired()
     except (OperationalError, ProgrammingError) as e:
@@ -350,6 +330,17 @@ def inspect_quote_relation(
     return True, is_bystander, is_stale, ch
 
 
+def _quote_resolve_from_audit_hit(hit: "OutboundAudit") -> QuoteResolve:
+    from gsuid_core.ai_core.control.lines import quote_object_line
+
+    who = hit.target_name or hit.target_user or "对方"
+    topic = _clean_topic_head(hit.topic or hit.text, 12) or "图片"
+    handle = (hit.image_handles or "").split(",", 1)[0].strip()
+    extra = f"，句柄 {handle}" if handle else ""
+    line = quote_object_line(_fmt_hm(hit.ts), who, topic, extra)
+    return QuoteResolve(line=line, topic=topic, handle=handle, target=who)
+
+
 async def resolve_quote(ev: Event) -> Optional[QuoteResolve]:
     raw = (ev.reply or "").strip()
     reply_id = (ev.reply_id or "").strip()
@@ -365,7 +356,6 @@ async def resolve_quote(ev: Event) -> Optional[QuoteResolve]:
         quote_self_line,
         quote_other_line,
         quote_stale_line,
-        quote_object_line,
         quote_bystander_line,
         quote_command_card_line,
     )
@@ -410,17 +400,7 @@ async def resolve_quote(ev: Event) -> Optional[QuoteResolve]:
                     except (OperationalError, ProgrammingError) as e:
                         logger.debug(i18n_t("log.ai.outbound_read_skip", e=e))
                 if hit is not None:
-                    who = hit.target_name or hit.target_user or "对方"
-                    topic = _clean_topic_head(hit.topic or hit.text, 12) or "图片"
-                    handle = (hit.image_handles or "").split(",", 1)[0].strip()
-                    extra = f"，句柄 {handle}" if handle else ""
-                    line = quote_object_line(_fmt_hm(hit.ts), who, topic, extra)
-                    return QuoteResolve(
-                        line=line,
-                        topic=topic,
-                        handle=handle,
-                        target=who,
-                    )
+                    return _quote_resolve_from_audit_hit(hit)
                 if is_bystander:
                     line = quote_bystander_line(time_str, target_desc)
                 elif is_stale:
@@ -471,14 +451,7 @@ async def resolve_quote(ev: Event) -> Optional[QuoteResolve]:
         return None
     if hit is None:
         return None
-    who = hit.target_name or hit.target_user or "对方"
-    topic = _clean_topic_head(hit.topic or hit.text, 12) or "图片"
-    handle = (hit.image_handles or "").split(",", 1)[0].strip()
-    extra = f"，句柄 {handle}" if handle else ""
-    from gsuid_core.ai_core.control.lines import quote_object_line
-
-    line = quote_object_line(_fmt_hm(hit.ts), who, topic, extra)
-    return QuoteResolve(line=line, topic=topic, handle=handle, target=who)
+    return _quote_resolve_from_audit_hit(hit)
 
 
 @dataclass(frozen=True)

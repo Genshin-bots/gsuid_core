@@ -1194,6 +1194,50 @@ def test_journal_settle_subagent_proactive_and_webconsole_view(
             assert any(dm_sub_card.id in ln and "私聊专属调研结论" in ln for ln in _read_timeline_now(u1_file))
             assert not (journal_dir / "personas" / "alpha" / "self.md").exists()
 
+            # <<NO_BROADCAST>> 附实质正文仅抑播不吞手账摘要；纯标记仍折叠为静默巡检
+            from gsuid_core.ai_core.journal.sanitizer import SILENT_CHECK_SUMMARY, is_silent_payload
+            from gsuid_core.ai_core.planning.kanban_executor import _strip_no_broadcast
+
+            raw_nb_real = "<<NO_BROADCAST>>\n已完成示例标的(600001)增持1000份并同步核对持仓明细，结果已留档供后续核查。"
+            stripped_real, flag_real = _strip_no_broadcast(raw_nb_real)
+            assert flag_real is True and is_silent_payload(stripped_real) is False
+            await toh.persist_subagent_result(
+                profile="research_agent",
+                content=stripped_real,
+                task=AIAgentTask(
+                    id="t_sub_nb_real",
+                    goal="静默留档",
+                    display_name="实质留档子任务",
+                    persona_name="alpha",
+                    group_id="group_1",
+                    scope_key="group:group_1",
+                    owner_user_id="100000001",
+                ),
+                res_handle="res_nb_real",
+                is_silent_check=flag_real and is_silent_payload(stripped_real),
+            )
+            stripped_empty, flag_empty = _strip_no_broadcast("<<NO_BROADCAST>>")
+            assert flag_empty is True and is_silent_payload(stripped_empty or "（本轮无值得播报的进展）") is True
+            await toh.persist_subagent_result(
+                profile="research_agent",
+                content="（本轮无值得播报的进展）",
+                task=AIAgentTask(
+                    id="t_sub_nb_empty",
+                    goal="纯静默",
+                    display_name="纯静默巡检",
+                    persona_name="alpha",
+                    group_id="group_1",
+                    scope_key="group:group_1",
+                    owner_user_id="100000001",
+                ),
+                res_handle="res_nb_empty",
+                is_silent_check=True,
+            )
+            await _drain_background_tasks()
+            tl_nb = _read_timeline_now(g1_shard_path)
+            assert any("示例标的(600001)" in ln and SILENT_CHECK_SUMMARY not in ln for ln in tl_nb)
+            assert any(SILENT_CHECK_SUMMARY in ln for ln in tl_nb)
+
             # 2) 主 Agent settle 回流边界：Aside/无 ev/闸门拦截不入账；看板结单与私聊答疑入对应分片
             ok_model = TestModel(
                 call_tools=[],
@@ -1321,10 +1365,20 @@ def test_journal_settle_subagent_proactive_and_webconsole_view(
             await _emit_sched(ev_g1, "这次的定时任务没能执行成功，稍后再让我试试吧\n⏰ 定时任务 task_fail", "task_fail")
             assert await _emit_sched(ev_g1, "大家早上好，今天天气很清爽。\n⏰ 定时任务: 晨间问候", "task_morning")
             assert await _emit_sched(ev_dm, "私聊晚间提醒：记得按时休息呀。\n⏰ 定时任务: 晚间提醒", "task_evening_dm")
+            assert await emitter_mod.emit_proactive_message(
+                event=ev_g1,
+                message="行动播报：已买入示例资产(600001) 1000份，成交均价 30.50。",
+                source="tool",
+                trigger_reason="action_fill:600001",
+                bot=Bot(_Bot("onebot"), ev_g1),
+                persona_name="alpha",
+                suppress_when_heartbeat_recent=False,
+            )
             await _drain_background_tasks()
             tl_after = _read_timeline_now(g1_shard_path)
             assert not any("没能执行成功" in ln for ln in tl_after)
             assert any("定时提醒" in ln and "大家早上好" in ln and "定时任务" not in ln for ln in tl_after)
+            assert any("行动播报" in ln and "示例资产(600001)" in ln for ln in tl_after)
             assert any("定时提醒" in ln and "私聊晚间提醒" in ln for ln in _read_timeline_now(u1_file))
             assert not (journal_dir / "personas" / "alpha" / "self.md").exists()
 

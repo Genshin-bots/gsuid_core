@@ -1003,12 +1003,22 @@ class GsCoreAIAgent(RunOnceMixin):
             return ""
         return out
 
-    def _ooc_hard_hit(self, text: str, ev: Optional[Event]) -> Optional[FirewallHit]:
+    def _ooc_hard_hit(
+        self,
+        text: str,
+        ev: Optional[Event],
+        *,
+        missing_expected_thinking: bool = False,
+    ) -> Optional[FirewallHit]:
         """复检：文本是否仍落在永不放行类目上。空串不算命中。"""
         if not text:
             return None
         user_text = ev.raw_text if ev is not None and ev.raw_text else ""
-        hit = inspect_outbound_ooc(text, user_text=user_text)
+        hit = inspect_outbound_ooc(
+            text,
+            user_text=user_text,
+            missing_expected_thinking=missing_expected_thinking,
+        )
         if hit is not None and hit.category in _NEVER_RELEASE_CATEGORIES:
             return hit
         return None
@@ -1030,7 +1040,14 @@ class GsCoreAIAgent(RunOnceMixin):
                 f"【刚才那句】\n{original}\n\n"
                 "用你当前的人格自己重说一句要发给用户的话，一句话就够。"
                 "别解释这份材料为什么没有、来自哪里、覆盖到哪里。"
-                "禁止出现工具名、模型名、内部机制一类说法。直接输出那一句。"
+                "不要保留思考分析、工具名、模型名或内部机制。直接输出那一句。"
+            )
+        elif hit.category in _NEVER_RELEASE_CATEGORIES:
+            ask = (
+                f"{build_ooc_warning(hit)}\n\n"
+                f"【刚才那句】\n{original}\n\n"
+                "请用你当前的人格重写要发给用户的最终台词："
+                "去掉思考草稿、分析旁白、堆栈或违规声明，只输出自然对白，不要解释。"
             )
         else:
             ask = (
@@ -1055,14 +1072,15 @@ class GsCoreAIAgent(RunOnceMixin):
         """永不放行类目的统一恢复：重说 → 复检 → 再给一次「只许结论」的机会。
 
         两次都不干净时：人格 / 一致性类**原样发送**（``LAST_RESORT_SEND_ORIGINAL_CATEGORIES``）——
-        出戏闸不该吃掉整轮对话；``fund_claim`` / ``machine_dump`` 与「模型主动沉默 /
-        重说调用失败」返回空串，由调用方按不发送处理。
+        出戏闸不该吃掉整轮对话；``fund_claim`` / ``machine_dump`` / ``thinking_leak`` 与「模型主动
+        沉默 / 重说调用失败」返回空串，由调用方按不发送处理。
         """
+        strict_thinking = hit.category == "thinking_leak"
         rewritten = await self._ooc_persona_voice(hit, original, strict=False)
-        if not rewritten or self._ooc_hard_hit(rewritten, ev) is None:
+        if not rewritten or self._ooc_hard_hit(rewritten, ev, missing_expected_thinking=strict_thinking) is None:
             return rewritten
         rewritten = await self._ooc_persona_voice(hit, original, strict=True)
-        if self._ooc_hard_hit(rewritten, ev) is None:
+        if self._ooc_hard_hit(rewritten, ev, missing_expected_thinking=strict_thinking) is None:
             return rewritten
         if hit.category in _LAST_RESORT_SEND_ORIGINAL_CATEGORIES:
             logger.warning(i18n_t("log.agent.firewall_rewrite_output_released_original", p0=hit.category))
