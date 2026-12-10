@@ -570,6 +570,7 @@ def test_subagent_kanban_lifecycle_and_seed_integrity(
     from gsuid_core.ai_core.agent_node import TASK_BASICS_PACK, AgentNode
     from gsuid_core.ai_core.planning.models import AIAgentTask
     from gsuid_core.ai_core.planning.context import build_task_context, has_actionable_task
+    from gsuid_core.ai_core.planning.trigger import TriggerMeta
     from gsuid_core.ai_core.planning.kanban_tools import (
         fail_task_tree,
         respawn_subtask,
@@ -581,6 +582,11 @@ def test_subagent_kanban_lifecycle_and_seed_integrity(
     from gsuid_core.ai_core.buildin_tools.control_tools import check_delegation
     from gsuid_core.ai_core.buildin_tools.message_sender import send_message_by_ai
     from gsuid_core.ai_core.capability_agents.delegation_contracts import receipt_has_rendered_image
+
+    # 触发审计字段与 ORM 列必须同名；列漂移会让看板过滤 / 展示静默失效
+    trigger_fields = set(TriggerMeta().as_fields())
+    assert trigger_fields == {"trigger_source", "trigger_actor", "trigger_ref"}
+    assert all(hasattr(AIAgentTask, key) for key in trigger_fields)
 
     # 1) 种子工具名完整性：定时任务全族不挂正则意图 check_func，靠入站群聊门 + 模型判断 + user_id 归属隔离
     for tool_name in (

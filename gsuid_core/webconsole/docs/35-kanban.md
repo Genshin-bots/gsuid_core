@@ -38,6 +38,7 @@ GET /api/ai/kanban/board
 | `owner_user_id` | 任务发起人 |
 | `include_children` | 默认 `true`，是否同时把子任务卡片混入对应列 |
 | `status` | 只筛根任务的 `AIAgentTask.status`。命中根任务的子任务仍全部进入看板 |
+| `trigger_source` | 只筛根任务的触发来源（`chat` / `autonomy` / `proactive` / `scheduled_task` / `subagent` / `kanban` / `webconsole` / `recurring` / `other`）。命中根任务的子任务仍全部进入看板 |
 
 服务端分两次只读查询组装这 5 列：第一次取符合筛选的根任务，第二次取这些根任务的子任务。
 
@@ -111,6 +112,8 @@ GET /api/ai/kanban/board
 | `output_artifact_id` | 该节点的最终产出 `res_xxx`；点击跳 artifact 详情 |
 | `workspace_path` | 该节点的 Artifact Workspace 路径，给"打开工作区"按钮 |
 | `subtask_count` / `subtask_done_count` | 根任务子任务统计；前端进度条 |
+| `trigger_source` / `trigger_actor` / `trigger_ref` | 触发来源审计（创建时固化）：交互 / 自主行动 / 主动播报 / 旧定时任务 / 子代理 / 看板派生 / 管理端 / 周期实例 / 其他；看板或子代理派生时 `ref` 指向父任务 id，其余指向原 session；周期实例的 `ref` 指向模板。历史任务为空字符串 |
+| `recurring_trigger` / `recurring_status` | 周期模板的 cron / interval 规则与 arm 状态；实例为空 |
 
 ---
 

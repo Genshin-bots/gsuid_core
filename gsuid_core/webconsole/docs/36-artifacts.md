@@ -32,12 +32,13 @@
 ```
 GET /api/ai/artifacts?root_task_id=task_xxx&limit=50&offset=0
 GET /api/ai/artifacts?task_id=task_yyy&limit=50&offset=0
-GET /api/ai/artifacts?scope=all&limit=50&offset=0
+GET /api/ai/artifacts?scope=all&from_profile=stock_agent&limit=50&offset=0
 ```
 
 - `task_id`：该任务自己的产出物。
 - `root_task_id`：该任务树下的产出物。
 - `scope=all`：全部产出物。网页 `/ai-artifacts` 用这个。
+- `from_profile`：按产出代理（From）过滤，可与上述任一分支叠加。留空表示不限。
 
 分页参数：
 
@@ -75,6 +76,23 @@ GET /api/ai/artifacts?scope=all&limit=50&offset=0
 }
 ```
 
+### 1.1 From 去重列表
+
+`GET /api/ai/artifacts/from-profiles?include_expired=false` 返回当前出现过的
+`from_profile` 与条数（按条数倒序），供网页 `/ai-artifacts` 的 From 下拉补全：
+
+```jsonc
+{
+  "data": {
+    "count": 2,
+    "items": [
+      { "from_profile": "stock_agent", "count": 42 },
+      { "from_profile": "research_agent", "count": 7 }
+    ]
+  }
+}
+```
+
 ---
 
 ## 2. 详情 + 预览
@@ -91,10 +109,19 @@ GET /api/ai/artifacts/{res_id}
     "id": "res_...",
     "summary": "...",
     "has_inline": true,
-    "payload_preview": "# 本周热点\n- 话题1...\n"
+    "payload_preview": "# 本周热点\n- 话题1...\n",
+    // 触发来源审计（读取产生它的任务；历史任务为空字符串）
+    "trigger_source": "scheduled_task",   // chat / autonomy / proactive / scheduled_task / subagent / kanban / webconsole / recurring / other
+    "trigger_actor": "scheduled_executor",
+    "trigger_ref": "sched_task_xxx_1710000000",
+    "recurring_trigger": null
   }
 }
 ```
+
+`trigger_source` 等字段由 `AIAgentTask` 的审计列派生；历史周期实例只有根任务带
+`template_root_id`，详情接口会自动回退到根任务补齐。周期实例自身不存 cron 规则，
+`recurring_trigger` 由接口顺着 `trigger_ref` 回读模板补出。
 
 ---
 

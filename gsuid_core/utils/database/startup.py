@@ -133,6 +133,17 @@ exec_list = [
     "ALTER TABLE aiagenttask ADD COLUMN not_before TIMESTAMP DEFAULT NULL;",
     # 任务派发时的权限等级（对齐 Event.user_pm），供子代理验证权限使用。
     "ALTER TABLE aiagenttask ADD COLUMN user_pm INTEGER DEFAULT 6;",
+    # 触发来源审计：创建时写入；历史任务保持空，UI 显示「未记录」而不是猜。
+    "ALTER TABLE aiagenttask ADD COLUMN trigger_source VARCHAR DEFAULT '';",
+    "ALTER TABLE aiagenttask ADD COLUMN trigger_actor VARCHAR DEFAULT '';",
+    "ALTER TABLE aiagenttask ADD COLUMN trigger_ref VARCHAR DEFAULT '';",
+    # 历史周期实例可精确回填（根级指向模板 / 子任务级指向模板子任务）
+    "UPDATE aiagenttask SET trigger_source = 'recurring', trigger_ref = template_root_id "
+    "WHERE template_root_id IS NOT NULL AND template_root_id <> '' "
+    "AND (trigger_source IS NULL OR trigger_source = '');",
+    "UPDATE aiagenttask SET trigger_source = 'recurring', trigger_ref = template_subtask_id "
+    "WHERE template_subtask_id IS NOT NULL AND template_subtask_id <> '' "
+    "AND (trigger_source IS NULL OR trigger_source = '');",
     # 旧任务（最早 C5 长任务）的 root_task_id 默认空——一次性把 root_task_id=id
     # 写回，让它们退化为"只有根节点的退化树"，统一进 Kanban 渲染。
     "UPDATE aiagenttask SET root_task_id = id WHERE root_task_id IS NULL OR root_task_id = '';",

@@ -33,6 +33,7 @@ from gsuid_core.ai_core.register import ai_tools
 from . import kanban
 from .models import AIAgentTask, AIAgentArtifact
 from .runtime import PlanRunContext, get_plan_context
+from .trigger import TriggerMeta, normalize_trigger_source
 from .resolver import resolve_task_ref
 from .workspace import put_artifact
 from ..capability_agents.evaluator import _FUZZY_MIN_OVERLAP
@@ -590,6 +591,14 @@ async def register_kanban_task(
             except ValueError:
                 return f"⚠️ recurring_until 必须是 ISO 时间字符串（如 2026-06-21T15:00:00），收到：{recurring_until!r}"
 
+    trigger_source = normalize_trigger_source(ctx.deps.create_by)
+    trigger_actor = persona_name or ""
+    if "persona_name" in ctx.deps.extra and isinstance(ctx.deps.extra["persona_name"], str):
+        trigger_actor = ctx.deps.extra["persona_name"] or trigger_actor
+    trigger_ref = ctx.deps.parent_session_id or ev.session_id or ""
+    plan_ctx = get_plan_context()
+    if trigger_source in ("kanban", "subagent") and plan_ctx is not None and plan_ctx.task_id:
+        trigger_ref = plan_ctx.task_id
     root, children = await kanban.create_kanban_tree(
         goal=goal,
         owner_user_id=owner_id,
@@ -607,6 +616,11 @@ async def register_kanban_task(
         subtasks=spec_dicts,
         recurring_trigger=recurring_trigger,
         recurring_until=parsed_until,
+        trigger=TriggerMeta(
+            source=trigger_source,
+            actor=trigger_actor,
+            ref=trigger_ref,
+        ),
     )
 
     # 4) 周期模板 → 挂 APScheduler，不直接 kick；一次性任务 → 立刻 kick

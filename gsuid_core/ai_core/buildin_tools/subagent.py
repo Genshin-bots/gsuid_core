@@ -329,6 +329,8 @@ async def _dispatch_via_kanban(
     from gsuid_core.ai_core.planning import kanban
     from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
     from gsuid_core.ai_core.planning.models import AIAgentTask
+    from gsuid_core.ai_core.planning.runtime import get_plan_context
+    from gsuid_core.ai_core.planning.trigger import TriggerMeta
     from gsuid_core.ai_core.planning.kanban_tools import extract_res_ids
     from gsuid_core.ai_core.planning.kanban_executor import (
         kick_root,
@@ -337,6 +339,11 @@ async def _dispatch_via_kanban(
         mark_deferred_main_delivery,
         format_task_delivery_receipt,
     )
+
+    plan_ctx = get_plan_context()
+    trigger_ref = ctx.deps.parent_session_id or ev.session_id or ""
+    if plan_ctx is not None and plan_ctx.task_id:
+        trigger_ref = plan_ctx.task_id
 
     scope_key = make_scope_key(
         ScopeType.GROUP if ev.group_id else ScopeType.USER_GLOBAL,
@@ -359,6 +366,11 @@ async def _dispatch_via_kanban(
         display_name=root_goal[:64],
         subtasks=[],
         root_agent_profile=pid,
+        trigger=TriggerMeta(
+            source="subagent",
+            actor=persona_name or "",
+            ref=trigger_ref,
+        ),
     )
 
     handoff_ids = extract_res_ids(task)

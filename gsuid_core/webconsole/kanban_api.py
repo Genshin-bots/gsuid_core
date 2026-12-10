@@ -25,6 +25,7 @@ from gsuid_core.ai_core.planning.models import (
     AIAgentTaskLog,
     AIAgentArtifact,
 )
+from gsuid_core.ai_core.planning.trigger import TRIGGER_SOURCES, TriggerMeta
 from gsuid_core.ai_core.planning.workspace import task_workspace_root
 from gsuid_core.ai_core.planning.kanban_executor import kick_root
 
@@ -93,6 +94,11 @@ def _task_card(
         "kanban_column": kanban.compute_kanban_column(task, deps_satisfied=deps_satisfied),
         "agent_profile": task.agent_profile,
         "persona_name": task.persona_name,
+        "trigger_source": task.trigger_source or "",
+        "trigger_actor": task.trigger_actor or "",
+        "trigger_ref": task.trigger_ref or "",
+        "recurring_trigger": task.recurring_trigger,
+        "recurring_status": task.recurring_status or "",
         "dependency_task_ids": task.dependency_task_ids or [],
         "respawn_count": task.respawn_count,
         "failure_reason": task.failure_reason,
@@ -128,6 +134,7 @@ async def assemble_kanban_board(
     owner_user_id: Optional[str] = None,
     include_children: bool = True,
     status: Optional[str] = None,
+    trigger_source: Optional[str] = None,
 ) -> Dict[str, Any]:
     """5 列看板。根任务与子任务各一次只读查询，筛选只作用在根任务上。"""
     roots, children_by_root = await AIAgentTask.load_board_nodes(
@@ -136,6 +143,7 @@ async def assemble_kanban_board(
         group_id=group_id,
         owner_user_id=owner_user_id,
         status=status,
+        trigger_source=trigger_source,
         include_children=include_children,
     )
     columns: Dict[str, List[Dict[str, Any]]] = {
@@ -157,6 +165,10 @@ async def assemble_kanban_board(
             deps = child.dependency_task_ids if isinstance(child.dependency_task_ids, list) else []
             deps_ok = all(dep in done_ids for dep in deps)
             card = _task_card(child, deps_satisfied=deps_ok)
+            # 历史周期实例只有根带模板指针：子任务缺审计字段时继承根，读侧补齐
+            for key in ("trigger_source", "trigger_actor", "trigger_ref"):
+                if not card[key]:
+                    card[key] = root_card[key]
             columns.setdefault(card["kanban_column"], []).append(card)
     subtask_total = sum(1 for col_cards in columns.values() for card in col_cards if card.get("kind") == "subtask")
     summary = {
@@ -176,6 +188,10 @@ async def get_kanban_board(
     owner_user_id: Optional[str] = Query(None),
     include_children: bool = Query(True),
     status: Optional[str] = Query(None, description="按原始状态筛选"),
+    trigger_source: Optional[str] = Query(
+        None,
+        description=f"按触发来源筛选（{' / '.join(TRIGGER_SOURCES)}）",
+    ),
 ) -> Dict[str, Any]:
     """5 列 Kanban 看板（target / progress / Done / Blocked / failed）。"""
     data = await assemble_kanban_board(
@@ -185,6 +201,7 @@ async def get_kanban_board(
         owner_user_id=owner_user_id,
         include_children=include_children,
         status=status,
+        trigger_source=trigger_source,
     )
     return {"status": 0, "msg": "ok", "data": data}
 
@@ -210,13 +227,24 @@ async def get_kanban_task_detail(
     root_artifacts: List[AIAgentArtifact] = []
     if root and root.id != task_id:
         root_artifacts = await AIAgentArtifact.list_for_root(root_id, include_drafts=True)
+    task_card = _task_card(task, children=children)
+    root_card = _task_card(root, children=children) if root else None
+    trigger_fallback = root_card or task_card
+    for key in ("trigger_source", "trigger_actor", "trigger_ref"):
+        if not task_card[key]:
+            task_card[key] = trigger_fallback[key]
+    subtask_cards = [_task_card(c) for c in children] if children else []
+    for card in subtask_cards:
+        for key in ("trigger_source", "trigger_actor", "trigger_ref"):
+            if not card[key]:
+                card[key] = trigger_fallback[key]
     return {
         "status": 0,
         "msg": "ok",
         "data": {
-            "task": _task_card(task, children=children),
-            "root": _task_card(root, children=children) if root else None,
-            "subtasks": [_task_card(c) for c in children] if children else [],
+            "task": task_card,
+            "root": root_card,
+            "subtasks": subtask_cards,
             "logs": [_log_dict(lg) for lg in logs],
             "artifacts": [_artifact_card(a) for a in artifacts],
             "root_artifacts": [_artifact_card(a) for a in root_artifacts],
@@ -277,7 +305,7 @@ def _artifact_card(a: AIAgentArtifact) -> Dict[str, Any]:
 @app.post("/api/ai/kanban/tasks", summary="管理端直接创建任务树（绕过 LLM 评估）", tags=KANBAN)
 async def admin_create_kanban_task(
     body: KanbanCreateRequest,
-    _: SessionRecord = Depends(require_admin),
+    session: SessionRecord = Depends(require_admin),
 ) -> Dict[str, Any]:
     """管理端绕过 LLM 评估直接创建任务树（用于演示 / 调试）。
 
@@ -304,6 +332,8 @@ async def admin_create_kanban_task(
             return {"status": 1, "msg": "能力代理仅主人可触发: " + "、".join(denied), "data": None}
 
     scope_key = make_scope_key(ScopeType.USER_GLOBAL, body.owner_user_id or "admin")
+    operator = session["user"]
+    operator_label = str(operator["name"] or operator["email"])
     root, children = await kanban.create_kanban_tree(
         goal=body.goal,
         owner_user_id=body.owner_user_id or "admin",
@@ -313,6 +343,7 @@ async def admin_create_kanban_task(
         broadcast_targets=[],
         display_name=body.goal[:64],
         subtasks=body.subtasks,
+        trigger=TriggerMeta(source="webconsole", actor=operator_label),
     )
     import asyncio
 
@@ -409,6 +440,10 @@ async def bulk_delete_kanban_tasks(
         None,
         description="按原始状态筛选，如 completed / failed / running / pending / paused / waiting_approval / cancelled",
     ),
+    trigger_source: Optional[str] = Query(
+        None,
+        description=f"按触发来源筛选（{' / '.join(TRIGGER_SOURCES)}）",
+    ),
     delete_files: bool = Query(True, description="是否同时删除 data/ai_core/artifacts 下的 workspace / payload 文件"),
     include_instances: bool = Query(False, description="删除周期模板时是否同时删除它克隆出的历史实例树"),
 ) -> Dict[str, Any]:
@@ -417,13 +452,15 @@ async def bulk_delete_kanban_tasks(
     通过 Query 参数筛选根任务，然后逐棵硬删除整棵树。
     不传任何筛选条件时**不会**执行删除，返回 ``status=1`` 提示需要加条件。
     """
-    has_filter = any(v is not None and v != "" for v in (scope_key, bot_id, group_id, owner_user_id, status))
+    has_filter = any(
+        v is not None and v != "" for v in (scope_key, bot_id, group_id, owner_user_id, status, trigger_source)
+    )
     if not has_filter:
         return {
             "status": 1,
             "msg": (
                 "批量删除必须至少指定一个筛选条件"
-                "（scope_key / bot_id / group_id / owner_user_id / status），防止误删全部任务"
+                "（scope_key / bot_id / group_id / owner_user_id / status / trigger_source），防止误删全部任务"
             ),
             "data": None,
         }
@@ -434,6 +471,7 @@ async def bulk_delete_kanban_tasks(
         group_id=group_id,
         owner_user_id=owner_user_id,
         status=status,
+        trigger_source=trigger_source,
         delete_files=delete_files,
         include_instances=include_instances,
     )

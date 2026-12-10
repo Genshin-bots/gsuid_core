@@ -29,6 +29,7 @@ from .models import (
     RecurringStatus,
     classify_task_node_role,
 )
+from .trigger import TriggerMeta
 
 # 子任务级别的 asyncio.Lock，防止同一子任务并发被多次派活
 _TASK_NODE_LOCKS: Dict[str, asyncio.Lock] = {}
@@ -119,6 +120,7 @@ async def _create_task_node(
     recurring_trigger: Optional[str] = None,
     recurring_until: Optional[datetime] = None,
     recurring_status: str = RecurringStatus.NONE,
+    trigger: Optional[TriggerMeta] = None,
 ) -> AIAgentTask:
     extra: Dict[str, object] = {
         "bot_self_id": routing.bot_self_id,
@@ -138,6 +140,8 @@ async def _create_task_node(
         "recurring_trigger": recurring_trigger,
         "recurring_status": recurring_status,
     }
+    if trigger is not None:
+        extra.update(trigger.as_fields())
     optionals: Dict[str, object] = {
         "root_task_id": root_task_id,
         "params_override": params_override,
@@ -199,6 +203,7 @@ async def create_kanban_tree(
     recurring_trigger: Optional[str] = None,
     recurring_until: Optional[datetime] = None,
     root_agent_profile: str = "",
+    trigger: Optional[TriggerMeta] = None,
 ) -> Tuple[AIAgentTask, List[AIAgentTask]]:
     """创建一棵 Kanban 任务树。两种形态：
 
@@ -233,6 +238,8 @@ async def create_kanban_tree(
         ``recurring._fire_template`` 克隆实例树执行。
     """
     subtasks = subtasks or []
+    # 插件公开 API 建树不传 trigger 时也要留痕：新树落 other，历史空白仍表示「升级前未记录」
+    trigger = trigger or TriggerMeta(source="other")
     if subtasks and root_agent_profile:
         raise ValueError(t("create_kanban_tree: subtasks 与 root_agent_profile 不能同时非空"))
     if len(subtasks) > DEFAULT_MAX_SUBTASKS:
@@ -282,6 +289,7 @@ async def create_kanban_tree(
         recurring_trigger=recurring_trigger,
         recurring_until=recurring_until,
         recurring_status=RecurringStatus.ARMED if is_template else RecurringStatus.NONE,
+        trigger=trigger,
     )
 
     # 2) 子任务（先批量插入，再回填 dependency 的实际 id）
@@ -304,6 +312,7 @@ async def create_kanban_tree(
             not_before=_parse_optional_datetime(spec["not_before"] if "not_before" in spec else None),
             recurring_trigger=raw_trig,
             recurring_until=_parse_optional_datetime(spec["recurring_until"] if "recurring_until" in spec else None),
+            trigger=trigger,
         )
         child_ids.append(child.id)
         children.append(child)
@@ -325,6 +334,12 @@ async def create_kanban_tree(
         "plan_created",
         f"Kanban 任务树创建：1 根 + {len(children)} 子任务 | 目标: {goal[:200]}",
     )
+    if trigger is not None and trigger.source:
+        await AIAgentTaskLog.add_log(
+            root.id,
+            "trigger",
+            f"触发来源: {trigger.source} | actor={trigger.actor or '-'} | ref={trigger.ref or '-'}",
+        )
     logger.info(
         t(
             "log.ai.kanban_created_task_tree_root",
@@ -352,6 +367,11 @@ async def clone_tree_for_fire(
     开火实例"挂到模板下展示。
     """
     template_children = await _query_children(template_root.id)
+    instance_trigger = TriggerMeta(
+        source="recurring",
+        actor=template_root.persona_name or "",
+        ref=template_root.id,
+    )
     instance_root = await _create_task_node(
         _TaskRouting.from_task(template_root),
         goal=template_root.goal,
@@ -359,6 +379,7 @@ async def clone_tree_for_fire(
         node_kind="root",
         broadcast_targets=list(template_root.broadcast_targets or []),
         template_root_id=template_root.id,
+        trigger=instance_trigger,
     )
 
     # 模板子任务的旧 id → 新实例子任务的 id 映射，用于重映射 dependency_task_ids
@@ -375,6 +396,7 @@ async def clone_tree_for_fire(
             parent_task_id=instance_root.id,
             root_task_id=instance_root.id,
             params_override=dict(tpl_child.params_override or {}),
+            trigger=instance_trigger,
         )
         id_map[tpl_child.id] = new_child.id
         instance_children.append(new_child)
@@ -485,6 +507,11 @@ async def clone_subtask_for_fire(template: AIAgentTask) -> Optional[AIAgentTask]
         # 实例不挂依赖、反向指向模板；每次 fire 独立
         dependency_task_ids=[],
         template_subtask_id=fresh.id,
+        trigger=TriggerMeta(
+            source="recurring",
+            actor=fresh.persona_name or "",
+            ref=fresh.id,
+        ),
     )
 
     # 模板 fire_count +1（条件 UPDATE）
@@ -1314,6 +1341,7 @@ async def bulk_delete_task_trees(
     group_id: Optional[str] = None,
     owner_user_id: Optional[str] = None,
     status: Optional[str] = None,
+    trigger_source: Optional[str] = None,
     delete_files: bool = True,
     include_instances: bool = False,
 ) -> Tuple[int, int, Dict[str, Any]]:
@@ -1331,6 +1359,7 @@ async def bulk_delete_task_trees(
         group_id=group_id,
         owner_user_id=owner_user_id,
         status=status,
+        trigger_source=trigger_source,
     )
     deleted = 0
     failed = 0
@@ -1432,6 +1461,7 @@ async def list_root_tasks(
     group_id: Optional[str] = None,
     owner_user_id: Optional[str] = None,
     status: Optional[str] = None,
+    trigger_source: Optional[str] = None,
 ) -> List[AIAgentTask]:
     stmt = (
         select(AIAgentTask)
@@ -1442,6 +1472,7 @@ async def list_root_tasks(
                 group_id=group_id,
                 owner_user_id=owner_user_id,
                 status=status,
+                trigger_source=trigger_source,
             )
         )
         .order_by(col(AIAgentTask.updated_at).desc())

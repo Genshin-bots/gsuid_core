@@ -175,6 +175,12 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
     # 必须随任务持久化：Kanban 执行体由 _build_event 重建 Event 后，pm 门控工具
     user_pm: int = Field(default=6)
 
+    # 触发来源审计（创建时固化；历史任务为空，绝不回填猜测）
+    # source: chat / autonomy / proactive / scheduled_task / subagent / kanban / webconsole / recurring / other
+    trigger_source: str = Field(default="", max_length=32)
+    trigger_actor: str = Field(default="", max_length=128)
+    trigger_ref: str = Field(default="", max_length=128)
+
     # 授权播报白名单（群号 / 用户号列表）；空表示仅回送 owner
     broadcast_targets: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
     # 复盘累积区（任务树终结后由调用方追加）
@@ -352,6 +358,7 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
         group_id: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         status: Optional[str] = None,
+        trigger_source: Optional[str] = None,
     ) -> List[ColumnElement[bool]]:
         """看板 / 批量删除共用的根任务筛选。空字符串与 None 都不约束该列。"""
         clauses: List[ColumnElement[bool]] = [col(cls.node_kind) == "root"]
@@ -365,6 +372,8 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
             clauses.append(col(cls.owner_user_id) == owner_user_id)
         if status:
             clauses.append(col(cls.status) == status)
+        if trigger_source:
+            clauses.append(col(cls.trigger_source) == trigger_source)
         return clauses
 
     @classmethod
@@ -378,6 +387,7 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
         group_id: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         status: Optional[str] = None,
+        trigger_source: Optional[str] = None,
         include_children: bool = True,
     ) -> tuple[Sequence["AIAgentTask"], Dict[str, List["AIAgentTask"]]]:
         """一次读出看板的根任务和子任务。筛选只作用在根任务上。
@@ -392,6 +402,7 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
                 group_id=group_id,
                 owner_user_id=owner_user_id,
                 status=status,
+                trigger_source=trigger_source,
             )
 
         root_result = await session.execute(select(cls).where(*clauses()).order_by(col(cls.updated_at).desc()))
@@ -427,7 +438,7 @@ def classify_task_node_role(task: AIAgentTask, children_count: int = 0) -> TaskN
 class AIAgentTaskLog(_PlanCRUD, SQLModel, table=True):
     """任务事件日志表。表名自动推导为 ``aiagenttasklog``。
 
-    event_type 取值：plan_created / step_started / step_done / step_failed /
+    event_type 取值：plan_created / trigger / step_started / step_done / step_failed /
     decision / broadcast / review / approval / workspace_violation。
     """
 
@@ -579,6 +590,7 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
         *,
         task_id: str | None = None,
         root_task_id: str | None = None,
+        from_profile: str | None = None,
         include_expired: bool = False,
         limit: int = 500,
         offset: int = 0,
@@ -591,6 +603,8 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
             filters.append(col(cls.task_id) == task_id)
         elif root_task_id:
             filters.append(col(cls.root_task_id) == root_task_id)
+        if from_profile:
+            filters.append(col(cls.from_profile) == from_profile)
         if not include_expired:
             filters.append(or_(col(cls.expires_at).is_(None), col(cls.expires_at) >= now))
 
@@ -605,6 +619,26 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
         )
         result = await session.execute(list_stmt)
         return list(result.scalars().all()), total
+
+    @classmethod
+    @with_read_session
+    async def list_from_profiles(
+        cls,
+        session: AsyncSession,
+        *,
+        include_expired: bool = False,
+    ) -> List[tuple[str, int]]:
+        """产出物的 From 去重列表（附条数），供控制台筛选下拉。"""
+        now = datetime.now()
+        stmt = select(col(cls.from_profile), func.count())
+        if not include_expired:
+            stmt = stmt.where(or_(col(cls.expires_at).is_(None), col(cls.expires_at) >= now))
+        stmt = stmt.group_by(col(cls.from_profile))
+        rows = await session.execute(stmt)
+        return sorted(
+            ((str(profile or ""), int(count)) for profile, count in rows.all()),
+            key=lambda item: (-item[1], item[0]),
+        )
 
     @classmethod
     @with_read_session
