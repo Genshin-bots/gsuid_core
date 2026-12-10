@@ -614,6 +614,12 @@ def pending_later_delivery_note(entry_seq: int, delivered_seq: int) -> str:
 # 当轮动态块头（入史前剥除；正文组装在 inbox/blocks.py）
 PENDING_BLOCK_HEAD = "（待你回应）"
 RECEIPT_CONTEXT_HEAD = "（回执上下文）"
+RECEIPT_FAILURE_HINT = (
+    "（系统提示：上面有命令失败或用法有误的回执。可结合记忆、本插件命令列表、"
+    "工具或只读源码定位原因；由你按当前人设自主决定是直接给出准确命令/参数、"
+    "顺手帮对方查出结果、吐槽顺带提点，还是确认已解决/无补充价值时输出 <SILENCE>。"
+    "禁止只复述「没认出来/换个写法」这类空洞复读，禁止向用户提及源码或内部工具名。）"
+)
 
 # 证据块与工具结果前缀（§4.6；出站〔依据〕标签与 MCP 凭据状态）
 EVIDENCE_BLOCK_HEAD = "（证据）"

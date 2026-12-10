@@ -53,7 +53,10 @@ from gsuid_core.message_models import Button, ButtonType
 from gsuid_core.message_history import get_history_manager, node_items_to_history
 from gsuid_core.ai_core.outbound import get_outbound_image_label
 from gsuid_core.utils.image.image_tools import normalize_image_for_history
-from gsuid_core.ai_core.command_aside.capture import capture_outbound
+from gsuid_core.ai_core.command_aside.capture import (
+    note_outbound,
+    current_command_key,
+)
 from gsuid_core.utils.plugins_config.gs_config import (
     bm_config,
     sp_config,
@@ -555,6 +558,11 @@ class _Bot:
                             sender_id=sender,
                         )
                     )
+                    if "speech_channel" in metadata and metadata["speech_channel"] == "command":
+                        if "command_key" not in metadata:
+                            _cmd_key = current_command_key()
+                            if _cmd_key:
+                                metadata["command_key"] = _cmd_key
                     _hist_pending = (ev, content, metadata)
         except Exception as e:
             logger.debug(t("log.bot.record_history_fail", error=e))
@@ -1255,7 +1263,7 @@ class Bot:
         extra_metadata: Optional[Mapping[str, object]] = None,
         wait_recall: bool = False,
     ) -> Optional[List[str]]:
-        await capture_outbound(message)
+        note_outbound(message)
         return await self.bot.target_send(
             message,
             self.ev.user_type,
@@ -1344,7 +1352,7 @@ class Bot:
         send_source_group: Optional[str] = None,
         wait_recall: bool = False,
     ) -> Optional[List[str]]:
-        await capture_outbound(message)
+        note_outbound(message)
         return await self.bot.target_send(
             message,
             target_type,

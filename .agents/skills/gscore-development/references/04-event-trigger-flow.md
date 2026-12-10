@@ -106,19 +106,7 @@ if "提及应答" in ai_mode:
 
 ### 命令补充
 
-人格 `ai_mode` 含 `命令补充` 时才启用，默认不含。它不替代命令，也不把命令改成提及应答。
-
-命令协程返回后：
-
-1. 记下这次 `bot.send` 交出的文字和图片。没有可见回执则停止。
-2. 当前 AI 会话尾部写入用户原话和这次回执。概率没抽中也写。之后的提及应答读的是这份 history。
-3. 只发图片、只发文字、图文混合分别用 `aside_image_probability`、`aside_text_probability`、
-   `aside_mixed_probability`（0 到 1）决定要不要再跑一轮点评。
-4. `aside_allow_tools` 为真时，这一轮可以使用当前人格的工具，并多一个只读工具
-   `read_command_plugin_file`，范围是这条命令所属插件目录。为假时这一轮没有工具。
-
-点评那一句插在 user 侧，以 `（系统：` 开头，入史前整段剥掉。留下的是回执和点评正文。
-回执追加在 history 尾部，不改 `system_prompt`。
+人格 `ai_mode` 含 `命令补充` 时启用（默认不含）；命令回复发出后以 `receipt` 唤醒项提交收件箱，详见 [§4.7](#47-命令补充aside--回执唤醒)。
 
 ## 4.3b HTTP Agent 面（不是 `handle_event`）
 
@@ -198,15 +186,13 @@ MAX_SUMMARY_LENGTH = 15000    # 超过则子 Agent 摘要
 
 ## 4.7 命令补充（`aside` → 回执唤醒）
 
-`ai_core/command_aside/` 不再做概率点评 run，改为向收件箱提交 `receipt` 唤醒项：
+`ai_core/command_aside/` 不再做独立点评 run，改为在命令执行后向收件箱提交 `receipt` 唤醒项：
 
-- **回执入 A 轨**：命令执行完毕的回执以 `你[回执]` 行进线程视图，增量块可见；
-  不再向会话追加合成 request/response 对（不打断增量历史与 run 锁）。
-- **建议记忆**：仅对失败或用法说明抽取骨架存入记忆，脱敏数字与变量，7 天 TTL、200 条上限。
-- **工具策略**：轮内含回执项时按回执的 allow_tools/advice_memory 绑定工具策略；
-  批次含 hard 项时不封锁工具。
-- **结构排除**：`pm <= 2` 的服务、`SV(aside=...)`、触发器 `aside`、元事件
-  `on_meta(aside=...)`、人格 `aside_skip_plugins` 与 `aside_cooldown_seconds` 全部沿用。
+- **回执与原命令可见**：命令回执以 `你[回执]` 行入 A 轨，不再向 B 轨合成假对话，也不在 `capture.py` 解码/压缩图片字节；回执轮切片按 `reply_to_user_id` 保留同用户上下文，并**仅**透出已过 `aside` 过滤的触发原命令（后续其他命令保持 `[用户调用了 bot 功能]` 遮蔽，防凭据泄露）。
+- **失败/用法错误优先唤醒与自主决策**：无新增人格配置键。相应形态概率 `> 0` 且未在冷却期时，失败或用法类回执（含否定成功词、排除“0个错误/无异常+成功”）直接提交收件箱（概率为 `0` 仍完全关闭），使用 `2.0s` 落定窗；`inbox_pending` 块预算为 `2400`，`（回执上下文）` 将 `RECEIPT_FAILURE_HINT` 置顶并补充原命令（保留前置 `command_start` 前缀）、经 `_sv_authorized` 过滤的同插件可用命令列表及异步源码摘录（复用 `plugin_read` 目录排除）。同时解锁完整上下文（H05 记忆预取）、本轮工具种子检索、冻结核工具及插件只读源码工具 `read_command_plugin_file`（仅限 `.py`/`.md` 且排除隐藏/`data` 目录，多插件批按 `<插件名>/<路径>` 访问；经 `EPHEMERAL_TOOLS_EXTRA_KEY` 挂入并并入 `EXPOSED_TOOLS_EXTRA_KEY`，不改冻结 12 工具 schema 且已豁免 `evidence` 捕获）。触发 `admit_pre_router` 复读判定时同步排除 `command_seq` 防重跑一次被误静音；未捕获异常仅记异常类名不泄露细节。
+- **过时自动取消**：纯失败回执批采用稳定 `command_key`（基于 `trigger.func` 解包标识，兼容多别名/正则/关键字，缺失时回落 `command_hit` + 命令头）在入模型前、主通道/流式/兜底出站（含 `guards`/`settle`/`gs_agent`）与工具出站前（`send_message_by_ai`）统一检查并单调锁存 `InboxTurn.superseded`；仅当触发用户在原命令后重跑同命令并收到 `command` 通道非失败回执时静默取消，被取消发送不写入 `_run_sent_texts`、`host.history`、冷却与 `note_self_reply`。
+- **建议记忆与冷却落定**：`handle_inbox_turn` 消费 `InteractiveTurnResult.delivered_text`（兼容 `by_bot`）与 `turn.tool_delivered` / `sent_media` 落定 `settle_receipt_entries`；仅单条且无工具查询/代查的失败回执按 `persona_name + session_id`（对象未找到类再加规范化参数）写入 `aside_recall.json`（7 天 TTL、200 条上限），彻底防止跨群/跨私聊隐私与跨参串味。成功回执含「✅/成功」且无硬错误/否定成功词时不误判为失败。
+- **结构排除**：`pm <= 2` 的服务、`SV(aside=...)`、触发器 `aside`、元事件 `on_meta(aside=...)`、人格 `aside_skip_plugins`、`aside_cooldown_seconds` 及群潜水/冷淡静默门全部沿用；非失败纯图且 `aside_allow_tools=False` 仍防空图刷屏。
 
 ## 4.8 触发方式统计维度
 

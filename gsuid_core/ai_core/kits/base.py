@@ -47,7 +47,7 @@ BLOCK_CHAR_BUDGET: Mapping[str, int] = {
     "plan_hint": 250,
     "chitchat_style": 160,
     "report_titles": 80,
-    "inbox_pending": 600,
+    "inbox_pending": 2400,
     "evidence": 400,
     "plugin_hints": 150,
     "speaker_preference": 600,

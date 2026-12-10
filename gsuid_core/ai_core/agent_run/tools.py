@@ -1051,11 +1051,15 @@ async def _finalize_and_log_assembled_tools(
         _require_context(st).extra[AUTONOMY_CALL_TOOL_GUARD_KEY] = True
     st.tools = list({obj.name: obj for obj in st.tools}.values())
     st.tool_names = [t.name for t in st.tools]
-    st.exposed_tool_names = list(st.tool_names)
+    exposed_names = list(st.tool_names)
+    for aside_name in sorted(aside_extra_names):
+        if aside_name not in exposed_names:
+            exposed_names.append(aside_name)
+    st.exposed_tool_names = exposed_names
     ctx = _require_context(st)
     from gsuid_core.ai_core.control.outbound_detectors import EXPOSED_TOOLS_EXTRA_KEY
 
-    ctx.extra[EXPOSED_TOOLS_EXTRA_KEY] = list(st.tool_names)
+    ctx.extra[EXPOSED_TOOLS_EXTRA_KEY] = list(exposed_names)
 
     # 非永冻模式按会话只增不减沉淀；永冻主会话严禁回写 _session_toolset_frozen 防缓存击穿。
     if host.create_by in _MAIN_PERSONA_CREATE_BY and not st.frozen_core:
@@ -1115,18 +1119,24 @@ class ToolsPhase:
             caller_tools: ToolList = list(st.tools) if st.tools else []
             caller_by_name = {t.name: t for t in caller_tools}
             if assemble:
+                from gsuid_core.ai_core.inbox.turn import current_turn
+
+                _cur_turn = current_turn()
                 qy = ""
                 if not st.fw_msg:
                     if isinstance(st.user_message, str):
                         qy = st.user_message
-                    elif st.ev is not None:
+                    elif st.ev is not None and st.ev.raw_text:
                         qy = st.ev.raw_text
+                    elif _cur_turn is not None and _cur_turn.primary.receipt is not None:
+                        qy = _cur_turn.primary.receipt.user_command or _cur_turn.primary.receipt.receipt_text
 
                 use_frozen_core = _frozen_core_eligible_for(self)
                 core_tools, core_names = await _build_core_tools_for(self, caller_tools)
 
                 is_group = bool(st.tg is not None and st.tg.is_group)
                 call_self = bool(st.tg is not None and st.tg.call_to_self)
+                failure_receipt = _cur_turn is not None and _cur_turn.has_failure_receipt
                 interactive = self.create_by in _INTERACTIVE_CREATE_BY
                 if self._recent_tool_families:
                     self._recent_tool_families = {d: t - 1 for d, t in self._recent_tool_families.items() if t - 1 > 0}
@@ -1138,7 +1148,7 @@ class ToolsPhase:
                     scope=scope,
                     core_names=core_names,
                     is_group=is_group,
-                    call_self=call_self,
+                    call_self=call_self or failure_receipt,
                 )
 
                 st.tools = _stabilize_session_toolset_for(self, core_tools, ctx_tags)

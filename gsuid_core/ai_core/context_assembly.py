@@ -356,10 +356,15 @@ _SUFFIX_KEEP_ORDER: tuple[str, ...] = (
 
 
 def turn_allows_full_context(tg: Optional["TurnGraph"]) -> bool:
-    """私聊或群聊点名/跟进/任务/引用轮次允许完整上下文与记忆预取，纯旁听跳过。"""
+    """私聊、失败回执或群聊点名/跟进/任务/引用轮次允许完整上下文与记忆预取，纯旁听跳过。"""
     if tg is None or not tg.is_group:
         return True
-    return bool(tg.call_to_self or tg.ellipsis_followup or tg.task_management or tg.quoted_tome)
+    if tg.call_to_self or tg.ellipsis_followup or tg.task_management or tg.quoted_tome:
+        return True
+    from gsuid_core.ai_core.inbox.turn import current_turn
+
+    turn = current_turn()
+    return turn is not None and turn.has_failure_receipt
 
 
 def suffix_allowed_blocks(ctx: "AgentHookContext") -> frozenset[str] | None:

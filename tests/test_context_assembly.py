@@ -408,7 +408,7 @@ def test_alias_filtering_and_session_history_relean() -> None:
     assert r_mut == "tool_return"
 
 
-def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_thread_view_and_quote_rendering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """线程视图：引用边、连发合并、依据透传、静默/命令遮蔽、切片折叠、隐形昵称与滞后追问。"""
     import gsuid_core.ai_core.outbound as _outbound_mod
     from gsuid_core.ai_core.utils import sanitize_display_name, _build_relationship_description
@@ -807,6 +807,177 @@ def test_thread_view_and_quote_rendering(monkeypatch: pytest.MonkeyPatch) -> Non
         private=False,
     )
     assert "#12 " in delta_late and "#13 " in delta_late
+
+    # 命令失败回执：仅透出触发原命令（后续敏感命令保持遮蔽）；经 join_named_blocks 完整保留源码摘录与失败指引
+    from gsuid_core.sv import SL, SV
+    from gsuid_core.ai_core.kits.base import join_named_blocks
+    from gsuid_core.ai_core.inbox.turn import bind_turn, reset_turn
+    from gsuid_core.ai_core.control.lines import RECEIPT_FAILURE_HINT
+    from gsuid_core.ai_core.inbox.receipt import receipt_context_lines
+    from gsuid_core.ai_core.context_assembly import turn_allows_full_context
+    from gsuid_core.ai_core.interaction_scaffold import build_turn_graph
+
+    rcpt_recs = [
+        _user_rec(30, "100000002", "测试用户B", "他人命令 参数X", t0, msg_id="rm30", extra_meta={"command_hit": True}),
+        _user_rec(
+            31,
+            "100000001",
+            "测试用户A",
+            "测试查询 错误参数A",
+            t0 + 1,
+            msg_id="rm31",
+            extra_meta={"command_hit": True},
+        ),
+        _bot_rec(
+            32,
+            "未找到对象「错误参数A」，请参考示例",
+            t0 + 2,
+            msg_id="rm32",
+            reply_to_uid="100000001",
+            speech_channel="command",
+            user_id="bot",
+        ),
+        _user_rec(
+            33,
+            "100000001",
+            "测试用户A",
+            "添加凭据 token=secret_demo",
+            t0 + 5,
+            msg_id="rm33",
+            extra_meta={"command_hit": True},
+        ),
+    ]
+    rcpt_delta = render_delta(
+        rcpt_recs,
+        from_seq=31,
+        head_seq=33,
+        backfill=False,
+        pending_seqs=(32,),
+        persona_name="测试人格",
+        private=False,
+        reveal_command_seqs=(31,),
+    )
+    assert "测试查询 错误参数A" in rcpt_delta
+    assert "他人命令" not in rcpt_delta and "secret_demo" not in rcpt_delta and "[用户调用了 bot 功能]" in rcpt_delta
+    plain_delta = render_delta(
+        rcpt_recs,
+        from_seq=29,
+        head_seq=33,
+        backfill=False,
+        pending_seqs=(33,),
+        persona_name="测试人格",
+        private=False,
+    )
+    assert "测试查询 错误参数A" not in plain_delta and "[用户调用了 bot 功能]" in plain_delta
+
+    fake_plugin = tmp_path / "demo_aside_plugin"
+    (fake_plugin / "utils").mkdir(parents=True)
+    (fake_plugin / "data").mkdir()
+    (fake_plugin / ".hidden").mkdir()
+    (fake_plugin / "entry.py").write_text("# 入口文件\nfrom .utils.err import ERR_MSG\n", encoding="utf-8")
+    (fake_plugin / "utils" / "err.py").write_text('ERR_MSG = "未找到对象「错误参数A」，请参考示例"\n', encoding="utf-8")
+    (fake_plugin / "data" / "leak.py").write_text('SECRET = "未找到对象「错误参数A」"\n', encoding="utf-8")
+    (fake_plugin / ".hidden" / "leak.py").write_text('SECRET = "未找到对象「错误参数A」"\n', encoding="utf-8")
+
+    sv_pub = SV("demo_aside_pub", pm=6)
+    sv_pub.self_plugin_name = "demo_aside_plugin"
+    sv_admin = SV("demo_aside_admin", pm=1)
+    sv_admin.self_plugin_name = "demo_aside_plugin"
+    sv_dm = SV("demo_aside_dm", pm=6, area="DIRECT")
+    sv_dm.self_plugin_name = "demo_aside_plugin"
+
+    async def _pub_cmd(_bot: object, _ev: object) -> None:
+        return None
+
+    async def _admin_cmd(_bot: object, _ev: object) -> None:
+        return None
+
+    async def _dm_cmd(_bot: object, _ev: object) -> None:
+        return None
+
+    sv_pub.on_command("测试查询")(_pub_cmd)
+    sv_admin.on_command("管理重置")(_admin_cmd)
+    sv_dm.on_command("私聊凭据")(_dm_cmd)
+    try:
+        turn_fail_rcpt = _make_turn(
+            32,
+            "100000001",
+            "receipt",
+            "soft",
+            t0 + 2,
+            msg_id="rm31",
+            raw_text="测试查询 错误参数A",
+            user_pm=6,
+            receipt=ReceiptContext(
+                fake_plugin,
+                "插件 demo_aside_plugin，入口文件 entry.py",
+                "entry.py",
+                "未找到对象「错误参数A」，请参考示例",
+                allow_tools=False,
+                user_command="测试查询 错误参数A",
+                command_args="错误参数A",
+                command_seq=31,
+                is_failure=True,
+            ),
+        )
+        pending_rcpt = render_pending_block(turn_fail_rcpt, rcpt_recs)
+        assert "原命令=「测试查询 错误参数A」" in pending_rcpt
+        rcpt_ctx_txt = asyncio.run(receipt_context_lines(turn_fail_rcpt))
+        joined_rcpt = join_named_blocks({"inbox_pending": f"{pending_rcpt}\n{rcpt_ctx_txt}"})
+        assert "用户原命令：测试查询 错误参数A" in joined_rcpt
+        assert (
+            "同插件可用命令：测试查询" in joined_rcpt
+            and "管理重置" not in joined_rcpt
+            and "私聊凭据" not in joined_rcpt
+        )
+        assert "源码摘录 utils/err.py" in joined_rcpt and "源码摘录 entry.py" in joined_rcpt
+        assert "leak.py" not in joined_rcpt
+        assert RECEIPT_FAILURE_HINT in joined_rcpt
+
+        # read_command_plugin_file 豁免证据捕获，不污染 observations 且不阻断单条建议缓存
+        from gsuid_core.ai_core.command_aside import recall as aside_recall
+        from gsuid_core.ai_core.inbox.receipt import settle_receipt_entries
+        from gsuid_core.ai_core.evidence.capture import record_tool_result
+
+        monkeypatch.setattr(aside_recall, "_path", lambda: tmp_path / "aside_recall_obs.json")
+        tok_obs = bind_turn(turn_fail_rcpt)
+        try:
+            record_tool_result("read_command_plugin_file", 'ERR_MSG = "示例"', None)
+        finally:
+            reset_turn(tok_obs)
+        assert turn_fail_rcpt.observations == []
+        turn_fail_rcpt.answered.add(32)
+        settle_receipt_entries(turn_fail_rcpt, "请改用 正确参数B", "测试人格")
+        assert (
+            aside_recall.lookup_advice(
+                "demo_aside_plugin",
+                "未找到对象「错误参数A」，请参考示例",
+                "entry.py",
+                "测试人格",
+                user_args="错误参数A",
+                session_id=turn_fail_rcpt.session_id,
+            )
+            == "请改用 正确参数B"
+        )
+
+        grp_non_call_tg = build_turn_graph(
+            "测试查询 错误参数A", persona_name="测试人格", is_tome=False, user_type="group", primary_speaker="100000001"
+        )
+        assert turn_allows_full_context(grp_non_call_tg) is False
+        tok_fail = bind_turn(turn_fail_rcpt)
+        try:
+            assert turn_allows_full_context(grp_non_call_tg) is True
+        finally:
+            reset_turn(tok_fail)
+        tok_ok = bind_turn(turn_rcpt)
+        try:
+            assert turn_allows_full_context(grp_non_call_tg) is False
+        finally:
+            reset_turn(tok_ok)
+    finally:
+        SL.lst.pop("demo_aside_pub", None)
+        SL.lst.pop("demo_aside_admin", None)
+        SL.lst.pop("demo_aside_dm", None)
 
 
 def test_compact_session_history_and_anchor_recovery(monkeypatch: pytest.MonkeyPatch) -> None:

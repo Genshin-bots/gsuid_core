@@ -523,6 +523,64 @@ def test_interactive_turn_group_router_gates(tmp_path: Path, monkeypatch: pytest
                 ),
             )
             assert t_confirmed_mix.reached_model and not res_mix.silenced_early
+
+            # 4) 失败回执从历史正文窗口排除自身 command_seq：首次重输相同错命令不得被复读门自锁
+            from tests._support import isolated_history
+            from gsuid_core.ai_core.inbox.state import ReceiptContext
+
+            with isolated_history(ev_grp) as hm_retry:
+
+                async def _submit_cmd_fail(mid: str) -> tuple[InboxTurn, InteractiveTurnResult]:
+                    c_rec = hm_retry.add_message(
+                        ev_grp,
+                        role="user",
+                        content="测试查询 错误参数A",
+                        metadata={"msg_id": mid, "command_hit": True},
+                    )
+                    r_rec = hm_retry.add_message(
+                        ev_grp,
+                        role="assistant",
+                        content="未找到",
+                        metadata={"speech_channel": "command", "reply_to_user_id": "100000001"},
+                    )
+                    assert c_rec.link is not None and r_rec.link is not None
+                    ev_cmd = Event(
+                        "OneBot",
+                        "900000001",
+                        mid,
+                        "group",
+                        "group_1",
+                        "100000001",
+                        {},
+                        6,
+                        raw_text="测试查询 错误参数A",
+                    )
+                    return await _run_group_turn(
+                        ev_cmd,
+                        seq=r_rec.link.seq,
+                        entries=(
+                            PendingEntry(
+                                WakeItem(r_rec.link.seq, "100000001", "receipt", "soft", float(r_rec.link.seq)),
+                                ev_cmd,
+                                receipt=ReceiptContext(
+                                    None,
+                                    "插件",
+                                    "p.py",
+                                    "未找到",
+                                    user_command="测试查询 错误参数A",
+                                    command_seq=c_rec.link.seq,
+                                    is_failure=True,
+                                ),
+                                persona_name="测试人格",
+                            ),
+                        ),
+                    )
+
+                await _submit_cmd_fail("rc1")
+                t_retry1, res_retry1 = await _submit_cmd_fail("rc2")
+                assert t_retry1.reached_model and not res_retry1.silenced_early
+                t_retry_spam, res_retry_spam = await _submit_cmd_fail("rc3")
+                assert res_retry_spam.silenced_early and not t_retry_spam.reached_model
         finally:
             sess._session_logger.close()
 

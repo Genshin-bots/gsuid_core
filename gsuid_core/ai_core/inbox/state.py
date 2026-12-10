@@ -60,6 +60,11 @@ class ReceiptContext:
     receipt_text: str
     allow_tools: bool = False
     advice_memory: str = ""
+    user_command: str = ""
+    command_args: str = ""
+    command_seq: int = -1
+    is_failure: bool = False
+    command_key: str = ""
 
 
 @dataclass(slots=True)

@@ -84,6 +84,8 @@ class InteractiveTurnResult:
     intent: str
     silenced_early: bool
     rel: Optional[RelationshipView]
+    delivered_text: str = ""
+    sent_media: bool = False
 
 
 @dataclass
@@ -231,16 +233,22 @@ async def handle_inbox_turn(turn: InboxTurn, ws: _Bot) -> TurnOutcome:
     has_hard = any(e.item.strength == "hard" for e in turn.entries)
     async with _ai_semaphore:
         token = bind_turn(turn)
-        from gsuid_core.ai_core.inbox.receipt import receipt_tool_policy, settle_receipt_entries
+        from gsuid_core.ai_core.inbox.receipt import (
+            is_turn_superseded,
+            receipt_tool_policy,
+            settle_receipt_entries,
+        )
         from gsuid_core.ai_core.command_aside.policy import bind_tool_policy, restore_tool_policy
 
-        # 回执批一律绑工具策略：allow_tools=False 的回执整轮禁工具；
-        # 混有 hard 项时只挂附加工具不封锁（hard 需要工具）。
+        # 回执批一律绑工具策略：allow_tools=False 的成功回执整轮禁工具；
+        # 失败回执或混有 hard 项时放行工具并按需挂插件只读源码工具。
         pol_tokens = None
-        if any(e.receipt is not None for e in turn.entries):
-            _pol_allow, _pol_extra = receipt_tool_policy(turn)
-            pol_tokens = bind_tool_policy(_pol_allow or has_hard, _pol_extra)
         try:
+            if any(e.receipt is not None for e in turn.entries):
+                if is_turn_superseded(turn, primary.event):
+                    return TurnOutcome(reached_model=False, error=False, answered=frozenset())
+                _pol_allow, _pol_extra = receipt_tool_policy(turn)
+                pol_tokens = bind_tool_policy(_pol_allow or has_hard, _pol_extra)
             result = await run_passive_interactive_chat(
                 bot,
                 primary.event,
@@ -248,8 +256,14 @@ async def handle_inbox_turn(turn: InboxTurn, ws: _Bot) -> TurnOutcome:
                 inbox_turn=turn,
             )
             inner = result.turn
-            if inner is not None and inner.result_text:
-                settle_receipt_entries(turn, inner.result_text, turn.persona_name)
+            sent_via_tool = turn.tool_delivered or bool(inner is not None and inner.sent_media)
+            if inner is not None and not inner.is_error and (inner.delivered_text or sent_via_tool):
+                settle_receipt_entries(
+                    turn,
+                    inner.delivered_text,
+                    turn.persona_name,
+                    sent_via_tool=sent_via_tool,
+                )
             return TurnOutcome(
                 reached_model=turn.reached_model,
                 error=bool(inner.is_error) if inner is not None else False,
@@ -351,6 +365,8 @@ async def run_interactive_turn(
             query = turn.primary.event.raw_text or ""
     else:
         query = turn.primary.event.raw_text or ""
+    if not query.strip() and turn.primary.receipt is not None:
+        query = turn.primary.receipt.user_command or turn.primary.receipt.receipt_text
 
     bot_id = bot.bot_id if bot is not None else ""
     hook_ctx.persona_name = session.persona_name
@@ -378,17 +394,22 @@ async def run_interactive_turn(
         else (bool(event.is_tome) or event.user_type == "direct")
     )
     _pending_seqs = {e.item.seq for e in turn.entries}
+    _excluded_seqs = _pending_seqs | {
+        e.receipt.command_seq for e in turn.entries if e.receipt is not None and e.receipt.command_seq > 0
+    }
     _recent_user_bodies: list[tuple[str, str]] | None = None
     if inbox_turn is not None:
         _recent_user_bodies = [
             (str(r.user_id or ""), r.content)
             for r in render_records
-            if r.role == "user" and (r.link is None or r.link.seq not in _pending_seqs)
+            if r.role == "user" and (r.link is None or r.link.seq not in _excluded_seqs)
         ][-20:]
     _has_at_other = bool(
         event.group_id
         and all(
-            not e.event.at_bot and any(str(uid) != str(e.event.bot_self_id) for uid in e.event.at_list)
+            e.receipt is None
+            and not e.event.at_bot
+            and any(str(uid) != str(e.event.bot_self_id) for uid in e.event.at_list)
             for e in turn.entries
         )
     )
@@ -428,6 +449,9 @@ async def run_interactive_turn(
     if not hook_ctx.gate_history and hist_records:
         hook_ctx.gate_history = hist_records[-15:]
     hook_ctx.prev_turn_used_tools = prev_turn_used_tools(session.history, current_user_id=str(event.user_id or ""))
+    _reveal_cmd_seqs = tuple(
+        e.receipt.command_seq for e in turn.entries if e.receipt is not None and e.receipt.command_seq > 0
+    )
     delta_text = render_delta(
         render_records,
         from_seq=turn.from_seq,
@@ -440,6 +464,7 @@ async def run_interactive_turn(
         bot_id=bot_id,
         group_id=str(event.group_id or ""),
         soft_seqs=turn.soft_seqs,
+        reveal_command_seqs=_reveal_cmd_seqs,
     )
     hook_ctx.wake_kind = turn.primary.item.kind
     await fire_hooks(AgentHookPoint.CLASSIFY, hook_ctx)
@@ -526,6 +551,15 @@ async def run_interactive_turn(
     )
 
     result_text, is_silence, is_error = classify_run_result(chat_result)
+    if (
+        turn.superseded
+        and not session.last_run_sent_visible_reply
+        and not session.last_run_sent_image
+        and not turn.tool_delivered
+    ):
+        result_text = "<SILENCE>"
+        is_silence = True
+        is_error = False
     if merge_line and not is_silence and not is_error:
         ack_autonomy_merge(event, session.persona_name or "")
         from gsuid_core.ai_core.autonomy.micro_arc import load_micro_arcs, save_micro_arcs, consolidate_for_target
@@ -582,7 +616,20 @@ async def run_interactive_turn(
             is_error=is_error,
             persona_name=session.persona_name or "",
         )
-    return InteractiveTurnResult(chat_result, result_text, is_silence, is_error, intent, False, rel)
+    delivered_text = result_text if (result_text and not is_silence and not is_error) else ""
+    if not delivered_text and not is_error and session._run_sent_order:
+        delivered_text = "\n".join(s for s in session._run_sent_order if s.strip())
+    return InteractiveTurnResult(
+        chat_result,
+        result_text,
+        is_silence,
+        is_error,
+        intent,
+        False,
+        rel,
+        delivered_text=delivered_text,
+        sent_media=bool(not is_error and session.last_run_sent_image),
+    )
 
 
 async def _settle_and_fire_after_run(

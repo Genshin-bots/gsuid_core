@@ -158,7 +158,7 @@
   "log.ai.cognition_prefetch_skip": "[Cognition] 跳过预取: {reason}",
   "log.ai.cognition_rebuild_done": "[Cognition] 重建挂载完成 hubs={hubs} attachments={attachments}",
   "log.ai.command_aside_memory_hit": "[命令补充] 命中记忆 session={session_id} plugin={plugin}",
-  "log.ai.command_aside_recorded": "[命令补充] 已写入会话 {session_id}，形态={shape}，点评={commented}，插件={plugin}，入口={entry}，沉默={silence}，省略图={omitted_images}",
+  "log.ai.command_aside_recorded": "[命令补充] 已写入会话 {session_id}，形态={shape}，点评={commented}，插件={plugin}，入口={entry}，沉默={silence}",
   "log.ai.command_aside_skip": "[命令补充] 跳过：{reason} session={session_id}",
   "log.ai.command_aside_source_read": "[命令补充] 已读源码 session={session_id} plugin={plugin} files={files}",
   "log.ai.commandexec_audit_ttl_cleanup": "[CommandExec] 审计 TTL 清理失败: {e}",

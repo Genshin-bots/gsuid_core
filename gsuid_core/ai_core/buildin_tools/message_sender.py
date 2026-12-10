@@ -570,6 +570,13 @@ async def send_message_by_ai(
         # 检查出站安全插槽
         media_parts, success_img_ids = await filter_outbound_media_safety(ev, media_parts, success_img_ids)
 
+        from gsuid_core.ai_core.inbox.turn import current_turn
+        from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
+
+        _cur_turn = current_turn()
+        if is_turn_superseded(_cur_turn, ev):
+            return await _abort_send("用户已重跑命令并成功，本次补充发送已取消，请直接输出 <SILENCE>。")
+
         _at_raw = tool_ctx.extra["at_user_id"] if "at_user_id" in tool_ctx.extra else None
         _at_uid = str(_at_raw) if isinstance(_at_raw, str) and _at_raw else None
         from gsuid_core.ai_core.agent_run.support import turn_reply_metadata
@@ -582,6 +589,7 @@ async def send_message_by_ai(
             if ev is None or _at_uid != str(ev.user_id):
                 if "reply_to_user_name" in _meta:
                     del _meta["reply_to_user_name"]
+        text_sent = False
         if text:
             from gsuid_core.ai_core.delivery import send_chat_result
 
@@ -596,7 +604,7 @@ async def send_message_by_ai(
                     for _mk, _mv in _mention_raw.items():
                         if isinstance(_mk, str) and isinstance(_mv, str) and _mk and _mv:
                             _mentions[_mk] = _mv
-                await send_chat_result(
+                text_res = await send_chat_result(
                     bot,
                     text,
                     ev=ev,
@@ -606,21 +614,28 @@ async def send_message_by_ai(
                     extra_metadata=_meta,
                     audit_outbound=False,
                 )
-                if isinstance(_sent_registry, set):
-                    _sent_registry.add(text.strip())
-                _sent_order = tool_ctx.extra["run_sent_order"] if "run_sent_order" in tool_ctx.extra else None
-                if isinstance(_sent_order, list) and text.strip() not in _sent_order:
-                    _sent_order.append(text.strip())
-                from gsuid_core.ai_core.agent_run.speech_policy import note_user_replied
+                text_sent = text_res is not False
+                if is_turn_superseded(_cur_turn, ev):
+                    return await _abort_send("用户已重跑命令并成功，本次补充发送已取消，请直接输出 <SILENCE>。")
+                if text_sent:
+                    if isinstance(_sent_registry, set):
+                        _sent_registry.add(text.strip())
+                    _sent_order = tool_ctx.extra["run_sent_order"] if "run_sent_order" in tool_ctx.extra else None
+                    if isinstance(_sent_order, list) and text.strip() not in _sent_order:
+                        _sent_order.append(text.strip())
+                    from gsuid_core.ai_core.agent_run.speech_policy import note_user_replied
 
-                _replied_uid = target_id or (str(ev.user_id) if ev is not None and ev.user_id else "")
-                _sent_uids = note_user_replied(tool_ctx.extra, _replied_uid)
-                _distinct_uids = {str(e.user_id) for e in tool_ctx.events_by_seq.values() if e.user_id}
-                # 单说话人或合批全员均已收到工具直发后，主通道不再复述同一轮。
-                if ev is not None and ev.user_id and target_id == str(ev.user_id):
-                    if len(_distinct_uids) <= 1 or _distinct_uids.issubset(_sent_uids):
-                        tool_ctx.extra["direct_user_sent"] = True
-                _at_uid = None
+                    _replied_uid = target_id or (str(ev.user_id) if ev is not None and ev.user_id else "")
+                    _sent_uids = note_user_replied(tool_ctx.extra, _replied_uid)
+                    _distinct_uids = {str(e.user_id) for e in tool_ctx.events_by_seq.values() if e.user_id}
+                    # 单说话人或合批全员均已收到工具直发后，主通道不再复述同一轮。
+                    if ev is not None and ev.user_id and target_id == str(ev.user_id):
+                        if len(_distinct_uids) <= 1 or _distinct_uids.issubset(_sent_uids):
+                            tool_ctx.extra["direct_user_sent"] = True
+                    _at_uid = None
+
+        if (media_parts or file_msgs) and is_turn_superseded(_cur_turn, ev):
+            return await _abort_send("用户已重跑命令并成功，本次补充发送已取消，请直接输出 <SILENCE>。")
 
         if media_parts:
             from gsuid_core.ai_core.outbound import (
@@ -647,7 +662,7 @@ async def send_message_by_ai(
                     note_run_image_delivered(_iid)
             finally:
                 reset_outbound_image_label(_tok)
-        elif text:
+        elif text_sent:
             sent = True
 
         success_file_ids: list[str] = []
@@ -659,6 +674,8 @@ async def send_message_by_ai(
             success_file_names.append(_fname)
 
         if sent:
+            if _cur_turn is not None:
+                _cur_turn.tool_delivered = True
             from gsuid_core.ai_core.history_format import note_thread_handle
             from gsuid_core.ai_core.planning.kanban_executor import (
                 mark_root_delivered,

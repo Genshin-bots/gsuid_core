@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-_SKIP_DIRS = frozenset({".git", "__pycache__", "resource", "resources", "node_modules"})
+from .plugin_read import path_excluded, iter_plugin_text_files
+
+_PY_SUFFIXES = frozenset({".py"})
 _MAX_FILES = 800
 _MAX_FILE_BYTES = 256_000
 _EXCERPT_LINES = 24
@@ -57,13 +59,16 @@ def find_receipt_excerpts(root: Path, receipt: str, entry_rel: str = "") -> list
         if matched:
             hits = matched
             break
-    if not hits and entry_rel:
+    skip = {rel for rel, _ in hits}
+    if entry_rel:
         entry = (root_resolved / entry_rel).resolve()
         if entry.is_file() and entry.is_relative_to(root_resolved) and entry.stat().st_size <= _MAX_FILE_BYTES:
-            text = entry.read_text(encoding="utf-8", errors="replace")
-            rel = entry.relative_to(root_resolved).as_posix()
-            hits = [(rel, "\n".join(text.splitlines()[:_EXCERPT_LINES]))]
-    skip = {rel for rel, _ in hits}
+            rel_path = entry.relative_to(root_resolved)
+            rel = rel_path.as_posix()
+            if not path_excluded(rel_path.parts) and rel not in skip:
+                text = entry.read_text(encoding="utf-8", errors="replace")
+                hits.append((rel, "\n".join(text.splitlines()[:_EXCERPT_LINES])))
+                skip.add(rel)
     hits.extend(_followup_excerpts(files, command_stems(receipt), skip))
     return hits
 
@@ -111,21 +116,7 @@ def _other_commands(window: str, stems: list[str]) -> list[str]:
 
 
 def _py_texts(root: Path) -> list[tuple[str, str]]:
-    found: list[tuple[str, str]] = []
-    for path in root.rglob("*.py"):
-        if len(found) >= _MAX_FILES:
-            break
-        if any(part in _SKIP_DIRS for part in path.parts):
-            continue
-        if not path.is_file():
-            continue
-        resolved = path.resolve()
-        if not resolved.is_relative_to(root):
-            continue
-        if resolved.stat().st_size > _MAX_FILE_BYTES:
-            continue
-        found.append((resolved.relative_to(root).as_posix(), resolved.read_text(encoding="utf-8", errors="replace")))
-    return found
+    return iter_plugin_text_files(root, suffixes=_PY_SUFFIXES, max_files=_MAX_FILES, max_bytes=_MAX_FILE_BYTES)
 
 
 def _window(text: str, needle: str) -> str:

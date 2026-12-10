@@ -1088,6 +1088,22 @@ class GsCoreAIAgent(RunOnceMixin):
         logger.warning(i18n_t("log.agent.firewall_rewrite_output_hit_non", p0=hit.category))
         return ""
 
+    async def _send_and_record_gate_text(self, bot: Bot, text: str, ev: Optional[Event]) -> bool:
+        """闸门重说后出站并同步记录已发集合（过时拦截返回 False 时不污染状态）。"""
+        delivered = await send_chat_result(
+            bot,
+            text,
+            ev=ev,
+            ooc_check=False,
+            extra_metadata=turn_reply_metadata(ev),
+        )
+        if delivered is False:
+            return False
+        self._run_sent_texts.add(text)
+        if text not in self._run_sent_order:
+            self._run_sent_order.append(text)
+        return True
+
     async def _ooc_rewrite_and_send(
         self,
         blocked: List[Tuple[str, FirewallHit]],
@@ -1117,19 +1133,18 @@ class GsCoreAIAgent(RunOnceMixin):
             return
 
         self._session_logger.log_text_output(rewritten)
+        sent_ok = True
         try:
-            await send_chat_result(
-                bot,
-                rewritten,
-                ev=ev,
-                ooc_check=False,
-                extra_metadata=turn_reply_metadata(ev),
-            )
-            self._run_sent_texts.add(rewritten)
-            if rewritten not in self._run_sent_order:
-                self._run_sent_order.append(rewritten)
+            sent_ok = await self._send_and_record_gate_text(bot, rewritten, ev)
         except Exception as e:
             logger.debug(i18n_t("log.agent.agent_event", e=e))
+        if not sent_ok:
+            from gsuid_core.ai_core.inbox.turn import current_turn
+            from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
+
+            if is_turn_superseded(current_turn(), ev):
+                self._scrub_gate_history(blocked_texts, drop_blocked=True)
+                return
         self._replace_blocked_text_in_history(blocked_texts, rewritten)
 
     async def _angle_bracket_rewrite_loop(
@@ -1313,17 +1328,7 @@ class GsCoreAIAgent(RunOnceMixin):
                 sent_ok = False
                 try:
                     if rewritten:
-                        await send_chat_result(
-                            bot,
-                            rewritten,
-                            ev=ev,
-                            ooc_check=False,
-                            extra_metadata=turn_reply_metadata(ev),
-                        )
-                        self._run_sent_texts.add(rewritten)
-                        if rewritten not in self._run_sent_order:
-                            self._run_sent_order.append(rewritten)
-                        sent_ok = True
+                        sent_ok = await self._send_and_record_gate_text(bot, rewritten, ev)
                 except Exception as abe:
                     logger.debug(i18n_t("log.ai.output_gate_angle_rewrite_send_fail", e=abe))
                 # 仅替换本条 rewrite_original，避免多脏文被同一产物覆盖
@@ -1331,9 +1336,13 @@ class GsCoreAIAgent(RunOnceMixin):
                     self._replace_blocked_text_in_history({plan.rewrite_original}, rewritten)
                     self._scrub_gate_history(set(), drop_blocked=False)
                 else:
-                    # 人格也没重说出来：丢历史里的脏 TextPart，不发
+                    from gsuid_core.ai_core.inbox.turn import current_turn
+                    from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
+
+                    # 人格也没重说出来或已被用户重跑取代：丢历史里的脏 TextPart，不发
                     self._scrub_gate_history({plan.rewrite_original}, drop_blocked=True)
-                    output_gate.set_fused(context.extra, "angle_bracket")
+                    if not is_turn_superseded(current_turn(), ev):
+                        output_gate.set_fused(context.extra, "angle_bracket")
             else:
                 logger.warning(
                     i18n_t(

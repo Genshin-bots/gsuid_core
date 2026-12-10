@@ -60,7 +60,9 @@ def _extract_handle(text: str) -> str:
     return m.group(0) if m else ""
 
 
-_EVIDENCE_EXEMPT_TOOLS = frozenset({"find_tools", "call_tool", "read_handle", "read_life_journal", "capability_map"})
+_EVIDENCE_EXEMPT_TOOLS = frozenset(
+    {"find_tools", "call_tool", "read_handle", "read_life_journal", "capability_map", "read_command_plugin_file"}
+)
 
 
 def record_tool_result(tool_name: str, result: object, mark: EvidenceMark | None) -> None:

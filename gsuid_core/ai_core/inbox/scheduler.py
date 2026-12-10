@@ -36,6 +36,7 @@ _PRIVATE_HARD_SETTLE_S = 4.0
 _GROUP_HARD_SETTLE_S = 4.0
 _INCOMPLETE_OPENER_SETTLE_S = 8.0
 _SOFT_SETTLE_S = 8.0
+_RECEIPT_FAILURE_SETTLE_S = 2.0
 _INBOX_SETTLE_MAX_S = 12.0
 _READ_SEQ_CAP = 1024
 _MAX_TURN_ENTRIES = 8
@@ -240,6 +241,8 @@ class InboxScheduler:
             if _is_incomplete_opener(entry):
                 return min(_INCOMPLETE_OPENER_SETTLE_S, self._settle_max_s())
             return _GROUP_HARD_SETTLE_S
+        if entry.receipt is not None and entry.receipt.is_failure:
+            return _RECEIPT_FAILURE_SETTLE_S
         return _SOFT_SETTLE_S
 
     def _resume_settle_s(self, inbox: SessionInbox) -> float:
@@ -248,6 +251,8 @@ class InboxScheduler:
             return _SOFT_SETTLE_S
         first = min(pending, key=lambda e: (e.item.strength != "hard", e.item.seq))
         if first.item.strength != "hard":
+            if any(e.receipt is not None and e.receipt.is_failure for e in pending):
+                return _RECEIPT_FAILURE_SETTLE_S
             return _SOFT_SETTLE_S
         if first.event.user_type == "direct":
             return _PRIVATE_HARD_SETTLE_S

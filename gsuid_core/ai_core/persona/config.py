@@ -64,7 +64,7 @@ DEFAULT_PERSONA_CONFIG: Dict[str, GSC] = {
     ),
     "aside_text_probability": GsFloatConfig(
         "命令补充·只发文字",
-        "命令补充开启后，命令回复只有文字时补一句的概率，0 到 1。失败说明和用法提示算文字。",
+        "命令补充开启后，命令回复只有文字时补一句的概率，0 到 1（>0 时失败/用法错误回执直接触发，0 则关闭）。",
         0.35,
         min_value=0,
         max_value=1,
@@ -78,7 +78,7 @@ DEFAULT_PERSONA_CONFIG: Dict[str, GSC] = {
     ),
     "aside_allow_tools": GsBoolConfig(
         "命令补充允许工具",
-        "为真时，点评可以调用当前人格的工具，并阅读这条命令所属插件目录里的源码。默认关闭。",
+        "为真时，正常回执点评也可调用当前人格的工具与插件只读源码；失败/用法错误回执默认解锁。默认关闭。",
         False,
     ),
     "aside_skip_plugins": GsListStrConfig(

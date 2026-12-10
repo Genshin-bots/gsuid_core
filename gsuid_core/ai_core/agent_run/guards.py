@@ -17,7 +17,7 @@ from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core import output_gate
 from gsuid_core.ai_core.control import angle_guard as angle_bracket_guard
-from gsuid_core.ai_core.delivery import send_chat_result, extract_pure_meme_query
+from gsuid_core.ai_core.delivery import extract_pure_meme_query
 from gsuid_core.ai_core.thinking import _split_embedded_thinking
 from gsuid_core.ai_core.control.lines import (
     TOOL_FAIL_FUSE_NUDGE,
@@ -43,11 +43,10 @@ from gsuid_core.ai_core.agent_run.support import (
     _claims_fake_done,
     canonical_tool_call,
     record_output_block,
-    turn_reply_metadata,
     record_run_tool_output,
     _tool_return_looks_failed,
     tool_return_is_hard_error,
-    absorb_run_image_delivered,
+    deliver_and_record_main_text,
     _tool_return_is_async_pending,
     _tool_return_is_effectual_write,
     _update_thrash_streak_for_response,
@@ -282,22 +281,18 @@ class DeliveryGuard:
                 fb = gr.send_text
                 if fb:
                     try:
-                        await send_chat_result(
+                        if await deliver_and_record_main_text(
                             st.bot,
                             fb,
-                            ev=st.ev,
+                            st=st,
+                            sent_texts=run_sent_texts,
+                            sent_order=run_sent_order,
                             ooc_check=False,
-                            extra_metadata=turn_reply_metadata(st.ev),
-                        )
-                        absorb_run_image_delivered(st)
-                        run_sent_texts.add(fb)
-                        if fb not in run_sent_order:
-                            run_sent_order.append(fb)
-                        note_user_replied(
-                            _require_context(st).extra,
-                            str(st.ev.user_id) if st.ev is not None and st.ev.user_id else "",
-                        )
-                        st.main_channel_sends += 1
+                        ):
+                            note_user_replied(
+                                _require_context(st).extra,
+                                str(st.ev.user_id) if st.ev is not None and st.ev.user_id else "",
+                            )
                     except Exception as me:
                         logger.debug(i18n_t("log.agent.text_send_fail_failed", _e=me))
                 return ab_attempt_counted

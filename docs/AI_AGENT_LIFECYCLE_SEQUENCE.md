@@ -929,7 +929,7 @@ kind = classify_wake(event, persona_name, wake_names, in_followup)
 | 正文呼名/关键词 | `name` | 同上 |
 | 引用 Bot 已发消息 | `quote_self` | soft，TurnRouter 判相关性 |
 | 续聊窗口内普通发言 | `followup` | soft，同上 |
-| 命令回执 | `receipt` | command_aside 提交 |
+| 命令回执 | `receipt` | command_aside 提交（失败回执 2s 落定、解锁记忆/工具与只读源码；若用户已重跑成功则取消） |
 
 **AI Core 未就绪**：
 

@@ -665,7 +665,10 @@ def test_quoted_image_attribution_and_unread_image_filtering(monkeypatch: pytest
     asyncio.run(scenario())
 
 
-def test_group_multi_speaker_coalesce_dedup_and_handle_event(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_group_multi_speaker_coalesce_dedup_and_handle_event(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """群聊同人连发聚批、去重维度、settling 续发封顶、handle_event 端到端与速率门控。"""
     import gsuid_core.handler as handler_mod
     import gsuid_core.ai_core.hooks as hooks_mod
@@ -783,6 +786,352 @@ def test_group_multi_speaker_coalesce_dedup_and_handle_event(monkeypatch: pytest
         )
         assert rig_k.sched.is_awaiting_speaker(sid_c, "测试人格", "100000003") is False
         await rig_k.drain_next()
+
+        # 失败回执用 2s 快捷落定窗，普通回执保持 8s；并验证失败判定、概率门、同命令重跑取消与异常防错锚
+        from gsuid_core.message_history.link import EventLink
+        from gsuid_core.ai_core.inbox.receipt import receipt_turn_superseded
+        from gsuid_core.ai_core.command_aside.runner import (
+            AsideSettings,
+            apply_aside,
+            comment_this_time,
+            trigger_command_key,
+            _is_failure_or_usage_receipt,
+        )
+        from gsuid_core.ai_core.command_aside.capture import SentPiece
+
+        t_before_fail = rig_k.now
+        rig_k.submit(
+            80,
+            uid="100000003",
+            kind="receipt",
+            strength="soft",
+            raw_text="测试查询 错误参数A",
+            receipt=ReceiptContext(
+                None,
+                "测试插件",
+                "test.py",
+                "未找到对象「错误参数A」，请参考示例",
+                user_command="测试查询 错误参数A",
+                command_args="错误参数A",
+                command_seq=79,
+                is_failure=True,
+            ),
+        )
+        fail_turn = await rig_k.drain_next()
+        assert rig_k.turn_times[-1] == pytest.approx(t_before_fail + 2.0)
+
+        assert _is_failure_or_usage_receipt("未找到对象「错误参数A」，请参考示例") is True
+        assert _is_failure_or_usage_receipt("✅ 添加成功! 可发送[列表]查看") is False
+        assert _is_failure_or_usage_receipt("未能成功查询，请稍后重试") is True
+        assert _is_failure_or_usage_receipt("参数错误，部分加载成功") is True
+        assert _is_failure_or_usage_receipt("0个错误 ✅ 成功") is False
+        assert _is_failure_or_usage_receipt("无异常，查询成功") is False
+        assert _is_failure_or_usage_receipt("", failed=True) is True
+
+        aside_cfg = AsideSettings(image_probability=0.2, text_probability=0.2, mixed_probability=0.2, allow_tools=False)
+        aside_off = AsideSettings(image_probability=0.0, text_probability=0.0, mixed_probability=0.0, allow_tools=False)
+        assert comment_this_time("text", aside_cfg, 0.99, is_failure=True) is True
+        assert comment_this_time("text", aside_cfg, 0.99, is_failure=False) is False
+        assert comment_this_time("text", aside_off, 0.0, is_failure=True) is False
+
+        fail_rec = MessageRecord(
+            role="assistant",
+            content="未找到对象「错误参数A」",
+            user_id="900000001",
+            timestamp=t_before_fail,
+            link=EventLink(seq=80, msg_id="m80"),
+            metadata={"speech_channel": "command", "reply_to_user_id": "100000003"},
+        )
+        other_ok_rec = MessageRecord(
+            role="assistant",
+            content="[图片]",
+            user_id="900000001",
+            timestamp=t_before_fail + 1.0,
+            link=EventLink(seq=81, msg_id="m81"),
+            metadata={"speech_channel": "command", "reply_to_user_id": "100000002"},
+        )
+        unrelated_cmd_user = MessageRecord(
+            role="user",
+            content="签到",
+            user_id="100000003",
+            timestamp=t_before_fail + 1.2,
+            link=EventLink(seq=82, msg_id="m82"),
+            metadata={"command_hit": True},
+        )
+        unrelated_ok_rec = MessageRecord(
+            role="assistant",
+            content="签到成功",
+            user_id="900000001",
+            timestamp=t_before_fail + 1.3,
+            link=EventLink(seq=83, msg_id="m83"),
+            metadata={"speech_channel": "command", "reply_to_user_id": "100000003"},
+        )
+        ai_tool_rec = MessageRecord(
+            role="assistant",
+            content="[图片]",
+            user_id="900000001",
+            timestamp=t_before_fail + 1.8,
+            link=EventLink(seq=84, msg_id="m84"),
+            metadata={"speech_channel": "tool_delivery", "reply_to_user_id": "100000003"},
+        )
+        retry_cmd_user = MessageRecord(
+            role="user",
+            content="测试查询 正确参数B",
+            user_id="100000003",
+            timestamp=t_before_fail + 1.9,
+            link=EventLink(seq=85, msg_id="m85"),
+            metadata={"command_hit": True},
+        )
+        same_ok_rec = MessageRecord(
+            role="assistant",
+            content="[图片]",
+            user_id="900000001",
+            timestamp=t_before_fail + 2.0,
+            link=EventLink(seq=86, msg_id="m86"),
+            metadata={"speech_channel": "command", "reply_to_user_id": "100000003"},
+        )
+        # 无关成功命令、并发先发慢命令回执与 AI 代查 tool_delivery 均不误取消；仅同命令重跑成功才取消
+        assert (
+            receipt_turn_superseded(
+                fail_turn, [fail_rec, other_ok_rec, unrelated_cmd_user, unrelated_ok_rec, ai_tool_rec]
+            )
+            is False
+        )
+        assert receipt_turn_superseded(fail_turn, [fail_rec, same_ok_rec]) is False
+        assert receipt_turn_superseded(fail_turn, [fail_rec, retry_cmd_user, same_ok_rec]) is True
+
+        # delivery.send_chat_result 出站前再次校验过时：返回 False、拦截发送且不标 answered
+        from gsuid_core.ai_core.delivery import send_chat_result
+        from gsuid_core.ai_core.inbox.turn import bind_turn, reset_turn
+
+        sup_ev = fail_turn.primary.event
+        with isolated_history(sup_ev) as hm_sup:
+            hm_sup.add_message(
+                sup_ev,
+                role="user",
+                content="测试查询 错误参数A",
+                metadata={"msg_id": "sup_u1", "command_hit": True},
+            )
+            fail_m = hm_sup.add_message(
+                sup_ev,
+                role="assistant",
+                content="未找到对象「错误参数A」",
+                metadata={"speech_channel": "command", "reply_to_user_id": "100000003"},
+            )
+            hm_sup.add_message(
+                sup_ev,
+                role="user",
+                content="测试查询 正确参数B",
+                metadata={"msg_id": "sup_u2", "command_hit": True},
+            )
+            hm_sup.add_message(
+                sup_ev,
+                role="assistant",
+                content="[图片]",
+                metadata={"speech_channel": "command", "reply_to_user_id": "100000003"},
+            )
+            assert fail_m.link is not None
+            fail_turn.primary.item.seq = fail_m.link.seq
+            fail_turn.primary.receipt = ReceiptContext(
+                None,
+                "测试插件",
+                "test.py",
+                "未找到对象「错误参数A」",
+                user_command="测试查询 错误参数A",
+                command_args="错误参数A",
+                command_seq=fail_m.link.seq - 1,
+                is_failure=True,
+            )
+            sent_texts: list[object] = []
+
+            bot_sup = Bot(rig_k.ws, sup_ev)
+
+            async def _rec_send(message: object, **_kwargs: object) -> None:
+                sent_texts.append(message)
+
+            monkeypatch.setattr(bot_sup, "send", _rec_send)
+            tok_sup = bind_turn(fail_turn)
+            try:
+                assert await send_chat_result(bot_sup, "过时的错误补评", ev=sup_ev) is False
+            finally:
+                reset_turn(tok_sup)
+            assert sent_texts == [] and not fail_turn.answered
+
+            # 命令抛未捕获异常且未出站时，apply_aside 不得错锚到历史旧回复
+            crash_ev = Event(
+                "OneBot", "900000001", "crash_m9", "group", "70009", "100000003", {}, 6, raw_text="测试崩溃"
+            )
+            hm_sup.add_message(
+                crash_ev, role="user", content="测试崩溃", metadata={"msg_id": "crash_m9", "command_hit": True}
+            )
+            crashed_commented = await apply_aside(
+                None,
+                Bot(rig_k.ws, crash_ev),
+                crash_ev,
+                [SentPiece(kind="text", text="命令执行失败：RuntimeError: boom")],
+                aside_cfg,
+                None,
+                "测试插件",
+                0.0,
+                "测试人格",
+                failed=True,
+            )
+            assert crashed_commented is False
+
+            # 多别名与 regex 触发器共用稳定 command_key；command_with_aside 异常仅记类型名不泄内部信息
+            from gsuid_core.ai_core.command_aside.runner import command_with_aside as _cmd_aside
+            from gsuid_core.ai_core.command_aside.capture import note_outbound as _note_ob
+
+            sv_multi = SV("aside_multi_cmd", pm=6)
+
+            async def _alias_target(bot_arg: Bot, ev_arg: Event) -> None:
+                _ = ev_arg
+                await bot_arg.send("处理成功")
+
+            sv_multi.on_command(("别名查A", "别名查B"))(_alias_target)
+            sv_multi.on_regex(r"^查询(?P<item>\S+)$")(_alias_target)
+            try:
+                trig_a = sv_multi.TL["command"]["别名查A"]
+                trig_b = sv_multi.TL["command"]["别名查B"]
+                trig_rx = sv_multi.TL["regex"][r"^查询(?P<item>\S+)$"]
+                ckey_a = trigger_command_key(trig_a)
+                assert ckey_a == trigger_command_key(trig_b)
+                assert ckey_a == trigger_command_key(trig_rx)
+
+                rx_u1 = hm_sup.add_message(
+                    sup_ev,
+                    role="user",
+                    content="查询错误参数",
+                    metadata={"msg_id": "rx_u1", "command_keys": [ckey_a]},
+                )
+                rx_f1 = hm_sup.add_message(
+                    sup_ev,
+                    role="assistant",
+                    content="未找到对象",
+                    metadata={"speech_channel": "command", "reply_to_user_id": "100000003", "command_key": ckey_a},
+                )
+                hm_sup.add_message(
+                    sup_ev,
+                    role="user",
+                    content="别名查B 正确参数",
+                    metadata={"msg_id": "rx_u2", "command_keys": [ckey_a]},
+                )
+                hm_sup.add_message(
+                    sup_ev,
+                    role="assistant",
+                    content="[图片]",
+                    metadata={"speech_channel": "command", "reply_to_user_id": "100000003", "command_key": ckey_a},
+                )
+                assert rx_u1.link is not None and rx_f1.link is not None
+                rx_ev = Event(
+                    "OneBot", "900000001", "rx_u1", "group", "70009", "100000003", {}, 6, raw_text="查询错误参数"
+                )
+                rx_ev.command = "错误参数"
+                rx_turn = InboxTurn(
+                    session_id=sup_ev.session_id,
+                    persona_name="测试人格",
+                    entries=(
+                        PendingEntry(
+                            WakeItem(rx_f1.link.seq, "100000003", "receipt", "soft", 1.0),
+                            rx_ev,
+                            receipt=ReceiptContext(
+                                None,
+                                "插件",
+                                "p.py",
+                                "未找到对象",
+                                user_command="查询错误参数",
+                                command_seq=rx_u1.link.seq,
+                                is_failure=True,
+                                command_key=ckey_a,
+                            ),
+                            persona_name="测试人格",
+                        ),
+                    ),
+                    from_seq=rx_u1.link.seq - 1,
+                    head_seq=rx_f1.link.seq,
+                )
+                assert receipt_turn_superseded(rx_turn, hm_sup.get_history(sup_ev)) is True
+
+                leaked_pieces: list[str] = []
+
+                async def _boom_coro() -> None:
+                    _note_ob("前置提示")
+                    raise ValueError("secret_internal_token_leak")
+
+                async def _capture_settle(
+                    _bot: Bot,
+                    _ev: Event,
+                    _trig: object,
+                    pieces: list[SentPiece],
+                    *,
+                    failed: bool = False,
+                    command_key: str = "",
+                ) -> None:
+                    del _bot, _ev, _trig, failed, command_key
+                    leaked_pieces.extend(p.text for p in pieces if p.text)
+
+                monkeypatch.setattr("gsuid_core.ai_core.command_aside.runner._settle", _capture_settle)
+                with pytest.raises(ValueError):
+                    await _cmd_aside(_boom_coro(), bot_sup, crash_ev, trig_a)
+                assert leaked_pieces == ["前置提示", "命令执行失败：ValueError"]
+
+                # _try_send_gated / _settle_history_and_output_gate / message_sender 过时取消联动（无副作用不落史）
+                from pydantic_ai.messages import TextPart as _TextPart, ModelResponse
+
+                import gsuid_core.ai_core.agent_run.loop as run_loop_mod
+                import gsuid_core.ai_core.session_logger as sess_log_mod
+                import gsuid_core.ai_core.agent_run.settle as run_settle_mod
+                from tests._support import make_run_ctx, make_run_state
+                from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
+                from gsuid_core.ai_core.agent_run.speech_policy import SENT_USER_IDS_KEY
+                from gsuid_core.ai_core.buildin_tools.message_sender import send_message_by_ai
+
+                monkeypatch.setattr(sess_log_mod, "AI_SESSION_LOGS_PATH", tmp_path)
+                sup_agent = GsCoreAIAgent(
+                    system_prompt="测试角色。",
+                    persona_name="测试人格",
+                    session_id=f"sup_{sup_ev.session_id}",
+                    create_by="Chat",
+                    dynamic_tools=False,
+                )
+                st_sup = make_run_state("测试查询 错误参数A", bot=bot_sup, ev=sup_ev)
+                st_sup.outbound_stream = False
+                fail_turn.superseded = False
+                assert fail_turn.answered == set()
+                tok_loop = bind_turn(fail_turn)
+                try:
+                    sent_gated = await run_loop_mod._try_send_gated(
+                        sup_agent, st_sup, "应被取消的补评", at_user_id=None
+                    )
+                    assert sent_gated is False and fail_turn.superseded is True
+                    assert st_sup.main_channel_sends == 0
+                    assert not sup_agent._run_sent_texts and not sup_agent._run_sent_order
+                    assert st_sup.context is not None and SENT_USER_IDS_KEY not in st_sup.context.extra
+
+                    class _FakeRes:
+                        output = "未发出应略过落史"
+
+                        def new_messages(self) -> list[ModelResponse]:
+                            return [ModelResponse(parts=[_TextPart(content="未发出应略过落史")])]
+
+                    await run_settle_mod._settle_history_and_output_gate(sup_agent, st_sup, _FakeRes())
+                    assert sup_agent.history == [] and st_sup.silence_reason == "receipt_superseded"
+                    settled_txt = await run_settle_mod._finalize_settle_text(
+                        sup_agent,
+                        st_sup,
+                        _FakeRes().output,
+                        ring_host=run_settle_mod._SettleRingBridge(sup_agent),
+                    )
+                    assert settled_txt == ""
+
+                    ctx_msg = make_run_ctx(ev=sup_ev, bot=bot_sup, extra=st_sup.run_extra)
+                    abort_note = await send_message_by_ai(ctx_msg, user_id="100000003", text="过时工具直发")
+                    assert "已取消" in abort_note and fail_turn.tool_delivered is False
+                finally:
+                    reset_turn(tok_loop)
+                    sup_agent._session_logger.close()
+            finally:
+                SL.lst.pop("aside_multi_cmd", None)
 
         # 5) handle_event 真实入口：follow_up_window=0 下先 @Bot 再无 @ 续发仍合并
         e2e_t0 = time.time()

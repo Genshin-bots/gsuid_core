@@ -79,7 +79,7 @@ add_sv = SV(name="查询帮助信息", pm=6, area="ALL") # 一般只需要定义
 | `timeout` | `float \| None` | `60.0` | AI 调用该触发器的超时秒数，`None` 表示不限时（仅 `to_ai` 非空时生效；未填 `to_ai` 却修改此值会打 warning 并忽略） |
 | `background` | `bool` | `False` | 耗时超过数十秒的长命令（如社区任务、批量签到、资源下载）设为 `True`：超 `background_grace` 后自动转后台执行并释放群聊会话，完成后回灌播报（仅 `to_ai` 非空时生效，且自动禁用 `code_callable`） |
 | `background_grace` | `float` | `5.0` | `background=True` 时的同步宽限秒数；宽限内结束（如校验失败/已完成）直接同步返回给 AI（仅 `to_ai` 非空时生效） |
-| `aside` | `bool \| None` | `None` | 命令执行后是否允许 AI「命令补充」点评。默认无需配置：`pm <= 2`（主人、超管、群主）的服务自动免除，群管理员 `pm=3` 不免除；`SV(aside=...)` 可批量设定；此处显式设为 `True`/`False` 作为最高优先级逃生舱。`on_meta` 同样接受这个参数 |
+| `aside` | `bool \| None` | `None` | 命令执行后是否允许 AI「命令补充」点评。默认无需配置：`pm <= 2`（主人、超管、群主）的服务自动免除，群管理员 `pm=3` 不免除；`SV(aside=...)` 可批量设定；此处显式设为 `True`/`False` 作为最高优先级逃生舱。`on_meta` 同样接受这个参数。命令失败/用法报错时 AI 可只读本插件 `.py`/`.md` 源码与当前会话授权命令协助纠偏（不读 `.json`/`.yaml`/隐藏与 `data` 目录），敏感或管理命令请设 `pm <= 2` 或 `aside=False` |
 
 **`block=True` 使用建议**：
 - 高优先级"短路"触发器（如插件级帮助、错误提示）应 `block=True`，避免兜底触发器再次响应。

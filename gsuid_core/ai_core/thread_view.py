@@ -262,9 +262,9 @@ def _at_markers(record: MessageRecord, seq_index: dict[int, MessageRecord]) -> s
     return (" " + " ".join(parts)) if parts else ""
 
 
-def _user_body(record: MessageRecord) -> str:
-    """命令触发的用户消息对模型遮蔽原话（旧 format_history_for_agent 同款）。"""
-    if record.metadata and "command_hit" in record.metadata and record.metadata["command_hit"]:
+def _user_body(record: MessageRecord, *, reveal_command: bool = False) -> str:
+    """命令触发的用户消息默认遮蔽原话；回执轮的触发命令显式放开。"""
+    if not reveal_command and record.metadata and "command_hit" in record.metadata and record.metadata["command_hit"]:
         return "[用户调用了 bot 功能]"
     body = _one_line(_guard_body(record.content), _MAX_RECEIPT_CHARS)
     return _merge_inline_images(body, record)
@@ -276,7 +276,8 @@ def _user_line(record: MessageRecord, ctx: "_RenderCtx") -> str:
     star = ("☆" if seq in ctx.soft_seqs else "★") if seq in ctx.pending_seqs else ""
     markers = _at_markers(record, ctx.seq_index) + _quote_marker(record, ctx.seq_index, ctx.persona_name)
     ts = _format_timestamp(record.timestamp)
-    return f"{star}#{seq} [{ts}] {_ctx_speaker(record, ctx)}{markers}: {_user_body(record)}"
+    body = _user_body(record, reveal_command=seq in ctx.reveal_command_seqs)
+    return f"{star}#{seq} [{ts}] {_ctx_speaker(record, ctx)}{markers}: {body}"
 
 
 def _assistant_line(record: MessageRecord, ctx: "_RenderCtx") -> str | None:
@@ -319,6 +320,7 @@ class _RenderCtx:
     compact: bool = False
     pending_seqs: frozenset[int] = frozenset()
     soft_seqs: frozenset[int] = frozenset()
+    reveal_command_seqs: frozenset[int] = frozenset()
 
 
 def _evidence_suffix(record: MessageRecord, ctx: "_RenderCtx") -> str:
@@ -368,7 +370,9 @@ def _render_lines(records: Sequence[MessageRecord], ctx: _RenderCtx) -> list[_Li
         first, last = group[0], group[-1]
         first_seq = first.link.seq if first.link is not None else 0
         last_seq = last.link.seq if last.link is not None else 0
-        raw_bodies = [_user_body(r) for r in group]
+        raw_bodies = [
+            _user_body(r, reveal_command=r.link is not None and r.link.seq in ctx.reveal_command_seqs) for r in group
+        ]
         parts: list[str] = []
         idx = 0
         while idx < len(raw_bodies):
@@ -439,11 +443,20 @@ def _is_unrelated_command_noise(record: MessageRecord, target_uids: frozenset[st
     return False
 
 
+def _anchor_uid(record: MessageRecord) -> str:
+    if record.role == "user" and record.user_id:
+        return str(record.user_id)
+    if record.role == "assistant" and "reply_to_user_id" in record.metadata and record.metadata["reply_to_user_id"]:
+        return str(record.metadata["reply_to_user_id"])
+    return ""
+
+
 def _select_group_slice(
     delta: list[MessageRecord],
     *,
     pending_seqs: frozenset[int],
     seq_index: dict[int, MessageRecord],
+    pinned_seqs: frozenset[int] = frozenset(),
     group_recent_limit: int = _SLICE_GROUP_RECENT_LIMIT,
 ) -> tuple[list[MessageRecord], int]:
     """群聊连续窗口切片：待回应 ∪ 引用链(≤2跳) ∪ 滞后已送达 ∪ 30分钟内最近N条非噪声消息。"""
@@ -451,7 +464,7 @@ def _select_group_slice(
         return [], 0
     anchor_recs = [seq_index[s] for s in pending_seqs if s in seq_index]
     anchor_ts = max((r.timestamp for r in anchor_recs), default=delta[-1].timestamp)
-    target_uids = frozenset(str(r.user_id) for r in anchor_recs if r.role == "user" and r.user_id)
+    target_uids = frozenset(uid for r in anchor_recs if (uid := _anchor_uid(r)))
 
     quote_seqs: set[int] = set()
     for seq in pending_seqs:
@@ -464,7 +477,7 @@ def _select_group_slice(
             if cur in seq_index:
                 quote_seqs.add(cur)
 
-    keep_seqs: set[int] = set(pending_seqs) | quote_seqs
+    keep_seqs: set[int] = set(pending_seqs) | quote_seqs | set(pinned_seqs)
     if pending_seqs and target_uids:
         min_pending_seq = min(pending_seqs)
         for r in delta:
@@ -546,11 +559,13 @@ def render_delta(
     bot_id: str = "",
     group_id: str = "",
     soft_seqs: frozenset[int] | tuple[int, ...] = (),
+    reveal_command_seqs: frozenset[int] | tuple[int, ...] = (),
 ) -> str:
     """B 轨增量块：群聊按统一相关性公式切片；私聊保留线性增量。"""
     linked = [r for r in records if r.link is not None]
     seq_index = {r.link.seq: r for r in linked if r.link is not None}
     pending = frozenset(pending_seqs)
+    reveal = frozenset(s for s in reveal_command_seqs if s > 0)
     delta = [r for r in linked if r.link is not None and r.link.seq > from_seq]
     if backfill:
         anchor_ts = max(
@@ -569,9 +584,15 @@ def render_delta(
         )
         delta = before[-_BACKFILL_LINES:] + delta
 
+    if reveal:
+        delta_seqs = {r.link.seq for r in delta if r.link is not None}
+        missing = [seq_index[s] for s in sorted(reveal) if s in seq_index and s not in delta_seqs]
+        if missing:
+            delta = sorted([*missing, *delta], key=lambda r: r.link.seq if r.link is not None else 0)
+
     dropped = 0
     if not private and pending:
-        delta, dropped = _select_group_slice(delta, pending_seqs=pending, seq_index=seq_index)
+        delta, dropped = _select_group_slice(delta, pending_seqs=pending, seq_index=seq_index, pinned_seqs=reveal)
 
     ctx = _RenderCtx(
         seq_index=seq_index,
@@ -581,6 +602,7 @@ def render_delta(
         group_id=group_id or ("" if private else _first_meta_str(linked, "group_id")),
         pending_seqs=pending,
         soft_seqs=frozenset(soft_seqs),
+        reveal_command_seqs=reveal,
     )
     lines = _collapse_consecutive_repeats(delta, _render_lines(delta, ctx), pending, ctx)
     if len(lines) > _INBOX_DELTA_MAX_LINES:
@@ -668,4 +690,5 @@ def format_pending_entry_line(entry: PendingEntry, seq_index: dict[int, MessageR
     plugin = receipt.plugin_label or "插件"
     body = _one_line(receipt.receipt_text or "[图片]", 100)
     who = _name_by_uid(seq_index, item.user_id)
-    return f"★#{item.seq} [命令回执] 插件={plugin} · 触发者={who}「{body}」"
+    cmd = f" · 原命令=「{_one_line(receipt.user_command, 80)}」" if receipt.user_command else ""
+    return f"★#{item.seq} [命令回执] 插件={plugin} · 触发者={who}{cmd}「{body}」"

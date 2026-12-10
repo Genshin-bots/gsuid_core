@@ -14,6 +14,7 @@ _LOCK = Lock()
 _MAX_RECALL_ITEMS = 200
 _RECALL_TTL_SECONDS = 7 * 86400.0
 _LEGACY_PLACEHOLDER = "图片过大，未放入会话"
+_ARG_SPECIFIC_MISS_MARKERS = ("未找到", "找不到", "不存在", "未匹配", "无结果", "not found")
 
 
 class RecallItem(TypedDict):
@@ -23,6 +24,7 @@ class RecallItem(TypedDict):
     advice: str
     updated_at: float
     persona_name: str
+    session_id: str
 
 
 def _path():
@@ -41,9 +43,31 @@ def skeleton_receipt(text: str) -> str:
     return " ".join(s.split())[:600]
 
 
-def _key(plugin: str, trigger_id: str, receipt: str, persona_name: str = "") -> str:
+def _arg_scope_key(receipt: str, user_args: str) -> str:
+    """对象未找到类回执按参数隔离键，避免把针对某参数的建议复用给其他参数。"""
+    args = " ".join(user_args.strip().casefold().split())[:120]
+    if not args:
+        return ""
+    folded = receipt.casefold()
+    if any(m in folded for m in _ARG_SPECIFIC_MISS_MARKERS):
+        return args
+    return ""
+
+
+def _key(
+    plugin: str,
+    trigger_id: str,
+    receipt: str,
+    persona_name: str = "",
+    *,
+    user_args: str = "",
+    session_id: str = "",
+) -> str:
     pfx = f"{persona_name}::" if persona_name else ""
-    return f"{pfx}{plugin}\n{trigger_id}\n{skeleton_receipt(receipt)}"
+    sess = f"sess:{session_id}\n" if session_id else ""
+    arg_key = _arg_scope_key(receipt, user_args)
+    suffix = f"\narg:{arg_key}" if arg_key else ""
+    return f"{pfx}{sess}{plugin}\n{trigger_id}\n{skeleton_receipt(receipt)}{suffix}"
 
 
 def _legacy_whitespace_key(plugin: str, receipt: str) -> str:
@@ -91,6 +115,7 @@ def _load() -> dict[str, RecallItem]:
         advice = item["advice"] if "advice" in item else None
         trigger_id = item["trigger_id"] if "trigger_id" in item else ""
         persona_name = item["persona_name"] if "persona_name" in item and isinstance(item["persona_name"], str) else ""
+        session_id = item["session_id"] if "session_id" in item and isinstance(item["session_id"], str) else ""
         updated_at = _stamp(item, legacy_mtime)
         if not (isinstance(plugin, str) and isinstance(receipt, str) and isinstance(advice, str) and advice.strip()):
             continue
@@ -107,6 +132,7 @@ def _load() -> dict[str, RecallItem]:
             "advice": advice,
             "updated_at": updated_at,
             "persona_name": persona_name,
+            "session_id": session_id,
         }
     return kept
 
@@ -129,9 +155,18 @@ def _find_item(
     receipt: str,
     trigger_id: str,
     persona_name: str = "",
+    *,
+    user_args: str = "",
+    session_id: str = "",
 ) -> RecallItem | None:
-    # 严格人格隔离：有人格只查人格前缀键，无人格只查旧三段式键
-    if persona_name:
+    # 严格人格与会话隔离；对象未找到类按参数分键，不回退无参或跨会话旧键
+    arg_key = _arg_scope_key(receipt, user_args)
+    if session_id or arg_key:
+        candidates = [
+            _key(plugin, trigger_id, receipt, persona_name, user_args=user_args, session_id=session_id),
+            _key(plugin, "", receipt, persona_name, user_args=user_args, session_id=session_id),
+        ]
+    elif persona_name:
         candidates = [
             _key(plugin, trigger_id, receipt, persona_name),
             _key(plugin, "", receipt, persona_name),
@@ -147,16 +182,32 @@ def _find_item(
     for key in candidates:
         if key in items:
             item = items[key]
-            if item["persona_name"] == persona_name:
+            if item["persona_name"] == persona_name and item["session_id"] == session_id:
                 return item
     return None
 
 
-def lookup_advice(plugin: str, receipt: str, trigger_id: str = "", persona_name: str = "") -> str:
+def lookup_advice(
+    plugin: str,
+    receipt: str,
+    trigger_id: str = "",
+    persona_name: str = "",
+    *,
+    user_args: str = "",
+    session_id: str = "",
+) -> str:
     if not plugin or not receipt.strip():
         return ""
     with _LOCK:
-        item = _find_item(_load(), plugin, receipt, trigger_id, persona_name=persona_name)
+        item = _find_item(
+            _load(),
+            plugin,
+            receipt,
+            trigger_id,
+            persona_name=persona_name,
+            user_args=user_args,
+            session_id=session_id,
+        )
     if item is None:
         return ""
     return item["advice"]
@@ -168,6 +219,9 @@ def save_advice(
     advice: str,
     trigger_id: str = "",
     persona_name: str = "",
+    *,
+    user_args: str = "",
+    session_id: str = "",
 ) -> None:
     text = advice.strip()
     if not plugin or not receipt.strip() or not text:
@@ -176,7 +230,7 @@ def save_advice(
         return
     with _LOCK:
         items = _load()
-        k = _key(plugin, trigger_id, receipt, persona_name=persona_name)
+        k = _key(plugin, trigger_id, receipt, persona_name=persona_name, user_args=user_args, session_id=session_id)
         items[k] = {
             "plugin": plugin,
             "trigger_id": trigger_id,
@@ -184,6 +238,7 @@ def save_advice(
             "advice": text[:2000],
             "updated_at": time.time(),
             "persona_name": persona_name,
+            "session_id": session_id,
         }
         _save(items)
 
@@ -204,7 +259,13 @@ def migrate_legacy_items(default_persona: str) -> int:
             if item["persona_name"]:
                 moved[key] = item
                 continue
-            new_key = _key(item["plugin"], item["trigger_id"], item["receipt"], default_persona)
+            new_key = _key(
+                item["plugin"],
+                item["trigger_id"],
+                item["receipt"],
+                default_persona,
+                session_id=item["session_id"],
+            )
             moved[new_key] = {
                 "plugin": item["plugin"],
                 "trigger_id": item["trigger_id"],
@@ -212,6 +273,7 @@ def migrate_legacy_items(default_persona: str) -> int:
                 "advice": item["advice"],
                 "updated_at": item["updated_at"],
                 "persona_name": default_persona,
+                "session_id": item["session_id"],
             }
             count += 1
         if count:

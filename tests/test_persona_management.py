@@ -345,6 +345,139 @@ def test_persona_isolation_for_relationship_cognition_presence_and_aside(
     assert lookup_advice("p", "命令 foo 执行成功", "t1", "A") == "用中文解释结果"
     assert lookup_advice("p", "命令 foo 执行成功", "t1", "B") == ""
 
+    # 对象未找到类建议按参数+会话隔离（防跨群/跨参串味）；通用用法错误同会话内共享
+    save_advice(plugin="p", trigger_id="t2", receipt="未找到对象「旧项」", advice="旧无参缓存", persona_name="A")
+    save_advice(
+        plugin="p",
+        trigger_id="t2",
+        receipt="未找到对象「错误参数A」",
+        advice="应该用正确参数B",
+        persona_name="A",
+        user_args="错误参数A",
+        session_id="group_a",
+    )
+    assert (
+        lookup_advice("p", "未找到对象「错误参数A」", "t2", "A", user_args="错误参数A", session_id="group_a")
+        == "应该用正确参数B"
+    )
+    assert lookup_advice("p", "未找到对象「错误参数A」", "t2", "A", user_args="错误参数A", session_id="group_b") == ""
+    assert lookup_advice("p", "未找到对象「另一参数C」", "t2", "A", user_args="另一参数C", session_id="group_a") == ""
+    save_advice(
+        plugin="p",
+        trigger_id="t3",
+        receipt="格式错误，请使用正确用法",
+        advice="请在命令后加空格再写对象名",
+        persona_name="A",
+        user_args="参数1",
+        session_id="group_a",
+    )
+    assert (
+        lookup_advice("p", "格式错误，请使用正确用法", "t3", "A", user_args="参数2", session_id="group_a")
+        == "请在命令后加空格再写对象名"
+    )
+    assert lookup_advice("p", "格式错误，请使用正确用法", "t3", "A", user_args="参数2", session_id="group_b") == ""
+
+    # 失败回执工具策略、只读源码边界、落定隔离与免解码捕获
+    from gsuid_core.models import Event
+    from gsuid_core.ai_core.inbox.turn import InboxTurn
+    from gsuid_core.ai_core.inbox.state import WakeItem, PendingEntry, ReceiptContext
+    from gsuid_core.ai_core.inbox.receipt import receipt_tool_policy, settle_receipt_entries
+    from gsuid_core.ai_core.command_aside.runner import _last_aside_comment_ts
+    from gsuid_core.ai_core.command_aside.capture import end_capture, reply_shape, begin_capture, note_outbound
+    from gsuid_core.ai_core.command_aside.plugin_read import _list_files, resolve_plugin_file
+
+    fake_root = tmp_path / "p_tool"
+    (fake_root / "data").mkdir(parents=True)
+    (fake_root / ".hidden").mkdir()
+    (fake_root / "entry.py").write_text("X = 1\n", encoding="utf-8")
+    (fake_root / "README.md").write_text("# doc\n", encoding="utf-8")
+    (fake_root / "secret.json").write_text('{"token":"demo"}\n', encoding="utf-8")
+    (fake_root / "data" / "dump.py").write_text("SECRET = 1\n", encoding="utf-8")
+    (fake_root / ".hidden" / "cfg.py").write_text("SECRET = 2\n", encoding="utf-8")
+    assert resolve_plugin_file(fake_root, "entry.py") is not None
+    assert resolve_plugin_file(fake_root, "README.md") is not None
+    assert resolve_plugin_file(fake_root, "secret.json") is None
+    assert resolve_plugin_file(fake_root, "data/dump.py") is None
+    assert resolve_plugin_file(fake_root, ".hidden/cfg.py") is None
+    listed = _list_files(fake_root)
+    assert "entry.py" in listed and "secret.json" not in listed and "dump.py" not in listed and "cfg.py" not in listed
+
+    ev_r = Event("OneBot", "900000001", "mr1", "group", "group_r1", "100000001", {}, 6)
+    fail_entry = PendingEntry(
+        item=WakeItem(seq=10, user_id="100000001", kind="receipt", strength="soft", created_at=100.0),
+        event=ev_r,
+        receipt=ReceiptContext(
+            fake_root,
+            "插件 p_tool",
+            "entry.py",
+            "未找到对象「错误参数A」",
+            allow_tools=False,
+            user_command="测试查询 错误参数A",
+            command_args="错误参数A",
+            is_failure=True,
+        ),
+        persona_name="A",
+    )
+    ok_entry = PendingEntry(
+        item=WakeItem(seq=11, user_id="100000001", kind="receipt", strength="soft", created_at=101.0),
+        event=ev_r,
+        receipt=ReceiptContext(fake_root, "插件 p_tool", "entry.py", "查询完成", allow_tools=False, is_failure=False),
+        persona_name="A",
+    )
+    turn_f = InboxTurn(session_id=ev_r.session_id, persona_name="A", entries=(fail_entry,), from_seq=9, head_seq=10)
+    turn_o = InboxTurn(session_id=ev_r.session_id, persona_name="A", entries=(ok_entry,), from_seq=10, head_seq=11)
+    allow_f, extra_f = receipt_tool_policy(turn_f)
+    allow_o, extra_o = receipt_tool_policy(turn_o)
+    assert allow_f is True and [t.name for t in extra_f] == ["read_command_plugin_file"]
+    assert allow_o is False and extra_o == ()
+
+    # 多插件同批失败复用单一工具加目录前缀访问，且 read_command_plugin_file 入出站工具名泄露检测
+    from gsuid_core.ai_core.command_aside.plugin_read import make_plugin_source_tool
+    from gsuid_core.ai_core.control.outbound_detectors import OocScanContext, match_ooc_tool_name_leak
+
+    fake_root_b = tmp_path / "p_tool_b"
+    fake_root_b.mkdir()
+    (fake_root_b / "other.py").write_text("Y = 2\n", encoding="utf-8")
+    multi_tool = make_plugin_source_tool([fake_root, fake_root_b])
+    assert multi_tool.name == "read_command_plugin_file"
+    multi_ctx = make_run_ctx(ev=ev_r)
+    listed_multi = asyncio.run(multi_tool.function(multi_ctx, ""))
+    assert "p_tool/entry.py" in listed_multi and "p_tool_b/other.py" in listed_multi
+    assert "Y = 2" in asyncio.run(multi_tool.function(multi_ctx, "p_tool_b/other.py"))
+    ooc_ctx = OocScanContext("我调用了 read_command_plugin_file 查过", "", ("read_command_plugin_file",))
+    assert match_ooc_tool_name_leak(ooc_ctx) is not None
+
+    _last_aside_comment_ts.pop(ev_r.session_id, None)
+    settle_receipt_entries(turn_f, "被取消的回复", "A")
+    assert ev_r.session_id not in _last_aside_comment_ts
+    # 含工具代查或观测时不写入建议缓存，但仍记冷却；纯单条无工具纠偏按会话写入缓存
+    turn_f.answered.add(10)
+    settle_receipt_entries(turn_f, "顺手代查的个人结果", "A", sent_via_tool=True)
+    assert ev_r.session_id in _last_aside_comment_ts
+    assert (
+        lookup_advice(
+            "p_tool", "未找到对象「错误参数A」", "entry.py", "A", user_args="错误参数A", session_id=ev_r.session_id
+        )
+        == ""
+    )
+    settle_receipt_entries(turn_f, "换成正确参数B就好啦", "A")
+    assert (
+        lookup_advice(
+            "p_tool", "未找到对象「错误参数A」", "entry.py", "A", user_args="错误参数A", session_id=ev_r.session_id
+        )
+        == "换成正确参数B就好啦"
+    )
+    assert (
+        lookup_advice("p_tool", "未找到对象「错误参数A」", "entry.py", "A", user_args="错误参数A", session_id="other")
+        == ""
+    )
+    _last_aside_comment_ts.pop(ev_r.session_id, None)
+
+    cap_tok = begin_capture()
+    note_outbound("base64://not-valid-base64")
+    cap_pieces = end_capture(cap_tok)
+    assert reply_shape(cap_pieces) == "image"
+
     # off-screen 行踪只投放到同一对话：他群/他人私聊一律不渲染
     now = 1_800_000_000.0
     r_group_a = PresenceRibbon(

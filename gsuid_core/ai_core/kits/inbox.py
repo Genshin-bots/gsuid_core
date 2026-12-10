@@ -25,7 +25,7 @@ class InboxKit(AgentKit):
         records = get_history_manager().get_history(ctx.ev)
         facts = await quote_fact_lines(turn, records)
         pending = render_pending_block(turn, records, extra_lines=facts)
-        pieces = [pending, receipt_context_lines(turn, records)]
+        pieces = [pending, await receipt_context_lines(turn)]
         text = "\n".join(p for p in pieces if p)
         if text:
             ctx.set_context_block("inbox_pending", text)

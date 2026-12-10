@@ -50,6 +50,7 @@ from gsuid_core.ai_core.agent_run.support import (
     format_salvage_tool_entry,
     absorb_run_image_delivered,
     usage_limit_return_payload,
+    deliver_and_record_main_text,
 )
 from gsuid_core.ai_core.control.directive import (
     Directive,
@@ -99,12 +100,14 @@ async def _deliver_withheld(st: RunOnceState, sent: set[str], sent_order: list[s
             continue
         if st.bot is None:
             return
-        await send_chat_result(st.bot, body, ev=st.ev, extra_metadata=turn_reply_metadata(st.ev))
-        absorb_run_image_delivered(st)
-        sent.add(body)
-        if sent_order is not None and body not in sent_order:
-            sent_order.append(body)
-        st.main_channel_sends += 1
+        await deliver_and_record_main_text(
+            st.bot,
+            body,
+            st=st,
+            sent_texts=sent,
+            sent_order=sent_order,
+            sender=send_chat_result,
+        )
         return
 
 
@@ -299,19 +302,19 @@ async def _emit_unsent_reply_for(host: RunOnceHost, st: RunOnceState, text: str)
     if st.bot is None or st.return_mode not in ("always", "by_bot"):
         return
     raw_at = st.run_extra["at_user_id"] if "at_user_id" in st.run_extra else None
-    await send_chat_result(
+    was_zero = st.main_channel_sends == 0
+    if await deliver_and_record_main_text(
         st.bot,
         body,
-        ev=st.ev,
+        st=st,
+        sent_texts=host._run_sent_texts,
+        sent_order=host._run_sent_order,
         at_user_id=str(raw_at) if isinstance(raw_at, str) and raw_at else None,
-        extra_metadata=turn_reply_metadata(st.ev),
-    )
-    absorb_run_image_delivered(st)
-    host._run_sent_texts.add(body)
-    if body not in host._run_sent_order:
-        host._run_sent_order.append(body)
-    if st.main_channel_sends == 0:
-        st.main_channel_sends = 1
+        count_send=was_zero,
+        sender=send_chat_result,
+    ):
+        if was_zero and st.main_channel_sends == 0:
+            st.main_channel_sends = 1
 
 
 async def _run_inv3_correction_for(
@@ -472,9 +475,25 @@ def _is_silent_no_tool_turn(host: RunOnceHost, st: RunOnceState, raw_output: obj
 
 async def _settle_history_and_output_gate(host: RunOnceHost, st: RunOnceState, result: Any) -> None:
     """写入前缀快照、精简历史并收尾输出闸门。"""
+    from gsuid_core.ai_core.inbox.turn import current_turn
+    from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
+
+    _cur_turn = current_turn()
+    superseded_silent = (
+        is_turn_superseded(_cur_turn, st.ev)
+        and st.main_channel_sends == 0
+        and not st.image_sent_this_run
+        and (_cur_turn is None or not _cur_turn.tool_delivered)
+    )
     new_msgs = result.new_messages()
-    skip_history = _is_silent_no_tool_turn(host, st, result.output)
+    skip_history = superseded_silent or _is_silent_no_tool_turn(host, st, result.output)
     _record_prefix_break_probe_for(host, st, [] if skip_history else new_msgs)
+    if superseded_silent:
+        st.silence_reason = st.silence_reason or "receipt_superseded"
+        ctx_dyn = st.context
+        if ctx_dyn is not None:
+            host._last_run_find_tools_names = sorted(ctx_dyn.dynamic_tool_names)
+        return
     if not skip_history:
         _relean_user_turn(
             new_msgs,
@@ -855,20 +874,21 @@ async def _resolve_pure_meme_settle_for(
     if pre_record is not None:
         raw_at = st.run_extra["at_user_id"] if "at_user_id" in st.run_extra else None
         at_uid = str(raw_at) if isinstance(raw_at, str) and raw_at else None
-        await send_chat_result(
+        if await deliver_and_record_main_text(
             st.bot,
             prior,
-            ev=st.ev,
+            st=st,
+            sent_texts=ring_host.sent_texts,
+            sent_order=sent_order,
             at_user_id=at_uid,
-            extra_metadata=turn_reply_metadata(st.ev),
             preselected_meme=pre_record,
-        )
-        absorb_run_image_delivered(st)
-        ring_host.sent_texts.add(prior)
-        if sent_order is not None and prior not in sent_order:
-            sent_order.append(prior)
-        st.main_channel_sends += 1
-        return result_msg
+            sender=send_chat_result,
+        ):
+            return result_msg
+        ring_host.scrub_fake_done_history({prior})
+        if st.main_channel_sends == 0 and not st.image_sent_this_run:
+            st.silence_reason = "receipt_superseded" if prior else "pure_meme_unsent"
+        return "<SILENCE>"
 
     scrub_targets = {prior}
     if (
@@ -915,6 +935,20 @@ async def _finalize_settle_text(
 
     host._session_logger.log_run_end()
 
+    from gsuid_core.ai_core.inbox.turn import current_turn
+    from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
+
+    _cur_turn = current_turn()
+    if (
+        is_turn_superseded(_cur_turn, st.ev)
+        and st.main_channel_sends == 0
+        and not st.image_sent_this_run
+        and (_cur_turn is None or not _cur_turn.tool_delivered)
+    ):
+        st.silence_reason = st.silence_reason or "receipt_superseded"
+        _log_run_result_for(host, st, "<SILENCE>")
+        return "" if st.return_mode == "by_bot" else "<SILENCE>"
+
     async def _resend_fab_blocked() -> None:
         for bt in st.fab_blocked:
             if bt in host._run_sent_texts:
@@ -923,12 +957,14 @@ async def _finalize_settle_text(
                 if st.bot is None:
                     logger.warning(i18n_t("log.agent.fakedone_bot_object_unavailable"))
                     continue
-                await send_chat_result(st.bot, bt, ev=st.ev, extra_metadata=turn_reply_metadata(st.ev))
-                absorb_run_image_delivered(st)
-                host._run_sent_texts.add(bt)
-                if bt not in host._run_sent_order:
-                    host._run_sent_order.append(bt)
-                st.main_channel_sends += 1
+                await deliver_and_record_main_text(
+                    st.bot,
+                    bt,
+                    st=st,
+                    sent_texts=host._run_sent_texts,
+                    sent_order=host._run_sent_order,
+                    sender=send_chat_result,
+                )
             except Exception as se:
                 logger.debug(i18n_t("log.agent.fakedone_se", _se=se))
 
@@ -1157,6 +1193,18 @@ async def _emit_fallback_text_or_silence(
     *,
     silence_reason: str,
 ) -> str:
+    from gsuid_core.ai_core.inbox.turn import current_turn
+    from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
+
+    if is_turn_superseded(current_turn(), st.ev):
+        st.silence_reason = st.silence_reason or "receipt_superseded"
+        _remember_outbound_on_silence_for(host, st, "<SILENCE>")
+        host._session_logger.log_result(
+            "<SILENCE>",
+            st.tool_call_list,
+            silence_reason=st.silence_reason,
+        )
+        return "<SILENCE>"
     if not text.strip() or is_silence_marker(text.strip()):
         _remember_outbound_on_silence_for(host, st, "<SILENCE>")
         host._session_logger.log_result(
@@ -1168,8 +1216,11 @@ async def _emit_fallback_text_or_silence(
     host._session_logger.log_text_output(text)
     host._session_logger.log_result(text, st.tool_call_list)
     if st.bot:
-        await send_chat_result(st.bot, text, ev=st.ev, extra_metadata=turn_reply_metadata(st.ev))
+        delivered = await send_chat_result(st.bot, text, ev=st.ev, extra_metadata=turn_reply_metadata(st.ev))
         absorb_run_image_delivered(st)
+        if delivered is False and is_turn_superseded(current_turn(), st.ev):
+            st.silence_reason = st.silence_reason or "receipt_superseded"
+            return "<SILENCE>"
     return ""
 
 

@@ -315,7 +315,7 @@ async def send_chat_result(
     _reply_target: Optional[Tuple[int, str]] = None,
     preselected_meme: Optional["AiMemeRecord"] = None,
     audit_outbound: bool = True,
-) -> None:
+) -> bool:
     """
     解析并发送聊天结果，支持：
     - 按换行分割多条消息
@@ -326,7 +326,7 @@ async def send_chat_result(
     - ooc_check：出戏防火墙开关。gs_agent 自判产物已走过系统提醒，传 False 放行
     """
     if not text:
-        return
+        return False
 
     meta: dict[str, object] = dict(extra_metadata) if extra_metadata else {}
     if "speech_channel" not in meta:
@@ -336,14 +336,17 @@ async def send_chat_result(
     _trimmed = fold_protocol_tag_homoglyphs(text.strip())
     if is_silence_marker(_trimmed):
         logger.debug(i18n_t("log.ai.send_chat_result_special_trimmed_skip", _trimmed=repr(_trimmed)))
-        return
+        return False
+
+    from gsuid_core.ai_core.inbox.turn import current_turn
+    from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
+
+    _active_turn = current_turn()
+    if is_turn_superseded(_active_turn, ev):
+        return False
 
     # 必须在 remainder_after_protocol_tags 剥 <reply #n> 之前解析。
-    _turn = None
-    if meta["speech_channel"] == "persona" and not _plan_group:
-        from gsuid_core.ai_core.inbox.turn import current_turn
-
-        _turn = current_turn()
+    _turn = _active_turn if (meta["speech_channel"] == "persona" and not _plan_group) else None
     if _turn is not None:
         from gsuid_core.ai_core.reply_plan import parse_reply_plan
 
@@ -357,7 +360,7 @@ async def send_chat_result(
         if _plan.invalid_refs:
             logger.info(i18n_t("log.inbox.reply_ref_invalid", seqs=",".join(str(s) for s in _plan.invalid_refs)))
         if _plan.silence:
-            return
+            return False
         if _plan.groups:
             await _send_reply_plan_groups(
                 bot,
@@ -368,14 +371,14 @@ async def send_chat_result(
                 ooc_check=ooc_check,
                 preselected_meme=preselected_meme,
             )
-            return
+            return True
 
     _speech = remainder_after_protocol_tags(_trimmed).strip()
     if not _speech:
-        return
+        return False
     _speech = strip_framework_user_leaks(_speech)
     if not _speech:
-        return
+        return False
     text = _speech
 
     if _ERROR_OUTPUT_RE.search(text):
@@ -403,7 +406,7 @@ async def send_chat_result(
         )
         text = sanitize_illegal_angle_tags(text)
         if not text.strip() and not report_blocks:
-            return
+            return False
 
     text = _normalize_html_linebreaks(text)
     from gsuid_core.ai_core.outbound import rewrite_cq_at, strip_mention_tags
@@ -472,6 +475,7 @@ async def send_chat_result(
     logger.trace(i18n_t("log.ai.meme_parsed_tags_cleaned", meme_tags=meme_tags, clean_text=repr(clean_text)))
 
     if not clean_text:
+        dispatched = bool(report_blocks)
         if report_blocks:
             await _send_report_images(report_blocks, bot, extra_metadata, ev)
         if meme_tags and ev is not None and not _ooc_replaced:
@@ -493,7 +497,8 @@ async def send_chat_result(
                     at_user_id=at_user_id,
                     pause=False,
                 )
-        return
+                dispatched = True
+        return dispatched
 
     _force_at = (at_user_id or "").strip()
     _at_done = False
@@ -558,10 +563,10 @@ async def send_chat_result(
         if not _ooc_replaced and _should_render_markdown_image(md_source):
             if await _try_present_via_render_agent(md_source, bot, ev, extra_metadata):
                 await _send_trailing_artifacts()
-                return
+                return True
             if await _try_render_markdown_image(md_source, bot, extra_metadata):
                 await _send_trailing_artifacts()
-                return
+                return True
 
         _PERSONA_MAX_BUBBLES = _persona_max_bubbles(ev)
         raw_blocks = [b for b in re.split(r"\n\s*\n", clean_text) if b.strip()]
@@ -581,7 +586,7 @@ async def send_chat_result(
             if raw_blocks:
                 logger.info(i18n_t("log.inbox.bubble_capped", count=len(raw_blocks)))
             await _send_trailing_artifacts()
-            return
+            return False
 
         if len(raw_blocks) > _budget:
             logger.debug(i18n_t("log.ai.persona_bubbles_clamped", p0=_budget))
@@ -625,6 +630,7 @@ async def send_chat_result(
                 _audit(plain_text.strip(), _idx, _total)
 
         await _send_trailing_artifacts()
+        return True
     finally:
         if trailing_meme_task is not None:
             if trailing_meme_task.done():
@@ -655,8 +661,11 @@ async def _send_reply_plan_groups(
     """
     from gsuid_core.message_history import get_history_manager
     from gsuid_core.message_history.link import OutboundBinding, bind_outbound, reset_outbound
+    from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
     from gsuid_core.ai_core.evidence.store import get_evidence_store
 
+    if is_turn_superseded(turn, ev):
+        return
     pending = frozenset(e.item.seq for e in turn.entries)
 
     _store = get_evidence_store(turn.session_id)
@@ -759,7 +768,7 @@ async def _send_reply_plan_groups(
         )
         token = bind_outbound(binding)
         try:
-            await send_chat_result(
+            group_sent = await send_chat_result(
                 bot,
                 group.text,
                 ev=ev,
@@ -772,7 +781,10 @@ async def _send_reply_plan_groups(
             )
         finally:
             reset_outbound(token)
-        turn.answered |= set(pending) if multi_speaker_unquoted else {s for s in target_seqs if s in pending}
+        if not group_sent and turn.superseded:
+            return
+        if group_sent:
+            turn.answered |= set(pending) if multi_speaker_unquoted else {s for s in target_seqs if s in pending}
 
 
 async def _prepare_meme_payload(

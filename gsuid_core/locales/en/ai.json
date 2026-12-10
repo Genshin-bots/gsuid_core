@@ -158,7 +158,7 @@
   "log.ai.cognition_prefetch_skip": "[Cognition] prefetch skipped: {reason}",
   "log.ai.cognition_rebuild_done": "[Cognition] remount finished hubs={hubs} attachments={attachments}",
   "log.ai.command_aside_memory_hit": "[CommandAside] Memory hit session={session_id} plugin={plugin}",
-  "log.ai.command_aside_recorded": "[CommandAside] Wrote session {session_id}, shape={shape}, commented={commented}, plugin={plugin}, entry={entry}, silence={silence}, omitted_images={omitted_images}",
+  "log.ai.command_aside_recorded": "[CommandAside] Wrote session {session_id}, shape={shape}, commented={commented}, plugin={plugin}, entry={entry}, silence={silence}",
   "log.ai.command_aside_skip": "[CommandAside] Skipped: {reason} session={session_id}",
   "log.ai.command_aside_source_read": "[CommandAside] Read source session={session_id} plugin={plugin} files={files}",
   "log.ai.commandexec_audit_ttl_cleanup": "[CommandExec] Audit TTL cleanup failed: {e}",

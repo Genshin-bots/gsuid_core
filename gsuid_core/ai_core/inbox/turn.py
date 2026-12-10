@@ -34,6 +34,8 @@ class InboxTurn:
     observations: list[str] = field(default_factory=list)
     bubbles_sent: int = 0
     reached_model: bool = False
+    tool_delivered: bool = False
+    superseded: bool = False
 
     def __post_init__(self) -> None:
         if self.active_seq is None and self.entries:
@@ -57,6 +59,10 @@ class InboxTurn:
         return frozenset(
             e.item.seq for e in self.entries if e.item.kind == "followup" and e.item.user_id not in addressed
         )
+
+    @property
+    def has_failure_receipt(self) -> bool:
+        return any(e.receipt is not None and e.receipt.is_failure for e in self.entries)
 
     @property
     def events_by_seq(self) -> dict[int, Event]:

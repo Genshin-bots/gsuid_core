@@ -790,8 +790,16 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
             )
             logger.info(t("log.handler.cmd_triggered"), command=message)
 
-            from gsuid_core.ai_core.command_aside.runner import command_with_aside
+            from gsuid_core.ai_core.command_aside.runner import command_with_aside, trigger_command_key
 
+            cmd_key = trigger_command_key(trigger)
+            if inbound_record is not None:
+                meta = inbound_record.metadata
+                raw_keys = meta["command_keys"] if "command_keys" in meta else None
+                cmd_keys: list[str] = raw_keys if isinstance(raw_keys, list) else []
+                if cmd_key not in cmd_keys:
+                    cmd_keys.append(cmd_key)
+                meta["command_keys"] = cmd_keys
             coro = command_with_aside(trigger.func(bot, message), bot, _event, trigger)
             func_name = getattr(coro, "__qualname__", str(coro))
             trace_ctx = TraceContext(

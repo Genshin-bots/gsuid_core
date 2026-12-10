@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import re
 import json
-from typing import Dict, List, Tuple, Union, Literal, Optional, Sequence
+from typing import TYPE_CHECKING, Dict, List, Tuple, Union, Literal, Optional, Protocol, Sequence
+from collections.abc import Mapping, Awaitable
 
 from pydantic_ai.messages import (
     ImageUrl,
@@ -36,6 +37,10 @@ from gsuid_core.ai_core.capability_agents.delegation_contracts import (
     tool_call_targets_render_agent as _tool_call_targets_render_agent_core,
 )
 
+if TYPE_CHECKING:
+    from gsuid_core.bot import Bot
+    from gsuid_core.ai_core.meme.database_model import AiMemeRecord
+
 # 写入类日程/看板工具：PIN 拒绝或失败不算生效。list/evaluate 只读，不算。
 _EFFECTUAL_WRITE_TOOLS: frozenset[str] = frozenset(
     {
@@ -60,6 +65,62 @@ def absorb_run_image_delivered(st: RunOnceState) -> None:
 
     if take_run_image_delivered():
         st.image_sent_this_run = True
+
+
+class _ChatSender(Protocol):
+    def __call__(
+        self,
+        bot: "Bot",
+        text: str,
+        *,
+        ev: Event | None = None,
+        extra_metadata: Mapping[str, object] | None = None,
+        ooc_check: bool = True,
+        at_user_id: str | None = None,
+        mention_names: dict[str, str] | None = None,
+        preselected_meme: "AiMemeRecord | None" = None,
+    ) -> Awaitable[object]: ...
+
+
+async def deliver_and_record_main_text(
+    bot: "Bot",
+    text: str,
+    *,
+    st: RunOnceState,
+    sent_texts: set[str],
+    sent_order: list[str] | None,
+    ev: Event | None = None,
+    ooc_check: bool = True,
+    at_user_id: str | None = None,
+    mention_names: dict[str, str] | None = None,
+    preselected_meme: "AiMemeRecord | None" = None,
+    count_send: bool = True,
+    sender: _ChatSender | None = None,
+) -> bool:
+    """下发主通道回复，送达后才记入已发集合与计数（返回 False 时跳过）。"""
+    from gsuid_core.ai_core.delivery import send_chat_result
+
+    target_ev = ev if ev is not None else st.ev
+    send_fn = sender if sender is not None else send_chat_result
+    delivered = await send_fn(
+        bot,
+        text,
+        ev=target_ev,
+        ooc_check=ooc_check,
+        at_user_id=at_user_id,
+        mention_names=mention_names,
+        extra_metadata=turn_reply_metadata(target_ev),
+        preselected_meme=preselected_meme,
+    )
+    absorb_run_image_delivered(st)
+    if delivered is False:
+        return False
+    sent_texts.add(text)
+    if sent_order is not None and text not in sent_order:
+        sent_order.append(text)
+    if count_send:
+        st.main_channel_sends += 1
+    return True
 
 
 def _tool_return_is_effectual_write(name: str, content: str, *, failed: bool) -> bool:

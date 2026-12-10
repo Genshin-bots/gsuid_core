@@ -180,9 +180,9 @@ RESOURCE_PATH/persona/{persona_name}/
 - **自主行动**（默认关）：`active_hours` 与 `timezone` 同时挡住定时巡检。
   间隔、步数、模型、关心温区、兴趣和每小时/每天主动上限只给自主行动用。
   见 [§8.4](./08-heartbeat-scheduled-planning.md)。
-- **命令补充**（默认关）：命令回复发出后写入当前会话；`aside_image_probability` /
-  `aside_text_probability` / `aside_mixed_probability` 为 0 到 1 的点评概率；
-  `aside_allow_tools` 控制点评能不能用工具。概率未中也保留回执。见 [§04](./04-event-trigger-flow.md)。
+- **命令补充**（默认关）：命令回复发出后以 `receipt` 进收件箱；`aside_image_probability` /
+  `aside_text_probability` / `aside_mixed_probability` 为 0 到 1 的点评概率（对应形态 `> 0` 时失败/用法报错回执直接触发，设为 `0` 完全关闭）；
+  `aside_allow_tools` 控制正常回执点评是否可用工具与插件只读源码，失败回执默认解锁并由人格自主决策。见 [§04](./04-event-trigger-flow.md)。
 - **scope**：`disabled`（不启用）/ `global`（全部群聊+私聊）/ `global_group`（仅全部群聊）/
   `global_private`（仅全部私聊）/ `specific`（仅 `target_groups`）
 

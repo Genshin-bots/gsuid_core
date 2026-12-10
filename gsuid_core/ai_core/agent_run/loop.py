@@ -29,7 +29,6 @@ from pydantic_ai.exceptions import UsageLimitExceeded
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core import wall_clock, output_gate
-from gsuid_core.ai_core.delivery import send_chat_result
 from gsuid_core.ai_core.thinking import ThinkTagSplitter
 from gsuid_core.ai_core.control.lines import (
     ITER_WRAP_NUDGE,
@@ -61,7 +60,7 @@ from gsuid_core.ai_core.agent_run.support import (
     record_output_block,
     turn_reply_metadata,
     wall_clock_budget_action,
-    absorb_run_image_delivered,
+    deliver_and_record_main_text,
     prune_stale_capability_images,
     fold_stale_capability_tool_returns,
 )
@@ -452,6 +451,11 @@ async def _push_stream_text_delta(
         return
     bot = st.bot if st.outbound_stream else None
     if bot is not None:
+        from gsuid_core.ai_core.inbox.turn import current_turn
+        from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
+
+        if is_turn_superseded(current_turn(), st.ev):
+            return
         bot.enqueue_text_delta(visible)
 
 
@@ -498,10 +502,16 @@ async def _commit_streamed_text(
     *,
     already_streamed: bool,
     at_user_id: str | None,
-) -> None:
+) -> bool:
     bot = st.bot
     if bot is None:
-        return
+        return False
+    from gsuid_core.ai_core.inbox.turn import current_turn
+    from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
+
+    if is_turn_superseded(current_turn(), st.ev):
+        bot.discard_streamed_preview(text)
+        return False
     if already_streamed:
         if st.outbound_stream:
             await bot.commit_streamed_history(text, extra_metadata=turn_reply_metadata(st.ev))
@@ -509,26 +519,22 @@ async def _commit_streamed_text(
         if text not in host._run_sent_order:
             host._run_sent_order.append(text)
         st.main_channel_sends += 1
-        return
+        return True
     mention_raw = st.run_extra["mention_names"] if "mention_names" in st.run_extra else None
     mentions: dict[str, str] = {}
     if isinstance(mention_raw, dict):
         for mk, mv in mention_raw.items():
             if isinstance(mk, str) and isinstance(mv, str) and mk and mv:
                 mentions[mk] = mv
-    await send_chat_result(
+    return await deliver_and_record_main_text(
         bot,
         text,
-        ev=st.ev,
+        st=st,
+        sent_texts=host._run_sent_texts,
+        sent_order=host._run_sent_order,
         at_user_id=at_user_id,
         mention_names=mentions,
-        extra_metadata=turn_reply_metadata(st.ev),
     )
-    absorb_run_image_delivered(st)
-    host._run_sent_texts.add(text)
-    if text not in host._run_sent_order:
-        host._run_sent_order.append(text)
-    st.main_channel_sends += 1
 
 
 async def _try_send_gated(host: RunOnceHost, st: RunOnceState, text: str, *, at_user_id: str | None) -> bool:
@@ -544,11 +550,10 @@ async def _try_send_gated(host: RunOnceHost, st: RunOnceState, text: str, *, at_
                 await bot.flush_text_delta()
                 bot.reset_text_stream()
                 already = True
-        await _commit_streamed_text(host, st, text, already_streamed=already, at_user_id=at_user_id)
+        return await _commit_streamed_text(host, st, text, already_streamed=already, at_user_id=at_user_id)
     except Exception as _e:
         logger.debug(i18n_t("log.agent.text_send_fail_failed", _e=_e))
         return False
-    return True
 
 
 def _inject_iter_wrap_if_due(host: RunOnceHost, st: RunOnceState, node: Any) -> None:
