@@ -427,7 +427,7 @@ def test_hyp_stoken_upgrade_to_bbs_scope_and_qr_dedup(
 
     monkeypatch.setattr(mys_api, "create_hyp_qrcode_url", _fake_create_hyp)
     monkeypatch.setattr("gsuid_core.utils.cookie_manager.qrlogin.get_qrcode_base64", _fake_qr_bytes)
-    monkeypatch.setattr("gsuid_core.utils.cookie_manager.qrlogin.refresh", _fake_refresh)
+    monkeypatch.setattr("gsuid_core.utils.cookie_manager.qrlogin._legacy_refresh", _fake_refresh)
 
     async def scenario() -> None:
         async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="mys_qr_upgrade.db"):

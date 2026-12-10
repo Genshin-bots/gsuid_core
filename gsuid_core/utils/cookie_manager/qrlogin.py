@@ -1,7 +1,11 @@
+"""二维码图片生成（常驻通用工具）与米游社扫码登录 30 天兼容代理。"""
+
+from __future__ import annotations
+
 import io
 import base64
 import asyncio
-from typing import Any, Tuple, Union, Literal
+from typing import TYPE_CHECKING, Any, Tuple, Union, Literal
 from pathlib import Path
 
 import aiofiles
@@ -11,10 +15,6 @@ from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.segment import MessageSegment
-from gsuid_core.utils.api.mys_api import mys_api
-from gsuid_core.utils._mihoyo_compat import warn_mihoyo_compat
-
-warn_mihoyo_compat(__name__, "qrcode_login", "core_mihoyo.api.qrcode_login")
 
 
 async def get_qrcode_base64(url: str, path: Path, bot_id: str) -> bytes:
@@ -60,9 +60,11 @@ async def get_qrcode_base64(url: str, path: Path, bot_id: str) -> bytes:
     return img
 
 
-async def refresh(
+async def _legacy_refresh(
     code_data: dict,
 ) -> Union[Tuple[Literal[False], None], Tuple[Literal[True], Any]]:
+    from gsuid_core.utils.api.mys_api import mys_api
+
     scanned = False
     while True:
         await asyncio.sleep(2)
@@ -88,7 +90,9 @@ async def refresh(
     return True, status_data
 
 
-async def qrcode_login(bot: Bot, ev: Event, user_id: str) -> str:
+async def _legacy_qrcode_login(bot: Bot, ev: Event, user_id: str) -> str:
+    from gsuid_core.utils.api.mys_api import mys_api
+
     async def send_msg(msg: str):
         await bot.send(msg)
         return ""
@@ -115,7 +119,7 @@ async def qrcode_login(bot: Bot, ev: Event, user_id: str) -> str:
     if path.exists():
         path.unlink()
 
-    status, login_data = await refresh(code_data)
+    status, login_data = await _legacy_refresh(code_data)
     if status:
         assert login_data is not None  # 骗过 pyright
         tokens = login_data.get("tokens", [])
@@ -170,3 +174,17 @@ async def qrcode_login(bot: Bot, ev: Event, user_id: str) -> str:
         im = "[登录]stoken获取失败: 二维码已过期"
 
     return await send_msg(im)
+
+
+if TYPE_CHECKING:
+    refresh = _legacy_refresh
+    qrcode_login = _legacy_qrcode_login
+
+
+def __getattr__(name: str) -> object:
+    if name not in ("qrcode_login", "refresh"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from gsuid_core.utils._mihoyo_compat import resolve_mihoyo_symbol
+
+    fallback: object = _legacy_qrcode_login if name == "qrcode_login" else _legacy_refresh
+    return resolve_mihoyo_symbol(__name__, name, f"core_mihoyo.api.{name}", lambda: fallback)
