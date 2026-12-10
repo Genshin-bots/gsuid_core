@@ -9,6 +9,7 @@ from pathlib import Path
 from collections.abc import Mapping, Sequence
 
 import pytest
+from sqlmodel import SQLModel, col, select
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +19,7 @@ import gsuid_core.utils.database.base_models as base_models
 import gsuid_core.buildin_plugins.core_command.core_restart.restart as restart_mod
 from tests._support import isolated_sqlite_db, make_session_record
 from gsuid_core.supervisor import RESTART_EXIT_CODE, Supervisor, dependency_sync_command
+from gsuid_core.utils.database.models import CoreUser, CoreGroup
 from gsuid_core.utils.database.write_gate import SqliteWriteGate
 from gsuid_core.utils.database.base_models import with_session, with_read_session
 from gsuid_core.utils.plugins_config.models import GSCData
@@ -3327,3 +3329,57 @@ def test_plugin_database_write_session_timeout_releases_gate(
             unregister_plugin_database("test_plugin_to")
 
     asyncio.run(_scenario())
+
+
+def test_core_group_counts_use_set_based_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        async with isolated_sqlite_db(
+            tmp_path,
+            monkeypatch,
+            db_name="group-counts.db",
+            tables=[SQLModel.metadata.tables["coreuser"], SQLModel.metadata.tables["coregroup"]],
+        ) as (_engine, maker):
+            async with maker() as session:
+                session.add_all(
+                    [
+                        CoreUser(user_id="user-a1", bot_id="bot-a", group_id="group-a"),
+                        CoreUser(user_id="user-a2", bot_id="bot-b", group_id="group-a"),
+                        CoreUser(user_id="user-invalid", bot_id="bot-a", group_id="1"),
+                        CoreUser(user_id="user-empty", bot_id="bot-a", group_id=""),
+                        CoreGroup(
+                            bot_id="bot-a",
+                            group_id="group-a",
+                            group_name="Group A",
+                            group_count=99,
+                        ),
+                        CoreGroup(
+                            bot_id="bot-a",
+                            group_id="group-empty-users",
+                            group_name="Group B",
+                            group_count=99,
+                        ),
+                        CoreGroup(
+                            bot_id="bot-a",
+                            group_id="1",
+                            group_name="Placeholder",
+                            group_count=99,
+                        ),
+                    ]
+                )
+                await session.commit()
+
+            await CoreGroup.update_group_counts()
+
+            async with maker() as session:
+                result = await session.execute(select(col(CoreGroup.group_id), col(CoreGroup.group_count)))
+                counts: dict[str, int] = {group_id: group_count for group_id, group_count in result.all()}
+            assert counts == {
+                "group-a": 2,
+                "group-empty-users": 0,
+                "1": 99,
+            }
+
+    asyncio.run(scenario())

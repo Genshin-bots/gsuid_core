@@ -1,5 +1,4 @@
 import datetime
-from typing import Sequence
 
 import gsuid_core.global_val as gv
 from gsuid_core.sv import SV
@@ -9,7 +8,7 @@ from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.status.draw_status import draw_status
-from gsuid_core.utils.database.models import CoreUser, CoreGroup
+from gsuid_core.utils.database.models import CoreGroup
 
 sv_core_status = SV("Core状态", pm=0)
 
@@ -21,19 +20,7 @@ template = """收:{}
 
 
 async def count_group_user() -> None:
-    user_list: Sequence[CoreUser] = await CoreUser.get_all_data()
-    group_data: dict[str, int] = {}
-    for user in user_list:
-        gid = user.group_id
-        if not gid:
-            continue
-        if gid in group_data:
-            group_data[gid] += 1
-        else:
-            group_data[gid] = 1
-
-    for gid in group_data:
-        await CoreGroup.update_data_by_xx({"group_id": gid}, group_count=group_data[gid])
+    await CoreGroup.update_group_counts()
 
 
 @scheduler.scheduled_job("cron", hour="0", minute="0")

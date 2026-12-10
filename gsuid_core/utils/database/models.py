@@ -1,7 +1,7 @@
 import asyncio
 from typing import TYPE_CHECKING, Dict, List, Type, Union, Optional, Sequence
 
-from sqlmodel import Field, Index, col, select
+from sqlmodel import Field, Index, col, select, update
 from sqlalchemy import Row, UniqueConstraint, func, delete, distinct
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -512,6 +512,30 @@ class CoreGroup(BaseBotIDModel, table=True):
     group_count: int = Field(default=0, title="群活跃人数(每天更新)")
     group_name: str = Field(default="1", title="群名")
     group_icon: str = Field(default="1", title="群头像")
+
+    @classmethod
+    @with_session
+    async def update_group_counts(cls, session: AsyncSession) -> None:
+        user_count = (
+            select(func.count(col(CoreUser.id)))
+            .where(
+                col(CoreUser.group_id) == col(cls.group_id),
+                col(CoreUser.group_id).is_not(None),
+                col(CoreUser.group_id) != "",
+                col(CoreUser.group_id) != "1",
+            )
+            .scalar_subquery()
+        )
+        statement = (
+            update(cls)
+            .where(
+                col(cls.group_id).is_not(None),
+                col(cls.group_id) != "",
+                col(cls.group_id) != "1",
+            )
+            .values(group_count=user_count)
+        )
+        await session.execute(statement)
 
     @classmethod
     @with_session
