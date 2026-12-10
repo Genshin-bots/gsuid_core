@@ -569,3 +569,21 @@ def test_mihoyo_compat_single_source_of_truth_and_hot_deactivation(tmp_path: Pat
     # 注销 core_mihoyo 后，5 个旧版兜底登录 SV 必须自动重新挂载，既保生产兜底又不污染测试全局状态
     for sv_name in ("用户管理", "用户添加", "扫码登陆", "添加CK", "用户数据管理"):
         assert sv_name in SL.lst
+
+
+def test_make_qrcode_modes_and_resize() -> None:
+    """通用二维码工具：默认 RGB 白底黑码、透明背景 RGBA、size 最近邻缩放。"""
+    from gsuid_core.utils.image.qrcode import make_qrcode
+
+    img = make_qrcode("https://example.invalid/qr")
+    assert img.mode == "RGB"
+    assert img.getpixel((0, 0)) == (255, 255, 255)
+    assert img.getpixel((4 * 10 + 2, 4 * 10 + 2)) == (0, 0, 0)
+
+    transparent = make_qrcode("https://example.invalid/qr", back_color=None)
+    assert transparent.mode == "RGBA"
+    corner = transparent.getpixel((0, 0))
+    assert isinstance(corner, tuple) and corner[3] == 0
+
+    sized = make_qrcode("https://example.invalid/qr", size=300)
+    assert sized.size == (300, 300)

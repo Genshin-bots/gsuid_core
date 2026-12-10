@@ -17,47 +17,32 @@ from gsuid_core.models import Event
 from gsuid_core.segment import MessageSegment
 
 
-async def get_qrcode_base64(url: str, path: Path, bot_id: str) -> bytes:
-    # qrcode(+约2.7MB, 连带 PIL) 仅扫码登录时用到, 按需导入避免常驻启动内存。
-    import qrcode
-    from qrcode.constants import ERROR_CORRECT_L
-    from qrcode.image.pil import PilImage
+async def get_qrcode_base64(url: str, path: Path, bot_id: str) -> bytes | str:
+    from gsuid_core.utils.image.qrcode import make_qrcode
 
-    qr = qrcode.QRCode(  # type: ignore
-        version=1,
-        error_correction=ERROR_CORRECT_L,
-        box_size=10,
-        border=4,
-    )
-    qr.add_data(url)
-    qr.make(fit=True)
-    img = qr.make_image(fill_color=(255, 134, 36), back_color="white")
-    assert isinstance(img, PilImage)
+    img = make_qrcode(url, fill_color=(255, 134, 36), back_color="white", error_correction="L")
 
     if bot_id == "onebot":
-        img = img.resize((700, 700))  # type: ignore
-        img.save(  # type: ignore
+        resized = img.resize((700, 700))
+        resized.save(
             path,
             format="PNG",
             save_all=True,
-            append_images=[img],
+            append_images=[resized],
             duration=100,
             loop=0,
         )
         async with aiofiles.open(path, "rb") as fp:
-            img = await fp.read()
-    elif bot_id == "onebot_v12":
+            return await fp.read()
+    if bot_id == "onebot_v12":
         img_byte = io.BytesIO()
-        img.save(img_byte, format="PNG")  # type: ignore
-        img_byte = img_byte.getvalue()
-        img = f"base64://{base64.b64encode(img_byte).decode()}"
-        return img  # type: ignore
-    else:
-        img_byte = io.BytesIO()
-        img.save(img_byte, format="PNG")  # type: ignore
-        img = img_byte.getvalue()
+        img.save(img_byte, format="PNG")
+        img_bytes = img_byte.getvalue()
+        return f"base64://{base64.b64encode(img_bytes).decode()}"
 
-    return img
+    img_byte = io.BytesIO()
+    img.save(img_byte, format="PNG")
+    return img_byte.getvalue()
 
 
 async def _legacy_refresh(
