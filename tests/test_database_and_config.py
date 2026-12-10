@@ -10,11 +10,12 @@ from collections.abc import Mapping, Sequence
 
 import pytest
 from sqlmodel import SQLModel, col, select
-from sqlalchemy import text
+from sqlalchemy import text, event
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import gsuid_core.supervisor as supervisor_mod
+import gsuid_core.utils.database.models as db_models
 import gsuid_core.utils.database.base_models as base_models
 import gsuid_core.buildin_plugins.core_command.core_restart.restart as restart_mod
 from tests._support import isolated_sqlite_db, make_session_record
@@ -3331,7 +3332,7 @@ def test_plugin_database_write_session_timeout_releases_gate(
     asyncio.run(_scenario())
 
 
-def test_core_group_counts_use_set_based_update(
+def test_core_group_update_group_counts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3341,19 +3342,27 @@ def test_core_group_counts_use_set_based_update(
             monkeypatch,
             db_name="group-counts.db",
             tables=[SQLModel.metadata.tables["coreuser"], SQLModel.metadata.tables["coregroup"]],
-        ) as (_engine, maker):
+        ) as (engine, maker):
             async with maker() as session:
                 session.add_all(
                     [
                         CoreUser(user_id="user-a1", bot_id="bot-a", group_id="group-a"),
                         CoreUser(user_id="user-a2", bot_id="bot-b", group_id="group-a"),
+                        CoreUser(user_id="user-c1", bot_id="bot-a", group_id="group-unchanged"),
                         CoreUser(user_id="user-invalid", bot_id="bot-a", group_id="1"),
                         CoreUser(user_id="user-empty", bot_id="bot-a", group_id=""),
+                        CoreUser(user_id="user-none", bot_id="bot-a", group_id=None),
                         CoreGroup(
                             bot_id="bot-a",
                             group_id="group-a",
                             group_name="Group A",
                             group_count=99,
+                        ),
+                        CoreGroup(
+                            bot_id="bot-b",
+                            group_id="group-a",
+                            group_name="Group A Mirror",
+                            group_count=5,
                         ),
                         CoreGroup(
                             bot_id="bot-a",
@@ -3363,23 +3372,70 @@ def test_core_group_counts_use_set_based_update(
                         ),
                         CoreGroup(
                             bot_id="bot-a",
+                            group_id="group-unchanged",
+                            group_name="Group C",
+                            group_count=1,
+                        ),
+                        CoreGroup(
+                            bot_id="bot-a",
                             group_id="1",
                             group_name="Placeholder",
+                            group_count=99,
+                        ),
+                        CoreGroup(
+                            bot_id="bot-a",
+                            group_id="",
+                            group_name="Empty",
                             group_count=99,
                         ),
                     ]
                 )
                 await session.commit()
 
-            await CoreGroup.update_group_counts()
+            update_sqls: list[str] = []
 
-            async with maker() as session:
-                result = await session.execute(select(col(CoreGroup.group_id), col(CoreGroup.group_count)))
-                counts: dict[str, int] = {group_id: group_count for group_id, group_count in result.all()}
-            assert counts == {
-                "group-a": 2,
-                "group-empty-users": 0,
-                "1": 99,
-            }
+            def _record_sql(
+                _conn: object,
+                _cursor: object,
+                statement: str,
+                _parameters: object,
+                _context: object,
+                _executemany: bool,
+            ) -> None:
+                if statement.lstrip().upper().startswith("UPDATE"):
+                    update_sqls.append(statement)
+
+            event.listen(engine.sync_engine, "before_cursor_execute", _record_sql)
+            monkeypatch.setattr(db_models, "_GROUP_COUNT_UPDATE_CHUNK", 2)
+            try:
+                await CoreGroup.update_group_counts()
+                assert len(update_sqls) == 2
+
+                async with maker() as session:
+                    result = await session.execute(
+                        select(
+                            col(CoreGroup.bot_id),
+                            col(CoreGroup.group_id),
+                            col(CoreGroup.group_count),
+                        )
+                    )
+                    counts: dict[tuple[str, str], int] = {
+                        (bot_id, group_id): group_count for bot_id, group_id, group_count in result.all()
+                    }
+                assert counts == {
+                    ("bot-a", "group-a"): 2,
+                    ("bot-b", "group-a"): 2,
+                    ("bot-a", "group-empty-users"): 0,
+                    ("bot-a", "group-unchanged"): 1,
+                    ("bot-a", "1"): 99,
+                    ("bot-a", ""): 99,
+                }
+
+                # 数据无变更时不再触发任何写语句
+                update_sqls.clear()
+                await CoreGroup.update_group_counts()
+                assert update_sqls == []
+            finally:
+                event.remove(engine.sync_engine, "before_cursor_execute", _record_sql)
 
     asyncio.run(scenario())
