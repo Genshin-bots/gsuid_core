@@ -1,8 +1,8 @@
 import asyncio
 from typing import TYPE_CHECKING, Dict, List, Type, Union, Optional, Sequence
 
-from sqlmodel import Field, Index, col, select
-from sqlalchemy import Row, UniqueConstraint, func, delete, distinct
+from sqlmodel import Field, Index, col, select, update
+from sqlalchemy import Row, UniqueConstraint, case, func, delete, distinct
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gsuid_core.bot import Bot
@@ -497,6 +497,10 @@ class CoreUser(BaseBotIDModel, table=True):
         return 1
 
 
+# 单批 CASE UPDATE 占 3 个绑定参数/行，250 行 = 750 参数，兼容老版本 SQLite 999 上限。
+_GROUP_COUNT_UPDATE_CHUNK = 250
+
+
 class CoreGroup(BaseBotIDModel, table=True):
     __table_args__ = (
         UniqueConstraint(
@@ -512,6 +516,74 @@ class CoreGroup(BaseBotIDModel, table=True):
     group_count: int = Field(default=0, title="群活跃人数(每天更新)")
     group_name: str = Field(default="1", title="群名")
     group_icon: str = Field(default="1", title="群头像")
+
+    @classmethod
+    @with_read_session
+    async def _load_group_count_updates(
+        cls,
+        session: AsyncSession,
+    ) -> list[tuple[int, int]]:
+        group_rows = (
+            await session.execute(
+                select(col(cls.id), col(cls.group_id), col(cls.group_count)).where(
+                    col(cls.group_id).is_not(None),
+                    col(cls.group_id) != "",
+                    col(cls.group_id) != "1",
+                )
+            )
+        ).all()
+        if not group_rows:
+            return []
+
+        count_rows = (
+            await session.execute(
+                select(col(CoreUser.group_id), func.count())
+                .where(
+                    col(CoreUser.group_id).is_not(None),
+                    col(CoreUser.group_id) != "",
+                    col(CoreUser.group_id) != "1",
+                )
+                .group_by(col(CoreUser.group_id))
+            )
+        ).all()
+        counts: dict[str, int] = {}
+        for gid, cnt in count_rows:
+            if isinstance(gid, str):
+                counts[gid] = int(cnt)
+
+        updates: list[tuple[int, int]] = []
+        for row_id, gid, current_count in group_rows:
+            target = counts[gid] if gid in counts else 0
+            if current_count != target:
+                updates.append((int(row_id), target))
+        return updates
+
+    @classmethod
+    @with_session
+    async def _apply_group_count_chunk(
+        cls,
+        session: AsyncSession,
+        chunk: Sequence[tuple[int, int]],
+    ) -> None:
+        if not chunk:
+            return
+        ids = [row_id for row_id, _ in chunk]
+        case_expr = case(
+            {row_id: count for row_id, count in chunk},
+            value=col(cls.id),
+            else_=col(cls.group_count),
+        )
+        statement = update(cls).where(col(cls.id).in_(ids)).values(group_count=case_expr)
+        await session.execute(statement)
+
+    @classmethod
+    async def update_group_counts(cls) -> None:
+        """只读聚合群用户数并按差集分批回写，避免写锁内扫描与无变更写放大。"""
+        updates = await cls._load_group_count_updates()
+        if not updates:
+            return
+        for start in range(0, len(updates), _GROUP_COUNT_UPDATE_CHUNK):
+            await cls._apply_group_count_chunk(updates[start : start + _GROUP_COUNT_UPDATE_CHUNK])
 
     @classmethod
     @with_session
