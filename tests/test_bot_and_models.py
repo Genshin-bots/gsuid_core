@@ -54,6 +54,7 @@ def _drive(
     on_sleep: Callable[[float], Awaitable[None]] = _no_sleep,
     ev: Optional[Event] = None,
     bot: Optional[Bot] = None,
+    extra_metadata: Optional[Mapping[str, object]] = None,
 ) -> List[_SendPayload]:
     sent: List[_SendPayload] = []
 
@@ -71,7 +72,7 @@ def _drive(
     if bubbles is not None:
         monkeypatch.setattr(ai_delivery, "_persona_max_bubbles", lambda _ev: bubbles)
     target_bot = bot if bot is not None else Bot.__new__(Bot)
-    asyncio.run(ai_delivery.send_chat_result(target_bot, text, ev=ev, ooc_check=False))
+    asyncio.run(ai_delivery.send_chat_result(target_bot, text, ev=ev, extra_metadata=extra_metadata, ooc_check=False))
     return sent
 
 
@@ -212,6 +213,41 @@ def test_send_chat_result_splitting_and_segments(monkeypatch: pytest.MonkeyPatch
         assert seg0[0] == ("reply", "mid_1")
         assert all(t != "reply" for t, _ in seg1)
 
+        # 跨会话与主动出站必须忽略无关 InboxTurn，不挂旧引用也不消耗其气泡配额
+        turn.bubbles_sent = 3
+        ev_other = Event("OneBot", "900000001", "", "group", "group_pause_2", "100000009", {}, 6)
+        tok2 = bind_turn(turn)
+        try:
+            cross_sent = _drive("跨群播报", monkeypatch, bubbles=2, ev=ev_other, bot=Bot(_Bot("ws_p2"), ev_other))
+            pro_sent = _drive(
+                "同群主动播报",
+                monkeypatch,
+                bubbles=2,
+                ev=ev_u1,
+                bot=Bot(_Bot("ws_p1"), ev_u1),
+                extra_metadata={"proactive": True},
+            )
+            # 同会话轮次气泡配额耗尽（4/4）时，send_chat_result 经回复计划分支必须如实返回 False
+            turn.bubbles_sent = 4
+            from gsuid_core.ai_core import delivery as ai_delivery
+
+            monkeypatch.setattr(ai_delivery, "_persona_max_bubbles", lambda _ev: 2)
+            exhausted_ok = asyncio.run(
+                ai_delivery.send_chat_result(
+                    Bot(_Bot("ws_p1"), ev_u1),
+                    "应当被配额截断",
+                    ev=ev_u1,
+                    ooc_check=False,
+                )
+            )
+        finally:
+            reset_turn(tok2)
+        assert exhausted_ok is False
+        assert turn.bubbles_sent == 4
+        for batch in (cross_sent, pro_sent):
+            assert len(batch) == 1 and isinstance(batch[0], list)
+            assert all(seg.type != "reply" for seg in batch[0] if isinstance(seg, Message))
+
 
 def test_event_link_seq_reply_and_at_self() -> None:
     """EventLink：seq 单调递增、引用边解析到 uid/self/None、自动@不置 at_self、dict 往返保 link。"""
@@ -292,7 +328,10 @@ def test_event_link_seq_reply_and_at_self() -> None:
 
 
 def test_detached_turn_scope_isolates_turn_and_outbound() -> None:
-    """detached_turn_scope 同时隔离前台轮次与出站回复绑定上下文，退出后完整恢复。"""
+    """detached_turn_scope 与 _GsScheduler 均须彻底隔离前台轮次与出站回复绑定上下文。"""
+    from datetime import datetime, timedelta
+
+    from gsuid_core.aps import _GsScheduler
     from gsuid_core.ai_core.inbox.turn import InboxTurn, bind_turn, reset_turn, current_turn, detached_turn_scope
     from gsuid_core.message_history.link import OutboundBinding, bind_outbound, reset_outbound, current_outbound
 
@@ -309,6 +348,35 @@ def test_detached_turn_scope_isolates_turn_and_outbound() -> None:
     finally:
         reset_outbound(out_tok)
         reset_turn(turn_tok)
+
+    # 在活跃 InboxTurn 内调 _GsScheduler.add_job，触发的定时协程与后续接力定时器均不得继承 ContextVar
+    async def _verify_scheduler_isolation() -> None:
+        observed: list[tuple[object, object]] = []
+        done = asyncio.Event()
+        sched = _GsScheduler(timezone="Asia/Shanghai")
+        sched.start()
+        try:
+
+            async def _job(tag: str) -> None:
+                observed.append((current_turn(), current_outbound()))
+                if tag == "second":
+                    done.set()
+
+            tok_t = bind_turn(turn)
+            tok_o = bind_outbound(binding)
+            try:
+                now = datetime.now(sched.timezone)
+                sched.add_job(_job, trigger="date", run_date=now + timedelta(milliseconds=30), args=["first"])
+                sched.add_job(_job, trigger="date", run_date=now + timedelta(milliseconds=90), args=["second"])
+            finally:
+                reset_outbound(tok_o)
+                reset_turn(tok_t)
+            await asyncio.wait_for(done.wait(), timeout=3.0)
+        finally:
+            sched.shutdown(wait=False)
+        assert observed == [(None, None), (None, None)]
+
+    asyncio.run(_verify_scheduler_isolation())
 
 
 def test_convert_message_link_image_to_base64_prefix(monkeypatch: pytest.MonkeyPatch) -> None:

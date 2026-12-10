@@ -1164,6 +1164,14 @@ async def execute_ready_tasks(root_task_id: str) -> None:
       永远不在此处直接执行——它们只是被克隆的样板，由 ``recurring._fire_template``
       到点克隆出实例树后再走本函数推进实例。
     """
+    from gsuid_core.ai_core.inbox.turn import detached_turn_scope
+
+    # 后台任务树可能在前台对话内经 create_task 派发，必须在入口脱离前台轮次与出站绑定。
+    with detached_turn_scope():
+        await _execute_ready_tasks_detached(root_task_id)
+
+
+async def _execute_ready_tasks_detached(root_task_id: str) -> None:
     root, children = await kanban.get_task_tree(root_task_id)
     if root is None:
         return

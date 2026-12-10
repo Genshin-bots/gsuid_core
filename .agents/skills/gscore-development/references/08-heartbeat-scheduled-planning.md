@@ -125,6 +125,8 @@ MIN_INTERVAL_SECONDS = 300        # 循环最小间隔 5 分钟
 状态机：`pending ⇄ paused`，`→ cancelled/executed`。
 
 > 执行器开头同样要查 AI 总开关（D-21）。
+>
+> **ContextVar 隔离**：`gsuid_core/aps.py` 的 `_GsScheduler` 在 `wakeup()`、`_start_timer()` 与 `_GsAsyncIOExecutor._do_submit_job()` 均以空 `contextvars.Context()` 调度，避免前台 `InboxTurn` 通过 `scheduler.add_job()` 泄漏进定时链；Kanban `execute_ready_tasks`、能力代理 `run_capability_agent` 与 `emit_proactive_message` 入口亦通过 `detached_turn_scope()` 隔离（详见 [§12.26](./12-developer-pitfalls.md)）。
 
 ## 8.3 Kanban 长任务编排（`ai_core/planning/`）
 

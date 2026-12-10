@@ -302,6 +302,23 @@ def _resolve_deferred_reply(
     return segments
 
 
+def _resolve_applicable_turn(
+    ev: Event | None,
+    meta: Mapping[str, object],
+) -> Optional["InboxTurn"]:
+    """解析适用于本次出站的收件箱轮次；主动播报或跨会话轮次一律忽略。"""
+    if "proactive" in meta and bool(meta["proactive"]):
+        return None
+    from gsuid_core.ai_core.inbox.turn import current_turn
+
+    turn = current_turn()
+    if turn is None:
+        return None
+    if ev is not None and ev.session_id and turn.session_id and turn.session_id != ev.session_id:
+        return None
+    return turn
+
+
 async def send_chat_result(
     bot: Bot,
     text: str,
@@ -338,10 +355,9 @@ async def send_chat_result(
         logger.debug(i18n_t("log.ai.send_chat_result_special_trimmed_skip", _trimmed=repr(_trimmed)))
         return False
 
-    from gsuid_core.ai_core.inbox.turn import current_turn
     from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
 
-    _active_turn = current_turn()
+    _active_turn = _resolve_applicable_turn(ev, meta)
     if is_turn_superseded(_active_turn, ev):
         return False
 
@@ -362,7 +378,7 @@ async def send_chat_result(
         if _plan.silence:
             return False
         if _plan.groups:
-            await _send_reply_plan_groups(
+            return await _send_reply_plan_groups(
                 bot,
                 _plan.groups,
                 turn=_turn,
@@ -371,7 +387,6 @@ async def send_chat_result(
                 ooc_check=ooc_check,
                 preselected_meme=preselected_meme,
             )
-            return True
 
     _speech = remainder_after_protocol_tags(_trimmed).strip()
     if not _speech:
@@ -570,11 +585,7 @@ async def send_chat_result(
 
         _PERSONA_MAX_BUBBLES = _persona_max_bubbles(ev)
         raw_blocks = [b for b in re.split(r"\n\s*\n", clean_text) if b.strip()]
-        _plan_turn = None
-        if meta["speech_channel"] == "persona":
-            from gsuid_core.ai_core.inbox.turn import current_turn
-
-            _plan_turn = current_turn()
+        _plan_turn = _active_turn if meta["speech_channel"] == "persona" else None
 
         _budget = _PERSONA_MAX_BUBBLES
         if _plan_turn is not None:
@@ -652,7 +663,7 @@ async def _send_reply_plan_groups(
     meta: dict[str, object],
     ooc_check: bool,
     preselected_meme: Optional["AiMemeRecord"] = None,
-) -> None:
+) -> bool:
     """回复计划分发（§1.6）：每组一次出站，绑定 OutboundBinding 与目标收件人。
 
     首气泡形态：单目标且发送时刻仍为 A 轨最新 user 记录 → 纯文本；非最新（含打字停顿
@@ -665,7 +676,7 @@ async def _send_reply_plan_groups(
     from gsuid_core.ai_core.evidence.store import get_evidence_store
 
     if is_turn_superseded(turn, ev):
-        return
+        return False
     pending = frozenset(e.item.seq for e in turn.entries)
 
     _store = get_evidence_store(turn.session_id)
@@ -680,6 +691,7 @@ async def _send_reply_plan_groups(
                 latest_user_seq = rec.link.seq
                 break
 
+    any_sent = False
     remaining_preselected = preselected_meme
     for group in groups:
         target_seqs = [s for s in group.seqs]
@@ -782,9 +794,11 @@ async def _send_reply_plan_groups(
         finally:
             reset_outbound(token)
         if not group_sent and turn.superseded:
-            return
+            return any_sent
         if group_sent:
+            any_sent = True
             turn.answered |= set(pending) if multi_speaker_unquoted else {s for s in target_seqs if s in pending}
+    return any_sent
 
 
 async def _prepare_meme_payload(

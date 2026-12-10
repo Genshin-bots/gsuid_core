@@ -973,3 +973,12 @@ memory / statistics / planning / meme / favor_decay 每次启动都初始化两�
   `expand_hub` 外层 fail-open 用独立 i18n `cognition_expand_fail`，不要复用 mount_fail。
 - **A 线旧口径**：跨 kind 自动 RELATED 的 0.92 方案**已被收窄为完整匹配**（T5），
   不要按旧计划做向量互链。
+
+## 12.26 APScheduler 与后台主动出站的 ContextVar 隔离（2026-12-10）
+
+- **根因**：APScheduler 的 `AsyncIOScheduler.wakeup()` 通过 `loop.call_soon_threadsafe` 唤醒，并用 `loop.call_later` 接力下一次唤醒。如果前台对话轮次（`InboxTurn` 已绑定到 `ContextVar`）内调用 `scheduler.add_job()`，这份 `Context` 会被定时器链永久捕获，传给此后所有定时任务（Autonomy / Heartbeat / Kanban / 定时提醒），导致跨群误挂旧消息 `reply`，并共享同一个 `InboxTurn.bubbles_sent` 配额（满 4 条后后续播报全部被 `send_chat_result` 丢弃）。
+- **四层防线（后续改调度或出站不得破坏）**：
+  1. `gsuid_core/aps.py`：`_GsScheduler.wakeup()` 与 `_start_timer()` 均显式传 `context=contextvars.Context()`；`_GsAsyncIOExecutor._do_submit_job()` 在空 `Context` 中调用父类，保证每个定时协程都在干净上下文中创建。
+  2. `kanban_executor.execute_ready_tasks`、`capability_agents/runner.run_capability_agent`、`background_tools._deliver_background_result`、`proactive/emitter.emit_proactive_message` 入口均走 `detached_turn_scope()`，脱离前台轮次与 `OutboundBinding`。
+  3. `delivery.py::_resolve_applicable_turn`：带 `proactive=True` 或 `turn.session_id != ev.session_id` 时一律忽略 `current_turn()`；`_send_reply_plan_groups` 返回真实 `bool`（至少发出一组才为 `True`），不再无条件返回 `True`。
+  4. `emit_proactive_message`：检查 `delivered = await send_chat_result(...)`，若 `delivered is False` 立即返回 `False`，不写 `record_outbound`、不写主会话 `proactive_emission`、不记 C8 / 手账；若调用方提前构造了缺 `bot_self_id` 的 `Bot`，在 `resolve_event_session_identity(event)` 后自动把补齐的身份回填到 `bot`。

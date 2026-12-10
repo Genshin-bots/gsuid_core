@@ -1,8 +1,10 @@
 import inspect
+import contextvars
 from typing import TYPE_CHECKING, Any, List, Literal, Callable, Optional, Annotated
 
 from msgspec import Meta
 from apscheduler.job import Job
+from apscheduler.executors.asyncio import AsyncIOExecutor
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from gsuid_core.i18n import t
@@ -20,10 +22,36 @@ misfire_grace_time = core_config.get_config("misfire_grace_time")
 job_defaults = {"misfire_grace_time": misfire_grace_time, "coalesce": True}
 
 
+class _GsAsyncIOExecutor(AsyncIOExecutor):
+    def _do_submit_job(self, job: Job, run_times: list[object]) -> None:
+        # 每个定时协程都在空 Context 中创建，杜绝继承调度方或前序任务的 ContextVar。
+        contextvars.Context().run(super()._do_submit_job, job, run_times)
+
+
 class _GsScheduler(AsyncIOScheduler):
     def scheduled_job(self, *args, **kwargs):
         kwargs.pop("replace_existing", None)
         return super().scheduled_job(*args, **kwargs)
+
+    def _run_wakeup(self) -> None:
+        self._stop_timer()
+        wait_seconds = self._process_jobs()
+        self._start_timer(wait_seconds)
+
+    def wakeup(self) -> None:
+        # 用空 Context 唤醒，防止前台对话内调用 add_job 时把 InboxTurn 永久种进定时器链。
+        loop = self._eventloop
+        if loop is not None:
+            loop.call_soon_threadsafe(self._run_wakeup, context=contextvars.Context())
+
+    def _start_timer(self, wait_seconds: Optional[float]) -> None:
+        self._stop_timer()
+        loop = self._eventloop
+        if wait_seconds is not None and loop is not None:
+            self._timeout = loop.call_later(wait_seconds, self.wakeup, context=contextvars.Context())
+
+    def _create_default_executor(self) -> _GsAsyncIOExecutor:
+        return _GsAsyncIOExecutor()
 
 
 scheduler = _GsScheduler()

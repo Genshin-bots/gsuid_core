@@ -434,6 +434,29 @@ async def run_capability_agent(
       审批通知）仍生效。
     - **workspace 沙盒**：执行体一定有 ``PlanRunContext.artifact_workspace`` 绑定。
     """
+    from gsuid_core.ai_core.inbox.turn import detached_turn_scope
+
+    # 能力代理拥有独立子会话，脱离调用方前台轮次与出站绑定，退出时自动恢复。
+    with detached_turn_scope():
+        return await _run_capability_agent_detached(
+            profile_id=profile_id,
+            task=task,
+            ev=ev,
+            bot=bot,
+            session_id_suffix=session_id_suffix,
+            persona_name=persona_name,
+        )
+
+
+async def _run_capability_agent_detached(
+    *,
+    profile_id: str,
+    task: str,
+    ev: Optional[Event],
+    bot: Optional[Bot],
+    session_id_suffix: str,
+    persona_name: str,
+) -> str:
     from gsuid_core.ai_core.configs.ai_config import ai_config
 
     node = get_node(profile_id)

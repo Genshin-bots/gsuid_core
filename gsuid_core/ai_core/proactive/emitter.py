@@ -207,6 +207,8 @@ def resolve_event_session_identity(event: Event) -> None:
         event.bot_self_id = res_self
         if not event.bot_id or event.bot_id == "Bot" or event.bot_id == event.WS_BOT_ID:
             event.bot_id = res_bid
+        if not event.real_bot_id or event.real_bot_id == "Bot" or event.real_bot_id == event.WS_BOT_ID:
+            event.real_bot_id = event.bot_id
 
 
 async def emit_proactive_message(
@@ -256,7 +258,7 @@ async def emit_proactive_message(
             )
         return False
 
-    # 2) 解析 Bot 实例
+    # 2) 解析 Bot 实例；若调用方提前构造了缺身份的 Bot，同步补齐后的身份字段。
     if bot is None:
         _bot = _resolve_active_bot(event)
         if _bot is None:
@@ -269,6 +271,11 @@ async def emit_proactive_message(
             )
             return False
         bot = Bot(_bot, event)
+    else:
+        if event.bot_self_id and (not bot.bot_self_id or bot.bot_self_id == "0"):
+            bot.bot_self_id = event.bot_self_id
+        if event.bot_id and (not bot.bot_id or bot.bot_id == "Bot" or bot.bot_id == event.WS_BOT_ID):
+            bot.bot_id = event.bot_id
 
     # 3) 实际发送；外层调用入口已处理异常上下文，此层依 §1.1 不做额外兜底。
     extra_metadata: dict[str, object] = {
@@ -329,20 +336,25 @@ async def emit_proactive_message(
                 return False
         elif _gr.send_text:
             out_msg = _gr.send_text
+    from gsuid_core.ai_core.inbox.turn import detached_turn_scope
     from gsuid_core.ai_core.persona.speaking_ctx import set_speaking_persona, reset_speaking_persona
 
     _speaking_token = set_speaking_persona(pname or "")
     try:
-        await send_chat_result(
-            bot,
-            out_msg,
-            ev=event,
-            extra_metadata=extra_metadata,
-            ooc_check=False,
-            at_user_id=at_user_id,
-        )
+        with detached_turn_scope():
+            delivered = await send_chat_result(
+                bot,
+                out_msg,
+                ev=event,
+                extra_metadata=extra_metadata,
+                ooc_check=False,
+                at_user_id=at_user_id,
+            )
     finally:
         reset_speaking_persona(_speaking_token)
+
+    if delivered is False:
+        return False
 
     await record_outbound(
         ev=event,

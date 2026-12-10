@@ -1214,3 +1214,151 @@ def test_proactive_speech_context_master_title_guard(monkeypatch: pytest.MonkeyP
     )
     assert clean_out == "<@100000002> 早安，提醒到啦"
     assert stub_agent.dynamic_tools is True
+
+    # 7. 主动扇出在活跃 InboxTurn 中须脱离旧轮次：不挂旧 reply、不耗旧气泡配额、并补齐预构造 Bot 的空身份
+    from gsuid_core.ai_core import delivery as delivery_mod
+    from gsuid_core.segment import Message
+    from gsuid_core.message_history import get_history_manager
+    from gsuid_core.ai_core.inbox.turn import InboxTurn, bind_turn, reset_turn
+    from gsuid_core.ai_core.inbox.state import WakeItem, PendingEntry
+
+    ev_hist_seed = Event(
+        "OneBot",
+        "900000001",
+        "mid_old_1",
+        "group",
+        "200000011",
+        non_master_uid,
+        {"nickname": "测试用户B"},
+        6,
+        WS_BOT_ID="ws_pro_1",
+        real_bot_id="OneBot",
+    )
+    hm = get_history_manager()
+    hm.clear_history(ev_hist_seed)
+    rec_old = hm.add_message(
+        ev_hist_seed, "user", "测试旧提问", user_name="测试用户B", metadata={"msg_id": "mid_old_1"}
+    )
+    hm.add_message(ev_hist_seed, "user", "测试后续发言", user_name="测试用户C", metadata={"msg_id": "mid_new_2"})
+    assert rec_old.link is not None
+    stale_turn = InboxTurn(
+        session_id=ev_hist_seed.session_id,
+        persona_name="",
+        entries=(
+            PendingEntry(
+                WakeItem(rec_old.link.seq, non_master_uid, "mention", "hard", 1.0),
+                ev_hist_seed,
+                persona_name="",
+            ),
+        ),
+        from_seq=0,
+        head_seq=rec_old.link.seq,
+        bubbles_sent=3,
+    )
+    sent_wire: list[tuple[str, str, list[Message]]] = []
+
+    async def _cap_bot_send(
+        self: Bot,
+        message: object,
+        at_sender: bool = False,
+        extra_metadata: object = None,
+        wait_recall: bool = False,
+    ) -> None:
+        segs = [s for s in message if isinstance(s, Message)] if isinstance(message, list) else []
+        sent_wire.append((str(self.ev.group_id or ""), self.bot_self_id, segs))
+
+    async def _no_sleep(_sec: float) -> None:
+        return None
+
+    with monkeypatch.context() as mp_pro:
+        mp_pro.setattr(emitter_mod, "send_chat_result", delivery_mod.send_chat_result)
+        mp_pro.setattr(delivery_mod.asyncio, "sleep", _no_sleep)
+        mp_pro.setattr(Bot, "send", _cap_bot_send)
+        ev_missing_self = Event(
+            "OneBot",
+            "",
+            "",
+            "group",
+            "200000011",
+            "migration",
+            {},
+            0,
+            WS_BOT_ID="ws_pro_1",
+            real_bot_id="ws_pro_1",
+        )
+        ev_second_grp = Event(
+            "OneBot",
+            "900000001",
+            "",
+            "group",
+            "200000012",
+            master_uid,
+            {},
+            0,
+            WS_BOT_ID="ws_pro_1",
+            real_bot_id="OneBot",
+        )
+        # 故意在 resolve_event_session_identity 前预构造 Bot，验证 emitter 自动同步 bot_self_id
+        pre_bot_1 = Bot(_Bot("ws_pro_1"), ev_missing_self)
+        pre_bot_2 = Bot(_Bot("ws_pro_1"), ev_second_grp)
+        tok_stale = bind_turn(stale_turn)
+        try:
+            ok1 = asyncio.run(
+                emitter_mod.emit_proactive_message(
+                    ev_missing_self,
+                    "测试群播报一",
+                    source="tool",
+                    trigger_reason="test_fanout_1",
+                    bot=pre_bot_1,
+                    persona_name="",
+                    suppress_when_heartbeat_recent=False,
+                )
+            )
+            ok2 = asyncio.run(
+                emitter_mod.emit_proactive_message(
+                    ev_second_grp,
+                    "测试群播报二",
+                    source="tool",
+                    trigger_reason="test_fanout_2",
+                    bot=pre_bot_2,
+                    persona_name="",
+                    suppress_when_heartbeat_recent=False,
+                )
+            )
+        finally:
+            reset_turn(tok_stale)
+            hm.clear_history(ev_hist_seed)
+    assert ok1 is True and ok2 is True
+    assert stale_turn.bubbles_sent == 3
+    assert ev_missing_self.bot_self_id == "900000001" and ev_missing_self.real_bot_id == "OneBot"
+    assert [(gid, bself) for gid, bself, _ in sent_wire] == [("200000011", "900000001"), ("200000012", "900000001")]
+    assert all(seg.type != "reply" for _, _, segs in sent_wire for seg in segs)
+
+    # 8. send_chat_result 返回 False 时，emit_proactive_message 必须返回 False 且跳过出站台账与主会话同步
+    side_effects: list[str] = []
+
+    async def _send_returns_false(*_args: object, **_kw: object) -> bool:
+        return False
+
+    async def _track_sync(**_kw: object) -> None:
+        side_effects.append("sync")
+
+    async def _track_outbound(**_kw: object) -> None:
+        side_effects.append("outbound")
+
+    with monkeypatch.context() as mp_drop:
+        mp_drop.setattr(emitter_mod, "send_chat_result", _send_returns_false)
+        mp_drop.setattr(emitter_mod, "_sync_to_main_session", _track_sync)
+        mp_drop.setattr(outbound_mod, "record_outbound", _track_outbound)
+        dropped_ok = asyncio.run(
+            emitter_mod.emit_proactive_message(
+                ev_group,
+                "正常文本但下层发送返回 False",
+                source="tool",
+                trigger_reason="test_drop",
+                bot=bot_grp_stub,
+                persona_name="",
+                suppress_when_heartbeat_recent=False,
+            )
+        )
+    assert dropped_ok is False and side_effects == []

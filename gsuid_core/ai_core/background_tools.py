@@ -211,6 +211,31 @@ async def _deliver_background_result(
     result_text: str,
     is_failed: bool,
 ) -> None:
+    from gsuid_core.ai_core.inbox.turn import detached_turn_scope
+
+    # 覆盖回灌与无 session 兜底直发，确保延迟交付不继承原前台轮次与出站绑定。
+    with detached_turn_scope():
+        await _deliver_background_result_detached(
+            tool_name=tool_name,
+            tool_label=tool_label,
+            session_id=session_id,
+            ev=ev,
+            fallback_bot=fallback_bot,
+            result_text=result_text,
+            is_failed=is_failed,
+        )
+
+
+async def _deliver_background_result_detached(
+    *,
+    tool_name: str,
+    tool_label: str,
+    session_id: str,
+    ev: Event,
+    fallback_bot: Optional[Bot],
+    result_text: str,
+    is_failed: bool,
+) -> None:
     live_bot = resolve_live_bot(ev.WS_BOT_ID or "", ev, fallback_bot)
     session = await resolve_live_session(session_id, ev, live_bot)
     owner = str(ev.user_id or "").strip()
@@ -270,16 +295,13 @@ async def _deliver_background_result(
             title_ban=title_ban,
         )
 
-    from gsuid_core.ai_core.inbox.turn import detached_turn_scope
-
-    with detached_turn_scope():
-        await session.run(
-            user_message=frame_text,
-            bot=live_bot,
-            ev=ev,
-            return_mode="by_bot",
-            is_framework_injection=True,
-        )
+    await session.run(
+        user_message=frame_text,
+        bot=live_bot,
+        ev=ev,
+        return_mode="by_bot",
+        is_framework_injection=True,
+    )
 
     note_delivery_followup_if_sent(
         session,

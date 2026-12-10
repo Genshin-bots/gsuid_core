@@ -133,5 +133,9 @@ async def send_daily_notice():
 - 定时任务里 `raise` 的异常会被 APScheduler 吞掉，**必要时自己 `try/except` + `logger.exception`**。
   这一处异常处理是 §16 红线之外的特例。
 - 短周期任务（< 5 分钟）频繁查库时记得加 `@gs_cache(expire_time=...)`（详见 §15）。
+- **自定义主动播报（调用 `emit_proactive_message` 时）**：
+  - 构造 `Event` 时，`WS_BOT_ID` 填 WebSocket 连接 ID（如 `NoneBot2`），`bot_id` 与 `real_bot_id` 均填平台适配器名（如 `onebot`），不要把 `WS_BOT_ID` 填进 `real_bot_id`。
+  - 优先直接传 `bot=None`，让 `emit_proactive_message` 先调 `resolve_event_session_identity(event)` 补齐 `bot_self_id` 再构造 `Bot`；如需自建 `Bot(raw, event)`，请先调用 `resolve_event_session_identity(event)`。
+  - `emit_proactive_message` 返回 `False` 表示未实际送出（含静默、闸门拦截或下层丢弃），调用方应检查返回值而非假定已送达。
 
 你还可以通过 `extra_message` 参数在订阅时保存额外数据，并在发送时通过 `sub.extra_message` 读取。
