@@ -33,7 +33,7 @@
 | 档位 | 优先级 | 审核关注点 |
 |------|--------|-----------|
 | ① PIL | 首选 | 必须用 `core_font()`；大图合成/高斯模糊放 `@to_thread`；及时关闭 `Image.open` 句柄（用 `with Image.open(...)`） |
-| ② pytakumi | 推荐 | 调 `gsuid_core.utils.html_render.render_html_to_bytes` / `render_md_to_bytes`；检查传参是否与当前 Core 签名一致；本地图片须转 data URI 嵌入 |
+| ② pytakumi | 推荐 | 调 `gsuid_core.utils.html_render.render_html_to_bytes` / `render_md_to_bytes`；加载自定义字体须走 `register_html_font`（禁止调用私有 `_ensure_renderer` 或裸调 `pytakumi.html_to_pic`）；检查传参是否与当前 Core 签名一致；本地图片须转 data URI 嵌入 |
 | ③ playwright | 兜底 | 仅需 JS/ECharts/Plotly 时才允许；必须声明依赖并在 README 写明 `playwright install chromium`；检查 `browser.close()` 是否在 `finally` / `async with` 释放防僵尸进程 |
 
 **HTML/Jinja2 模板安全检查（P0/P1）**：

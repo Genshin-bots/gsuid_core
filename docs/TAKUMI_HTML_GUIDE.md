@@ -38,6 +38,7 @@ Takumi / pytakumi 是一个「HTML/CSS → 位图」的离线渲染引擎，适�
 
 ```python
 from gsuid_core.utils.html_render import (
+    register_html_font,
     render_html_to_bytes,
     render_md_to_bytes,
     render_text_to_bytes,
@@ -419,6 +420,32 @@ MiSans 对部分符号覆盖不完整。优先：
 
 `✗` / `✘` / `▸` 在 MiSans 里没有字形；模板层会把 `✗` / `✘` 归一化成 `✕`。
 emoji（☔⚠📌 等）走 `Twemoji Mozilla` 回退脸；图标仍优先 `icon:mdi`。
+
+### 7.5 插件注册自定义字体
+
+插件需要专用字体时，调用 `register_html_font` 向共享渲染器增量注册，不要裸调 `pytakumi` 或私有 `_ensure_renderer`。
+
+```python
+from pathlib import Path
+from gsuid_core.utils.html_render import register_html_font, render_html_to_bytes
+
+register_html_font(Path("assets/Brand-Regular.ttf"), name="BrandSans", weight=400, style="normal", plugin="MyPlugin")
+register_html_font(Path("assets/Brand-Bold.ttf"), name="BrandSans", weight=700, style="normal", plugin="MyPlugin")
+
+img = await render_html_to_bytes(
+    html,
+    max_width=800,
+    font_families=["BrandSans"],
+)
+```
+
+约束：
+
+- 不可用保留名 `MiSans`、`Mono`、`Twemoji Mozilla` 覆盖框架内置字体（`name=None` 同样校验内嵌家族名）。
+- 建议为自定义 `name` 加插件前缀（如 `MyPlugin-Sans`）。不同插件用相同名称（大小写不敏感）注册不同字体文件时，框架会拒绝覆盖既有字体并打 warning。
+- 多个插件共用同一字体文件时应各自调用 `register_html_font(..., plugin=...)`，不要隐式依赖其他插件；框架按引用计数共享一份注册，仅在最后一方卸载后清理。
+- 静态拆分字重按同一 `name` 分别传 `weight` 与 `style`（`normal` / `italic` / `oblique`）；可变字体不传 `weight`。
+- 多个自定义字体叠加时通过 `font_families=[...]` 指定回退顺序，末尾仍自动保底 `MiSans` 与 `Twemoji Mozilla`。
 
 ---
 

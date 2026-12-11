@@ -8,9 +8,14 @@ HTML渲染工具模块
 from __future__ import annotations
 
 import re
+import math
 import asyncio
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, Optional
+import hashlib
+import threading
+from typing import TYPE_CHECKING, Literal, NoReturn, Optional
 from pathlib import Path
+from dataclasses import dataclass
+from collections.abc import Sequence
 
 if TYPE_CHECKING:
     from pytakumi import Renderer as _TakumiRenderer
@@ -56,8 +61,55 @@ _GLYPH_CACHE_BYTES = 64 * 1024 * 1024
 _FONTS_DIR = Path(__file__).resolve().parent.parent / "fonts"
 _BUNDLED_EMOJI_FONT = _FONTS_DIR / "TwemojiMozilla-colr.woff2"
 
-_renderer: Any = None
+FontStyle = Literal["normal", "italic", "oblique"]
+_VALID_FONT_STYLES: frozenset[str] = frozenset({"normal", "italic", "oblique"})
+_RESERVED_FONT_NAMES: frozenset[str] = frozenset(
+    {
+        _DEFAULT_FONT_NAME.lower(),
+        _MONO_FONT_NAME.lower(),
+        _EMOJI_FONT_NAME.lower(),
+    }
+)
+_GENERIC_FONT_NAMES: frozenset[str] = frozenset({"sans-serif", "serif", "monospace"})
+
+
+@dataclass(frozen=True, slots=True)
+class RegisteredHtmlFont:
+    """已注册的自定义 HTML 字体只读元数据。"""
+
+    name: str | None
+    weight: float | None
+    style: FontStyle | None
+    plugins: tuple[str, ...]
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class _CustomFontEntry:
+    data: bytes
+    name: str | None
+    weight: float | None
+    style: FontStyle | None
+    sha256: str
+    owners: frozenset[str | None]
+
+    def to_public(self) -> RegisteredHtmlFont:
+        named_plugins = tuple(sorted(owner for owner in self.owners if owner is not None))
+        return RegisteredHtmlFont(
+            name=self.name,
+            weight=self.weight,
+            style=self.style,
+            plugins=named_plugins,
+            sha256=self.sha256,
+        )
+
+
+_FontRegistryKey = tuple[str | None, str | None, float | None, FontStyle | None]
+
+_renderer_lock = threading.RLock()
+_renderer: _TakumiRenderer | None = None
 _renderer_ready = False
+_custom_fonts: dict[_FontRegistryKey, _CustomFontEntry] = {}
 
 
 def _find_mono_font() -> Optional[bytes]:
@@ -118,71 +170,296 @@ def _find_emoji_font() -> Optional[bytes]:
     return None
 
 
+def _apply_custom_font(renderer: _TakumiRenderer, entry: _CustomFontEntry) -> bool:
+    """将单条自定义字体挂载到指定 Renderer；解析外部二进制失败时记日志并返回 False。"""
+    try:
+        renderer.register_font(
+            entry.data,
+            name=entry.name,
+            weight=entry.weight,
+            style=entry.style,
+        )
+        return True
+    except (ValueError, RuntimeError) as e:
+        logger.exception(t("log.htmlrender.font_register_failed", e=e))
+        return False
+
+
+def _probe_embedded_families(
+    data: bytes,
+    *,
+    weight: float | None,
+    style: FontStyle | None,
+) -> tuple[str, ...] | None:
+    """用空 Renderer 探测 name=None 字体的内嵌家族名；损坏二进制返回 None。"""
+    if _RendererCls is None:
+        return None
+    try:
+        families = _RendererCls().register_font(data, name=None, weight=weight, style=style)
+    except (ValueError, RuntimeError) as e:
+        logger.exception(t("log.htmlrender.font_register_failed", e=e))
+        return None
+    names: list[str] = []
+    for fam in families:
+        fam_name = fam["name"].strip()
+        if fam_name and fam_name not in names:
+            names.append(fam_name)
+    return tuple(names)
+
+
 def _ensure_renderer(
     *,
     extra_fonts: Optional[list[tuple[bytes, str]]] = None,
     force: bool = False,
-) -> Any:
-    """懒加载共享 Renderer，注册 MiSans / Mono / emoji 回退脸。"""
+) -> _TakumiRenderer:
+    """懒加载共享 Renderer，注册 MiSans / Mono / emoji 及已登记的自定义字体。"""
     global _renderer, _renderer_ready
 
     if _RendererCls is None:
         raise RuntimeError("html_render 调用失败: pytakumi 未安装。请先安装: pip install pytakumi")
 
-    if _renderer_ready and _renderer is not None and not force:
-        return _renderer
+    with _renderer_lock:
+        if _renderer_ready and _renderer is not None and not force:
+            return _renderer
 
-    try:
-        set_glyph_cache_max_bytes(_GLYPH_CACHE_BYTES)
-    except Exception:
-        pass
-
-    r = _RendererCls(cache_max_bytes=_GLYPH_CACHE_BYTES)
-    registered: list[str] = []
-
-    if _FONT_PATH.is_file():
         try:
-            # 不要传 weight=：会把整张 VF 钉死在单一档，CSS font-weight 失效。
-            r.register_font(_FONT_PATH.read_bytes(), name=_DEFAULT_FONT_NAME)
-            registered.append(_DEFAULT_FONT_NAME)
-        except Exception as e:
-            logger.exception(t("log.htmlrender.font_register_failed", e=e))
+            set_glyph_cache_max_bytes(_GLYPH_CACHE_BYTES)
+        except Exception:
+            pass
 
-    # 等宽字体（代码块渲染用）；找不到就跳过，代码回退到 MiSans
-    mono_data = _find_mono_font()
-    if mono_data is not None:
-        try:
-            r.register_font(mono_data, name=_MONO_FONT_NAME)
-            registered.append(_MONO_FONT_NAME)
-        except Exception as e:
-            logger.exception(t("log.htmlrender.font_register_failed", e=e))
+        r = _RendererCls(cache_max_bytes=_GLYPH_CACHE_BYTES)
+        registered: list[str] = []
 
-    # 不要 subset_of="MiSans"：会把 CJK 抢到 emoji 脸上变成豆腐。
-    emoji_data = _find_emoji_font()
-    if emoji_data is not None:
-        try:
-            r.register_font(emoji_data, name=_EMOJI_FONT_NAME)
-            registered.append(_EMOJI_FONT_NAME)
-        except Exception as e:
-            logger.exception(t("log.htmlrender.font_register_failed", e=e))
-
-    if extra_fonts:
-        for data, name in extra_fonts:
+        if _FONT_PATH.is_file():
             try:
-                r.register_font(data, name=name)
-                registered.append(name)
+                # 不要传 weight=：会把整张 VF 钉死在单一档，CSS font-weight 失效。
+                r.register_font(_FONT_PATH.read_bytes(), name=_DEFAULT_FONT_NAME)
+                registered.append(_DEFAULT_FONT_NAME)
             except Exception as e:
                 logger.exception(t("log.htmlrender.font_register_failed", e=e))
 
-    _renderer = r
-    _renderer_ready = True
-    logger.info(
-        t(
-            "log.htmlrender.renderer_initialized",
-            fonts=", ".join(registered) if registered else "(none)",
+        # 等宽字体（代码块渲染用）；找不到就跳过，代码回退到 MiSans
+        mono_data = _find_mono_font()
+        if mono_data is not None:
+            try:
+                r.register_font(mono_data, name=_MONO_FONT_NAME)
+                registered.append(_MONO_FONT_NAME)
+            except Exception as e:
+                logger.exception(t("log.htmlrender.font_register_failed", e=e))
+
+        # 不要 subset_of="MiSans"：会把 CJK 抢到 emoji 脸上变成豆腐。
+        emoji_data = _find_emoji_font()
+        if emoji_data is not None:
+            try:
+                r.register_font(emoji_data, name=_EMOJI_FONT_NAME)
+                registered.append(_EMOJI_FONT_NAME)
+            except Exception as e:
+                logger.exception(t("log.htmlrender.font_register_failed", e=e))
+
+        for entry in _custom_fonts.values():
+            if _apply_custom_font(r, entry):
+                registered.append(entry.name or entry.sha256[:8])
+
+        if extra_fonts:
+            for data, name in extra_fonts:
+                try:
+                    r.register_font(data, name=name)
+                    registered.append(name)
+                except Exception as e:
+                    logger.exception(t("log.htmlrender.font_register_failed", e=e))
+
+        _renderer = r
+        _renderer_ready = True
+        logger.info(
+            t(
+                "log.htmlrender.renderer_initialized",
+                fonts=", ".join(registered) if registered else "(none)",
+            )
         )
+        return _renderer
+
+
+def register_html_font(
+    font: bytes | str | Path,
+    *,
+    name: str | None = None,
+    weight: float | None = None,
+    style: FontStyle | None = None,
+    plugin: str | None = None,
+) -> bool:
+    """向共享 HTML 渲染器增量注册自定义字体（支持 TTF / OTF / WOFF / WOFF2 / TTC）。
+
+    - 多插件共存：同字同内容多归属引用计数共享；跨插件同名异字拒绝覆盖并告警。
+    - 同族多字重/样式：可对同一 ``name`` 分别传入不同 ``weight`` / ``style``。
+    - 幂等与重放：按大小写不敏感 ``(name, weight, style)`` 去重；重建时自动重放。
+    - 生命周期：传入 ``plugin`` 后，热重载/卸载仅移除该插件归属，无剩余归属才注销。
+    """
+    if isinstance(font, bytes):
+        data = font
+    else:
+        path = Path(font)
+        if not path.is_file():
+            raise FileNotFoundError(f"Font file not found: {path}")
+        data = path.read_bytes()
+
+    if not data:
+        raise ValueError("Font data must not be empty")
+
+    normalized_name: str | None = None
+    if name is not None:
+        normalized_name = name.strip()
+        if not normalized_name:
+            raise ValueError("Font name must not be empty")
+        if normalized_name.lower() in _RESERVED_FONT_NAMES:
+            raise ValueError(f"Font name '{normalized_name}' is reserved for built-in renderer fonts")
+
+    normalized_weight: float | None = None
+    if weight is not None:
+        if isinstance(weight, bool) or not math.isfinite(weight) or weight <= 0:
+            raise ValueError(f"Font weight must be a positive finite number, got {weight!r}")
+        normalized_weight = float(weight)
+
+    if style is not None and style not in _VALID_FONT_STYLES:
+        raise ValueError(f"Font style must be one of normal/italic/oblique, got {style!r}")
+
+    normalized_plugin = plugin.strip() or None if plugin is not None else None
+
+    if not _PYTAKUMI_AVAILABLE or _RendererCls is None:
+        return False
+
+    # name=None 时先探测内嵌家族名，防静态字体借 name 表覆盖内置保留字体。
+    canonical_key_name: str | None = normalized_name.lower() if normalized_name is not None else None
+    display_name: str | None = normalized_name
+    already_probed = False
+    if normalized_name is None:
+        embedded = _probe_embedded_families(data, weight=normalized_weight, style=style)
+        if embedded is None:
+            return False
+        already_probed = True
+        for fam_name in embedded:
+            if fam_name.lower() in _RESERVED_FONT_NAMES:
+                raise ValueError(f"Font family '{fam_name}' is reserved for built-in renderer fonts")
+        if len(embedded) == 1:
+            canonical_key_name = embedded[0].lower()
+            display_name = embedded[0]
+
+    sha256 = hashlib.sha256(data).hexdigest()
+    key: _FontRegistryKey = (
+        (canonical_key_name, None, normalized_weight, style)
+        if canonical_key_name is not None
+        else (None, sha256, normalized_weight, style)
     )
-    return _renderer
+    entry = _CustomFontEntry(
+        data=data,
+        name=normalized_name,
+        weight=normalized_weight,
+        style=style,
+        sha256=sha256,
+        owners=frozenset({normalized_plugin}),
+    )
+
+    with _renderer_lock:
+        existing = _custom_fonts[key] if key in _custom_fonts else None
+        if existing is not None:
+            if existing.sha256 == sha256:
+                if normalized_plugin not in existing.owners:
+                    _custom_fonts[key] = _CustomFontEntry(
+                        data=existing.data,
+                        name=existing.name,
+                        weight=existing.weight,
+                        style=existing.style,
+                        sha256=existing.sha256,
+                        owners=existing.owners | {normalized_plugin},
+                    )
+                return True
+
+            other_owners = existing.owners - {normalized_plugin}
+            if other_owners:
+                existing_label = ", ".join(
+                    sorted(owner if owner is not None else "<anonymous>" for owner in other_owners)
+                )
+                logger.warning(
+                    t(
+                        "log.htmlrender.font_name_conflict",
+                        name=display_name or existing.name or sha256[:8],
+                        existing_plugins=existing_label,
+                        plugin=normalized_plugin or "<anonymous>",
+                    )
+                )
+                return False
+
+        if _renderer_ready and _renderer is not None:
+            if existing is None:
+                if not _apply_custom_font(_renderer, entry):
+                    return False
+                _custom_fonts[key] = entry
+            else:
+                # 同归属热更新：先校验新字节再重建，避免损坏字体破坏既有渲染器。
+                if not already_probed and not _apply_custom_font(_RendererCls(), entry):
+                    return False
+                _custom_fonts[key] = entry
+                _ensure_renderer(force=True)
+        else:
+            _custom_fonts[key] = entry
+
+        logger.debug(
+            t(
+                "log.htmlrender.custom_font_registered",
+                name=display_name or sha256[:8],
+                plugin=normalized_plugin or "-",
+            )
+        )
+        return True
+
+
+def unregister_html_fonts(plugin: str) -> int:
+    """移除指定插件的字体归属；仅当某字体无剩余归属时注销并标记懒重建。"""
+    global _renderer, _renderer_ready
+
+    normalized_plugin = plugin.strip()
+    if not normalized_plugin:
+        return 0
+
+    detached = 0
+    evicted = False
+    with _renderer_lock:
+        for key, entry in list(_custom_fonts.items()):
+            if normalized_plugin not in entry.owners:
+                continue
+            detached += 1
+            remaining = entry.owners - {normalized_plugin}
+            if remaining:
+                _custom_fonts[key] = _CustomFontEntry(
+                    data=entry.data,
+                    name=entry.name,
+                    weight=entry.weight,
+                    style=entry.style,
+                    sha256=entry.sha256,
+                    owners=remaining,
+                )
+            else:
+                del _custom_fonts[key]
+                evicted = True
+
+        if evicted and _renderer_ready:
+            _renderer = None
+            _renderer_ready = False
+
+    if detached:
+        logger.debug(
+            t(
+                "log.htmlrender.custom_font_unregistered",
+                plugin=normalized_plugin,
+                count=detached,
+            )
+        )
+    return detached
+
+
+def get_registered_html_fonts() -> tuple[RegisteredHtmlFont, ...]:
+    """返回当前已注册自定义字体的只读元数据快照。"""
+    with _renderer_lock:
+        return tuple(entry.to_public() for entry in _custom_fonts.values())
 
 
 def init_html_fontconfig(
@@ -192,7 +469,7 @@ def init_html_fontconfig(
     fc_debug: Optional[str] = None,
     fc_lang: Optional[str] = None,
     fontconfig_use_mmap: Optional[str] = None,
-    **_kwargs: Any,
+    **_kwargs: object,
 ) -> bool:
     """兼容旧接口：初始化共享渲染器与内置字体。
 
@@ -245,11 +522,23 @@ def _dpr_from_dpi(dpi: float | None) -> float | None:
     return dpr
 
 
-def _font_families(font_name: str | None) -> list[str]:
-    """MiSans 保中文；emoji 脸放在后面做缺码位回退。"""
+def _font_families(
+    font_name: str | None,
+    extra_families: Sequence[str] | None = None,
+) -> list[str]:
+    """自定义字体栈优先；MiSans 保中文；emoji 脸放在后面做缺码位回退。"""
     names: list[str] = []
-    if font_name and font_name not in {"sans-serif", "serif", "monospace"}:
-        names.append(font_name)
+    candidates: list[str] = []
+    if extra_families:
+        candidates.extend(extra_families)
+    if font_name:
+        candidates.append(font_name)
+    for raw in candidates:
+        cleaned = raw.strip()
+        if not cleaned or cleaned.lower() in _GENERIC_FONT_NAMES:
+            continue
+        if cleaned not in names:
+            names.append(cleaned)
     if _DEFAULT_FONT_NAME not in names:
         names.append(_DEFAULT_FONT_NAME)
     if _EMOJI_FONT_NAME not in names:
@@ -409,6 +698,7 @@ def _sync_render_html(
     device_height: float,
     default_font_size: float,
     font_name: str,
+    font_families: Sequence[str] | None,
     allow_refit: bool,
     image_format: str,
     jpeg_quality: int,
@@ -446,7 +736,7 @@ def _sync_render_html(
         css=css,
         renderer=renderer,
         dpr=_dpr_from_dpi(dpi),
-        font_families=_font_families(font_name),
+        font_families=_font_families(font_name, font_families),
         lang=lang or None,
     )
 
@@ -462,6 +752,7 @@ def _sync_render_md(
     jpeg_quality: int,
     dark: bool = False,
     root_max_width: float | None = None,
+    font_families: Sequence[str] | None = None,
 ) -> bytes:
     """Markdown → 图片。
 
@@ -475,6 +766,7 @@ def _sync_render_md(
     width = max(1, int(max_width))
     fmt = _resolve_format(image_format)
     quality = int(jpeg_quality) if fmt == "jpeg" else None
+    resolved_families = _font_families(None, font_families)
 
     root_css = _root_max_width_css(root_max_width)
     if root_css:
@@ -498,7 +790,7 @@ def _sync_render_md(
             css=css,
             renderer=renderer,
             device_pixel_ratio=_dpr_from_dpi(dpi),
-            font_families=_font_families(None),
+            font_families=resolved_families,
             lang="zh",
         )
 
@@ -525,7 +817,7 @@ def _sync_render_md(
         stylesheets=sheets,
         renderer=renderer,
         dpr=_dpr_from_dpi(dpi),
-        font_families=_font_families(None),
+        font_families=resolved_families,
         lang="zh",
     )
 
@@ -539,6 +831,7 @@ def _sync_render_text(
     allow_refit: bool,
     image_format: str,
     jpeg_quality: int,
+    font_families: Sequence[str] | None = None,
 ) -> bytes:
     renderer = _ensure_renderer()
     width = max(1, int(max_width))
@@ -557,7 +850,7 @@ def _sync_render_text(
         css=css,
         renderer=renderer,
         device_pixel_ratio=_dpr_from_dpi(dpi),
-        font_families=_font_families(None),
+        font_families=_font_families(None, font_families),
         lang="zh",
     )
 
@@ -570,6 +863,7 @@ async def render_html_to_bytes(
     device_height: float = 600.0,
     default_font_size: float = 12.0,
     font_name: str = "sans-serif",
+    font_families: Sequence[str] | None = None,
     allow_refit: bool = True,
     image_format: str = "png",
     jpeg_quality: int = 100,
@@ -585,7 +879,8 @@ async def render_html_to_bytes(
         dpi: 打印分辨率，默认 96.0（映射为 device_pixel_ratio = dpi/96）
         device_height: 设备高度，默认 600.0（allow_refit=False 时生效）
         default_font_size: 默认字体大小，默认 12.0
-        font_name: 字体名称，默认 "sans-serif"（会额外兜底 MiSans）
+        font_name: 首选字体名称，默认 "sans-serif"（会额外兜底 MiSans）
+        font_families: 自定义字体回退栈（优先于 font_name，末尾仍自动保底 MiSans 与 emoji）
         allow_refit: 是否允许按内容自适应高度，默认 True
         image_format: 图片格式，"png" 或 "jpeg"，默认 "png"
         jpeg_quality: JPEG 质量，默认 100
@@ -604,6 +899,7 @@ async def render_html_to_bytes(
         device_height=device_height,
         default_font_size=default_font_size,
         font_name=font_name,
+        font_families=font_families,
         allow_refit=allow_refit,
         image_format=image_format,
         jpeg_quality=jpeg_quality,
@@ -624,6 +920,7 @@ async def render_md_to_bytes(
     jpeg_quality: int = 100,
     dark: bool = False,
     root_max_width: float | None = None,
+    font_families: Sequence[str] | None = None,
 ) -> bytes:
     """
     将 Markdown 渲染为图片字节数据
@@ -640,6 +937,7 @@ async def render_md_to_bytes(
         dark: 是否使用暗色基底主题，默认 False
         root_max_width: 根容器 CSS 宽度上限。dpr>1 时必须传（一般等于 CSS 布局宽），
             否则 pytakumi 会把设备像素宽写进根容器内联 width，右侧内容被裁切
+        font_families: 自定义字体回退栈（末尾仍自动保底 MiSans 与 emoji）
 
     Returns:
         PNG 或 JPEG 格式的图片字节数据
@@ -663,6 +961,7 @@ async def render_md_to_bytes(
         jpeg_quality=jpeg_quality,
         dark=dark,
         root_max_width=root_max_width,
+        font_families=font_families,
     )
 
 
@@ -675,6 +974,7 @@ async def render_text_to_bytes(
     allow_refit: bool = True,
     image_format: str = "png",
     jpeg_quality: int = 100,
+    font_families: Sequence[str] | None = None,
 ) -> bytes:
     """
     将纯文本渲染为图片字节数据
@@ -687,6 +987,7 @@ async def render_text_to_bytes(
         allow_refit: 是否允许自适应，默认 True
         image_format: 图片格式，"png" 或 "jpeg"，默认 "png"
         jpeg_quality: JPEG 质量，默认 100
+        font_families: 自定义字体回退栈（末尾仍自动保底 MiSans 与 emoji）
 
     Returns:
         PNG 或 JPEG 格式的图片字节数据
@@ -704,4 +1005,5 @@ async def render_text_to_bytes(
         allow_refit=allow_refit,
         image_format=image_format,
         jpeg_quality=jpeg_quality,
+        font_families=font_families,
     )

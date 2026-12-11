@@ -3,6 +3,9 @@
   "log.htmlrender.renderer_initialization": "[HTMLRender] renderer initialization failed: {e}",
   "log.htmlrender.renderer_initialized": "[HTMLRender] renderer initialized, fonts: {fonts}",
   "log.htmlrender.font_register_failed": "[HTMLRender] font registration failed: {e}",
+  "log.htmlrender.custom_font_registered": "[HTMLRender] registered custom font: {name} (plugin: {plugin})",
+  "log.htmlrender.custom_font_unregistered": "[HTMLRender] unregistered {count} custom font(s) for plugin {plugin}",
+  "log.htmlrender.font_name_conflict": "[HTMLRender] font '{name}' is already registered with different data by [{existing_plugins}]; ignoring override from {plugin} (use a plugin-prefixed name)",
   "log.htmlrender.auto_send_fallback": "Auto-send of rendered image failed; falling back to resource registration: {e}",
   "log.htmlrender.opaque_flatten_skip": "[HTMLRender] opaque flatten skip: {e}",
   "log.htmlrender.mermaid_unavailable": "[HTMLRender] Mermaid block replaced with a terminal notice: {e}"
