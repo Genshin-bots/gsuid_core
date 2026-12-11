@@ -449,7 +449,10 @@ def test_prepare_video_without_image_support_never_extracts_frames() -> None:
         assert "无法读取该视频内容" in out[0]
 
 
-def test_image_normalization_animation_and_model_adaptation() -> None:
+def test_image_normalization_animation_and_model_adaptation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     """图片转码、动图合成与分帧拼图、跨模型图片互转不原地改写及失效图剥除。"""
     from pydantic_ai.messages import ImageUrl, ModelRequest, BinaryContent, ToolReturnPart, UserPromptPart
 
@@ -621,6 +624,167 @@ def test_image_normalization_animation_and_model_adaptation() -> None:
     assert _strip_remote_images_from_history([history_req], include_inline=True) == 1
     assert isinstance(history_req.parts[0], UserPromptPart)
     assert list(history_req.parts[0].content) == ["用户提问", "[图片已失效，无法再显示]"]
+
+    # html_render 自定义字体注册：懒加载、多插件增量共存、多字重、重建重放、参数守卫与真实渲染冒烟
+    from gsuid_core.utils import html_render as hr_mod
+
+    assert hr_mod._font_families("TestBody", ["TestTitle", "sans-serif", "TestBody"]) == [
+        "TestTitle",
+        "TestBody",
+        "MiSans",
+        "Twemoji Mozilla",
+    ]
+
+    with monkeypatch.context() as mp:
+        created_renderers: list[object] = []
+        registered_calls: list[tuple[int, bytes, str | None, float | None, str | None]] = []
+
+        class _StubFontRenderer:
+            def __init__(self, *, cache_max_bytes: int | None = None) -> None:
+                _ = cache_max_bytes
+                self.instance_id = len(created_renderers)
+                created_renderers.append(self)
+
+            def register_font(
+                self,
+                data: bytes,
+                *,
+                name: str | None = None,
+                weight: float | None = None,
+                style: str | None = None,
+                subset_of: str | None = None,
+                generic: str | None = None,
+            ) -> list[dict[str, object]]:
+                _ = (subset_of, generic)
+                if data == b"CORRUPT":
+                    raise ValueError("Unsupported font format")
+                registered_calls.append((self.instance_id, data, name, weight, style))
+                if name is None and data == b"EMBEDDED_MISANS":
+                    return [{"name": "MiSans", "faces": []}]
+                if name is None and data in {b"FONT_REG_V1", b"OTHER_EMBEDDED"}:
+                    return [{"name": "TestFont", "faces": []}]
+                return []
+
+        mp.setattr(hr_mod, "_RendererCls", _StubFontRenderer)
+        mp.setattr(hr_mod, "_PYTAKUMI_AVAILABLE", True)
+        mp.setattr(hr_mod, "_renderer", None)
+        mp.setattr(hr_mod, "_renderer_ready", False)
+        mp.setattr(hr_mod, "_custom_fonts", {})
+
+        font_file = tmp_path / "test_regular.ttf"
+        font_file.write_bytes(b"FONT_REG_V1")
+
+        # 参数守卫（含 name=None 内嵌保留家族名拦截）
+        with pytest.raises(FileNotFoundError):
+            hr_mod.register_html_font(tmp_path / "missing.ttf", name="TestFont")
+        with pytest.raises(ValueError):
+            hr_mod.register_html_font(b"", name="TestFont")
+        with pytest.raises(ValueError):
+            hr_mod.register_html_font(b"DATA", name="   ")
+        with pytest.raises(ValueError):
+            hr_mod.register_html_font(b"DATA", name="MiSans")
+        with pytest.raises(ValueError):
+            hr_mod.register_html_font(b"EMBEDDED_MISANS")
+        with pytest.raises(ValueError):
+            hr_mod.register_html_font(b"DATA", name="TestFont", weight=0)
+        with pytest.raises(ValueError):
+            hr_mod.register_html_font(b"DATA", name="TestFont", weight=float("nan"))
+        with pytest.raises(ValueError):
+            hr_mod.register_html_font(b"DATA", name="TestFont", weight=True)
+
+        # 1) 初始化前懒注册（同族多字重）不提前实例化 Renderer
+        created_renderers.clear()
+        assert hr_mod.register_html_font(font_file, name="TestFont", weight=400, style="normal", plugin="plugin_a")
+        assert hr_mod.register_html_font(
+            b"FONT_BOLD_V1", name="TestFont", weight=700, style="italic", plugin="plugin_a"
+        )
+        assert len(created_renderers) == 0
+
+        r0 = hr_mod._ensure_renderer()
+        assert len(created_renderers) == 1
+        custom_on_r0 = [(d, n, w, s) for rid, d, n, w, s in registered_calls if rid == 0 and n == "TestFont"]
+        assert custom_on_r0 == [
+            (b"FONT_REG_V1", "TestFont", 400.0, "normal"),
+            (b"FONT_BOLD_V1", "TestFont", 700.0, "italic"),
+        ]
+
+        # 2) 初始化后另一插件增量注册、大小写不敏感同字多归属共享、跨插件撞名拒绝覆盖
+        before_count = len(registered_calls)
+        assert hr_mod.register_html_font(b"FONT_REG_V1", name="testfont", weight=400, style="normal", plugin="plugin_b")
+        assert len(registered_calls) == before_count
+        shared_meta = [m for m in hr_mod.get_registered_html_fonts() if m.name == "TestFont" and m.weight == 400.0]
+        assert len(shared_meta) == 1 and shared_meta[0].plugins == ("plugin_a", "plugin_b")
+
+        # name=None 内嵌同家族名同内容也能合并归属；内嵌同名异内容则按跨插件冲突拦截
+        assert hr_mod.register_html_font(b"FONT_REG_V1", weight=400, style="normal", plugin="plugin_c") is True
+        assert hr_mod.register_html_font(b"OTHER_EMBEDDED", weight=400, style="normal", plugin="plugin_d") is False
+        assert (
+            hr_mod.register_html_font(b"CONFLICT_BOLD", name="testfont", weight=700, style="italic", plugin="plugin_b")
+            is False
+        )
+
+        assert hr_mod.register_html_font(b"FONT_NUM_V1", name="TestNum", plugin="plugin_b")
+        assert hr_mod._ensure_renderer() is r0
+        assert (0, b"FONT_NUM_V1", "TestNum", None, None) in registered_calls
+
+        # 3) 损坏字体被拒绝且不污染注册表；同归属换新字节触发重建更新
+        assert hr_mod.register_html_font(b"CORRUPT", name="BadFont", plugin="plugin_b") is False
+        assert hr_mod.register_html_font(b"CORRUPT", name="TestNum", plugin="plugin_b") is False
+        assert len(hr_mod.get_registered_html_fonts()) == 3
+        assert hr_mod.register_html_font(b"FONT_NUM_V2", name="TestNum", plugin="plugin_b") is True
+        assert hr_mod._ensure_renderer() is not r0
+
+        # 4) init_html_fontconfig 触发 force=True 重建时自动重放全部自定义字体
+        assert hr_mod.init_html_fontconfig() is True
+        latest_id = len(created_renderers) - 1
+        replayed = {
+            (d, n, w, s) for rid, d, n, w, s in registered_calls if rid == latest_id and n in {"TestFont", "TestNum"}
+        }
+        assert replayed == {
+            (b"FONT_REG_V1", "TestFont", 400.0, "normal"),
+            (b"FONT_BOLD_V1", "TestFont", 700.0, "italic"),
+            (b"FONT_NUM_V2", "TestNum", None, None),
+        }
+
+        # 5) 卸载单个插件：独享字体注销，共享字体因仍有其他归属而保留；全部卸载后才移除
+        assert hr_mod.unregister_html_fonts("plugin_a") == 2
+        remaining_after_a = {(m.name, m.weight, m.plugins) for m in hr_mod.get_registered_html_fonts()}
+        assert remaining_after_a == {
+            ("TestFont", 400.0, ("plugin_b", "plugin_c")),
+            ("TestNum", None, ("plugin_b",)),
+        }
+        r_after_a = hr_mod._ensure_renderer()
+        assert hr_mod.unregister_html_fonts("plugin_c") == 1
+        # plugin_c 卸载时无字体被清空，不触发无谓重建
+        assert hr_mod._ensure_renderer() is r_after_a
+        assert hr_mod.unregister_html_fonts("plugin_b") == 2
+        assert hr_mod.get_registered_html_fonts() == ()
+        hr_mod._ensure_renderer()
+        final_id = len(created_renderers) - 1
+        final_names = {n for rid, _d, n, _w, _s in registered_calls if rid == final_id}
+        assert "TestNum" not in final_names and "TestFont" not in final_names
+
+    # 6) 真实 pytakumi 端到端冒烟：注册内置字体字节到虚拟家族名并经 render_html_to_bytes 渲染 PNG
+    with monkeypatch.context() as mp:
+        mp.setattr(hr_mod, "_renderer", None)
+        mp.setattr(hr_mod, "_renderer_ready", False)
+        mp.setattr(hr_mod, "_custom_fonts", {})
+        assert hr_mod.register_html_font(
+            hr_mod._FONT_PATH,
+            name="TestSmokeFamily",
+            weight=700,
+            style="italic",
+            plugin="test_smoke",
+        )
+        png_out = asyncio.run(
+            hr_mod.render_html_to_bytes(
+                '<div style="font-family:TestSmokeFamily;font-weight:700;font-style:italic">测试标题 123</div>',
+                max_width=240,
+                font_families=["TestSmokeFamily"],
+            )
+        )
+        assert png_out.startswith(b"\x89PNG\r\n\x1a\n") and len(png_out) > 100
+        assert hr_mod.unregister_html_fonts("test_smoke") == 1
 
 
 def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.MonkeyPatch) -> None:

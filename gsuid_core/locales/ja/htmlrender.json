@@ -3,6 +3,9 @@
   "log.htmlrender.renderer_initialization": "[HTMLRender] レンダラーの初期化に失敗: {e}",
   "log.htmlrender.renderer_initialized": "[HTMLRender] レンダラー初期化成功、フォント: {fonts}",
   "log.htmlrender.font_register_failed": "[HTMLRender] フォント登録に失敗: {e}",
+  "log.htmlrender.custom_font_registered": "[HTMLRender] カスタムフォントを登録しました: {name} (プラグイン: {plugin})",
+  "log.htmlrender.custom_font_unregistered": "[HTMLRender] プラグイン {plugin} のカスタムフォントを {count} 件解除しました",
+  "log.htmlrender.font_name_conflict": "[HTMLRender] フォント名 '{name}' は既に [{existing_plugins}] により別ファイルで登録されているため、{plugin} からの上書きをスキップしました（プラグイン接頭辞の使用を推奨）",
   "log.htmlrender.auto_send_fallback": "レンダリング画像の自動送信に失敗、リソース登録へフォールバック: {e}",
   "log.htmlrender.opaque_flatten_skip": "[HTMLRender] 不透明フラット化をスキップ: {e}",
   "log.htmlrender.mermaid_unavailable": "[HTMLRender] Mermaid ブロックを端末風の警告に置き換えました: {e}"
