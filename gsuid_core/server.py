@@ -52,6 +52,7 @@ from gsuid_core.plugin_registry import (
     compare_plugin_version,
     is_loadable_plugin_dir,
 )
+from gsuid_core.plugin_package_finder import install_plugin_package_finder
 from gsuid_core.utils.plugins_config.gs_config import core_plugins_config
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -282,6 +283,8 @@ class GsServer:
 
     def __init__(self):
         if not self.is_initialized:
+            # 嵌套插件的 plugins.<目录> 中间包不经过正常 import，插件内 from .. 需要它
+            install_plugin_package_finder({"plugins": PLUGIN_PATH, "buildin_plugins": BUILDIN_PLUGIN_PATH})
             self.active_ws: Dict[str, WebSocket] = {}
             self.active_bot: Dict[str, _Bot] = {}
             self.is_initialized = True
@@ -331,13 +334,7 @@ class GsServer:
                         _p = f"{plugin_parent}.{name1}.{name2}.{sub_plugin.name}"
                     else:
                         _p = f"{plugin_parent}.{name1}.{sub_plugin.name}"
-                    module_list.append(
-                        (
-                            f"{_p}",
-                            plugin_path,
-                            "module",
-                        )
-                    )
+                    module_list.append((_p, plugin_path, "module"))
         return module_list
 
     @staticmethod
@@ -404,7 +401,10 @@ class GsServer:
 
                 # 统一添加路径
                 if plugin_path.exists():
-                    sys.path.append(str(plugin.parent))
+                    plugin_parent_path = str(plugin.parent)
+                    if plugin_parent_path not in _added_paths:
+                        _added_paths.add(plugin_parent_path)
+                        sys.path.append(plugin_parent_path)
 
                 # 检查依赖
                 pyproject = plugin / "pyproject.toml"
