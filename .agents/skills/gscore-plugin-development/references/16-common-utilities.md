@@ -286,7 +286,7 @@ from gsuid_core.utils.image.image_tools import (
 from gsuid_core.utils.image.convert import convert_img
 from gsuid_core.utils.fonts.fonts import core_font
 from gsuid_core.utils.html_render import (
-    render_html_to_bytes, render_md_to_bytes, render_text_to_bytes,
+    register_html_font, render_html_to_bytes, render_md_to_bytes, render_text_to_bytes,
 )
 
 # —— 通用工具 ——

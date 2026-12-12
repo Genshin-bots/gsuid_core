@@ -379,9 +379,16 @@ def test_detached_turn_scope_isolates_turn_and_outbound() -> None:
     asyncio.run(_verify_scheduler_isolation())
 
 
-def test_convert_message_link_image_to_base64_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
-    """link:// 图片按 base64 模式转换时，首次下载与缓存命中均须带 base64:// 前缀。"""
+def test_inbound_image_link_conversion_and_video_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """link:// 图片按 base64 模式转换（首次下载与缓存命中）；无 image 能力时视频不抽帧。"""
+    from pydantic_ai.messages import BinaryContent
+
     from gsuid_core import segment
+    from gsuid_core.ai_core.multimodal.openai_files import video_delivery_mode
+    from gsuid_core.ai_core.multimodal.inbound_prepare import (
+        InboundMediaContext,
+        prepare_video_content,
+    )
 
     @dataclass(frozen=True)
     class _Stub:
@@ -411,17 +418,6 @@ def test_convert_message_link_image_to_base64_prefix(monkeypatch: pytest.MonkeyP
     assert first == [Message(type="image", data=expected)]
     assert second == [Message(type="image", data=expected)]
     assert calls == ["https://example.invalid/sample.png"]
-
-
-def test_prepare_video_without_image_support_never_extracts_frames() -> None:
-    """模型未声明 image 能力时，视频投喂与超限回退均不得抽帧，须返回文本占位。"""
-    from pydantic_ai.messages import BinaryContent
-
-    from gsuid_core.ai_core.multimodal.openai_files import video_delivery_mode
-    from gsuid_core.ai_core.multimodal.inbound_prepare import (
-        InboundMediaContext,
-        prepare_video_content,
-    )
 
     for prov in ("openai", "gemini", "anthropic"):
         assert video_delivery_mode(supports_video=False, supports_image=False, provider=prov) == "unavailable"

@@ -805,6 +805,7 @@ def _prepare_reload(plugin_name: str) -> tuple[PluginKindMeta | None, list[tuple
 
 def _detach_plugin_registrations(plugin_name: str) -> tuple[Optional[int], list[_DefHook]]:
     """断流并清理插件在全局单例上的注册，保留 sys.modules 与 meta 别名供旧 shutdown 执行。"""
+    from gsuid_core.utils.html_render import unregister_html_fonts
     from gsuid_core.utils.backup.hints import unregister_backup_paths
 
     sv_names_to_del = [sv_name for sv_name, sv in SL.lst.items() if sv.self_plugin_name == plugin_name]
@@ -824,7 +825,9 @@ def _detach_plugin_registrations(plugin_name: str) -> tuple[Optional[int], list[
     for plugins in plugins_to_del:
         if plugins.name:
             unregister_backup_paths(plugins.name)
+            unregister_html_fonts(plugins.name)
     unregister_backup_paths(plugin_name)
+    unregister_html_fonts(plugin_name)
     from gsuid_core.utils.database.bind import iter_database_binds
 
     for bind in iter_database_binds(include_core=False):
