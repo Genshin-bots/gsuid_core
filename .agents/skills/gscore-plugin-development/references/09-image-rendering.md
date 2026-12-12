@@ -8,7 +8,7 @@ GsCore 中**首选 PIL 直接绘图**——可控、轻量、无外部依赖、�
 | 档位 | 库 | 适用场景 | 主要缺点 |
 |------|----|---------|---------|
 | **① PIL（首选）** | `Pillow` + `gsuid_core.utils.image.image_tools` | 角色面板 / 卡片 / 排行榜 / 半结构化展示 | 排版手写、长文本麻烦 |
-| **② pytakumi（推荐）** | `gsuid_core.utils.html_render.render_html_to_bytes / render_md_to_bytes` | Markdown 报告 / 表格 / 简单 HTML | 不能跑 JS、非完整浏览器 CSS |
+| **② pytakumi（推荐）** | `gsuid_core.utils.html_render.render_html_to_bytes / render_md_to_bytes`；自定义字体用 `register_html_font`（§9.3.1） | Markdown 报告 / 表格 / 简单 HTML | 不能跑 JS、非完整浏览器 CSS |
 | **③ playwright（兜底）** | `playwright.async_api.async_playwright` | 需要 JS / Plotly / ECharts / 图表交互的复杂可视化 | 启动重、依赖 chromium、首次需 `playwright install` |
 
 > **决策口诀**：
@@ -136,6 +136,8 @@ async def render_card(html: str) -> bytes:
 - 传入 `plugin` 后，热重载仅移除本插件归属，最后一个持有者清理后才重建；卸载插件不会 unload 运行中的代码，字体随进程重启释放。多插件共用同一字体时应各自登记，不要跨插件隐式依赖。
 - 禁止使用框架保留名 `MiSans`、`Mono`、`Twemoji Mozilla`，也不能用 CSS 通用族名 `sans-serif` / `serif` / `monospace`（`name=None` 时同样校验内嵌家族名）。
 - 返回 `False` 表示字体无法解析、与其他插件撞键异字节或 pytakumi 缺失；保留名、通用族名与非法参数抛 `ValueError`。
+- `font_families` 同样适用于 `render_md_to_bytes` / `render_text_to_bytes`；`get_registered_html_fonts()` 可查看当前注册表。
+- 字体文件随插件包分发（放插件目录，不要放 `data/` 或临时目录）；通常无需手动 `unregister_html_fonts()`，热重载会按 `plugin` 自动注销。
 
 ## 9.4 playwright 范式（兜底）
 

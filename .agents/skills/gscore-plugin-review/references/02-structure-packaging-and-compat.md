@@ -49,7 +49,7 @@ GsCore 在 [server.py](../../../../gsuid_core/server.py) 的 `check_pyproject()`
 
 ## 2.4 Core 版本要求与跨平台兼容
 
-1. **最低 Core 版本核实（P2）**：检查插件用到的较新框架能力（如 `pytakumi` 的 `root_max_width` / `allow_refit`、`AgentNode`、`with_read_session`、`register_backup_path`、`register_plugin_page`、`on_meta`），核对 README 标注的 `gsuid_core` 最低版本是否属实；对可选新能力（如 `register_backup_path`）建议做 `ImportError` 优雅跳过。
+1. **最低 Core 版本核实（P2）**：检查插件用到的较新框架能力（如 `pytakumi` 的 `root_max_width` / `allow_refit` / `register_html_font`、`AgentNode`、`with_read_session`、`register_backup_path`、`register_plugin_page`、`on_meta`），核对 README 标注的 `gsuid_core` 最低版本是否属实；对可选新能力（如 `register_backup_path`、`register_html_font`）建议做 `ImportError` 优雅跳过。
 2. **Windows / Linux 跨平台兼容（P1）**：
    - 路径拼接一律用 `pathlib.Path`（禁硬编码 `/` 或 `\` 字符串拼接）；
    - 读写文本文件显式指定 `encoding="utf-8"`（Windows 默认 GBK 会崩）；

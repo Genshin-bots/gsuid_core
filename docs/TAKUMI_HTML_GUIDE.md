@@ -365,8 +365,9 @@ font-family: "MiSans", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-se
 
 项目封装会自动把 `MiSans` 加入 `font_families`，但 CSS 里也建议显式写上。
 
-共享 Renderer **只**注册这一张 VF，且 **不传** `weight=`（否则整张钉死）。
+共享 Renderer 的中文主脸**只**注册这一张 VF，且 **不传** `weight=`（否则整张钉死）。
 不要同时注册 `MiSans-Bold.ttf` 为 `"MiSans"`，否则 700 档会被静态面短路。
+插件自定义字体不影响内置脸，注册方式见 §7.5。
 
 ### 7.2 字重表（MiSans VF）
 
@@ -448,6 +449,9 @@ img = await render_html_to_bytes(
 - 多个插件共用同一字体文件时应各自调用 `register_html_font(..., plugin=...)`，不要隐式依赖其他插件；框架按引用计数共享一份注册，仅最后一方热重载后清理。
 - 热重载会自动清理本插件归属；卸载插件不会 unload 运行中的代码，字体随进程重启释放。
 - 返回 `False` 表示字体无法解析、与其他插件撞键异字节或 pytakumi 缺失；保留名、通用族名与非法参数抛 `ValueError`。
+- `font_families` 同样适用于 `render_md_to_bytes` / `render_text_to_bytes`。
+- `get_registered_html_fonts()` 可查看当前注册表；通常不需要手动调 `unregister_html_fonts()`，热重载会按 `plugin` 自动注销。
+- 字体文件随插件包分发（放插件目录，不要放 `data/` 或临时目录）。
 - 静态拆分字重按同一 `name` 分别传 `weight` 与 `style`（`normal` / `italic` / `oblique`）；可变字体不传 `weight`。
 - 多个自定义字体叠加时通过 `font_families=[...]` 指定回退顺序，末尾仍自动保底 `MiSans` 与 `Twemoji Mozilla`。
 
@@ -661,6 +665,7 @@ async def render_card(title: str, lines: list[str]) -> bytes:
 
 - [ ] 是否通过 `render_html_to_bytes` / `render_html_to_image` 渲染，而不是裸调 pytakumi？
 - [ ] 中文字体栈是否包含 `MiSans`，字重落在 `150–700`（正文 400、小标题 600、主标题/大数字 700；勿写 800/900）？
+- [ ] 使用自定义字体时，是否在插件加载阶段 `register_html_font(..., plugin=插件名)`，并在渲染时通过 `font_families` 指定回退栈？
 - [ ] 是否**禁用**了 Takumi 不支持的 `:first-child` / `:last-child`，改用 `gap` 或相邻兄弟选择器 `+`？
 - [ ] 横排 flex 行中，左侧键名/标签/图标外框是否显式写了 `flex: none; white-space: nowrap`（防中文两字竖排挤压）？
 - [ ] 卡片内部是否有 `padding: 20px 22px`，纵向堆叠容器是否设了 `display: flex; flex-direction: column; gap: 16px`？
@@ -674,6 +679,7 @@ async def render_card(title: str, lines: list[str]) -> bytes:
 ## 11. 相关代码与测试
 
 - 渲染封装：`gsuid_core/utils/html_render/__init__.py`
+- 自定义字体注册与渲染冒烟：`tests/test_html_render_fonts.py`
 - SVG 图表缩放与文字提升：`gsuid_core/utils/html_render/svg_chart_rewrite.py`
 - Mermaid 矢量转换：`gsuid_core/utils/html_render/mermaid_ink.py`
 - 声明式图表原语：`gsuid_core/ai_core/buildin_tools/chart_svg.py`
