@@ -423,27 +423,31 @@ emoji（☔⚠📌 等）走 `Twemoji Mozilla` 回退脸；图标仍优先 `icon
 
 ### 7.5 插件注册自定义字体
 
-插件需要专用字体时，调用 `register_html_font` 向共享渲染器增量注册，不要裸调 `pytakumi` 或私有 `_ensure_renderer`。
+插件需要专用字体时，调用 `register_html_font` 向共享渲染器增量注册，不要裸调 `pytakumi` 或私有 `_ensure_renderer`。该接口是新增能力，需要兼容旧 Core 时先 `try/except ImportError` 探测。
 
 ```python
 from pathlib import Path
 from gsuid_core.utils.html_render import register_html_font, render_html_to_bytes
 
-register_html_font(Path("assets/Brand-Regular.ttf"), name="BrandSans", weight=400, style="normal", plugin="MyPlugin")
-register_html_font(Path("assets/Brand-Bold.ttf"), name="BrandSans", weight=700, style="normal", plugin="MyPlugin")
+FONT_DIR = Path(__file__).resolve().parent / "assets"
+register_html_font(FONT_DIR / "Brand-Regular.ttf", name="MyPlugin-BrandSans", weight=400, style="normal", plugin="MyPlugin")
+register_html_font(FONT_DIR / "Brand-Bold.ttf", name="MyPlugin-BrandSans", weight=700, style="normal", plugin="MyPlugin")
 
 img = await render_html_to_bytes(
     html,
     max_width=800,
-    font_families=["BrandSans"],
+    font_families=["MyPlugin-BrandSans"],
 )
 ```
 
 约束：
 
-- 不可用保留名 `MiSans`、`Mono`、`Twemoji Mozilla` 覆盖框架内置字体（`name=None` 同样校验内嵌家族名）。
-- 建议为自定义 `name` 加插件前缀（如 `MyPlugin-Sans`）。不同插件用相同名称（大小写不敏感）注册不同字体文件时，框架会拒绝覆盖既有字体并打 warning。
-- 多个插件共用同一字体文件时应各自调用 `register_html_font(..., plugin=...)`，不要隐式依赖其他插件；框架按引用计数共享一份注册，仅在最后一方卸载后清理。
+- 不可用保留名 `MiSans`、`Mono`、`Twemoji Mozilla`，也不能用 CSS 通用族名 `sans-serif` / `serif` / `monospace`；`name=None` 时会校验字体内嵌家族名。
+- `plugin` 必须与 `Plugins(name=...)` 或插件目录名一致，否则热重载无法按名注销；建议为自定义 `name` 加插件前缀（如 `MyPlugin-Sans`）。
+- 不同插件在同一 `(name, weight, style)` 下注册不同字体文件时，框架会拒绝覆盖既有字体并打 warning；同族不同字重/样式可以共存。
+- 多个插件共用同一字体文件时应各自调用 `register_html_font(..., plugin=...)`，不要隐式依赖其他插件；框架按引用计数共享一份注册，仅最后一方热重载后清理。
+- 热重载会自动清理本插件归属；卸载插件不会 unload 运行中的代码，字体随进程重启释放。
+- 返回 `False` 表示字体无法解析、与其他插件撞键异字节或 pytakumi 缺失；保留名、通用族名与非法参数抛 `ValueError`。
 - 静态拆分字重按同一 `name` 分别传 `weight` 与 `style`（`normal` / `italic` / `oblique`）；可变字体不传 `weight`。
 - 多个自定义字体叠加时通过 `font_families=[...]` 指定回退顺序，末尾仍自动保底 `MiSans` 与 `Twemoji Mozilla`。
 

@@ -73,6 +73,14 @@ _RESERVED_FONT_NAMES: frozenset[str] = frozenset(
 _GENERIC_FONT_NAMES: frozenset[str] = frozenset({"sans-serif", "serif", "monospace"})
 
 
+def _validate_font_name(name: str) -> None:
+    lowered = name.lower()
+    if lowered in _RESERVED_FONT_NAMES:
+        raise ValueError(f"Font name '{name}' is reserved for built-in renderer fonts")
+    if lowered in _GENERIC_FONT_NAMES:
+        raise ValueError(f"Font name '{name}' is a CSS generic family and cannot be registered")
+
+
 @dataclass(frozen=True, slots=True)
 class RegisteredHtmlFont:
     """已注册的自定义 HTML 字体只读元数据。"""
@@ -256,9 +264,12 @@ def _ensure_renderer(
             except Exception as e:
                 logger.exception(t("log.htmlrender.font_register_failed", e=e))
 
-        for entry in _custom_fonts.values():
+        for key, entry in list(_custom_fonts.items()):
             if _apply_custom_font(r, entry):
                 registered.append(entry.name or entry.sha256[:8])
+            else:
+                # 应用失败即二进制不可用，移出注册表避免长期谎报。
+                del _custom_fonts[key]
 
         if extra_fonts:
             for data, name in extra_fonts:
@@ -289,10 +300,11 @@ def register_html_font(
 ) -> bool:
     """向共享 HTML 渲染器增量注册自定义字体（支持 TTF / OTF / WOFF / WOFF2 / TTC）。
 
-    - 多插件共存：同字同内容多归属引用计数共享；跨插件同名异字拒绝覆盖并告警。
+    - 多插件共存：同字同内容多归属共享；跨插件同 ``(name, weight, style)`` 异字节拒绝覆盖并告警。
     - 同族多字重/样式：可对同一 ``name`` 分别传入不同 ``weight`` / ``style``。
-    - 幂等与重放：按大小写不敏感 ``(name, weight, style)`` 去重；重建时自动重放。
-    - 生命周期：传入 ``plugin`` 后，热重载/卸载仅移除该插件归属，无剩余归属才注销。
+    - 幂等与重放：按大小写不敏感 ``(name, weight, style)`` 去重；渲染器重建时自动重放。
+    - 生命周期：``plugin`` 须与 ``Plugins(name=...)`` 或插件目录名一致，热重载才可按名注销归属。
+    - 返回 ``False`` 表示字体无法解析、跨插件撞键异字节或 pytakumi 缺失；非法参数抛 ``ValueError``。
     """
     if isinstance(font, bytes):
         data = font
@@ -310,8 +322,7 @@ def register_html_font(
         normalized_name = name.strip()
         if not normalized_name:
             raise ValueError("Font name must not be empty")
-        if normalized_name.lower() in _RESERVED_FONT_NAMES:
-            raise ValueError(f"Font name '{normalized_name}' is reserved for built-in renderer fonts")
+        _validate_font_name(normalized_name)
 
     normalized_weight: float | None = None
     if weight is not None:
@@ -322,7 +333,7 @@ def register_html_font(
     if style is not None and style not in _VALID_FONT_STYLES:
         raise ValueError(f"Font style must be one of normal/italic/oblique, got {style!r}")
 
-    normalized_plugin = plugin.strip() or None if plugin is not None else None
+    normalized_plugin = (plugin.strip() or None) if plugin is not None else None
 
     if not _PYTAKUMI_AVAILABLE or _RendererCls is None:
         return False
@@ -337,8 +348,7 @@ def register_html_font(
             return False
         already_probed = True
         for fam_name in embedded:
-            if fam_name.lower() in _RESERVED_FONT_NAMES:
-                raise ValueError(f"Font family '{fam_name}' is reserved for built-in renderer fonts")
+            _validate_font_name(fam_name)
         if len(embedded) == 1:
             canonical_key_name = embedded[0].lower()
             display_name = embedded[0]
@@ -395,11 +405,15 @@ def register_html_font(
                 _custom_fonts[key] = entry
             else:
                 # 同归属热更新：先校验新字节再重建，避免损坏字体破坏既有渲染器。
+                # 全量重建会清空 glyph cache，仅在同键换字节时发生。
                 if not already_probed and not _apply_custom_font(_RendererCls(), entry):
                     return False
                 _custom_fonts[key] = entry
                 _ensure_renderer(force=True)
         else:
+            # 渲染器尚未创建：先一次性解析校验，坏字体不进入注册表。
+            if not already_probed and not _apply_custom_font(_RendererCls(), entry):
+                return False
             _custom_fonts[key] = entry
 
         logger.debug(
@@ -413,7 +427,10 @@ def register_html_font(
 
 
 def unregister_html_fonts(plugin: str) -> int:
-    """移除指定插件的字体归属；仅当某字体无剩余归属时注销并标记懒重建。"""
+    """移除指定插件的字体归属；仅当某字体无剩余归属时注销并标记懒重建。
+
+    框架在热重载分流阶段调用；卸载插件不会 unload 运行中的代码，重启后才随进程释放。
+    """
     global _renderer, _renderer_ready
 
     normalized_plugin = plugin.strip()
@@ -457,7 +474,7 @@ def unregister_html_fonts(plugin: str) -> int:
 
 
 def get_registered_html_fonts() -> tuple[RegisteredHtmlFont, ...]:
-    """返回当前已注册自定义字体的只读元数据快照。"""
+    """返回当前已注册自定义字体的只读元数据快照（供诊断 / 管理端展示）。"""
     with _renderer_lock:
         return tuple(entry.to_public() for entry in _custom_fonts.values())
 
