@@ -80,6 +80,12 @@ await bot.send(MessageSegment.record("base64://..."))
 await bot.send(MessageSegment.video("https://example.com/video.mp4"))
 ```
 
+> **群聊命令回复的自动 `@` 与引用**：框架配置提供「命令回复时@发送人」（`ReplyWithMention`）和
+> 「命令回复时引用原消息」（`ReplyWithQuote`）开关（默认关闭，仅对群聊命令回复生效）。
+> 插件无需为此硬编码 `at_sender=True`；若插件已显式传 `at_sender=True`、携带 `@触发者` 或
+> 携带 `reply` / `reply_id` 段，框架会自动去重且不覆盖原内容，也不修改传入的 `Message` 对象。
+> `markdown` / `buttons` / 原生 `node` 等非纯图文帧不自动装饰；合并转发拆成多帧时仅装饰首帧。
+
 ## 3.3 **强烈推荐：用 `bot.send_option` 发选项 / 按钮**
 
 只要消息后面跟着的是"用户该如何接着发"的选项，**首选 `bot.send_option`** 而不是

@@ -70,12 +70,18 @@ class Bot:
     instances: Dict[str, "Bot"] = {}           # 单轮交互实例
     mutiply_instances: Dict[str, "Bot"] = {}   # 多轮交互实例
     mutiply_map: Dict[str, str] = {}
-    def __init__(self, bot: _Bot, ev: Event):
+    def __init__(self, bot: _Bot, ev: Event, *, is_command: bool = False):
         self.bot = bot                # 底层 _Bot
         self.ev = ev                  # 当前事件
         self.bot_id = ev.bot_id
         self.bot_self_id = ev.bot_self_id
+        self._is_command = is_command # 仅命令触发器（handler command_triggers）传 True
 ```
+
+> **命令回复装饰边界**：`SP_CONIFG` 的 `ReplyWithMention` / `ReplyWithQuote` 开关仅在
+> `Bot(..., is_command=True)` 的群聊 `send()` 路径生效（且排除 `proactive=True` 与非
+> `"command"` 的 `speech_channel`）。AI 对话、主动播报、订阅推送、`on_message`、`on_meta`、
+> 控制台代发及 `Bot.target_send()` 一律不触发自动装饰。
 
 | 关键方法 | 说明 |
 |----------|------|

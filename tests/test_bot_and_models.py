@@ -17,15 +17,18 @@ from PIL import Image
 
 from gsuid_core.bot import Bot, _Bot
 from tests._support import isolated_history
-from gsuid_core.models import Event
+from gsuid_core.models import Event, MessageSend, MessageReceive
 from gsuid_core.ai_core import delivery as ai_delivery
-from gsuid_core.segment import Message
+from gsuid_core.segment import Message, MessageSegment
 from gsuid_core.ai_core.persona.chat_style import (
     DEFAULT_CHAT_STYLE,
     _style_from,
     speech_shape_spec,
     resolve_chat_style,
 )
+from gsuid_core.utils.plugins_config.models import GsStrConfig, GsBoolConfig
+from gsuid_core.utils.plugins_config.gs_config import sp_config
+from gsuid_core.utils.plugins_config.sp_config import SP_CONIFG
 
 _SendPayload = Union[Message, List[Message], str, bytes, List[str]]
 
@@ -80,7 +83,7 @@ def _run(text: str, monkeypatch: pytest.MonkeyPatch, *, bubbles: Optional[int] =
     return [_plain_text(message) for message in _drive(text, monkeypatch, bubbles=bubbles)]
 
 
-def test_bot_wrapper_and_connection_states() -> None:
+def test_bot_wrapper_and_connection_states(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bot/_Bot 包装契约（§8）与连接留存窗、回执能力三态机。"""
     from gsuid_core.bot import BOT_RETAIN_TIMEOUT, BotConnectionState, RecallCapabilityState
 
@@ -107,6 +110,8 @@ def test_bot_wrapper_and_connection_states() -> None:
     assert low.recall_capability_state == RecallCapabilityState.SUPPORTED
     low._supports_recall = False
     assert low.recall_capability_state == RecallCapabilityState.UNSUPPORTED
+
+    _assert_reply_switches(monkeypatch)
 
 
 def test_chat_style_contract(tmp_path: Path) -> None:
@@ -807,3 +812,301 @@ def test_openai_auto_usage_stream_zero_placeholder_and_cumulative() -> None:
             DETECTED_CUMULATIVE_URLS.discard(inc_url)
 
     asyncio.run(_scenario())
+
+
+def _assert_reply_switches(monkeypatch: pytest.MonkeyPatch) -> None:
+    import gsuid_core.handler as handler_mod
+    from gsuid_core.sv import SL, SV, Plugins
+    from gsuid_core.trigger_index import reset_trigger_index
+
+    mention_cfg = SP_CONIFG["ReplyWithMention"]
+    quote_cfg = SP_CONIFG["ReplyWithQuote"]
+    assert isinstance(mention_cfg, GsBoolConfig) and mention_cfg.data is False
+    assert isinstance(quote_cfg, GsBoolConfig) and quote_cfg.data is False
+
+    live_mention: object = sp_config.get_config("ReplyWithMention")
+    live_quote: object = sp_config.get_config("ReplyWithQuote")
+    live_pos: object = sp_config.get_config("AtSenderPos")
+    assert isinstance(live_mention, GsBoolConfig)
+    assert isinstance(live_quote, GsBoolConfig)
+    assert isinstance(live_pos, GsStrConfig)
+
+    def _set_switches(*, mention: bool = False, quote: bool = False, pos: str = "消息最前") -> None:
+        monkeypatch.setattr(live_mention, "data", mention)
+        monkeypatch.setattr(live_quote, "data", quote)
+        monkeypatch.setattr(live_pos, "data", pos)
+
+    async def _send(
+        ev: Event,
+        message: list[Message],
+        metadata: Mapping[str, object] | None = None,
+        *,
+        is_command: bool = True,
+    ) -> list[Message]:
+        low = _Bot("ws-alpha")
+        waiter = asyncio.Event()
+        ev.task_event = waiter
+        await Bot(low, ev, is_command=is_command).send(message, extra_metadata=metadata)
+        send = await low.wait_task(ev.task_id, waiter)
+        assert send is not None and send.content is not None
+        return list(send.content)
+
+    async def _send_frames(
+        ev: Event,
+        message: list[Message],
+        *,
+        at_sender: bool = False,
+        is_command: bool = True,
+    ) -> list[list[Message]]:
+        captured: list[list[Message]] = []
+
+        def _capture(send: MessageSend) -> bytes:
+            captured.append(list(send.content) if send.content is not None else [])
+            return b""
+
+        low = _Bot("ws-alpha")
+        ev.task_event = asyncio.Event()
+        with monkeypatch.context() as context:
+            context.setattr("gsuid_core.bot.msgjson.encode", _capture)
+            await Bot(low, ev, is_command=is_command).send(message, at_sender=at_sender)
+        return captured
+
+    async def _main() -> None:
+        group_ev = Event(
+            bot_id="OneBot",
+            bot_self_id="900000001",
+            msg_id="mid_1",
+            user_type="group",
+            group_id="group_1",
+            user_id="100000001",
+            sender={"nickname": "测试用户A"},
+            user_pm=6,
+            real_bot_id="OneBot",
+            task_id="task_1",
+        )
+        direct_ev = Event(
+            bot_id="OneBot",
+            bot_self_id="900000001",
+            msg_id="mid_2",
+            user_type="direct",
+            group_id=None,
+            user_id="100000001",
+            sender={"nickname": "测试用户A"},
+            user_pm=6,
+            real_bot_id="OneBot",
+            task_id="task_2",
+        )
+        blank_ev = Event(
+            bot_id="OneBot",
+            bot_self_id="900000001",
+            msg_id="   ",
+            user_type="group",
+            group_id="group_1",
+            user_id="   ",
+            sender={"nickname": "测试用户A"},
+            user_pm=6,
+            real_bot_id="OneBot",
+            task_id="task_3",
+        )
+
+        with isolated_history(group_ev, direct_ev, blank_ev):
+            _set_switches(mention=False, quote=False, pos="消息最前")
+            sent = await _send(group_ev, [Message("text", "hi")])
+            assert [seg.type for seg in sent] == ["text", "group"]
+
+            _set_switches(mention=True, quote=False, pos="消息最前")
+            plain = Message("text", "hi")
+            sent = await _send(group_ev, [plain])
+            assert [seg.type for seg in sent] == ["at", "text", "group"]
+            assert sent[0].data == "100000001"
+            assert sent[1].data == "\nhi"
+            assert plain.data == "hi"
+
+            # 显式已 @ 触发者不重复；仅 @ 他人时仍补 @ 触发者
+            sent = await _send(group_ev, [Message("at", "100000001"), Message("text", "hi")])
+            assert [seg.type for seg in sent].count("at") == 1
+            sent = await _send(group_ev, [Message("at", "100000002"), Message("text", "hi")])
+            assert [seg.data for seg in sent if seg.type == "at"] == ["100000001", "100000002"]
+
+            sent = await _send(direct_ev, [Message("text", "hi")])
+            assert not any(seg.type in {"at", "reply"} for seg in sent)
+
+            # AtSenderPos 实时热改生效
+            _set_switches(mention=True, quote=False, pos="消息最后")
+            sent = await _send(group_ev, [Message("text", "hi")])
+            without_group = [seg for seg in sent if seg.type != "group"]
+            assert without_group[-1].type == "at"
+            assert without_group[0].data == "hi"
+
+            _set_switches(mention=True, quote=True, pos="消息最前")
+            sent = await _send(group_ev, [Message("text", "hi")])
+            reply_segs = [seg for seg in sent if seg.type == "reply"]
+            assert len(reply_segs) == 1 and reply_segs[0].data == "mid_1"
+            assert sent[0].type == "reply"
+            assert sent[2].data == "\nhi"
+
+            # 非命令通道（默认 Bot / 主动消息 / AI 人格 / 订阅广播 / target_send）一律不装饰
+            sent = await _send(group_ev, [Message("text", "hi")], is_command=False)
+            assert not any(seg.type in {"at", "reply"} for seg in sent)
+            for non_cmd_meta in (
+                {"proactive": True},
+                {"speech_channel": "persona"},
+                {"speech_channel": "plugin_broadcast"},
+                {"speech_channel": "tool_delivery"},
+            ):
+                sent = await _send(group_ev, [Message("text", "hi")], non_cmd_meta)
+                assert not any(seg.type in {"at", "reply"} for seg in sent)
+
+            ts_low = _Bot("ws-alpha")
+            ts_captured: list[list[Message]] = []
+
+            def _capture_ts(send: MessageSend) -> bytes:
+                ts_captured.append(list(send.content) if send.content is not None else [])
+                return b""
+
+            with monkeypatch.context() as context:
+                context.setattr("gsuid_core.bot.msgjson.encode", _capture_ts)
+                await Bot(ts_low, group_ev, is_command=True).target_send(
+                    [Message("text", "hi")],
+                    "group",
+                    group_ev.group_id,
+                    sender_id=group_ev.user_id,
+                )
+            ts_low.clear_send_queue()
+            assert len(ts_captured) == 1
+            assert not any(seg.type in {"at", "reply"} for seg in ts_captured[0])
+
+            # 已有显式 reply / reply_id 不覆盖，@ 插在其后
+            sent = await _send(group_ev, [Message("at", "100000001"), Message("text", "hi")])
+            assert [seg.type for seg in sent] == ["reply", "at", "text", "group"]
+            assert sent[0].data == "mid_1"
+
+            sent = await _send(group_ev, [Message("reply", "explicit"), Message("text", "hi")])
+            assert [seg.data for seg in sent if seg.type == "reply"] == ["explicit"]
+            assert [seg.type for seg in sent] == ["reply", "at", "text", "group"]
+            assert sent[2].data == "\nhi"
+
+            sent = await _send(group_ev, [Message("reply_id", "explicit_id"), Message("text", "hi")])
+            assert not any(seg.type == "reply" for seg in sent)
+            assert [seg.type for seg in sent] == ["reply_id", "at", "text", "group"]
+
+            # 含 image_size 辅助段（图床模式）正常装饰；空白 sender_id/msg_id 不生成空段
+            sent = await _send(
+                group_ev,
+                [Message("image", "file://test.png"), Message("image_size", (640, 480))],
+            )
+            assert [seg.type for seg in sent] == ["reply", "at", "image", "image_size", "group"]
+
+            sent = await _send(blank_ev, [Message("text", "hi")])
+            assert not any(seg.type in {"at", "reply"} for seg in sent)
+
+            # 合并转发：拆帧只装饰首帧；原生 node 与 markdown 不装饰
+            monkeypatch.setattr("gsuid_core.bot.enable_forward", "全部拆成单独消息")
+            node = MessageSegment.node([Message("text", "a"), Message("text", "b")])
+            frames = await _send_frames(group_ev, [node])
+            assert len(frames) == 2
+            assert [seg.type for seg in frames[0]] == ["reply", "at", "text", "group"]
+            assert [seg.type for seg in frames[1]] == ["text", "group"]
+
+            frames = await _send_frames(group_ev, [node], at_sender=True)
+            assert len(frames) == 2
+            assert all(sum(seg.type == "at" for seg in frame) == 1 for frame in frames)
+            assert [seg.type for seg in frames[0]] == ["reply", "at", "text", "group"]
+            assert [seg.type for seg in frames[1]] == ["at", "text", "group"]
+
+            monkeypatch.setattr("gsuid_core.bot.enable_forward", "允许")
+            frames = await _send_frames(group_ev, [node])
+            assert len(frames) == 1
+            assert not any(seg.type in {"at", "reply"} for seg in frames[0])
+
+            frames = await _send_frames(group_ev, [Message("markdown", "# hi")])
+            assert len(frames) == 1
+            assert not any(seg.type in {"at", "reply"} for seg in frames[0])
+
+            # handle_event 端到端：命令触发器开启装饰，on_message 被动监听不装饰
+            sv_name = "TestReplyDecorateSV"
+            sv = SV.__new__(SV, sv_name)
+            sv.name = sv_name
+            sv.priority = 5
+            sv.pm = 6
+            sv.area = "ALL"
+            sv.enabled = True
+            sv.black_list = []
+            sv.white_list = []
+            sv.TL = {}
+            sv.self_plugin_name = sv_name
+            sv.plugins = Plugins(
+                name=sv_name,
+                prefix=[],
+                force_prefix=[],
+                allow_empty_prefix=True,
+                force=False,
+            )
+            e2e_sent: dict[str, list[Message]] = {}
+
+            async def _capture_e2e_send(target_bot: Bot, payload: str, slot: str) -> None:
+                captured: list[list[Message]] = []
+
+                def _cap(send: MessageSend) -> bytes:
+                    captured.append(list(send.content) if send.content is not None else [])
+                    return b""
+
+                with monkeypatch.context() as ctx:
+                    ctx.setattr("gsuid_core.bot.msgjson.encode", _cap)
+                    await target_bot.send(payload)
+                e2e_sent[slot] = captured[0]
+
+            @sv.on_fullmatch("测试回复装饰", block=True)
+            async def _on_cmd(cmd_bot: Bot, _ev: Event) -> None:
+                await _capture_e2e_send(cmd_bot, "命令回复", "cmd")
+
+            @sv.on_message()
+            async def _on_msg(msg_bot: Bot, _ev: Event) -> None:
+                await _capture_e2e_send(msg_bot, "被动监听", "msg")
+
+            async def _noop_count(*_args: object, **_kwargs: object) -> None:
+                return None
+
+            SL.lst[sv_name] = sv
+            reset_trigger_index()
+            ws = _Bot("ws-alpha")
+            e2e_ev = Event(
+                bot_id="OneBot",
+                bot_self_id="900000001",
+                msg_id="mid_e2e",
+                user_type="group",
+                group_id="group_1",
+                user_id="100000001",
+                WS_BOT_ID="ws-alpha",
+            )
+            try:
+                recv = MessageReceive(
+                    bot_id="OneBot",
+                    bot_self_id="900000001",
+                    msg_id="mid_e2e",
+                    user_type="group",
+                    group_id="group_1",
+                    user_id="100000001",
+                    sender={"nickname": "测试用户A"},
+                    user_pm=6,
+                    content=[Message("text", "测试回复装饰")],
+                )
+                with isolated_history(e2e_ev), monkeypatch.context() as ctx:
+                    ctx.setattr(handler_mod, "count_data", _noop_count)
+                    ctx.setattr(handler_mod, "_schedule_user_group_write", lambda *_a, **_kw: None)
+                    ctx.setattr(handler_mod, "_command_start", [])
+                    await handler_mod.handle_event(ws, recv)
+                    while not ws.queue.empty():
+                        task_ctx = ws.queue.get_nowait()
+                        await task_ctx.coro
+            finally:
+                ws.clear_send_queue()
+                SL.lst.pop(sv_name, None)
+                SL.plugins.pop(sv_name, None)
+                reset_trigger_index()
+
+            assert [seg.type for seg in e2e_sent["cmd"]] == ["reply", "at", "text", "group"]
+            assert e2e_sent["cmd"][0].data == "mid_e2e"
+            assert [seg.type for seg in e2e_sent["msg"]] == ["text", "group"]
+
+    asyncio.run(_main())

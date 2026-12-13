@@ -53,6 +53,7 @@ from gsuid_core.message_models import Button, ButtonType
 from gsuid_core.message_history import get_history_manager, node_items_to_history
 from gsuid_core.ai_core.outbound import get_outbound_image_label
 from gsuid_core.utils.image.image_tools import normalize_image_for_history
+from gsuid_core.utils.plugins_config.models import GsStrConfig, GsBoolConfig
 from gsuid_core.ai_core.command_aside.capture import (
     note_outbound,
     current_command_key,
@@ -63,6 +64,53 @@ from gsuid_core.utils.plugins_config.gs_config import (
 )
 
 at_sender_pos: str = sp_config.get_config("AtSenderPos").data
+
+_REPLY_SEGMENT_TYPES: frozenset[str] = frozenset({"reply", "reply_id"})
+_DECORATE_META_TYPES: frozenset[str] = frozenset({"group", "image_size"})
+_DECORATABLE_SEGMENT_TYPES: frozenset[str] = frozenset({"text", "image", "at", "reply", "reply_id"})
+
+
+def _sp_bool(key: str) -> bool:
+    item: object = sp_config.get_config(key)
+    return isinstance(item, GsBoolConfig) and item.data
+
+
+def _sp_str(key: str, default: str) -> str:
+    item: object = sp_config.get_config(key)
+    return item.data if isinstance(item, GsStrConfig) else default
+
+
+def _can_decorate_frame(frame: List[Message]) -> bool:
+    body = [seg for seg in frame if seg.type not in _DECORATE_META_TYPES]
+    return bool(body) and all(seg.type in _DECORATABLE_SEGMENT_TYPES for seg in body)
+
+
+def _decorate_reply_frame(
+    frame: List[Message],
+    *,
+    mention_user_id: str,
+    quote_msg_id: str,
+    mention_pos: str,
+) -> None:
+    """原地装饰命令回复帧，不修改调用方传入的 Message 对象。"""
+    if mention_user_id:
+        has_at = any(seg.type == "at" and str(seg.data) == mention_user_id for seg in frame)
+        if not has_at:
+            if mention_pos == "消息最后":
+                frame.append(MessageSegment.at(mention_user_id))
+            else:
+                at_index = 0
+                while at_index < len(frame) and frame[at_index].type in _REPLY_SEGMENT_TYPES:
+                    at_index += 1
+                frame.insert(at_index, MessageSegment.at(mention_user_id))
+                if at_index + 1 < len(frame) and frame[at_index + 1].type == "text":
+                    text_seg = frame[at_index + 1]
+                    if isinstance(text_seg.data, str) and text_seg.data and not text_seg.data[0].isspace():
+                        frame[at_index + 1] = Message("text", "\n" + text_seg.data)
+
+    if quote_msg_id:
+        frame.insert(0, Message("reply", quote_msg_id))
+
 
 button_row_num: int = bm_config.get_config("ButtonRow").data
 ism: List = bm_config.get_config("SendMDPlatform").data
@@ -374,6 +422,8 @@ class _Bot:
         task_event: Optional[asyncio.Event] = None,
         extra_metadata: Optional[Mapping[str, object]] = None,
         wait_recall: bool = False,
+        quote_msg_id: str = "",
+        auto_decorate: bool = False,
     ) -> Optional[List[str]]:
         try:
             # core_command 包初始化会 import SV，SV 再 import Bot。
@@ -690,14 +740,42 @@ class _Bot:
         _recall_echos: List[str] = []
         _recall_futs: List[asyncio.Future] = []
 
+        explicit_at = bool(at_sender and sender_id)
+        mention_target = sender_id.strip() if isinstance(sender_id, str) else ""
+        quote_id = quote_msg_id.strip() if auto_decorate and target_type == "group" else ""
+        auto_mention = (
+            auto_decorate
+            and target_type == "group"
+            and not explicit_at
+            and bool(mention_target)
+            and _sp_bool("ReplyWithMention")
+        )
+        auto_quote = (
+            bool(quote_id)
+            and _sp_bool("ReplyWithQuote")
+            and not any(seg.type in _REPLY_SEGMENT_TYPES for frame in message_result for seg in frame)
+        )
+        need_decorate = auto_mention or auto_quote
+        mention_pos = _sp_str("AtSenderPos", at_sender_pos) if (explicit_at or auto_mention) else at_sender_pos
+        decorated = False
+
         try:
             for mr in message_result:
                 logger.trace(t("log.bot.about_to_send"), messages=_truncate_for_log(mr))
-                if at_sender and sender_id:
-                    if at_sender_pos == "消息最后":
+                if explicit_at and sender_id:
+                    if mention_pos == "消息最后":
                         mr.append(MessageSegment.at(sender_id))
                     else:
                         mr.insert(0, MessageSegment.at(sender_id))
+
+                if need_decorate and not decorated and _can_decorate_frame(mr):
+                    _decorate_reply_frame(
+                        mr,
+                        mention_user_id=mention_target if auto_mention else "",
+                        quote_msg_id=quote_id if auto_quote else "",
+                        mention_pos=mention_pos,
+                    )
+                    decorated = True
 
                 if group_id:
                     mr.append(Message("group", group_id))
@@ -968,7 +1046,7 @@ class Bot:
     mutiply_instances: Dict[str, "Bot"] = {}
     mutiply_map: Dict[str, str] = {}
 
-    def __init__(self, bot: _Bot, ev: Event):
+    def __init__(self, bot: _Bot, ev: Event, *, is_command: bool = False):
         self.uid = ev.user_id if ev.user_id else "0"
         if ev.user_type != "direct":
             self.temp_gid = ev.group_id if ev.group_id else "0"
@@ -982,6 +1060,7 @@ class Bot:
         self.ev = ev
         self.bot_id = ev.bot_id
         self.bot_self_id = ev.bot_self_id
+        self._is_command: bool = is_command
         self.resp: List[Event] = []
         self.receive_tag = False
         self.mutiply_tag = False
@@ -1256,6 +1335,18 @@ class Bot:
                 self.instances.pop(self.session_id, None)
             return result
 
+    def _should_auto_decorate(self, extra_metadata: Optional[Mapping[str, object]]) -> bool:
+        """仅在命令触发器回复通道启用自动 @ / 引用，排除主动播报与非命令通道。"""
+        if not self._is_command:
+            return False
+        if extra_metadata is None:
+            return True
+        if "proactive" in extra_metadata and extra_metadata["proactive"] is True:
+            return False
+        if "speech_channel" in extra_metadata and extra_metadata["speech_channel"] != "command":
+            return False
+        return True
+
     async def send(
         self,
         message: Union[Message, List[Message], str, bytes, List[str]],
@@ -1264,6 +1355,7 @@ class Bot:
         wait_recall: bool = False,
     ) -> Optional[List[str]]:
         note_outbound(message)
+        auto_decorate = self._should_auto_decorate(extra_metadata)
         return await self.bot.target_send(
             message,
             self.ev.user_type,
@@ -1278,6 +1370,8 @@ class Bot:
             self.ev.task_event,
             extra_metadata=extra_metadata,
             wait_recall=wait_recall,
+            quote_msg_id=self.ev.msg_id if auto_decorate else "",
+            auto_decorate=auto_decorate,
         )
 
     async def ban(

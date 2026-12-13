@@ -1,6 +1,6 @@
 from typing import Dict
 
-from .models import GSC, GsIntConfig, GsStrConfig, GsListStrConfig
+from .models import GSC, GsIntConfig, GsStrConfig, GsBoolConfig, GsListStrConfig
 
 SP_CONIFG: Dict[str, GSC] = {
     "HelpMode": GsStrConfig(
@@ -14,6 +14,16 @@ SP_CONIFG: Dict[str, GSC] = {
         "消息@发送者的位置",
         "消息最前",
         ["消息最前", "消息最后"],
+    ),
+    "ReplyWithMention": GsBoolConfig(
+        "命令回复时@发送人",
+        "仅在群聊命令回复中生效，自动@命令触发者",
+        False,
+    ),
+    "ReplyWithQuote": GsBoolConfig(
+        "命令回复时引用原消息",
+        "仅在群聊命令回复中生效，自动引用触发命令的消息",
+        False,
     ),
     "SameUserEventCD": GsIntConfig(
         "启用同个人触发命令CD(0为不启用)",

@@ -780,7 +780,7 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
             if is_http:
                 _event.task_event = asyncio.Event()
 
-            bot = Bot(ws, _event)
+            bot = Bot(ws, _event, is_command=True)
 
             await count_data(event, trigger)
 
