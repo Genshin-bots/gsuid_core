@@ -131,6 +131,7 @@ class Message(Struct):
 
 NODE_MARK = "[合并转发]"
 NODE_MAX_DEPTH = 3
+NODE_MAX_MEDIA = 32
 
 
 def _one_node_item(item: object) -> Optional[Message]:
@@ -164,25 +165,37 @@ def normalize_node_items(data: object, depth: int = 0) -> List[Message]:
     return items
 
 
-def format_node_preview(items: List[Message], depth: int = 0) -> str:
+def format_node_preview(
+    items: List[Message],
+    depth: int = 0,
+    *,
+    media_ids: Optional[Dict[int, str]] = None,
+) -> str:
     """引用/展示用的合并转发摘要，内层 node 继续展开到深度上限."""
     lines: List[str] = [NODE_MARK]
-    _append_node_preview(lines, items, depth)
+    _append_node_preview(lines, items, depth, media_ids=media_ids)
     return "\n".join(lines)
 
 
-def _append_node_preview(lines: List[str], items: List[Message], depth: int) -> None:
-    for item in items:
+_NODE_MEDIA_LABELS: Dict[str, str] = {"image": "图片", "record": "语音", "video": "视频"}
+
+
+def _append_node_preview(
+    lines: List[str],
+    items: List[Message],
+    depth: int,
+    *,
+    media_ids: Optional[Dict[int, str]] = None,
+) -> None:
+    for idx, item in enumerate(items):
         if item.type == "text" and item.data is not None:
             text = str(item.data).strip()
             if text:
                 lines.append(text)
-        elif item.type == "image":
-            lines.append("[图片]")
-        elif item.type == "record":
-            lines.append("[语音]")
-        elif item.type == "video":
-            lines.append("[视频]")
+        elif item.type is not None and item.type in _NODE_MEDIA_LABELS:
+            label = _NODE_MEDIA_LABELS[item.type]
+            rid = media_ids[idx] if (depth == 0 and media_ids is not None and idx in media_ids) else ""
+            lines.append(f"[{label} {rid}]" if rid else f"[{label}]")
         elif item.type == "file":
             lines.append("[文件]")
         elif item.type == "node":
@@ -238,6 +251,8 @@ class Event(MessageReceive):
     meta_event_type: Optional[str] = None
     # 事件数据（adapter 下发的 data dict），普通消息为空 dict
     meta_event_data: Dict[str, Any] = {}
+    # 合并转发 node 内部媒体子项索引 -> RM 资源 ID（与顶层 image_id_list 隔离，防误触发单图逻辑）
+    node_media_ids: Dict[int, str] = {}
 
     def __hash__(self) -> int:
         """哈希：只基于会话标识字段，包含 WS_BOT_ID 与 bot_self_id 以区分不同 WS 连接和机器人账号。"""

@@ -143,12 +143,13 @@ Message("node", [
 ```
 
 - 进 `event.node`。**不要**把节点正文拼进顶层 `text`，否则会污染命令匹配。
+- core 会把 `node` 内的 `image`/`video`/`record` 自动登记到 `RM` 并写入 `event.node_media_ids`（单条上限 32 项），供 AI 读取，与顶层 `image_id_list` 隔离。
 - 平台只给 forward id 时，适配器先 `get_forward_msg` / 等价 API 展开再上报。
 - **内层还可以再套合并转发**：适配器按深度上限（建议 3）递归展开，扁平进**同一段**
   `node`；每进入一层先插一条 `text="[合并转发]"`。超深度或环只留标记，不再请求。
 - core 若仍收到嵌套 `type=node`，`normalize_node_items` 会同样展平。
 - 展开失败也至少报 `Message("node", [Message("text", "[合并转发]")])`。
-- 引用合并转发：`reply_id` + `reply="[合并转发]\\n..."` + `node` + 内部图片（`image`）。
+- 引用合并转发：`reply_id` + `reply="[合并转发]\\n..."` + `node`（内部媒体留在 `node` 内即可，无需再重复报顶层 `image`；旧适配器若仍重复报顶层 `image`，core 会自动去重）。
 
 ### `record` —— 语音
 

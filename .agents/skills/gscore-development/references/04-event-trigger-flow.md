@@ -37,6 +37,13 @@
 > 另：`msg_process` 里 @Bot 判定已做 str 归一化（`str(_msg.data) == str(event.bot_self_id)`）——
 > 适配器可能给 int 型 at 目标，不归一会让 @Bot 落进 at_list，下游「@的不是你」标注
 > （history_format / utils）会**反向压制**真正的 @Bot 消息。
+>
+> **合并转发媒体隔离（`ev.node_media_ids`）**：`msg_process` 将 `node` 展平后，通过 `register_node_media()`
+> 把内层 `image`/`video`/`record` 登记到 `RM`（单条上限 `NODE_MAX_MEDIA = 32`），结果写入
+> `ev.node_media_ids`（`{子项索引: resource_id}`）与历史 `metadata["node"][i]["resource_id"]`，
+> **禁止**混入顶层 `ev.image_id_list` / `ev.image_list`（避免干扰引用图切分、非惰性全量物化、
+> 图片记忆/表情收集及单图插件）。引用同群历史合并转发时，`_reuse_quoted_node_media_ids()` 按同源内容
+> （直链、`base64://`、`data:` 与 `bytes`）复用已有句柄并释放临时条目，并显式落库 `metadata["node_from_quote"]` 供线程视图区分归属（含仅 `@Bot` 无正文场景）。
 
 ## 4.2 触发器匹配（命令路径）
 

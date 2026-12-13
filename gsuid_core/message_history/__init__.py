@@ -12,6 +12,7 @@ from gsuid_core.message_history.manager import (
     MessageRecord,
     HistoryManager,
     get_history_manager,
+    register_node_media,
     node_items_to_history,
 )
 from gsuid_core.message_history.segments import (
@@ -25,6 +26,7 @@ __all__ = [
     "MessageRecord",
     "get_history_manager",
     "node_items_to_history",
+    "register_node_media",
     "segments_from_event",
     "segments_from_messages",
     "segments_preview",

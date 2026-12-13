@@ -289,7 +289,7 @@ step2  tools[] 完全不变（KV 前缀缓存零击穿）
 轮不下发其 schema，把保底实下发从 14 压到 ~12。两谓词都**连 `ctx.messages` 一起扫**（不只看
 `ev` 文本）——`web_fetch` 的 URL 常来自 `web_search_tool` 的**工具结果**，只看 `ev` 会在
 "search→fetch"时误隐藏（且 `visible_when` 同样作用于 `find_tools` 动态暴露，隐藏后现拉也救不回）。
-谓词一律**偏可见**。`read_video` 用 `context_has_video`：默认要有视频句柄且模型声明了 video。`find_tools` 召回后同一轮不再藏。详见 [`docs/AI_CORE_TOOL_RETRIEVAL_UPGRADE_20260619.md`](../../../AI_CORE_TOOL_RETRIEVAL_UPGRADE_20260619.md) §11。
+谓词一律**偏可见**。`read_image`（`context_has_image`）与 `read_video`（`context_has_video`）同时扫描顶层字段、上下文文本及合并转发 `ev.node_media_ids`；`read_video` 还要求模型声明 video，且 `find_tools` 召回后同一轮不再藏。`message_has_media_handles` 同样纳入 `ev.node_media_ids` 与 `ev.video_id_list`，防止群聊软唤醒转发媒体时误跳过工具检索。详见 [`docs/AI_CORE_TOOL_RETRIEVAL_UPGRADE_20260619.md`](../../../AI_CORE_TOOL_RETRIEVAL_UPGRADE_20260619.md) §11。
 
 > ⚠️ **约束**：`prepare` 每 step 对每个工具求值，`visible_when` 谓词**必须廉价、内存判定**，
 > 切忌每步查库/发网络。贵的前置条件走 L2 状态驱动（加载时判一次）。

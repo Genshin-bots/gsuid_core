@@ -166,6 +166,8 @@ def context_has_image(ctx: VisibilityScanCtx) -> bool:
         return True
     if ev.image_id or ev.image_id_list or ev.image or ev.image_list:
         return True
+    if any(rid.startswith("img_") for rid in ev.node_media_ids.values()):
+        return True
     # 懒加载历史里的图片以 img_ / res_<hex> / "图片ID" / "图片已生成" 留存，扫到即放行
     for text in _iter_context_texts(ctx):
         if "img_" in text or "图片ID" in text or "图片已生成" in text or _RES_HANDLE_RE.search(text):
@@ -187,6 +189,8 @@ def context_has_video(ctx: VisibilityScanCtx) -> bool:
     if ev is None:
         return True
     if ev.video_id or ev.video_id_list:
+        return True
+    if any(rid.startswith("vid_") for rid in ev.node_media_ids.values()):
         return True
     for text in _iter_context_texts(ctx):
         if "vid_" in text or "视频ID" in text:

@@ -50,7 +50,7 @@ from gsuid_core.load_template import (
     button_templates,
 )
 from gsuid_core.message_models import Button, ButtonType
-from gsuid_core.message_history import get_history_manager, node_items_to_history
+from gsuid_core.message_history import get_history_manager, register_node_media, node_items_to_history
 from gsuid_core.ai_core.outbound import get_outbound_image_label
 from gsuid_core.utils.image.image_tools import normalize_image_for_history
 from gsuid_core.utils.plugins_config.models import GsStrConfig, GsBoolConfig
@@ -503,6 +503,15 @@ class _Bot:
                     out_images.append(norm)
                 return True
 
+            def _serialize_outbound_node(raw_data: object) -> tuple[List[Dict[str, object]], str]:
+                flat_node = normalize_node_items(raw_data)
+                node_gid = str(target_id or "") if target_type != "direct" else ""
+                node_media = register_node_media(flat_node, group_id=node_gid)
+                return (
+                    node_items_to_history(flat_node, media_ids=node_media),
+                    format_node_preview(flat_node, media_ids=node_media or None),
+                )
+
             if isinstance(message, str):
                 if message.startswith(("base64://", "link://")):
                     _track_outbound_image(message)
@@ -523,8 +532,9 @@ class _Bot:
                         if msg.type == "text":
                             text_parts.append(str(msg.data))
                         elif msg.type == "node":
-                            node_items.extend(node_items_to_history(normalize_node_items(msg.data)))
-                            text_parts.append(format_node_preview(normalize_node_items(msg.data)))
+                            hist_items, preview_text = _serialize_outbound_node(msg.data)
+                            node_items.extend(hist_items)
+                            text_parts.append(preview_text)
                         elif msg.type == "image":
                             image_count += 1
                             if msg.data is not None:
@@ -559,8 +569,7 @@ class _Bot:
                 if message.type == "text":
                     content = str(message.data)
                 elif message.type == "node":
-                    metadata["node"] = node_items_to_history(normalize_node_items(message.data))
-                    content = format_node_preview(normalize_node_items(message.data))
+                    metadata["node"], content = _serialize_outbound_node(message.data)
                 elif message.type == "image":
                     content = get_outbound_image_label() or "[图片]"
                     metadata["type"] = "image"

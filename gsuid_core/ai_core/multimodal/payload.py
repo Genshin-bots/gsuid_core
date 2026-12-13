@@ -200,7 +200,7 @@ async def prepare_media_payload(
         if ev.node is not None:
             from gsuid_core.models import format_node_preview
 
-            preview = format_node_preview(ev.node)
+            preview = format_node_preview(ev.node, media_ids=ev.node_media_ids or None)
             content_payload.append(f"--- {tag}合并转发 ---\n{preview}\n")
 
         media_text = ""
@@ -231,17 +231,22 @@ async def prepare_media_payload(
         for i in ev.audio_id_list:
             media_text += f"--- {tag}用户上传音频ID: {i} ---\n"
 
-        if ev.video_id_list:
+        node_vid_ids = [rid for rid in ev.node_media_ids.values() if rid.startswith("vid_")]
+        if ev.video_id_list or node_vid_ids:
             from gsuid_core.ai_core.configs.models import get_model_config_for_task
 
             _support = get_model_config_for_task(task_level, task_kind).get_config("model_support").data
-            if "video" in _support:
-                media_text += f"--- {tag}用户发送了视频(未展开, 需要查看内容时调用 read_video(视频ID)) ---"
-                for i in ev.video_id_list:
-                    media_text += f"\n视频ID: {i}"
-                media_text += "\n"
-            else:
-                media_text += f"--- {tag}用户发送了视频(当前模型无法查看视频内容) ---\n"
+            supports_video = "video" in _support
+            for label, vid_ids in (("用户发送了视频", ev.video_id_list), ("合并转发包含视频", node_vid_ids)):
+                if not vid_ids:
+                    continue
+                if supports_video:
+                    media_text += f"--- {tag}{label}(未展开, 需要查看内容时调用 read_video(视频ID)) ---"
+                    for i in vid_ids:
+                        media_text += f"\n视频ID: {i}"
+                    media_text += "\n"
+                else:
+                    media_text += f"--- {tag}{label}(当前模型无法查看视频内容) ---\n"
         if media_text:
             content_payload.append(media_text)
 

@@ -19,6 +19,7 @@ core 侧（`gsuid_core/handler.py` 的 `msg_process()` + `gsuid_core/models.py`�
 |------|------|
 | `Event` 新增 `reply_id` | 被引用消息的**平台 id** |
 | `Event` 新增 `node` | 当前消息或被引用消息里的合并转发，已展平为 `List[Message]` |
+| `Event` 新增 `node_media_ids` | 合并转发内层媒体（图/视频/语音）已由 Core 自动登记到 `RM`（`{子项索引: img_/vid_/aud_}`），适配器无需改动 |
 | `reply` 语义改成正文 | `event.reply` 现在是引用**纯文本**，不再是消息 id |
 | `normalize_node_items()` | 若仍收到嵌套 `type=node`，core 会展平；超深度只留标记 |
 | 引用 + node 同时存在 | core 保证 `event.reply` 以 `[合并转发]` 开头 |
@@ -42,7 +43,7 @@ core 侧（`gsuid_core/handler.py` 的 `msg_process()` + `gsuid_core/models.py`�
 |------|-------------------|--------|
 | 用户引用一条普通文字/图 | `Message("reply", msg_id)` | `Message("reply_id", msg_id)` + `Message("reply", 引用正文)`；引用图另报 `image` |
 | 用户直接发合并转发 | 丢弃，或把节点文字拼进 `text` | `Message("node", List[Message])`，**不要**拼进顶层 `text` |
-| 用户引用一张转发卡片 | 只报 `reply=id` | `reply_id` + `reply` 以 `[合并转发]` 开头 + `node` + 内部图片作 `image` |
+| 用户引用一张转发卡片 | 只报 `reply=id` | `reply_id` + `reply` 以 `[合并转发]` 开头 + `node`（内部媒体留在 `node` 内即可，无需再重复报顶层 `image`；旧适配器若仍重复报顶层 `image`，Core 会自动去重） |
 
 ### 下发（core → 平台）
 
@@ -216,7 +217,7 @@ if node_items:
 content.append(Message("reply_id", reply_id))
 content.append(Message("reply", reply_text))
 content.append(Message("node", node_items))
-# 引用链里的图片仍作为顶层 image 上报（插件 ev.image_list 能看到）
+# 普通引用图仍作顶层 image 上报；转发内部图留在 node 内即可（Core 自动登记进 node_media_ids，旧式重复上报会自动去重）
 ```
 
 摘要函数与 core `format_node_preview` 同形即可（适配器侧先写好，core 还会再兜一次）：
@@ -245,7 +246,7 @@ core 兜底（适配器漏写标记时仍能用）：
 ```python
 # handler.msg_process 末尾
 if event.node is not None and (event.reply is not None or event.reply_id):
-    preview = format_node_preview(event.node)
+    preview = format_node_preview(event.node, media_ids=event.node_media_ids or None)
     if not event.reply:
         event.reply = preview
     elif NODE_MARK not in str(event.reply):
@@ -303,6 +304,7 @@ elif _c.type in {"reply", "reply_id"}:
 |------|---------|------------------|
 | 嵌套 `type=node` | `normalize_node_items` 展平，超深度留 `[合并转发]` | 按深度 / 环自己展开，少打 API |
 | 引用 + node 但 `reply` 没标记 | 自动给 `event.reply` 补上 `[合并转发]` | 最好自己写好摘要，预览更完整 |
+| 引用转发时旧适配器把 node 内图又报成顶层 `image` | 自动识别同源图去重并回收冗余 `img_` 句柄，不误归为发言人自发图 | 新适配器直接把转发内图留在 `node` 内即可 |
 | 把旧式 `reply=msg_id` 报上来 | 原样写入 `event.reply` | **不会**猜这是 id。插件会把数字串当正文 |
 | 只报 `reply` 不报 `reply_id` | `event.reply_id` 为空 | 需要 id 的插件（再引用 / 撤回）失效 |
 | 平台只给 forward id | 什么都不做 | 适配器侧 `get_forward_msg` |

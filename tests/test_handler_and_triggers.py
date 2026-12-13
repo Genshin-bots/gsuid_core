@@ -638,6 +638,304 @@ def test_quoted_image_attribution_and_unread_image_filtering(monkeypatch: pytest
             split_iid = rec_split_img.metadata["image_id_list"][0]
             assert f"[图片 {split_iid}]" in split_delta
 
+            # 合并转发内图片/视频/语音登记到 RM（与顶层 image_id_list 隔离）、引用复用与时间线截断兜底
+            import base64
+
+            from gsuid_core.models import NODE_MAX_MEDIA, format_node_preview
+            from gsuid_core.segment import MessageSegment
+            from gsuid_core.ai_core.models import ToolContext
+            from gsuid_core.utils.resource_manager import RM as global_rm
+            from gsuid_core.ai_core.interaction_scaffold import message_has_media_handles
+            from gsuid_core.ai_core.buildin_tools.visibility import (
+                context_has_image,
+                context_has_video,
+            )
+
+            @dataclass(frozen=True)
+            class _ScanCtx:
+                deps: ToolContext | None
+                messages: tuple[object, ...] = ()
+
+            sample_buf = io.BytesIO()
+            Image.new("RGB", (8, 8), (10, 20, 30)).save(sample_buf, format="PNG")
+            raw_png = sample_buf.getvalue()
+            b64_img = "base64://" + base64.b64encode(raw_png).decode()
+            data_uri_img = "data:image/png;base64," + base64.b64encode(raw_png).decode()
+            tracked_rids: list[str] = []
+
+            try:
+                fwd_items: list[Message] = [Message("text", "测试转发人:"), Message("image", b64_img)]
+                for i in range(12):
+                    fwd_items.append(Message("image", f"https://example.invalid/fwd_{i}.png"))
+                fwd_items.append(Message("text", "测试配文"))
+                fwd_items.append(Message("video", "https://example.invalid/fwd_clip.mp4"))
+                fwd_items.append(Message("record", "https://example.invalid/fwd_voice.amr"))
+
+                ev_fwd, rec_fwd = await _ingest(
+                    "u_fwd_1",
+                    [Message("node", fwd_items)],
+                    uid="100000006",
+                    nickname="测试用户D",
+                )
+                tracked_rids.extend(ev_fwd.node_media_ids.values())
+                assert ev_fwd.image_id_list == [] and ev_fwd.image_list == [] and ev_fwd.video_id_list == []
+                fwd_img_ids = [rid for rid in ev_fwd.node_media_ids.values() if rid.startswith("img_")]
+                fwd_vid_ids = [rid for rid in ev_fwd.node_media_ids.values() if rid.startswith("vid_")]
+                fwd_aud_ids = [rid for rid in ev_fwd.node_media_ids.values() if rid.startswith("aud_")]
+                assert len(fwd_img_ids) == 13 and len(fwd_vid_ids) == 1 and len(fwd_aud_ids) == 1
+                assert all(global_rm.has(rid) for rid in fwd_img_ids)
+                assert rec_fwd is not None and rec_fwd.link is not None
+                assert isinstance(rec_fwd.metadata["node"], list)
+                assert sum(1 for it in rec_fwd.metadata["node"] if isinstance(it, dict) and "resource_id" in it) == 15
+                b64_entry = rec_fwd.metadata["node"][1]
+                assert isinstance(b64_entry, dict) and b64_entry["data"] == f"/api/history/resource/{fwd_img_ids[0]}"
+
+                # 即使顶层 image_id_list 为空，合并转发含图/视频也会放行 read_image / read_video 且感知 has_media
+                fwd_scan = _ScanCtx(deps=ToolContext(bot=None, ev=ev_fwd))
+                assert context_has_image(fwd_scan) is True and context_has_video(fwd_scan) is True
+                assert message_has_media_handles("", node_media_ids=ev_fwd.node_media_ids) is True
+                assert message_has_media_handles("", video_id_list=fwd_vid_ids) is True
+
+                # 引用窗口内合并转发：复用同一组 img_xxx 句柄（含 base64），时间线不重复堆叠，payload 完整内联全部句柄
+                ev_fwd_q, rec_fwd_q = await _ingest(
+                    "u_fwd_q_1",
+                    [
+                        Message("reply_id", "u_fwd_1"),
+                        Message("reply", "[合并转发]\n测试转发人:\n[图片]"),
+                        Message("node", fwd_items),
+                        Message("text", "测试人格汇总一下这些图"),
+                    ],
+                    uid="100000006",
+                    nickname="测试用户D",
+                )
+                assert ev_fwd_q.node_media_ids == ev_fwd.node_media_ids
+                assert rec_fwd_q is not None and rec_fwd_q.link is not None
+                assert rec_fwd_q.metadata["node_from_quote"] is True
+                fwd_delta = render_delta(
+                    hm.get_history(base_ev),
+                    from_seq=0,
+                    head_seq=hm.head_seq(base_ev),
+                    backfill=False,
+                    pending_seqs=frozenset({rec_fwd_q.link.seq}),
+                    persona_name="测试人格",
+                    private=False,
+                )
+                for rid in fwd_img_ids:
+                    assert f"[图片 {rid}]" in fwd_delta
+                    assert f"[引用图 {rid}]" not in fwd_delta
+
+                fwd_payload, _ = await prepare_media_payload([(rec_fwd_q.link.seq, ev_fwd_q)], fwd_delta)
+                assert len(fwd_payload) >= 2 and isinstance(fwd_payload[1], str)
+                assert "--- 合并转发 ---" in fwd_payload[1]
+                assert all(f"[图片 {rid}]" in fwd_payload[1] for rid in fwd_img_ids)
+                assert f"[视频 {fwd_vid_ids[0]}]" in fwd_payload[1]
+                assert f"[语音 {fwd_aud_ids[0]}]" in fwd_payload[1]
+                assert any(isinstance(p, str) and "合并转发包含视频" in p for p in fwd_payload[2:])
+
+                # bytes 与 data:image/... 载荷同样支持入站资源路由与引用复用（不把原始 DataURI 落库）
+                bin_items = [Message("image", raw_png), Message("image", data_uri_img)]
+                ev_bin, rec_bin = await _ingest("u_fwd_bin", [Message("node", bin_items)], uid="100000006")
+                tracked_rids.extend(ev_bin.node_media_ids.values())
+                assert rec_bin is not None and isinstance(rec_bin.metadata["node"], list)
+                bin_rids = [ev_bin.node_media_ids[0], ev_bin.node_media_ids[1]]
+                assert rec_bin.metadata["node"][0]["data"] == f"/api/history/resource/{bin_rids[0]}"
+                assert rec_bin.metadata["node"][1]["data"] == f"/api/history/resource/{bin_rids[1]}"
+                ev_bin_q, _ = await _ingest(
+                    "u_fwd_bin_q",
+                    [Message("reply_id", "u_fwd_bin"), Message("node", bin_items), Message("text", "再看下这两张")],
+                    uid="100000006",
+                )
+                tracked_rids.extend(ev_bin_q.node_media_ids.values())
+                assert ev_bin_q.node_media_ids == ev_bin.node_media_ids
+
+                # 回复合并转发且仅 @Bot（无正文）：归属为引用转发，不把原转发正文复写进本条 content
+                ev_at_only, rec_at_only = await _ingest(
+                    "u_fwd_at_only",
+                    [
+                        Message("reply_id", "u_fwd_1"),
+                        Message("reply", "[合并转发]\n测试转发人:\n[图片]"),
+                        Message("node", fwd_items),
+                        Message("at", "900000001"),
+                    ],
+                    uid="100000006",
+                    nickname="测试用户D",
+                )
+                tracked_rids.extend(ev_at_only.node_media_ids.values())
+                assert rec_at_only is not None and rec_at_only.metadata["node_from_quote"] is True
+                assert fwd_img_ids[0] not in rec_at_only.content
+
+                # 旧式适配器兼容：引用转发时若把 node 内图也报作顶层 image，去重回收且保留发言人自有图
+                own_top_url = "https://example.invalid/own_top.png"
+                ev_legacy_q, rec_legacy_q = await _ingest(
+                    "u_fwd_legacy_dup",
+                    [
+                        Message("image", own_top_url),
+                        Message("text", "对比下转发里的图"),
+                        Message("reply_id", "u_fwd_1"),
+                        Message("reply", "[合并转发]\n测试转发人:\n[图片]"),
+                        Message("node", fwd_items),
+                        Message("image", "https://example.invalid/fwd_0.png"),
+                        Message("image", b64_img),
+                    ],
+                    uid="100000006",
+                    nickname="测试用户D",
+                )
+                assert rec_legacy_q is not None
+                assert ev_legacy_q.image_list == [own_top_url]
+                assert len(ev_legacy_q.image_id_list) == 1
+                assert ev_legacy_q.reply_image_id_list == []
+                assert rec_legacy_q.metadata["image_id_list"] == ev_legacy_q.image_id_list
+                assert rec_legacy_q.metadata["node_from_quote"] is True
+                assert [v for v in ev_legacy_q.node_media_ids.values() if v.startswith("img_")] == fwd_img_ids
+                tracked_rids.extend(ev_legacy_q.image_id_list)
+
+                # 引用普通消息 + 自己发合并转发且附正文：node_from_quote=False 显式落库，按自发图展示而非引用图
+                _, _ = await _ingest(
+                    "u_plain_ref",
+                    [Message("text", "发个清单看看")],
+                    uid="100000005",
+                    nickname="测试用户C",
+                )
+                ev_own_node, rec_own_node = await _ingest(
+                    "u_own_node_with_reply",
+                    [
+                        Message("text", "给你打包好了"),
+                        Message("reply_id", "u_plain_ref"),
+                        Message("reply", "发个清单看看"),
+                        Message("node", [Message("image", "https://example.invalid/own_fwd.png")]),
+                    ],
+                    uid="100000006",
+                    nickname="测试用户D",
+                )
+                tracked_rids.extend(ev_own_node.node_media_ids.values())
+                assert rec_own_node is not None and rec_own_node.link is not None
+                assert rec_own_node.metadata["node_from_quote"] is False
+                own_node_rid = next(iter(ev_own_node.node_media_ids.values()))
+                own_node_delta = render_delta(
+                    hm.get_history(base_ev),
+                    from_seq=0,
+                    head_seq=hm.head_seq(base_ev),
+                    backfill=False,
+                    pending_seqs=frozenset({rec_own_node.link.seq}),
+                    persona_name="测试人格",
+                    private=False,
+                )
+                assert f"[图片 {own_node_rid}]" in own_node_delta
+                assert f"[引用图 {own_node_rid}]" not in own_node_delta
+
+                # 引用普通消息 + 空 node 同样显式落库 node_from_quote=False
+                _, rec_empty_node = await _ingest(
+                    "u_empty_node_reply",
+                    [Message("reply_id", "u_plain_ref"), Message("text", "空转发"), Message("node", [])],
+                    uid="100000006",
+                )
+                assert rec_empty_node is not None and rec_empty_node.metadata["node_from_quote"] is False
+
+                # 引用窗口外合并转发（含仅 @Bot 无正文）：时间线以 [引用图 img_xxx] 挂出，不误标成发言人自发图
+                ev_oow_q, rec_oow_q = await _ingest(
+                    "u_fwd_oow_1",
+                    [
+                        Message("reply_id", "expired_fwd_msg"),
+                        Message("reply", "[合并转发]\n旧内容"),
+                        Message("node", [Message("image", "https://example.invalid/oow_0.png")]),
+                        Message("at", "900000001"),
+                    ],
+                    uid="100000006",
+                    nickname="测试用户D",
+                )
+                tracked_rids.extend(ev_oow_q.node_media_ids.values())
+                assert rec_oow_q is not None and rec_oow_q.link is not None
+                assert rec_oow_q.metadata["node_from_quote"] is True
+                oow_rid = next(iter(ev_oow_q.node_media_ids.values()))
+                oow_delta = render_delta(
+                    hm.get_history(base_ev),
+                    from_seq=0,
+                    head_seq=hm.head_seq(base_ev),
+                    backfill=False,
+                    pending_seqs=frozenset({rec_oow_q.link.seq}),
+                    persona_name="测试人格",
+                    private=False,
+                )
+                assert f"[引用图 {oow_rid}]" in oow_delta
+                assert f"[图片 {oow_rid}]" not in oow_delta
+
+                # resolve_resource_fallback 与 attach_visual_digest 覆盖 metadata["node"]
+                fb_url, fb_gid = hm.resolve_resource_fallback(fwd_img_ids[1])
+                assert fb_url == "https://example.invalid/fwd_0.png" and fb_gid == "70009"
+                assert hm.attach_visual_digest(ev_fwd.session_id, fwd_img_ids[1], "示例数值截图") is True
+                dig_delta = render_delta(
+                    hm.get_history(base_ev),
+                    from_seq=0,
+                    head_seq=hm.head_seq(base_ev),
+                    backfill=False,
+                    pending_seqs=frozenset({rec_fwd_q.link.seq}),
+                    persona_name="测试人格",
+                    private=False,
+                )
+                assert f"[图片 {fwd_img_ids[1]}: 示例数值截图]" in dig_delta
+
+                # 出站 MessageSegment.node 也会登记媒体句柄并落 metadata["node"][i]["resource_id"]
+                out_bot = _Bot("OneBot")
+                out_ev = Event("OneBot", "900000001", "m_out", "group", "70009", "900000001", {}, 6, WS_BOT_ID="OneBot")
+                out_node = MessageSegment.node([Message("text", "公告汇总"), Message("image", b64_img)])
+                with isolated_history(out_ev):
+                    await out_bot.target_send(out_node, "group", "70009", "OneBot", "900000001")
+                    while not out_bot._send_queue.empty():
+                        await out_bot._send_queue.get_nowait()
+                    out_rec = hm.get_history(out_ev)[-1]
+                out_node_meta = out_rec.metadata["node"]
+                assert isinstance(out_node_meta, list) and len(out_node_meta) == 2
+                out_rid = out_node_meta[1]["resource_id"]
+                assert (
+                    isinstance(out_rid, str) and out_rid.startswith("img_") and f"[图片 {out_rid}]" in out_rec.content
+                )
+                assert out_node_meta[1]["data"] == f"/api/history/resource/{out_rid}"
+                tracked_rids.append(out_rid)
+
+                # 已有 RM 句柄直接复用、不二次包装成坏句柄；过期句柄跳过不注册；重复出现句柄均带视觉摘要
+                from gsuid_core.message_history import register_node_media, node_items_to_history
+
+                stale_rid = "img_00000000deadbeef"
+                reused_items = [Message("image", out_rid), Message("image", stale_rid)]
+                reused_map = register_node_media(reused_items, group_id="70009")
+                assert reused_map == {0: out_rid}
+                reused_hist = node_items_to_history(reused_items, media_ids=reused_map)
+                assert reused_hist[0] == {
+                    "type": "image",
+                    "data": f"/api/history/resource/{out_rid}",
+                    "resource_id": out_rid,
+                }
+                assert reused_hist[1] == {"type": "text", "data": "[图片]"}
+                ev_dup_rid, rec_dup_rid = await _ingest(
+                    "u_fwd_dup_rid",
+                    [Message("node", [Message("image", out_rid), Message("image", out_rid)])],
+                    uid="100000006",
+                )
+                assert rec_dup_rid is not None and rec_dup_rid.link is not None
+                assert hm.attach_visual_digest(ev_dup_rid.session_id, out_rid, "重复图摘要") is True
+                dup_rid_delta = render_delta(
+                    hm.get_history(base_ev),
+                    from_seq=0,
+                    head_seq=hm.head_seq(base_ev),
+                    backfill=False,
+                    pending_seqs=frozenset({rec_dup_rid.link.seq}),
+                    persona_name="测试人格",
+                    private=False,
+                )
+                assert dup_rid_delta.count(f"[图片 {out_rid}: 重复图摘要]") >= 2
+
+                # 上限保护与向后兼容：超 NODE_MAX_MEDIA 截断注册，不传 media_ids 保持原样 [图片]
+                many_imgs = [
+                    Message("image", f"https://example.invalid/cap_{i}.png") for i in range(NODE_MAX_MEDIA + 5)
+                ]
+                ev_cap, _ = await _ingest("u_fwd_cap", [Message("node", many_imgs)], uid="100000006")
+                tracked_rids.extend(ev_cap.node_media_ids.values())
+                assert len(ev_cap.node_media_ids) == NODE_MAX_MEDIA
+                assert format_node_preview([Message("image", "https://example.invalid/x.png")]) == "[合并转发]\n[图片]"
+            finally:
+                for rid in tracked_rids:
+                    global_rm.unregister(rid)
+
         rm_local = ResourceManager()
         buf = io.BytesIO()
         Image.new("RGB", (32, 32), (120, 160, 200)).save(buf, format="PNG")

@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, List, Tuple, Optional, Sequence
+from typing import TYPE_CHECKING, List, Tuple, Mapping, Optional, Sequence
 from dataclasses import field, dataclass
 
 from pydantic_ai.messages import (
@@ -621,15 +621,13 @@ def message_has_media_handles(
     text: str = "",
     *,
     image_id_list: Optional[Sequence[str]] = None,
-    image_list: Optional[Sequence] = None,
+    image_list: Optional[Sequence[object]] = None,
     audio_id: Optional[str] = None,
+    video_id_list: Optional[Sequence[str]] = None,
+    node_media_ids: Optional[Mapping[int, str]] = None,
 ) -> bool:
     """本轮是否携带可寻址媒体（event 字段或正文里的框架句柄/图片ID 标注）。"""
-    if image_id_list:
-        return True
-    if image_list:
-        return True
-    if audio_id:
+    if image_id_list or image_list or audio_id or video_id_list or node_media_ids:
         return True
     t = text or ""
     if not t:

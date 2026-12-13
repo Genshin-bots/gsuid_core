@@ -4,43 +4,132 @@ from __future__ import annotations
 
 import re
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Literal, Mapping, Optional, Sequence
 from itertools import islice
 from threading import Lock
 from collections import deque
 from dataclasses import field, replace, dataclass
 
-from gsuid_core.models import Event, Message
+from gsuid_core.models import NODE_MAX_MEDIA, Event, Message
 from gsuid_core.message_history.link import EventLink, current_outbound
 
 if TYPE_CHECKING:
     from gsuid_core.bot import _Bot
 
 
-def node_items_to_history(items: List[Message], *, register_media: bool = True) -> List[Dict[str, Any]]:
-    """node 子项序列化为可 JSON 化的 [{type, data}]，供 metadata 存回放。
+_NODE_FALLBACK_LABELS: Dict[str, str] = {"image": "[图片]", "record": "[语音]", "video": "[视频]"}
 
-    只留 http(s) 直链：图片的本地路径原样留着，前端直接显示路径文本；base64 降级为
-    类型占位
+
+def _matches_rm_handle(msg_type: str, value: str) -> bool:
+    from gsuid_core.utils.resource_manager import _AUD_ID_RE, _IMG_ID_RE, _VID_ID_RE
+
+    if msg_type == "image":
+        return bool(_IMG_ID_RE.match(value))
+    if msg_type == "video":
+        return bool(_VID_ID_RE.match(value))
+    if msg_type == "record":
+        return bool(_AUD_ID_RE.match(value))
+    return False
+
+
+def register_node_media(
+    items: Sequence[Message],
+    *,
+    max_items: int = NODE_MAX_MEDIA,
+    group_id: str = "",
+) -> Dict[int, str]:
+    """将展平后的 node 媒体子项登记到 RM，返回 {子项索引: resource_id}。"""
+    from gsuid_core.utils.resource_manager import RM
+
+    registered: Dict[int, str] = {}
+    count = 0
+    for idx, item in enumerate(items):
+        if count >= max_items:
+            break
+        msg_type = item.type or ""
+        if msg_type not in _NODE_FALLBACK_LABELS:
+            continue
+        data = item.data
+        payload: str | bytes
+        if isinstance(data, str):
+            stripped = data.strip()
+            if not stripped:
+                continue
+            if _matches_rm_handle(msg_type, stripped):
+                # 复用已存在的 RM 句柄；若句柄已过期则跳过，绝不把 ID 字符串二次包装成坏句柄
+                if RM.has(stripped, group_id=group_id if msg_type == "image" else ""):
+                    registered[idx] = stripped
+                    count += 1
+                continue
+            payload = stripped
+        elif isinstance(data, bytes):
+            if not data:
+                continue
+            payload = data
+        else:
+            continue
+        if msg_type == "image":
+            registered[idx] = RM.register(payload)
+            count += 1
+        elif msg_type == "video":
+            registered[idx] = RM.register_video(payload)
+            count += 1
+        elif msg_type == "record":
+            registered[idx] = RM.register_audio(payload)
+            count += 1
+    return registered
+
+
+def _find_node_resource(meta: Mapping[str, object], resource_id: str) -> tuple[bool, Optional[str]]:
+    node_list = meta["node"] if "node" in meta else None
+    if not isinstance(node_list, list):
+        return False, None
+    for node_item in node_list:
+        if isinstance(node_item, dict) and "resource_id" in node_item and node_item["resource_id"] == resource_id:
+            cand = node_item["data"] if "data" in node_item else None
+            url = cand if isinstance(cand, str) and cand.startswith(("http://", "https://")) else None
+            return True, url
+    return False, None
+
+
+def node_items_to_history(
+    items: List[Message],
+    *,
+    register_media: bool = True,
+    media_ids: Optional[Dict[int, str]] = None,
+) -> List[Dict[str, object]]:
+    """node 子项序列化为可 JSON 化的 [{type, data, resource_id?}]，供 metadata 存回放。
+
+    优先保留 http(s) 直链与本地路径；已登记 RM 的媒体同时落 resource_id 供 AI 与回查复用。
     """
     from gsuid_core.utils.image.image_tools import normalize_image_for_history
 
-    result: List[Dict[str, Any]] = []
-    for item in items:
+    resolved_ids = media_ids if media_ids is not None else (register_node_media(items) if register_media else {})
+    result: List[Dict[str, object]] = []
+    for idx, item in enumerate(items):
         msg_type = item.type or "unknown"
         data = item.data
-        if msg_type in ("image", "record", "video"):
-            raw = data.strip() if isinstance(data, str) else ""
-            if raw.startswith("link://"):
-                raw = raw[len("link://") :]
+        if msg_type in _NODE_FALLBACK_LABELS:
+            raw = data.strip().removeprefix("link://") if isinstance(data, str) else ""
+            rid = resolved_ids[idx] if idx in resolved_ids else ""
             url = normalize_image_for_history(raw)
+            entry: Dict[str, object]
             if url:
-                result.append({"type": msg_type, "data": url})
-            elif msg_type == "image" and raw and not raw.startswith("base64://"):
-                result.append({"type": "image", "data": raw})
+                entry = {"type": msg_type, "data": url}
+            elif (
+                msg_type == "image"
+                and raw
+                and not raw.startswith(("base64://", "data:"))
+                and not _matches_rm_handle(msg_type, raw)
+            ):
+                entry = {"type": "image", "data": raw}
+            elif rid:
+                entry = {"type": msg_type, "data": f"/api/history/resource/{rid}"}
             else:
-                label = {"image": "[图片]", "record": "[语音]", "video": "[视频]"}.get(msg_type, f"[{msg_type}]")
-                result.append({"type": "text", "data": label})
+                entry = {"type": "text", "data": _NODE_FALLBACK_LABELS[msg_type]}
+            if rid:
+                entry["resource_id"] = rid
+            result.append(entry)
         elif msg_type == "node":
             # normalize_node_items 已把内层 node 展开，残留的只剩超深占位
             continue
@@ -636,15 +725,20 @@ class HistoryManager:
                     ids = list(raw_ids) if isinstance(raw_ids, list) else []
                     if "image_id" in meta and meta["image_id"]:
                         ids.append(str(meta["image_id"]))
-                    if resource_id not in ids:
-                        continue
-                    raw_imgs = meta["images"] if "images" in meta else None
-                    idx = ids.index(resource_id)
-                    cand = raw_imgs[idx] if isinstance(raw_imgs, list) and idx < len(raw_imgs) else None
-                    if isinstance(cand, str) and cand.startswith(("http://", "https://")):
-                        return cand, gid
-                    if gid:
-                        return None, gid
+                    if resource_id in ids:
+                        raw_imgs = meta["images"] if "images" in meta else None
+                        idx = ids.index(resource_id)
+                        cand = raw_imgs[idx] if isinstance(raw_imgs, list) and idx < len(raw_imgs) else None
+                        if isinstance(cand, str) and cand.startswith(("http://", "https://")):
+                            return cand, gid
+                        if gid:
+                            return None, gid
+                    node_found, node_url = _find_node_resource(meta, resource_id)
+                    if node_found:
+                        if node_url is not None:
+                            return node_url, gid
+                        if gid:
+                            return None, gid
         return None, ""
 
     def attach_visual_digest(self, session_id: str, image_id: str, digest: str) -> bool:
@@ -661,7 +755,11 @@ class HistoryManager:
                     meta = rec.metadata
                     imgs = meta["image_id_list"] if "image_id_list" in meta else None
                     single = meta["image_id"] if "image_id" in meta else None
-                    if (isinstance(imgs, list) and clean_id in imgs) or single == clean_id:
+                    if (
+                        (isinstance(imgs, list) and clean_id in imgs)
+                        or single == clean_id
+                        or _find_node_resource(meta, clean_id)[0]
+                    ):
                         if "visual_digests" not in meta or not isinstance(meta["visual_digests"], dict):
                             meta["visual_digests"] = {}
                         meta["visual_digests"][clean_id] = clean_digest

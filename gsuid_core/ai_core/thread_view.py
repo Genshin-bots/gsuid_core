@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Sequence
 from datetime import datetime
 from dataclasses import dataclass
 
+from gsuid_core.models import NODE_MARK
 from gsuid_core.message_history import MessageRecord
 from gsuid_core.ai_core.control.lines import (
     THREAD_AT_MARK,
@@ -132,13 +133,39 @@ def _name_of(records: dict[int, MessageRecord], seq: int | None) -> str:
     return _plain_name(records[seq]) if seq is not None and seq in records else ""
 
 
+def _is_quoted_node_record(record: MessageRecord) -> bool:
+    """回复消息附带的 node 属于被引用转发，不归当前发言者所有。"""
+    meta = record.metadata
+    if "node_from_quote" in meta:
+        return bool(meta["node_from_quote"])
+    return "reply_id" in meta and not record.content.lstrip().startswith(NODE_MARK)
+
+
+def _record_node_image_ids(record: MessageRecord) -> list[str]:
+    meta = record.metadata
+    raw_node = meta["node"] if "node" in meta else None
+    if not isinstance(raw_node, list):
+        return []
+    ids: list[str] = []
+    for item in raw_node:
+        if not isinstance(item, dict):
+            continue
+        rid = item["resource_id"] if "resource_id" in item else None
+        if isinstance(rid, str) and rid.startswith("img_"):
+            ids.append(rid)
+    return list(dict.fromkeys(ids))
+
+
 def _record_image_ids(record: MessageRecord) -> list[str]:
     meta = record.metadata
+    ids: list[str] = []
     if "image_id_list" in meta and isinstance(meta["image_id_list"], list):
-        return list(dict.fromkeys(x for x in meta["image_id_list"] if isinstance(x, str) and x))
-    if "image_id" in meta and isinstance(meta["image_id"], str) and meta["image_id"]:
-        return [meta["image_id"]]
-    return []
+        ids.extend(x for x in meta["image_id_list"] if isinstance(x, str) and x)
+    elif "image_id" in meta and isinstance(meta["image_id"], str) and meta["image_id"]:
+        ids.append(meta["image_id"])
+    if not _is_quoted_node_record(record):
+        ids.extend(_record_node_image_ids(record))
+    return list(dict.fromkeys(ids))
 
 
 def _format_image_tag(record: MessageRecord, image_id: str, *, quoted: bool = False) -> str:
@@ -150,7 +177,15 @@ def _format_image_tag(record: MessageRecord, image_id: str, *, quoted: bool = Fa
 
 
 def _merge_inline_images(body: str, record: MessageRecord) -> str:
-    tags = [_format_image_tag(record, iid) for iid in _record_image_ids(record) if iid not in body]
+    raw_digs = record.metadata["visual_digests"] if "visual_digests" in record.metadata else None
+    digs = raw_digs if isinstance(raw_digs, dict) else None
+    tags: list[str] = []
+    for iid in _record_image_ids(record):
+        if iid in body:
+            if digs is not None and iid in digs:
+                body = body.replace(f"[图片 {iid}]", _format_image_tag(record, iid))
+            continue
+        tags.append(_format_image_tag(record, iid))
     if not tags:
         return body
     tag_str = " ".join(tags)
@@ -158,14 +193,16 @@ def _merge_inline_images(body: str, record: MessageRecord) -> str:
 
 
 def _quoted_image_suffix(record: MessageRecord, target: MessageRecord | None) -> str:
-    raw_list = record.metadata["reply_image_id_list"] if "reply_image_id_list" in record.metadata else None
-    if not isinstance(raw_list, list):
+    meta = record.metadata
+    raw_list = meta["reply_image_id_list"] if "reply_image_id_list" in meta else None
+    cand_ids: list[str] = [r for r in raw_list if isinstance(r, str) and r] if isinstance(raw_list, list) else []
+    if _is_quoted_node_record(record):
+        cand_ids.extend(_record_node_image_ids(record))
+    if not cand_ids:
         return ""
     target_ids = set(_record_image_ids(target)) if target is not None else set()
     src = target if target is not None else record
-    tags = [
-        _format_image_tag(src, r, quoted=True) for r in raw_list if isinstance(r, str) and r and r not in target_ids
-    ]
+    tags = [_format_image_tag(src, r, quoted=True) for r in dict.fromkeys(cand_ids) if r not in target_ids]
     return f" {' '.join(tags)}" if tags else ""
 
 

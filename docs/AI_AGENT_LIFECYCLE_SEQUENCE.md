@@ -1198,7 +1198,7 @@ zone 口吻写在 user 侧 `voice_anchor`（`relationship.zones._ZONE_VOICE`）�
 
 ```text
 user_message = 线程视图增量（render_delta：#seq / ↩#n(出处) / →@ / 你[回执] / 〔已发〕）
-  + prepare_media_payload：图 / 音频 / 文件段
+  + prepare_media_payload：图 / 音频 / 视频 / 合并转发（含内层媒体句柄） / 文件段
   + 输入守卫标注（content_guard）
 可选：长文 create_subagent 摘要
 追加：[当前时间：…]   # turn_pipeline.stamp_current_time

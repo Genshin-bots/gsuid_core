@@ -539,6 +539,8 @@ def _resolve_assembly_scope(host: RunOnceHost, st: RunOnceState) -> tuple[bool, 
         image_id_list=st.ev.image_id_list if st.ev is not None else None,
         image_list=st.ev.image_list if st.ev is not None else None,
         audio_id=st.ev.audio_id if st.ev is not None else None,
+        video_id_list=st.ev.video_id_list if st.ev is not None else None,
+        node_media_ids=st.ev.node_media_ids if st.ev is not None else None,
     )
     st.group_slim = bool(st.tg is not None and bool(st.tg.is_group) and host.create_by in _INTERACTIVE_CREATE_BY)
 

@@ -30,6 +30,7 @@ from gsuid_core.message_history import (
     MessageRecord,
     segments_preview,
     get_history_manager,
+    register_node_media,
     segments_from_event,
     node_items_to_history,
 )
@@ -435,6 +436,124 @@ _RICH_SEGMENT_TYPES = frozenset(
 )
 
 
+def _norm_node_media_key(data: object) -> str | bytes | None:
+    if isinstance(data, str):
+        norm = data.strip().removeprefix("link://")
+        return norm if norm else None
+    if isinstance(data, bytes) and data:
+        return data
+    return None
+
+
+def _dedup_quoted_node_top_images(
+    event: Event,
+    reply_candidate_ids: set[str],
+    image_content_indices: List[int],
+) -> None:
+    """兼容旧式适配器：引用转发时若把 node 内图同时报为顶层 image，去重避免重复登记与归属错乱。"""
+    if not event.node or not event.image_id_list:
+        return
+    node_img_counts: Dict[str | bytes, int] = {}
+    for item in event.node:
+        if item.type != "image":
+            continue
+        key = _norm_node_media_key(item.data)
+        if key is not None:
+            node_img_counts[key] = (node_img_counts[key] + 1) if key in node_img_counts else 1
+    if not node_img_counts:
+        return
+
+    drop_img_indices: set[int] = set()
+
+    def _try_drop(idx: int) -> None:
+        if idx in drop_img_indices or idx >= len(event.image_list):
+            return
+        key = _norm_node_media_key(event.image_list[idx])
+        if key is not None and key in node_img_counts and node_img_counts[key] > 0:
+            node_img_counts[key] -= 1
+            drop_img_indices.add(idx)
+
+    # 先扣减 reply 之后的候选图，再仅在引用转发语义下兜底前置重复图
+    for i, rid in enumerate(event.image_id_list):
+        if rid in reply_candidate_ids:
+            _try_drop(i)
+    if not event.reply or NODE_MARK in str(event.reply):
+        for i in range(len(event.image_id_list)):
+            _try_drop(i)
+    if not drop_img_indices:
+        return
+
+    dropped_rids: set[str] = set()
+    dropped_content_indices: set[int] = set()
+    for i in drop_img_indices:
+        rid = event.image_id_list[i]
+        dropped_rids.add(rid)
+        RM.unregister(rid)
+        if i < len(image_content_indices):
+            dropped_content_indices.add(image_content_indices[i])
+    event.image_list = [img for i, img in enumerate(event.image_list) if i not in drop_img_indices]
+    event.image_id_list = [rid for i, rid in enumerate(event.image_id_list) if i not in drop_img_indices]
+    event.reply_image_id_list = [rid for rid in event.reply_image_id_list if rid not in dropped_rids]
+    event.image = event.image_list[-1] if event.image_list else None
+    event.image_id = event.image_id_list[-1] if event.image_id_list else None
+    if dropped_content_indices and event.content:
+        event.content = [seg for idx, seg in enumerate(event.content) if idx not in dropped_content_indices]
+
+
+def _reuse_quoted_node_media_ids(event: Event, quoted: MessageRecord) -> None:
+    """引用历史合并转发时，对同源媒体复用已有 RM 句柄，避免同一批媒体出现两套 ID。"""
+    if not event.node or not event.node_media_ids:
+        return
+    q_meta = quoted.metadata
+    q_node = q_meta["node"] if "node" in q_meta else None
+    if not isinstance(q_node, list):
+        return
+    gid = str(event.group_id or "")
+    pools: Dict[Tuple[str, str | bytes], List[str]] = {}
+    for q_item in q_node:
+        if not isinstance(q_item, dict):
+            continue
+        q_type = q_item["type"] if "type" in q_item else None
+        q_data = q_item["data"] if "data" in q_item else None
+        q_rid = q_item["resource_id"] if "resource_id" in q_item else None
+        if not (isinstance(q_type, str) and isinstance(q_data, str) and isinstance(q_rid, str) and q_rid):
+            continue
+        if not RM.has(q_rid, group_id=gid):
+            continue
+        match_val: str | bytes | None = _norm_node_media_key(q_data)
+        if q_data.startswith("/api/history/resource/") and RM.has(q_rid):
+            peeked = _norm_node_media_key(RM.peek(q_rid))
+            if peeked is not None:
+                match_val = peeked
+        if match_val is not None:
+            pools.setdefault((q_type, match_val), []).append(q_rid)
+    if not pools:
+        return
+    replaced: Dict[str, str] = {}
+    for idx, new_rid in list(event.node_media_ids.items()):
+        if idx >= len(event.node):
+            continue
+        item = event.node[idx]
+        if not item.type:
+            continue
+        raw = _norm_node_media_key(item.data)
+        if raw is None:
+            continue
+        key = (item.type, raw)
+        if key not in pools or not pools[key]:
+            continue
+        old_rid = pools[key].pop(0)
+        if old_rid != new_rid:
+            event.node_media_ids[idx] = old_rid
+            RM.unregister(new_rid)
+            replaced[new_rid] = old_rid
+    if replaced and isinstance(event.reply, str):
+        updated_reply = event.reply
+        for old_tmp, kept_id in replaced.items():
+            updated_reply = updated_reply.replace(old_tmp, kept_id)
+        event.reply = updated_reply
+
+
 def _record_inbound_history(event: Event) -> Optional["MessageRecord"]:
     """入站写入 HistoryManager。无配文纯图也记，后面的轮次才能看见上一张。"""
     has_text = bool(event.raw_text and event.raw_text.strip())
@@ -464,27 +583,30 @@ def _record_inbound_history(event: Event) -> Optional["MessageRecord"]:
         and event.reply_image_id_list == event.image_id_list[-len(event.reply_image_id_list) :]
         and event.reply_image_id_list != event.image_id_list[: len(event.reply_image_id_list)]
     )
-    if event.reply_id and event.image_id_list:
+    quoted: Optional[MessageRecord] = None
+    if event.reply_id and (event.image_id_list or event.node is not None):
         hm = get_history_manager()
         quoted = hm.find_by_msg_id(hm._get_storage_event(event), str(event.reply_id))
-        if quoted is not None:
-            q_meta = quoted.metadata
-            if "image_id_list" in q_meta and isinstance(q_meta["image_id_list"], list):
-                q_count = len(q_meta["image_id_list"])
-            elif "images" in q_meta and isinstance(q_meta["images"], list):
-                q_count = len(q_meta["images"])
-            elif quoted.role == "assistant" and "[图片" in quoted.content:
-                q_count = 1
-            else:
-                q_count = 0
-            if q_count <= 0:
-                event.reply_image_id_list = []
-            elif len(event.image_id_list) <= q_count:
-                event.reply_image_id_list = list(event.image_id_list)
-            elif had_post_reply_imgs:
-                event.reply_image_id_list = list(event.image_id_list[-q_count:])
-            else:
-                event.reply_image_id_list = list(event.image_id_list[:q_count])
+    if quoted is not None and event.node and event.node_media_ids:
+        _reuse_quoted_node_media_ids(event, quoted)
+    if quoted is not None and event.image_id_list:
+        q_meta = quoted.metadata
+        if "image_id_list" in q_meta and isinstance(q_meta["image_id_list"], list):
+            q_count = len(q_meta["image_id_list"])
+        elif "images" in q_meta and isinstance(q_meta["images"], list):
+            q_count = len(q_meta["images"])
+        elif quoted.role == "assistant" and "[图片" in quoted.content:
+            q_count = 1
+        else:
+            q_count = 0
+        if q_count <= 0:
+            event.reply_image_id_list = []
+        elif len(event.image_id_list) <= q_count:
+            event.reply_image_id_list = list(event.image_id_list)
+        elif had_post_reply_imgs:
+            event.reply_image_id_list = list(event.image_id_list[-q_count:])
+        else:
+            event.reply_image_id_list = list(event.image_id_list[:q_count])
 
     own_image_ids = [i for i in event.image_id_list if i not in event.reply_image_id_list]
     if own_image_ids:
@@ -544,11 +666,16 @@ def _record_inbound_history(event: Event) -> Optional["MessageRecord"]:
         metadata["file_id"] = file_desc
 
     content = event.raw_text.strip()
-    if has_node:
-        metadata["node"] = node_items_to_history(event.node or [])
-        # 纯转发消息没有 raw_text，用摘要兜底，文本视图和 AI 上下文才不会是空串
-        if not content:
-            content = format_node_preview(event.node or [])
+    if event.node is not None:
+        metadata["node"] = node_items_to_history(event.node, media_ids=event.node_media_ids)
+        # 无论真假均落库 node_from_quote，避免「回复普通消息+自发转发+正文」退回旧启发式误判
+        node_from_quote = bool(event.reply_id) and not (quoted is not None and "node" not in quoted.metadata)
+        metadata["node_from_quote"] = node_from_quote
+        if node_from_quote:
+            if not content:
+                content = segments_preview(segments)
+        elif not content:
+            content = format_node_preview(event.node, media_ids=event.node_media_ids or None)
     elif not content:
         # 纯图 / 纯 at / 纯表情也没有 raw_text，不兜底摘要的话内存里 record.content
         # 是空串，控制台从内存还原时只能显示「空消息」
@@ -1015,6 +1142,7 @@ async def msg_process(msg: MessageReceive) -> Event:
     at_bot_after_text = False
     pre_body_reply_imgs: List[str] = []
     post_reply_imgs: List[str] = []
+    image_content_indices: List[int] = []
     for _msg in msg.content:
         if _msg.type == "text":
             if not _msg.data:
@@ -1047,6 +1175,7 @@ async def msg_process(msg: MessageReceive) -> Event:
         elif _msg.type == "image":
             event.image = _msg.data
             if _msg.data:
+                image_content_indices.append(len(_content))
                 event.image_list.append(_msg.data)
                 event.image_id = RM.register(_msg.data)
                 event.image_id_list.append(event.image_id)
@@ -1073,7 +1202,13 @@ async def msg_process(msg: MessageReceive) -> Event:
             saw_reply = True
             event.reply_id = str(_msg.data)
         elif _msg.type == "node":
+            if event.node and event.node_media_ids:
+                for prev_idx, prev_rid in event.node_media_ids.items():
+                    prev_data = event.node[prev_idx].data if prev_idx < len(event.node) else None
+                    if not (isinstance(prev_data, str) and prev_data.strip() == prev_rid):
+                        RM.unregister(prev_rid)
             event.node = normalize_node_items(_msg.data)
+            event.node_media_ids = register_node_media(event.node, group_id=str(event.group_id or ""))
         elif _msg.type == "file" and _msg.data:
             data = _msg.data.split("|")
             event.file_name = data[0]
@@ -1106,7 +1241,8 @@ async def msg_process(msg: MessageReceive) -> Event:
     elif pre_body_reply_imgs and saw_body:
         event.reply_image_id_list = pre_body_reply_imgs
     if event.node is not None and (event.reply is not None or event.reply_id):
-        preview = format_node_preview(event.node)
+        _dedup_quoted_node_top_images(event, set(post_reply_imgs) | set(pre_body_reply_imgs), image_content_indices)
+        preview = format_node_preview(event.node, media_ids=event.node_media_ids or None)
         if not event.reply:
             event.reply = preview
         elif NODE_MARK not in str(event.reply):

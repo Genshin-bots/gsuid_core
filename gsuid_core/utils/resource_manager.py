@@ -17,6 +17,8 @@ from gsuid_core.utils.image.image_tools import change_ev_image_to_bytes
 # 单个文件产物的上限；适配器侧上传体积再各自有平台限制
 MAX_FILE_BYTES = 10 * 1024 * 1024
 _IMG_ID_RE = re.compile(r"^img_[0-9a-f]{8,32}$")
+_VID_ID_RE = re.compile(r"^vid_[0-9a-f]{8,32}$")
+_AUD_ID_RE = re.compile(r"^aud_[0-9a-f]{8,32}$")
 _SAFE_GID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 _GROUP_MEDIA_MAX_FILES = 200
 _GROUP_MEDIA_MAX_SIDE = 800
@@ -132,6 +134,12 @@ class ResourceManager:
         resource_id = f"fil_{uuid.uuid4().hex[:16]}"
         self._put(resource_id, data)
         return resource_id
+
+    def unregister(self, resource_id: str) -> None:
+        """移除内存中的临时资源并扣减字节计数（用于引用复用已有句柄时释放冗余条目）。"""
+        item = self._store.pop(resource_id, None)
+        if item is not None:
+            self._total_bytes = max(0, self._total_bytes - self._size_of(item[0]))
 
     @staticmethod
     def _group_image_path(resource_id: str, group_id: str) -> Optional[Path]:
