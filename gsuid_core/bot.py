@@ -53,6 +53,7 @@ from gsuid_core.message_models import Button, ButtonType
 from gsuid_core.message_history import get_history_manager, node_items_to_history
 from gsuid_core.ai_core.outbound import get_outbound_image_label
 from gsuid_core.utils.image.image_tools import normalize_image_for_history
+from gsuid_core.utils.plugins_config.models import GsBoolConfig
 from gsuid_core.ai_core.command_aside.capture import (
     note_outbound,
     current_command_key,
@@ -63,6 +64,20 @@ from gsuid_core.utils.plugins_config.gs_config import (
 )
 
 at_sender_pos: str = sp_config.get_config("AtSenderPos").data
+
+
+def _sp_bool(key: str) -> bool:
+    item: object = sp_config.get_config(key)
+    return isinstance(item, GsBoolConfig) and item.data
+
+
+_DECORATABLE_SEGMENT_TYPES = {"text", "image", "at", "reply"}
+
+
+def _can_decorate_frame(frame: List[Message]) -> bool:
+    body = [seg for seg in frame if seg.type != "group"]
+    return bool(body) and all(seg.type in _DECORATABLE_SEGMENT_TYPES for seg in body)
+
 
 button_row_num: int = bm_config.get_config("ButtonRow").data
 ism: List = bm_config.get_config("SendMDPlatform").data
@@ -374,6 +389,8 @@ class _Bot:
         task_event: Optional[asyncio.Event] = None,
         extra_metadata: Optional[Mapping[str, object]] = None,
         wait_recall: bool = False,
+        quote_msg_id: str = "",
+        auto_decorate: bool = False,
     ) -> Optional[List[str]]:
         try:
             # core_command 包初始化会 import SV，SV 再 import Bot。
@@ -690,14 +707,32 @@ class _Bot:
         _recall_echos: List[str] = []
         _recall_futs: List[asyncio.Future] = []
 
+        auto_mention = auto_decorate and target_type == "group" and _sp_bool("ReplyWithMention")
+        auto_quote = auto_decorate and target_type == "group" and bool(quote_msg_id) and _sp_bool("ReplyWithQuote")
+        has_explicit_reply = any(seg.type == "reply" for frame in message_result for seg in frame)
+        decorated = False
+
         try:
             for mr in message_result:
                 logger.trace(t("log.bot.about_to_send"), messages=_truncate_for_log(mr))
+                should_decorate = auto_decorate and not decorated and _can_decorate_frame(mr)
                 if at_sender and sender_id:
                     if at_sender_pos == "消息最后":
                         mr.append(MessageSegment.at(sender_id))
                     else:
                         mr.insert(0, MessageSegment.at(sender_id))
+                elif should_decorate and auto_mention and sender_id:
+                    has_at = any(seg.type == "at" and str(seg.data) == str(sender_id) for seg in mr)
+                    if not has_at:
+                        if at_sender_pos == "消息最后":
+                            mr.append(MessageSegment.at(sender_id))
+                        else:
+                            at_index = 1 if mr and mr[0].type == "reply" else 0
+                            mr.insert(at_index, MessageSegment.at(sender_id))
+                            if at_index + 1 < len(mr) and mr[at_index + 1].type == "text":
+                                text_seg = mr[at_index + 1]
+                                if isinstance(text_seg.data, str) and text_seg.data and not text_seg.data[0].isspace():
+                                    mr[at_index + 1] = Message("text", "\n" + text_seg.data)
 
                 if group_id:
                     mr.append(Message("group", group_id))
@@ -709,6 +744,11 @@ class _Bot:
                         logger.debug(t("log.bot.drop_direct_at", count=dropped_at))
                     if not any(seg.type != "group" for seg in mr):
                         continue
+
+                if should_decorate and auto_quote and not has_explicit_reply:
+                    mr.insert(0, Message("reply", quote_msg_id))
+                if should_decorate:
+                    decorated = True
 
                 # 本帧 echo：每帧各一，发前登记，避免回执先于登记到达的竞态
                 _echo: Optional[str] = None
@@ -1264,6 +1304,9 @@ class Bot:
         wait_recall: bool = False,
     ) -> Optional[List[str]]:
         note_outbound(message)
+        is_proactive = (
+            extra_metadata is not None and "proactive" in extra_metadata and extra_metadata["proactive"] is True
+        )
         return await self.bot.target_send(
             message,
             self.ev.user_type,
@@ -1278,6 +1321,8 @@ class Bot:
             self.ev.task_event,
             extra_metadata=extra_metadata,
             wait_recall=wait_recall,
+            quote_msg_id="" if is_proactive else self.ev.msg_id,
+            auto_decorate=not is_proactive,
         )
 
     async def ban(
@@ -1353,6 +1398,7 @@ class Bot:
         wait_recall: bool = False,
     ) -> Optional[List[str]]:
         note_outbound(message)
+        same_group = target_type == "group" and target_id == self.ev.group_id
         return await self.bot.target_send(
             message,
             target_type,
@@ -1364,6 +1410,8 @@ class Bot:
             sender_id,
             send_source_group,
             wait_recall=wait_recall,
+            quote_msg_id=self.ev.msg_id if same_group else "",
+            auto_decorate=same_group,
         )
 
 

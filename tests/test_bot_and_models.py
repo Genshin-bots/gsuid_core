@@ -17,15 +17,17 @@ from PIL import Image
 
 from gsuid_core.bot import Bot, _Bot
 from tests._support import isolated_history
-from gsuid_core.models import Event
+from gsuid_core.models import Event, MessageSend
 from gsuid_core.ai_core import delivery as ai_delivery
-from gsuid_core.segment import Message
+from gsuid_core.segment import Message, MessageSegment
 from gsuid_core.ai_core.persona.chat_style import (
     DEFAULT_CHAT_STYLE,
     _style_from,
     speech_shape_spec,
     resolve_chat_style,
 )
+from gsuid_core.utils.plugins_config.models import GsBoolConfig
+from gsuid_core.utils.plugins_config.sp_config import SP_CONIFG
 
 _SendPayload = Union[Message, List[Message], str, bytes, List[str]]
 
@@ -80,7 +82,7 @@ def _run(text: str, monkeypatch: pytest.MonkeyPatch, *, bubbles: Optional[int] =
     return [_plain_text(message) for message in _drive(text, monkeypatch, bubbles=bubbles)]
 
 
-def test_bot_wrapper_and_connection_states() -> None:
+def test_bot_wrapper_and_connection_states(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bot/_Bot 包装契约（§8）与连接留存窗、回执能力三态机。"""
     from gsuid_core.bot import BOT_RETAIN_TIMEOUT, BotConnectionState, RecallCapabilityState
 
@@ -107,6 +109,8 @@ def test_bot_wrapper_and_connection_states() -> None:
     assert low.recall_capability_state == RecallCapabilityState.SUPPORTED
     low._supports_recall = False
     assert low.recall_capability_state == RecallCapabilityState.UNSUPPORTED
+
+    _assert_reply_switches(monkeypatch)
 
 
 def test_chat_style_contract(tmp_path: Path) -> None:
@@ -807,3 +811,138 @@ def test_openai_auto_usage_stream_zero_placeholder_and_cumulative() -> None:
             DETECTED_CUMULATIVE_URLS.discard(inc_url)
 
     asyncio.run(_scenario())
+
+
+def _assert_reply_switches(monkeypatch: pytest.MonkeyPatch) -> None:
+    mention_cfg = SP_CONIFG["ReplyWithMention"]
+    quote_cfg = SP_CONIFG["ReplyWithQuote"]
+    assert isinstance(mention_cfg, GsBoolConfig) and mention_cfg.data is False
+    assert isinstance(quote_cfg, GsBoolConfig) and quote_cfg.data is False
+
+    enabled: set[str] = set()
+
+    def _flag(key: str) -> bool:
+        return key in enabled
+
+    monkeypatch.setattr("gsuid_core.bot._sp_bool", _flag)
+
+    async def _send(
+        ev: Event,
+        message: list[Message],
+        metadata: Mapping[str, object] | None = None,
+    ) -> list[Message]:
+        low = _Bot("ws-alpha")
+        waiter = asyncio.Event()
+        ev.task_event = waiter
+        await Bot(low, ev).send(message, extra_metadata=metadata)
+        send = await low.wait_task(ev.task_id, waiter)
+        assert send is not None and send.content is not None
+        return list(send.content)
+
+    async def _send_frames(
+        ev: Event,
+        message: list[Message],
+        *,
+        at_sender: bool = False,
+    ) -> list[list[Message]]:
+        captured: list[list[Message]] = []
+
+        def _capture(send: MessageSend) -> bytes:
+            captured.append(list(send.content) if send.content is not None else [])
+            return b""
+
+        low = _Bot("ws-alpha")
+        ev.task_event = asyncio.Event()
+        with monkeypatch.context() as context:
+            context.setattr("gsuid_core.bot.msgjson.encode", _capture)
+            await Bot(low, ev).send(message, at_sender=at_sender)
+        return captured
+
+    async def _main() -> None:
+        group_ev = Event(
+            bot_id="OneBot",
+            bot_self_id="900000001",
+            msg_id="mid_1",
+            user_type="group",
+            group_id="group_1",
+            user_id="100000001",
+            sender={"nickname": "测试用户A"},
+            user_pm=6,
+            real_bot_id="OneBot",
+            task_id="task_1",
+        )
+        direct_ev = Event(
+            bot_id="OneBot",
+            bot_self_id="900000001",
+            msg_id="mid_2",
+            user_type="direct",
+            group_id=None,
+            user_id="100000001",
+            sender={"nickname": "测试用户A"},
+            user_pm=6,
+            real_bot_id="OneBot",
+            task_id="task_2",
+        )
+
+        with isolated_history(group_ev, direct_ev):
+            sent = await _send(group_ev, [Message("text", "hi")])
+            assert [seg.type for seg in sent] == ["text", "group"]
+
+            enabled.add("ReplyWithMention")
+            plain = Message("text", "hi")
+            sent = await _send(group_ev, [plain])
+            assert [seg.type for seg in sent] == ["at", "text", "group"]
+            assert sent[0].data == "100000001"
+            assert sent[1].data == "\nhi"
+            assert plain.data == "hi"
+
+            sent = await _send(group_ev, [Message("at", "100000001"), Message("text", "hi")])
+            assert [seg.type for seg in sent].count("at") == 1
+
+            sent = await _send(direct_ev, [Message("text", "hi")])
+            assert not any(seg.type in {"at", "reply"} for seg in sent)
+
+            monkeypatch.setattr("gsuid_core.bot.at_sender_pos", "消息最后")
+            sent = await _send(group_ev, [Message("text", "hi")])
+            without_group = [seg for seg in sent if seg.type != "group"]
+            assert without_group[-1].type == "at"
+            assert without_group[0].data == "hi"
+
+            monkeypatch.setattr("gsuid_core.bot.at_sender_pos", "消息最前")
+            enabled.add("ReplyWithQuote")
+            sent = await _send(group_ev, [Message("text", "hi")])
+            reply_segs = [seg for seg in sent if seg.type == "reply"]
+            assert len(reply_segs) == 1 and reply_segs[0].data == "mid_1"
+            assert sent[0].type == "reply"
+            assert sent[2].data == "\nhi"
+
+            sent = await _send(group_ev, [Message("at", "100000001"), Message("text", "hi")])
+            assert [seg.type for seg in sent] == ["reply", "at", "text", "group"]
+            assert sent[0].data == "mid_1"
+
+            sent = await _send(group_ev, [Message("reply", "explicit"), Message("text", "hi")])
+            assert [seg.data for seg in sent if seg.type == "reply"] == ["explicit"]
+            assert [seg.type for seg in sent] == ["reply", "at", "text", "group"]
+            assert sent[2].data == "\nhi"
+
+            sent = await _send(group_ev, [Message("text", "hi")], {"proactive": True})
+            assert not any(seg.type in {"at", "reply"} for seg in sent)
+
+            monkeypatch.setattr("gsuid_core.bot.enable_forward", "全部拆成单独消息")
+            node = MessageSegment.node([Message("text", "a"), Message("text", "b")])
+            frames = await _send_frames(group_ev, [node])
+            assert len(frames) == 2
+            assert [seg.type for seg in frames[0]] == ["reply", "at", "text", "group"]
+            assert [seg.type for seg in frames[1]] == ["text", "group"]
+
+            frames = await _send_frames(group_ev, [node], at_sender=True)
+            assert len(frames) == 2
+            assert all(sum(seg.type == "at" for seg in frame) == 1 for frame in frames)
+            assert [seg.type for seg in frames[0]] == ["reply", "at", "text", "group"]
+            assert [seg.type for seg in frames[1]] == ["at", "text", "group"]
+
+            frames = await _send_frames(group_ev, [Message("markdown", "# hi")])
+            assert len(frames) == 1
+            assert not any(seg.type in {"at", "reply"} for seg in frames[0])
+
+    asyncio.run(_main())
