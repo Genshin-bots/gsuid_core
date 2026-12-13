@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, TypedDict
 
 import httpx
 
@@ -24,6 +24,7 @@ DEFAULT_CHAT_API = "/api/chat_with_history"
 DEFAULT_INBOX_API = "/api/eval/inbox_turn"
 DEFAULT_SEND_API = "/api/send_msg"
 DEFAULT_BATCH_OBSERVE_API = "/api/ai/memory/batch_observe"
+DEFAULT_REPLAY_OBSERVE_API = "/api/ai/memory/replay_observe"
 DEFAULT_TIMEOUT = 4000.0  # 单次请求超时（秒），长对话可能需要较长时间
 
 # 服务端若设了 GSUID_LOCAL_TEST_TOKEN，gate 端点需带此头；未设则为空、不影响请求
@@ -280,6 +281,116 @@ async def call_batch_observe(
         return {"status": 1, "msg": f"batch_observe HTTP {e.response.status_code}: {str(e)}", "data": None}
     except Exception as e:
         return {"status": 1, "msg": f"batch_observe exception: {e}", "data": None}
+
+
+class ReplayObserveStats(TypedDict, total=False):
+    scope_key: str
+    turns: int
+    windows: int
+    episodes: int
+    entities: int
+    edges: int
+    preferences: int
+    discarded: int
+    threads: int
+
+
+class ReplayObserveResult(TypedDict):
+    status: int
+    msg: str
+    data: Optional[ReplayObserveStats]
+
+
+def parse_replay_stats(raw: object) -> ReplayObserveStats:
+    """将 HTTP JSON / 进度文件里的统计 dict 收窄为 ReplayObserveStats。"""
+    if not isinstance(raw, dict):
+        return {}
+    out: ReplayObserveStats = {}
+    if "scope_key" in raw and isinstance(raw["scope_key"], str):
+        out["scope_key"] = raw["scope_key"]
+    if "turns" in raw and isinstance(raw["turns"], int) and not isinstance(raw["turns"], bool):
+        out["turns"] = raw["turns"]
+    if "windows" in raw and isinstance(raw["windows"], int) and not isinstance(raw["windows"], bool):
+        out["windows"] = raw["windows"]
+    if "episodes" in raw and isinstance(raw["episodes"], int) and not isinstance(raw["episodes"], bool):
+        out["episodes"] = raw["episodes"]
+    if "entities" in raw and isinstance(raw["entities"], int) and not isinstance(raw["entities"], bool):
+        out["entities"] = raw["entities"]
+    if "edges" in raw and isinstance(raw["edges"], int) and not isinstance(raw["edges"], bool):
+        out["edges"] = raw["edges"]
+    if "preferences" in raw and isinstance(raw["preferences"], int) and not isinstance(raw["preferences"], bool):
+        out["preferences"] = raw["preferences"]
+    if "discarded" in raw and isinstance(raw["discarded"], int) and not isinstance(raw["discarded"], bool):
+        out["discarded"] = raw["discarded"]
+    if "threads" in raw and isinstance(raw["threads"], int) and not isinstance(raw["threads"], bool):
+        out["threads"] = raw["threads"]
+    return out
+
+
+async def call_replay_observe(
+    client: httpx.AsyncClient,
+    base_url: str,
+    user_id: str,
+    turns: List[Dict[str, str]],
+    *,
+    scope_type: str = "user_global",
+    group_id: Optional[str] = None,
+    bot_self_id: Optional[str] = None,
+    persona_name: str = "评测助手",
+    timeout: float = 3600.0,
+) -> ReplayObserveResult:
+    """调用 ``POST /api/ai/memory/replay_observe``（生产窗口链路回放）。
+
+    与 ``call_batch_observe`` 的差别：服务端按生产窗口规则切窗，逐窗执行
+    ``route_window`` + ``extract_cluster``，写窗口聚合 Episode / 实体 / 边 / 偏好 / 故事线。
+    """
+    url = f"{base_url}{DEFAULT_REPLAY_OBSERVE_API}"
+    payload: dict[str, object] = {
+        "user_id": user_id,
+        "scope_type": scope_type,
+        "group_id": group_id,
+        "persona_name": persona_name,
+        "turns": turns,
+    }
+    if bot_self_id:
+        payload["bot_self_id"] = bot_self_id
+
+    try:
+        response = await client.post(url, json=payload, headers=_auth_headers(), timeout=timeout)
+        response.raise_for_status()
+        body = response.json()
+        if not isinstance(body, dict):
+            return {"status": 1, "msg": "replay_observe invalid JSON body", "data": None}
+        raw_status = body["status"] if "status" in body else 1
+        raw_msg = body["msg"] if "msg" in body else ""
+        raw_data = body["data"] if "data" in body else None
+        return {
+            "status": raw_status if isinstance(raw_status, int) else 1,
+            "msg": str(raw_msg),
+            "data": parse_replay_stats(raw_data) if isinstance(raw_data, dict) else None,
+        }
+    except httpx.TimeoutException:
+        return {"status": 1, "msg": f"replay_observe timeout ({timeout}s)", "data": None}
+    except httpx.HTTPStatusError as e:
+        return {"status": 1, "msg": f"replay_observe HTTP {e.response.status_code}: {e}", "data": None}
+    except (httpx.HTTPError, ValueError) as e:
+        return {"status": 1, "msg": f"replay_observe exception: {e}", "data": None}
+
+
+async def call_replay_ready(
+    client: httpx.AsyncClient,
+    base_url: str,
+    timeout: float = 5.0,
+) -> bool:
+    """检查生产回放端点是否就绪（IngestionWorker 已启动）。"""
+    url = f"{base_url}{DEFAULT_REPLAY_OBSERVE_API}/ready"
+    try:
+        response = await client.get(url, headers=_auth_headers(), timeout=timeout)
+        response.raise_for_status()
+        data = response.json()
+        return isinstance(data, dict) and "ready" in data and data["ready"] is True
+    except (httpx.HTTPError, ValueError):
+        return False
 
 
 async def call_clear_user_global(

@@ -79,12 +79,14 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 - `reply_to_msg_id` / `reply_preview` / `at_targets`
 - `timestamp` / `timestamp_ms` / `command_hit` / `raw_content`
 
-`_ScopeWindowBuffer` 按 scope 维护：
+`_ScopeWindowBuffer` 按 scope 维护（默认值来自 `memory_config`）：
 
-- 容量 28 条立即 flush
-- 空闲 180s 且至少 4 条 flush
-- 窗口最老消息 1800s 强制 settle
+- 容量 `window_max_messages`（默认 50 条）立即 flush
+- 空闲 `window_idle_seconds`（默认 480s）且至少 6 条 flush
+- 窗口最老消息 `window_max_age_seconds`（默认 3600s）强制 settle
 - `flush_all()` 在关闭 / 评测前强制 settle
+- 并发 LLM 槽上限默认 `llm_semaphore_limit = 3`，可在启动前通过 `GSUID_MEMORY_LLM_SEMAPHORE`（1 到 32）覆盖
+- 历史回放（local-test 评测专用）：`split_observe_windows()` 按上述 3 条规则基于消息时间戳切窗，由 `IngestionWorker.ingest_replay_window()` 复用同一并发槽同步执行 Pass 1 + Pass 2
 
 ### 4.2 Pass 1 WindowRouter
 
@@ -93,11 +95,11 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 - 输入：本窗对话 + 最近活跃 Thread 卡片（含标题、最多 60 字滚动摘要与按 UTC 计算的距今活跃小时数）。
 - 输出：`clusters[]`（行号区间、`action=discard|episode_only|extract`、`thread_ref`、`topic_title`）、`open_lines[]` 与可选 `suspected_bots[]`（兼容「昵称(user_id)」形态提取纯 ID）。
 - 规则：`open_lines` 只能是窗口尾部最多 8 行连续行（允许与 `clusters` 重叠，由 `worker` 按 `defer_count` 顺延）；模型漏行按 `episode_only` 收口，不静默丢消息；独立话题须拆成不同 cluster，禁止仅凭泛词或 `[图片]` 占位强并无关故事线。
-- LLM 不可用 / 超时（45s）/ 非法输出 → 整窗 `episode_only`，**不会**回退到固定 JSON 抽取。
+- `max_tokens = 12000`（预留 thinking 模型 reasoning 预算，避免复杂窗口截断）；LLM 不可用 / 超时（45s）/ 非法输出 → 整窗 `episode_only`，**不会**回退到固定 JSON 抽取。
 
 ### 4.3 Pass 2 Algebra
 
-`memory/ingestion/algebra.py`
+`memory/ingestion/algebra.py`（`max_tokens = 12000`，兼容 thinking 模型 reasoning 开销）
 
 1. 解析实体（名称、7 类 `entity_kind`、受控摘要及非说话人 1–4 个开放上位词 `tags`），经 `AIMemEntity.extract_and_upsert` 两阶段去重写入。
 2. 解析边操作：
@@ -177,6 +179,7 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 - `GET /api/ai/memory/edges?include_history=true`：包含 staging / superseded。
 - `GET /api/ai/memory/threads`：故事线分页。
 - `POST /api/ai/memory/hiergraph/rebuild`：零 LLM，只做 FTS 与 Qdrant 补偿。
+- `POST /api/ai/memory/replay_observe` 与 `GET /api/ai/memory/replay_observe/ready`：仅在 `GSUID_LOCAL_TEST_MODE=1` 开放，用于生产窗口链路历史回放与 worker 就绪轮询。
 - 前端 `gsuid_hub` 的 `src/pages/AIMemoryPage.tsx` 已适配虚拟分类、五态边标签、故事线页签与历史边开关。
 
 ---

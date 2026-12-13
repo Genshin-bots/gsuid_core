@@ -29,10 +29,11 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 import asyncio
 import argparse
 import subprocess
-from typing import Any, Dict, List
+from typing import Any, Dict, List, TypedDict
 
 import httpx
 
@@ -45,13 +46,23 @@ from eval.common import (  # noqa: E402
     dump_json,
     load_json,
     load_eval_data,
+    call_replay_ready,
     call_batch_observe,
+    call_replay_observe,
     judge_single_answer,
     call_chat_with_history,
     call_clear_user_global,
     extract_text_from_response,
 )
 from eval.common.runner import run_items, summarize_by  # noqa: E402
+from eval.common.http_client import ReplayObserveStats, parse_replay_stats  # noqa: E402
+
+
+class _ProdProgressRecord(TypedDict):
+    question_id: str
+    status: str
+    msg: str
+    stats: ReplayObserveStats
 
 
 def _fmt_question_date(raw: str) -> str:
@@ -238,6 +249,131 @@ async def _lm_ingest(args: argparse.Namespace) -> None:
             print(f"[lm-ingest] {qid} 失败: {err}", flush=True)
         if failed:
             raise SystemExit(1)
+
+
+def _prod_progress_path(args: argparse.Namespace) -> str:
+    tag = f"_{args.tag}" if args.tag else ""
+    return os.path.join(LM_RESULTS, f"ingest_prod_progress{tag}.json")
+
+
+async def _lm_ingest_prod(args: argparse.Namespace) -> None:
+    """按生产 observer 窗口链路灌库：窗口聚合 Episode + Pass 1/2（实体/边/偏好/故事线）。"""
+    from eval.longmemeval.run_longmem_eval import flatten_haystack_with_dates
+
+    items = _lm_load(args)
+    progress_file = _prod_progress_path(args)
+    records_by_id: dict[str, _ProdProgressRecord] = {}
+    done: set[str] = set()
+    if await asyncio.to_thread(os.path.isfile, progress_file):
+        raw = await asyncio.to_thread(load_json, progress_file)
+        if isinstance(raw, list):
+            for entry in raw:
+                if not isinstance(entry, dict) or "question_id" not in entry:
+                    continue
+                qid = str(entry["question_id"])
+                status_str = str(entry["status"]) if "status" in entry else "fail"
+                msg_str = str(entry["msg"]) if "msg" in entry else ""
+                raw_stats: ReplayObserveStats = parse_replay_stats(entry["stats"]) if "stats" in entry else {}
+                records_by_id[qid] = {
+                    "question_id": qid,
+                    "status": status_str,
+                    "msg": msg_str,
+                    "stats": raw_stats,
+                }
+                if status_str == "ok":
+                    done.add(qid)
+    todo = [q for q in items if "question_id" in q and str(q["question_id"]) not in done]
+    conc = max(args.ingest_concurrency, 1)
+    print(
+        f"[lm-ingest-prod] 待灌 {len(todo)} 题，已完成 {len(done)} 题，并发 {conc}",
+        flush=True,
+    )
+    sem = asyncio.Semaphore(conc)
+    write_lock = asyncio.Lock()
+    failures: list[tuple[str, str]] = []
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(max(args.timeout, 3600.0)), trust_env=False) as client:
+        ready_deadline = time.monotonic() + 300.0
+        while not await call_replay_ready(client, args.base_url):
+            if time.monotonic() >= ready_deadline:
+                print("[lm-ingest-prod] IngestionWorker 未就绪，退出", flush=True)
+                raise SystemExit(1)
+            await asyncio.sleep(2.0)
+
+        async def one(q: dict[str, object]) -> None:
+            qid = str(q["question_id"])
+            user_id = f"{args.user_prefix}{qid}"
+            sessions = (
+                q["haystack_sessions"] if "haystack_sessions" in q and isinstance(q["haystack_sessions"], list) else []
+            )
+            dates = q["haystack_dates"] if "haystack_dates" in q and isinstance(q["haystack_dates"], list) else []
+            async with sem:
+                turns = flatten_haystack_with_dates(sessions, dates)
+                if not turns:
+                    status = 1
+                    msg = "empty haystack turns"
+                    stats: ReplayObserveStats = {}
+                else:
+                    clear_err = ""
+                    if args.clear_first:
+                        clear_resp = await call_clear_user_global(client, args.base_url, user_id, timeout=180.0)
+                        clear_status = clear_resp["status"] if "status" in clear_resp else 1
+                        if clear_status != 0:
+                            clear_msg = clear_resp["msg"] if "msg" in clear_resp else "unknown"
+                            clear_err = f"clear_user_global failed: {clear_msg}"
+                    if clear_err:
+                        status = 1
+                        msg = clear_err
+                        stats = {}
+                    else:
+                        resp = await call_replay_observe(
+                            client=client,
+                            base_url=args.base_url,
+                            user_id=user_id,
+                            turns=turns,
+                            persona_name=args.persona_name or "评测助手",
+                            timeout=max(args.timeout, 3600.0),
+                        )
+                        status = resp["status"]
+                        msg = resp["msg"]
+                        stats = resp["data"] if resp["data"] is not None else {}
+                rec: _ProdProgressRecord = {
+                    "question_id": qid,
+                    "status": "ok" if status == 0 else "fail",
+                    "msg": msg,
+                    "stats": stats,
+                }
+                async with write_lock:
+                    records_by_id[qid] = rec
+                    snapshot = list(records_by_id.values())
+                    await asyncio.to_thread(dump_json, progress_file, snapshot)
+                    if status == 0:
+                        w = stats["windows"] if "windows" in stats else 0
+                        ep = stats["episodes"] if "episodes" in stats else 0
+                        en = stats["entities"] if "entities" in stats else 0
+                        ed = stats["edges"] if "edges" in stats else 0
+                        pr = stats["preferences"] if "preferences" in stats else 0
+                        th = stats["threads"] if "threads" in stats else 0
+                        print(
+                            f"[lm-ingest-prod] {qid} done windows={w} episodes={ep} "
+                            f"entities={en} edges={ed} prefs={pr} threads={th}",
+                            flush=True,
+                        )
+                    else:
+                        failures.append((qid, msg or "unknown"))
+                        print(f"[lm-ingest-prod] {qid} 失败: {msg}", flush=True)
+
+        results = await asyncio.gather(*[one(q) for q in todo], return_exceptions=True)
+        for q, result in zip(todo, results):
+            if isinstance(result, Exception):
+                qid = str(q["question_id"])
+                failures.append((qid, repr(result)))
+                print(f"[lm-ingest-prod] {qid} 异常: {result}", flush=True)
+
+    if failures:
+        print(f"[lm-ingest-prod] 失败 {len(failures)} 题", flush=True)
+        raise SystemExit(1)
+    print("[lm-ingest-prod] 全部完成", flush=True)
 
 
 async def _lm_judge(args: argparse.Namespace) -> None:
@@ -476,7 +612,10 @@ def main() -> int:
         return subprocess.call(forwarded, cwd=_PROJECT_ROOT)
     p = argparse.ArgumentParser(description="统一评测入口")
     p.add_argument("benchmark", choices=["longmem", "beam", "corpusqa", "loft"])
-    p.add_argument("stage", help="longmem: probe/judge/report/diagnose/run-domains/mark-fails; beam: 透传")
+    p.add_argument(
+        "stage",
+        help="longmem: ingest/ingest-prod/probe/judge/report/diagnose/run-domains/mark-fails; beam: 透传",
+    )
     p.add_argument("--base-url", default=DEFAULT_BASE_URL)
     p.add_argument("--eval-data", default=None)
     p.add_argument("--start", type=int, default=None)
@@ -512,7 +651,7 @@ def main() -> int:
     p.add_argument(
         "--persona-name",
         default="评测助手",
-        help="probe: 作答人格（默认评测助手：必须作答、禁止静音）",
+        help="probe/ingest-prod: 作答或回放人格（默认评测助手：必须作答、禁止静音）",
     )
     p.add_argument(
         "--enable-tools",
@@ -534,6 +673,8 @@ def main() -> int:
         asyncio.run(_lm_probe(args))
     elif args.stage == "ingest":
         asyncio.run(_lm_ingest(args))
+    elif args.stage == "ingest-prod":
+        asyncio.run(_lm_ingest_prod(args))
     elif args.stage == "judge":
         asyncio.run(_lm_judge(args))
     elif args.stage == "report":

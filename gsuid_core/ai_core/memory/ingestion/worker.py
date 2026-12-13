@@ -12,7 +12,7 @@ import queue as sync_queue
 import asyncio
 from typing import Optional
 from datetime import datetime, timezone
-from collections.abc import Collection
+from collections.abc import Sequence, Collection
 
 from sqlmodel import col, select
 
@@ -84,6 +84,41 @@ class _ScopeWindowBuffer:
             now = time.time()
             self.first_at = now
             self.last_activity = now
+
+
+def _aware_ts(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def split_observe_windows(
+    records: Sequence[ObservationRecord],
+    *,
+    max_messages: int,
+    idle_seconds: int,
+    max_age_seconds: int,
+    idle_min_records: int = _WINDOW_IDLE_MIN_RECORDS,
+) -> list[list[ObservationRecord]]:
+    """按生产窗口规则切分历史回放：条数 / 静默间隔 / 窗口最长驻留，全部按记录时间戳计算。"""
+    if not records:
+        return []
+    ordered = sorted(records, key=lambda item: _aware_ts(item.timestamp))
+    windows: list[list[ObservationRecord]] = []
+    current: list[ObservationRecord] = []
+    for record in ordered:
+        if current:
+            gap = (_aware_ts(record.timestamp) - _aware_ts(current[-1].timestamp)).total_seconds()
+            age = (_aware_ts(record.timestamp) - _aware_ts(current[0].timestamp)).total_seconds()
+            if (
+                len(current) >= max(1, max_messages)
+                or (len(current) >= max(1, idle_min_records) and gap >= max(1, idle_seconds))
+                or age >= max(1, max_age_seconds)
+            ):
+                windows.append(current)
+                current = []
+        current.append(record)
+    if current:
+        windows.append(current)
+    return windows
 
 
 def _budget_scope_from_scope_key(scope_key: str) -> Optional[tuple[str, str, str]]:
@@ -521,6 +556,17 @@ class IngestionWorker:
             if deferred_records:
                 window.requeue_front(deferred_records)
             self._flushing.discard(scope_key)
+
+    @property
+    def is_ready(self) -> bool:
+        return self._running and self._llm_semaphore is not None
+
+    async def ingest_replay_window(self, scope_key: str, records: list[ObservationRecord]) -> dict[str, int]:
+        """评测回放：按生产窗口同步执行 Pass 1 + Pass 2，复用 worker 的 LLM 并发槽。"""
+        if not self._running or self._llm_semaphore is None:
+            raise RuntimeError("IngestionWorker 未启动")
+        async with self._llm_semaphore:
+            return await ingest_window(records, scope_key, force_settle=True)
 
     async def _flush_all_inner(self) -> None:
         assert self._flush_lock is not None

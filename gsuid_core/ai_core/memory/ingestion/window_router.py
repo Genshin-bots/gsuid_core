@@ -261,9 +261,10 @@ async def route_window(
         dialogue=dialogue,
     )
     try:
+        # thinking 模型的 reasoning 也计入 max_tokens，4096 会在复杂窗口被顶爆。
         agent = GsCoreAIAgent(
             system_prompt=WINDOW_ROUTE_SYSTEM,
-            max_tokens=4096,
+            max_tokens=12000,
             create_by="MemWindowRouter",
             task_kind=TASK_MEMORY_WINDOW_ROUTER,
             task_level="low",

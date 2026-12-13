@@ -6,7 +6,7 @@ AI Memory APIs
 """
 
 import asyncio
-from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Literal, Optional, TypedDict
+from typing import Any, Dict, List, Tuple, Literal, Optional, TypedDict
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.memory import (
+    ObservationRecord,
     parse_iso_or_unix_timestamp,
 )
 from gsuid_core.ai_core.text_chunk import chunk_text as _chunk_text
@@ -60,9 +61,6 @@ from gsuid_core.ai_core.memory.database.clear_ops import (
 from gsuid_core.ai_core.memory.database.preference import AIMemPreference
 
 from ._api_tags import AI_MEMORY
-
-if TYPE_CHECKING:
-    from gsuid_core.ai_core.memory.observer import ObservationRecord
 
 # WebConsole 端点捕获的"合法运行时/DB 故障"：这些应转成 status=1 返回给前端
 # 而**不**包括编程错误（KeyError/AttributeError/TypeError/NameError 等）——后者应
@@ -191,6 +189,48 @@ class BatchObserveRequest(BaseModel):
         ge=0,
         description="仅抽取前 N 个窗口（0=不限）；子集快速验证用，避免一上来就跑全量",
     )
+
+
+class ReplayObserveTurn(BaseModel):
+    """生产链路回放单条 turn。"""
+
+    role: Literal["user", "assistant"] = Field(..., description="发言者角色")
+    content: str = Field(..., min_length=1, description="消息原文")
+    timestamp: Optional[str] = Field(default=None, max_length=64, description="可选 ISO8601 / Unix 时间戳")
+
+
+class ReplayObserveRequest(BaseModel):
+    """生产 observer 窗口回放请求（评测专用）。"""
+
+    user_id: str = Field(..., min_length=1, max_length=64, description="user_global 场景的主键")
+    user_name: str = Field(default="", max_length=64, description="用户显示名，留空用 user_id")
+    scope_type: Literal["user_global", "group"] = Field(default="user_global")
+    group_id: Optional[str] = Field(default=None, max_length=64, description="scope_type=group 时必填")
+    bot_self_id: str = Field(default="HTTP", max_length=64)
+    persona_name: str = Field(default="评测助手", max_length=64)
+    turns: List[ReplayObserveTurn] = Field(..., min_length=1)
+
+
+class ReplayObserveData(TypedDict):
+    scope_key: str
+    turns: int
+    windows: int
+    episodes: int
+    entities: int
+    edges: int
+    preferences: int
+    discarded: int
+    threads: int
+
+
+class ReplayObserveResponse(TypedDict):
+    status: int
+    msg: str
+    data: Optional[ReplayObserveData]
+
+
+class ReplayReadyResponse(TypedDict):
+    ready: bool
 
 
 class MemoryClearRequest(BaseModel):
@@ -631,6 +671,135 @@ async def batch_observe(
             "msg": f"批量摄入失败: {str(e)}",
             "data": None,
         }
+
+
+@app.post(
+    "/api/ai/memory/replay_observe",
+    include_in_schema=LOCAL_TEST_MODE,
+    summary="生产链路回放摄入",
+    tags=AI_MEMORY,
+)
+async def replay_observe(
+    req: ReplayObserveRequest,
+    _gate: None = Depends(require_local_test),
+) -> ReplayObserveResponse:
+    """按生产 observer 窗口规则回放历史对话：窗口聚合 Episode + Pass 1 + Pass 2。
+
+    与 ``batch_observe`` 的差别：不做 per-turn 小 Episode，而是按
+    ``window_max_messages / window_idle_seconds / window_max_age_seconds`` 切窗，
+    逐窗调用 ``IngestionWorker.ingest_replay_window``，与生产 flush 共用
+    ``route_window`` / ``extract_cluster`` 下游写实体/边/偏好/故事线；
+    assistant turn 严格沿用生产语义（仅作助手上下文，禁作事实源）。
+    """
+    user_id = req.user_id.strip()
+    scope_norm = req.scope_type.lower()
+    group_id: Optional[str]
+    if scope_norm == "group":
+        raw_group = (req.group_id or "").strip()
+        if not raw_group:
+            return {"status": 1, "msg": "scope_type=group 时必须填写 group_id", "data": None}
+        group_id = raw_group
+        scope_key = make_scope_key(ScopeType.GROUP, group_id)
+    else:
+        if not user_id:
+            return {"status": 1, "msg": "user_id 不能为空", "data": None}
+        group_id = None
+        scope_key = make_scope_key(ScopeType.USER_GLOBAL, user_id)
+
+    from gsuid_core.ai_core.memory.startup import get_ingestion_worker
+
+    worker = get_ingestion_worker()
+    if worker is None or not worker.is_ready:
+        return {"status": 1, "msg": "IngestionWorker 未启动", "data": None}
+
+    now_default = datetime.now(timezone.utc)
+    user_name = req.user_name.strip() or user_id
+    bot_id = req.bot_self_id.strip()
+    persona_name = req.persona_name.strip()
+    msg_type = "group_msg" if group_id is not None else "private_msg"
+    records: List[ObservationRecord] = []
+    for turn in req.turns:
+        content = turn.content.strip()
+        if not content:
+            continue
+        ts = parse_iso_or_unix_timestamp(turn.timestamp)
+        is_assistant = turn.role == "assistant"
+        records.append(
+            ObservationRecord(
+                raw_content=content,
+                speaker_id="__assistant_eval" if is_assistant else user_id,
+                group_id=group_id,
+                scope_key=scope_key,
+                timestamp=ts if ts is not None else now_default,
+                message_type=msg_type,
+                value_tier="LOW" if is_assistant else "HIGH",
+                speaker_name="assistant" if is_assistant else user_name,
+                at_targets=(user_id,) if (is_assistant and group_id is None and user_id) else (),
+                bot_id=bot_id,
+                persona_name=persona_name,
+                is_assistant_context=is_assistant,
+            )
+        )
+
+    from gsuid_core.ai_core.memory.ingestion.worker import split_observe_windows
+
+    windows = split_observe_windows(
+        records,
+        max_messages=memory_config.window_max_messages,
+        idle_seconds=memory_config.window_idle_seconds,
+        max_age_seconds=memory_config.window_max_age_seconds,
+    )
+
+    total_windows = 0
+    total_episodes = 0
+    total_entities = 0
+    total_edges = 0
+    total_preferences = 0
+    total_discarded = 0
+    for window in windows:
+        stats = await worker.ingest_replay_window(scope_key, window)
+        total_windows += 1
+        total_episodes += stats["episodes"]
+        total_entities += stats["entities"]
+        total_edges += stats["edges"]
+        total_preferences += stats["preferences"]
+        total_discarded += stats["discarded"]
+
+    async with async_maker() as session:
+        thread_count = (
+            await session.execute(
+                select(func.count()).select_from(AIMemThread).where(col(AIMemThread.scope_key) == scope_key)
+            )
+        ).scalar() or 0
+
+    return {
+        "status": 0,
+        "msg": "ok",
+        "data": {
+            "scope_key": scope_key,
+            "turns": len(records),
+            "windows": total_windows,
+            "episodes": total_episodes,
+            "entities": total_entities,
+            "edges": total_edges,
+            "preferences": total_preferences,
+            "discarded": total_discarded,
+            "threads": int(thread_count),
+        },
+    }
+
+
+@app.get(
+    "/api/ai/memory/replay_observe/ready",
+    include_in_schema=LOCAL_TEST_MODE,
+    summary="生产链路回放就绪检查",
+    tags=AI_MEMORY,
+)
+async def replay_observe_ready(_gate: None = Depends(require_local_test)) -> ReplayReadyResponse:
+    """IngestionWorker 是否已完成启动；评测回放前轮询此端点，避免启动竞态。"""
+    from gsuid_core.ai_core.memory.startup import is_ingestion_worker_ready
+
+    return {"ready": is_ingestion_worker_ready()}
 
 
 # 2. Episode 浏览 API

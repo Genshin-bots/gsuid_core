@@ -111,6 +111,44 @@ def test_session_split_and_episode_clustering() -> None:
         len(cluster_episodes_by_time([ep_a, _episode("b", "User: note b", valid_at="2024-03-01 10:40:00")], 1800)) == 2
     )
 
+    from gsuid_core.ai_core.memory.ingestion.worker import IngestionWorker, split_observe_windows
+
+    t_obs = datetime(2024, 3, 1, 10, 0, tzinfo=timezone.utc)
+    # 满 6 条且间隔超 idle_seconds（未超 max_age_seconds）独立触发空闲切窗
+    idle_split_obs = [_mk_obs(f"m{i}", timestamp=t_obs + timedelta(seconds=i)) for i in range(6)]
+    idle_split_obs.append(_mk_obs("after_idle", timestamp=t_obs + timedelta(seconds=600)))
+    assert [
+        len(w) for w in split_observe_windows(idle_split_obs, max_messages=50, idle_seconds=480, max_age_seconds=3600)
+    ] == [6, 1]
+
+    # 不足 6 条且间隔超 idle_seconds 但未超 max_age_seconds 不切窗；超 max_age_seconds 强制切窗
+    short_idle = [
+        _mk_obs("s0", timestamp=t_obs),
+        _mk_obs("s1", timestamp=t_obs + timedelta(seconds=600)),
+        _mk_obs("s2", timestamp=t_obs + timedelta(seconds=4000)),
+    ]
+    assert [
+        len(w) for w in split_observe_windows(short_idle, max_messages=50, idle_seconds=480, max_age_seconds=3600)
+    ] == [2, 1]
+
+    # 条数上限切窗 + 乱序/无时区时间戳自动归整
+    many = [
+        _mk_obs("n2", timestamp=datetime(2024, 3, 1, 10, 0, 2)),
+        _mk_obs("n0", timestamp=t_obs),
+        _mk_obs("n4", timestamp=t_obs + timedelta(seconds=4)),
+        _mk_obs("n1", timestamp=t_obs + timedelta(seconds=1)),
+        _mk_obs("n3", timestamp=datetime(2024, 3, 1, 10, 0, 3)),
+    ]
+    capped = split_observe_windows(many, max_messages=2, idle_seconds=480, max_age_seconds=3600)
+    assert [len(window) for window in capped] == [2, 2, 1]
+    assert [r.raw_content for w in capped for r in w] == ["n0", "n1", "n2", "n3", "n4"]
+
+    # 未启动 worker 就绪标志为 False 且拒收 replay
+    cold_worker = IngestionWorker()
+    assert not cold_worker.is_ready
+    with pytest.raises(RuntimeError):
+        asyncio.run(cold_worker.ingest_replay_window("user_global:u1", []))
+
 
 def test_schema_v2_migration_preserves_preference_and_rebuilds_fts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

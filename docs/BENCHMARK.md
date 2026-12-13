@@ -178,9 +178,17 @@ uv run python -m eval.agent.run `
 
 ### A.2 LongMemEval-S
 
-数据：`eval/longmemeval/longmemeval_s_cleaned.json`（500 题）。协议：每题独立 `user_id=eval_{qid}`；`batch_observe` 摄入（**不** `--extract`）；作答 `history=[]`；`--inject-date` 把 `question_date` 放进 HTTP `clock_at`（禁止拼进问句进 system，§1.7）。
+数据：`eval/longmemeval/longmemeval_s_cleaned.json`（500 题）。协议：每题独立 `user_id=eval_{qid}`；作答 `history=[]`；`--inject-date` 把 `question_date` 放进 HTTP `clock_at`（禁止拼进问句进 system，§1.7）。
+
+灌库提供两种口径：
+
+- `ingest`：经 `POST /api/ai/memory/batch_observe` 写每轮细粒度 Episode（默认不 `--extract`）。
+- `ingest-prod`：经 `POST /api/ai/memory/replay_observe`（启动前轮询 `/api/ai/memory/replay_observe/ready`）按生产窗口规则切窗，走完整 `route_window` + `extract_cluster` 写入窗口聚合 Episode、实体、边、偏好与故事线，且 assistant turn 严格按生产语义仅作上下文、不作事实源；进度按 `question_id` 落盘 `ingest_prod_progress[_<tag>].json` 支持断点续跑。启动 Core 前可设 `GSUID_MEMORY_LLM_SEMAPHORE`（1 到 32，默认 3）调整后台 LLM 并发槽。
 
 ```powershell
+# 生产窗口链路灌库（断点续跑）
+uv run python eval/run_eval.py longmem ingest-prod --tag prod7 --ingest-concurrency 4
+
 # 库里已有 ingest 时
 uv run python eval/run_eval.py longmem run-domains --tag prod7
 

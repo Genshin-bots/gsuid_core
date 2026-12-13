@@ -1177,9 +1177,10 @@ async def extract_cluster(
         dialogue=_format_dialogue(records, lines),
     )
     try:
+        # thinking 模型的 reasoning 也计入 max_tokens，4096 会在复杂窗口被顶爆。
         agent = GsCoreAIAgent(
             system_prompt=ALGEBRA_SYSTEM,
-            max_tokens=4096,
+            max_tokens=12000,
             create_by="MemAlgebra",
             task_kind=TASK_MEMORY_ALGEBRA,
             task_level="low",

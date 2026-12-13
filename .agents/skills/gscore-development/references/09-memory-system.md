@@ -97,7 +97,7 @@ class ObservationRecord:
 | `idle_flush_seconds` | 180 | **静默落库**：该 scope 静默这么久即 flush（0=关） |
 | `batch_interval_seconds` | 7200（2h） | 聚合窗口**上限**，刷屏 scope 的兜底出口 |
 | `batch_max_size` | 80 | 单次最大聚合条数 |
-| `llm_semaphore_limit` | 3 | 并发 LLM 上限 |
+| `llm_semaphore_limit` | 3 | 并发 LLM 上限；启动前可用 `GSUID_MEMORY_LLM_SEMAPHORE`（1 到 32）覆盖 |
 
 > 🔴 **落库必须与攒批解耦**（2026-07-15）。旧实现只有「攒满 80 条」「距上次 flush 满 2 小时」
 > 两个出口，于是一段几轮的对话要在**内存里躺两小时**，core 一重启就永久消失。实测生产库里
@@ -109,7 +109,7 @@ class ObservationRecord:
 > 新增任何"先攒后落"的缓冲时先问一句：**进程被 kill -9 会丢多少？** 攒批是为了省 LLM 调用，
 > 不是为了省磁盘。
 
-Flush：`create_episode()` → Pass 1 `WindowRouter`（携带故事线 60 字滚动摘要与 UTC 活跃时长，分诊 `discard|episode_only|extract`、`thread_ref`、末尾 `open_lines` 及 `suspected_bots` 纯 ID 提取，超时 45s）→ Pass 2 五态 `Algebra`（抽取 7 类 `entity_kind` + 非说话人开放 `tags` + 摘要封顶；`ADD`/`MERGE`/`SUPERSEDE`/`RETRACT`/`CONTRADICT` 边写入 + `build_edge_vector_payload` 富化边向量；`USER_GLOBAL` 偏好规则）→ `AIMemThread` 里程碑追加与真实 UTC `first_at`/`last_at` 单调推进。
+Flush：`create_episode()` → Pass 1 `WindowRouter`（`max_tokens=12000` 兼容 thinking 模型 reasoning，携带故事线 60 字滚动摘要与 UTC 活跃时长，分诊 `discard|episode_only|extract`、`thread_ref`、末尾 `open_lines` 及 `suspected_bots` 纯 ID 提取，超时 45s）→ Pass 2 五态 `Algebra`（`max_tokens=12000`，抽取 7 类 `entity_kind` + 非说话人开放 `tags` + 摘要封顶；`ADD`/`MERGE`/`SUPERSEDE`/`RETRACT`/`CONTRADICT` 边写入 + `build_edge_vector_payload` 富化边向量；`USER_GLOBAL` 偏好规则）→ `AIMemThread` 里程碑追加与真实 UTC `first_at`/`last_at` 单调推进。
 
 - **按需检索与跨期概览要点（`cognition/memory_backend.py`、`buildin_tools/memory_period.py`、`planning/handle_resolver.py`）**：
   - `broad_summary` 在由新到旧故事线上等距抽样并优先有里程碑/摘要主干线；故事线命中批量附带最新里程碑（空摘要自动用里程碑或关联事实兜底）并带 `thread:<id>` 句柄，经 `read_handle("thread:<id>")` 按同群 / 私聊参与人 ACL 展开里程碑、事实与代表性片段（私聊读群线自动过滤非本人关联边、隐去群级摘要并裁剪他人发言）；
@@ -122,10 +122,9 @@ Flush：`create_episode()` → Pass 1 `WindowRouter`（携带故事线 60 字滚
 - **SQLite 写队列**（`utils/database/write_gate.py`）：`sqlite_write_gate` 串行化 Episode / Entity /
   Edge / Preference / `touch_accessed` / `touch_applied` / 生命周期写；LLM 与向量在锁外。
 
-> 🟡 **大语料回灌 / 图谱评测走的是另一条摄入路径**（`batch_observe` 的 granular Episode + 窗口化
-> 抽取，与上面 `observe→worker` 的 80-turn 聚合**刻意解耦**）。动它前必读
-> [§12.20](./12-developer-pitfalls.md)：巨型 Episode 召回恒空、抽取批次撞子超时丢图谱、valid_at 落成
-> 抽取时刻污染时序、assistant 侧事实别丢、SQLite 写串行锁 `db_write_guard`（线上+eval）等坑。
+> 🟡 **评测回灌提供两条本地受控路径**（默认 404，需 `GSUID_LOCAL_TEST_MODE=1`）：
+> 1. `batch_observe`（granular Episode + 窗口化抽取，大语料回灌/图谱评测，详见 [§12.20](./12-developer-pitfalls.md)）；
+> 2. `replay_observe` + `replay_observe/ready`（`split_observe_windows` + `IngestionWorker.ingest_replay_window`，严格复用生产窗口切分、Pass 1/Pass 2 与 assistant 仅上下文语义，供 `eval/run_eval.py longmem ingest-prod` 端到端验证生产链路）。
 
 > 🔴 **IngestionWorker 必须跑在主事件循环**（历史缺陷，必读 [§12](./12-developer-pitfalls.md)）。曾
 > 改成独立线程双事件循环（动机"避免 LLM 调用阻塞主循环"是**误判**——LLM 调用是 `await` 的纯

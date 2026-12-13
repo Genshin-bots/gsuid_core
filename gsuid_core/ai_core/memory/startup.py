@@ -4,6 +4,7 @@
 前置条件：rag/base.py 的 init_embedding_model() 必须已执行。
 """
 
+import os
 from typing import TYPE_CHECKING, Optional
 from collections.abc import Collection
 
@@ -101,10 +102,15 @@ async def init_memory_system():
         logger.info(t("log.memory.ingestionworker_exists_skipping_duplicate"))
     else:
         try:
+            from .config import memory_config
             from .ingestion.worker import IngestionWorker
 
-            _ingestion_worker = IngestionWorker()
-            _ingestion_worker.start()
+            _sem_override = os.getenv("GSUID_MEMORY_LLM_SEMAPHORE", "").strip()
+            if _sem_override.isascii() and _sem_override.isdigit():
+                memory_config.llm_semaphore_limit = max(1, min(32, int(_sem_override)))
+            worker = IngestionWorker()
+            worker.start()
+            _ingestion_worker = worker
             logger.info(t("log.memory.task_ingestionworker_background_started"))
         except Exception as e:
             logger.error(t("log.memory.start_ingestionworker", e=e))
@@ -153,6 +159,11 @@ def get_ingestion_worker():
     if _ingestion_worker is None:
         logger.warning(t("log.memory.ingestionworker_initialized_make_sure"))
     return _ingestion_worker
+
+
+def is_ingestion_worker_ready() -> bool:
+    """只读就绪检查，供评测轮询使用，未初始化时不打印 warning。"""
+    return _ingestion_worker is not None and _ingestion_worker.is_ready
 
 
 def peek_ingestion_buffers(scope_keys: Collection[str]) -> list["ObservationRecord"]:
