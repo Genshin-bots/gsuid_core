@@ -174,6 +174,8 @@ shell 命令。不打开时，守护父进程用启动时的参数重新拉起 c
 {
   "HelpMode": "dark",
   "AtSenderPos": "消息最前",
+  "ReplyWithMention": false,
+  "ReplyWithQuote": false,
   "SameUserEventCD": 0,
   "BlackList": [],
   "ShieldQQBot": ["38890", "28541", "28542"],
@@ -182,7 +184,9 @@ shell 命令。不打开时，守护父进程用启动时的参数重新拉起 c
 ```
 
 - `HelpMode`：帮助图主题（dark / light）
-- `AtSenderPos`：`@发送者` 的位置（消息最前 / 消息最后）
+- `AtSenderPos`：`@发送者` 的位置（消息最前 / 消息最后，支持控制台实时热更新）
+- `ReplyWithMention`：命令回复时自动 `@` 触发者（默认关闭，仅群聊命令回复生效，不影响 AI 对话、主动消息、订阅推送与被动监听）
+- `ReplyWithQuote`：命令回复时自动引用触发命令的消息（默认关闭，仅群聊命令回复生效，调用方已显式携带 `reply`/`reply_id` 时不覆盖）
 - `SameUserEventCD`：同用户两次触发同一命令的最小间隔秒数（0 不限）
 - `BlackList`：黑名单用户 / 群，所有命令不响应
 - `EnableForwardMessage`：合并转发策略（允许 / 禁止 / 合并为一条消息 / 1 到 5 / 全部拆成单独消息）

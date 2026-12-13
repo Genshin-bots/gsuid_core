@@ -16,13 +16,13 @@ SP_CONIFG: Dict[str, GSC] = {
         ["消息最前", "消息最后"],
     ),
     "ReplyWithMention": GsBoolConfig(
-        "回复时@发送人",
-        "自动在回复消息中@触发者",
+        "命令回复时@发送人",
+        "仅在群聊命令回复中生效，自动@命令触发者",
         False,
     ),
     "ReplyWithQuote": GsBoolConfig(
-        "回复时引用原消息",
-        "自动引用触发本次回复的消息",
+        "命令回复时引用原消息",
+        "仅在群聊命令回复中生效，自动引用触发命令的消息",
         False,
     ),
     "SameUserEventCD": GsIntConfig(
