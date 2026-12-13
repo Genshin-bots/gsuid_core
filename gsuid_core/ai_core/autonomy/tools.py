@@ -107,6 +107,10 @@ def autonomy_tool_allowed(name: str) -> bool:
     return name in AUTONOMY_TOOL_ALLOWLIST
 
 
+def get_active_guard() -> GuardState | None:
+    return _GUARD.get()
+
+
 def bind_guard(state: GuardState) -> Token[GuardState | None]:
     return _GUARD.set(state)
 

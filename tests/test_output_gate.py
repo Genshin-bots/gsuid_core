@@ -94,6 +94,52 @@ def test_angle_bracket_guard_detection_and_sanitization() -> None:
     assert sanitize_illegal_angle_tags("孤立残留</meme>") == "孤立残留"
     assert has_illegal_angle_tags("<meme:测试<b>标签>")
 
+    # 全角冒号拼写错的伪协议标签须拦截并剥除，合法全角 <meme：…> 与 URL 尖括号放行
+    assert has_illegal_angle_tags("<mem：小声抗议>示例台词")
+    assert sanitize_illegal_angle_tags("<mem：小声抗议>示例台词") == "示例台词"
+    assert not has_illegal_angle_tags("<meme：小声抗议>示例台词")
+    assert not has_illegal_angle_tags("链接 <https://example.com/a:b> 正文")
+
+    # 已由 at 段覆盖的裸 @数字ID 剥除；非覆盖保留；at 后紧跟标点不补多余空格
+    from gsuid_core.segment import MessageSegment
+    from gsuid_core.ai_core.delivery import (
+        _parse_at_segments,
+        _strip_redundant_bare_at,
+        _ensure_at_trailing_space,
+    )
+
+    deduped = _ensure_at_trailing_space(
+        _strip_redundant_bare_at(
+            [MessageSegment.at("100000001"), MessageSegment.text(" @100000001 提醒 @100000002 看下")]
+        )
+    )
+    assert [(s.type, s.data) for s in deduped] == [
+        ("at", "100000001"),
+        ("text", " 提醒 @100000002 看下"),
+    ]
+    cjk_left = _ensure_at_trailing_space(
+        _strip_redundant_bare_at(_parse_at_segments("<@100000001>，@100000001 别忘了"))
+    )
+    assert [(s.type, s.data) for s in cjk_left] == [("at", "100000001"), ("text", "，别忘了")]
+    mid_punct = _ensure_at_trailing_space(
+        _strip_redundant_bare_at(_parse_at_segments("<@100000001> 提醒 @100000001，别忘了"))
+    )
+    assert [(s.type, s.data) for s in mid_punct] == [("at", "100000001"), ("text", " 提醒，别忘了")]
+    keep_email = _ensure_at_trailing_space(
+        _strip_redundant_bare_at(_parse_at_segments("<@100000001> 联系 foo@100000001.com"))
+    )
+    assert [(s.type, s.data) for s in keep_email] == [("at", "100000001"), ("text", " 联系 foo@100000001.com")]
+    no_at = _strip_redundant_bare_at([MessageSegment.text("正文里的 @100000001 保留")])
+    assert [(s.type, s.data) for s in no_at] == [("text", "正文里的 @100000001 保留")]
+    punct_at = _parse_at_segments("看完了，<@100000001>。另外 <@100000002>也看一下")
+    assert [(s.type, s.data) for s in punct_at] == [
+        ("text", "看完了，"),
+        ("at", "100000001"),
+        ("text", "。另外 "),
+        ("at", "100000002"),
+        ("text", " 也看一下"),
+    ]
+
 
 def test_parse_reply_plan_table() -> None:
     """回复计划：无标签回落缺省、多目标合并、非法 #seq 丢弃、max_targets 截断、<SILENCE> 与引用消歧。"""
@@ -1214,6 +1260,73 @@ def test_proactive_speech_context_master_title_guard(monkeypatch: pytest.MonkeyP
     )
     assert clean_out == "<@100000002> 早安，提醒到啦"
     assert stub_agent.dynamic_tools is True
+
+    # 6b. 主人群内 once 任务未显式 @ 时：前置称呼闸门按兜底 @ 放行，执行器传 at_user_id 且不带尾注
+    from gsuid_core.ai_core.scheduled_task import executor as sched_exec_mod
+
+    master_once_task = AIScheduledTask(
+        task_id="scheduled_task_once_master",
+        bot_id="OneBot",
+        bot_self_id="900000001",
+        user_id=master_uid,
+        group_id="200000001",
+        user_type="group",
+        persona_name="测试人格",
+        task_type="once",
+        task_prompt="喝水提醒",
+        status="pending",
+    )
+    prev_rewrite_n = len(rewrite_calls)
+    master_once_out = asyncio.run(
+        _gate_scheduled_output(
+            "主人，记得喝水",
+            task=master_once_task,
+            ev=ev_group,
+            sub_agent=stub_agent,
+            bot_instance=None,
+        )
+    )
+    assert master_once_out == "主人，记得喝水"
+    assert len(rewrite_calls) == prev_rewrite_n
+
+    sched_emitted: list[tuple[str, str | None]] = []
+
+    async def _fake_select_rows(**_kw: object) -> list[AIScheduledTask]:
+        return [master_once_task]
+
+    async def _fake_update_task(**_kw: object) -> None:
+        return None
+
+    async def _spy_sched_emit(
+        event: Event,
+        message: str,
+        *,
+        at_user_id: str | None = None,
+        **_kw: object,
+    ) -> bool:
+        del event, _kw
+        sched_emitted.append((message, at_user_id))
+        return True
+
+    async def _fake_exec_run(self: GsCoreAIAgent, *_args: object, **_kw: object) -> str:
+        return "主人，记得喝水"
+
+    with monkeypatch.context() as mp_sched:
+        from gsuid_core.ai_core import gs_agent as gs_agent_mod
+        from gsuid_core.ai_core.proactive import emitter as pro_em
+        from gsuid_core.ai_core.configs.ai_config import ai_config
+
+        mp_sched.setattr(ai_config.get_config("enable"), "data", True)
+        mp_sched.setattr(AIScheduledTask, "select_rows", classmethod(lambda cls, **kw: _fake_select_rows(**kw)))
+        mp_sched.setattr(AIScheduledTask, "update_data_by_data", classmethod(lambda cls, **kw: _fake_update_task(**kw)))
+        mp_sched.setattr(sched_exec_mod, "is_persona_frozen", lambda _p: False)
+        mp_sched.setattr(GsCoreAIAgent, "run", _fake_exec_run)
+        mp_sched.setattr(gs_agent_mod, "create_agent", lambda **_kw: stub_agent)
+        mp_sched.setattr(stub_agent, "_session_logger", None, raising=False)
+        mp_sched.setattr(pro_em, "emit_proactive_message", _spy_sched_emit)
+        mp_sched.setattr("gsuid_core.ai_core.proactive.emit_proactive_message", _spy_sched_emit)
+        asyncio.run(sched_exec_mod.execute_scheduled_task("scheduled_task_once_master"))
+    assert sched_emitted == [("主人，记得喝水", master_uid)]
 
     # 7. 主动扇出在活跃 InboxTurn 中须脱离旧轮次：不挂旧 reply、不耗旧气泡配额、并补齐预构造 Bot 的空身份
     from gsuid_core.ai_core import delivery as delivery_mod

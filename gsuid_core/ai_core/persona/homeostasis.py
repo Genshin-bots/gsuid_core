@@ -132,13 +132,33 @@ def apply_cold_shoulder(state: PersonaHomeostasis) -> None:
     state.social_satiety = min(1.0, state.social_satiety + 0.25)
 
 
+def _topics_overlap(a: str, b: str) -> bool:
+    """互为子串或共享非虚词汉字二字片段时视为同一话题族，防换措辞绕过冷却。"""
+    if not a or not b:
+        return False
+    if len(a) >= 2 and len(b) >= 2 and (a in b or b in a):
+        return True
+    from gsuid_core.ai_core.persona.self_repetition import han_core_bigrams
+
+    ga = han_core_bigrams(a)
+    return bool(ga) and bool(ga & han_core_bigrams(b))
+
+
 def touch_topic(state: PersonaHomeostasis, topic_key: str, now: float) -> None:
+    key = topic_key.strip()
+    if not key:
+        return
     entries = state.topic_fatigue
-    if topic_key in entries:
-        entries[topic_key]["fatigue"] = min(1.0, entries[topic_key]["fatigue"] + 0.45)
-        entries[topic_key]["last_touch"] = now
+    target_key = key if key in entries else ""
+    if not target_key:
+        matches = [k for k in entries if _topics_overlap(k, key)]
+        if matches:
+            target_key = max(matches, key=lambda k: entries[k]["fatigue"])
+    if target_key:
+        entries[target_key]["fatigue"] = min(1.0, entries[target_key]["fatigue"] + 0.45)
+        entries[target_key]["last_touch"] = now
     else:
-        entries[topic_key] = {"fatigue": 0.45, "last_touch": now}
+        entries[key] = {"fatigue": 0.45, "last_touch": now}
     if len(entries) > _TOPIC_MAX_ENTRIES:
         weakest = min(entries, key=lambda k: entries[k]["fatigue"])
         del entries[weakest]

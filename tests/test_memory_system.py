@@ -1538,6 +1538,42 @@ def test_read_chat_history_and_record_filtering() -> None:
     assert "没有命中" in dm_other and "search_cognition" in dm_other and "私密财务" not in dm_other
     assert "无权读取" in read_chat_history_text(hm, ev_dm_a, "private:100000002", query="绝密", is_master=True)
 
+    # 自主行动（direct 身份）允许以群全量视角读底片白名单内的群，仍禁止越界读底片外的群
+    from gsuid_core.ai_core.autonomy.tools import GuardState, bind_guard, reset_guard
+    from gsuid_core.ai_core.autonomy.models import GroupObservation
+
+    ev_auto = Event(bot_id="b1", bot_self_id="s1", user_id="autonomy:测试人格", group_id=None, user_type="direct")
+    g_allow = GroupObservation(
+        group_id="group_a",
+        summary="",
+        recent_lines=[],
+        last_human_ts=1.0,
+        bot_id="b1",
+        bot_self_id="s1",
+        ws_bot_id="",
+        session_key="group:group_a",
+        last_assistant_ts=0.0,
+    )
+    tok = bind_guard(
+        GuardState(
+            persona_name="测试人格",
+            whitelist=frozenset(),
+            sessions={},
+            bot_id="b1",
+            bot_self_id="s1",
+            ws_bot_id="",
+            allowed_groups={"group_a": g_allow},
+        )
+    )
+    try:
+        assert "私密财务" in read_chat_history_text(hm, ev_auto, "group:group_a", query="财务", is_master=False)
+        assert "无权读取" in read_chat_history_text(hm, ev_auto, "group:group_b", query="闲聊", is_master=False)
+        # 非 autonomy 身份的普通私聊调用即使在守卫上下文内也不得绕过隐私过滤
+        assert "私密财务" not in read_chat_history_text(hm, ev_dm_a, "group:group_a", query="财务", is_master=True)
+    finally:
+        reset_guard(tok)
+    assert "私密财务" not in read_chat_history_text(hm, ev_auto, "group:group_a", query="财务", is_master=False)
+
     recs = [
         MessageRecord(role="user", content="A冒泡", user_id="100000001", link=EventLink(seq=1, msg_id="m1")),
         MessageRecord(

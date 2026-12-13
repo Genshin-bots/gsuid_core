@@ -1156,7 +1156,11 @@ def test_prompt_dedup_self_model_guard_and_proactive_slimming(monkeypatch: pytes
     from gsuid_core.ai_core.autonomy.select import AUTONOMY_DIGEST_MAX_CHARS, render_digest
     from gsuid_core.ai_core.context_assembly import build_session_system_prompt
     from gsuid_core.ai_core.buildin_tools.self_info import update_self_note
-    from gsuid_core.ai_core.scheduled_task.executor import _SCHED_EXEC_TOOL_NAMES, scheduled_task_state_key
+    from gsuid_core.ai_core.scheduled_task.executor import (
+        _SCHED_EXEC_TOOL_NAMES,
+        _has_valid_mention_id,
+        scheduled_task_state_key,
+    )
 
     # 1) 私聊 system_prompt 跳过 INBOX_READING_PROTOCOL，且默认组不重复拼 FRAMEWORK_CORE_CONSTRAINTS
     dm_ev = Event("OneBot", "900000001", "m_dm", "direct", None, "100000001", {}, 6)
@@ -1238,23 +1242,43 @@ def test_prompt_dedup_self_model_guard_and_proactive_slimming(monkeypatch: pytes
     from gsuid_core.ai_core.agent_run.tools import tools_by_names, _build_core_tools_for
 
     assert scheduled_task_state_key("task_abc") == "sched:task_abc"
+    assert _has_valid_mention_id("<@测试用户A> 提醒内容") is False
+    assert _has_valid_mention_id("<@100000001> 提醒内容") is True
+    assert _has_valid_mention_id("[CQ:at,qq=100000001] 提醒内容") is True
     sched_tools = tools_by_names(_SCHED_EXEC_TOOL_NAMES, [])
     sched_host = create_agent(create_by="ScheduledTask_Exec", is_subagent=True, dynamic_tools=True)
     built_tools, built_names = asyncio.run(_build_core_tools_for(sched_host, sched_tools))
     assert built_tools and "web_fetch_tool" in built_names and "state_set" in built_names
     assert "record_meme" not in built_names and "read_life_journal" not in built_names
 
-    # 4) Autonomy 底片过滤广播/纯图行并遵守 2800 字硬顶
+    # 4) Autonomy 底片过滤广播/纯图行、遵守 3600 字硬顶，且活跃弧/冷却话题优先于群近况不被截断
     digest = ObservationDigest(
         persona_name="测试人格",
         bot_id="b1",
         bot_self_id="900000001",
         ws_bot_id="ws1",
         mood_score=0.5,
+        cooled_topics=["测试冷却话题"],
+        active_arc={
+            "arc_id": "a1",
+            "topic_key": "测试活跃弧",
+            "stage": "attempt",
+            "origin": "group_topic",
+            "intent": "",
+            "hop_count": 1,
+            "outcome": "pending",
+            "fact": "",
+            "take": "",
+            "target_group_id": "group_1",
+            "target_user_id": "",
+            "created_at": 1.0,
+            "updated_at": 1.0,
+            "expires_at": 0.0,
+        },
         care_targets=[],
         group_digests=[
             GroupObservation(
-                group_id="group_1",
+                group_id=f"group_{g_idx}",
                 summary="群摘要" * 120,
                 recent_lines=[
                     "【7x24快讯】某条很长的自动播报消息" * 5,
@@ -1266,9 +1290,10 @@ def test_prompt_dedup_self_model_guard_and_proactive_slimming(monkeypatch: pytes
                 bot_id="b1",
                 bot_self_id="900000001",
                 ws_bot_id="ws1",
-                session_key="group:group_1",
+                session_key=f"group:group_{g_idx}",
                 last_assistant_ts=0.0,
             )
+            for g_idx in range(1, 5)
         ],
         recently_used_tools=["web_search_tool"],
         in_flight_tasks=[],
@@ -1284,6 +1309,8 @@ def test_prompt_dedup_self_model_guard_and_proactive_slimming(monkeypatch: pytes
     rendered_digest = render_digest(digest, now=1_760_000_120.0)
     assert "7x24快讯" not in rendered_digest and "[图片 img_00000001]" not in rendered_digest
     assert "在线插件：" not in rendered_digest
+    assert "测试活跃弧" in rendered_digest and "测试冷却话题" in rendered_digest
+    assert rendered_digest.index("测试冷却话题") < rendered_digest.index("群近况：")
     assert len(rendered_digest) <= AUTONOMY_DIGEST_MAX_CHARS
 
     # 5) P3 契约：UNTRUSTED_LEGEND 全覆盖、prefix_probe 与 EvidenceKit 过滤

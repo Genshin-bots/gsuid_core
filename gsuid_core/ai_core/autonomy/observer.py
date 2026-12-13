@@ -83,12 +83,17 @@ async def build_observation(persona_name: str, *, now: float | None = None) -> O
     scores: dict[str, int] = {}
     names: dict[str, str] = {}
     favor_bot: dict[str, str] = {}
+    favor_bots: dict[str, set[str]] = {}
     pairs: list[tuple[str, int]] = []
     for row in favor_rows:
         uid = row.user_id.strip()
         if not uid:
             continue
         pairs.append((uid, row.favorability))
+        if row.bot_id:
+            if uid not in favor_bots:
+                favor_bots[uid] = set()
+            favor_bots[uid].add(row.bot_id)
         previous = scores[uid] if uid in scores else None
         if previous is None or row.favorability > previous:
             scores[uid] = row.favorability
@@ -108,9 +113,36 @@ async def build_observation(persona_name: str, *, now: float | None = None) -> O
             continue
         scores[uid] = extra.favorability
         favor_bot[uid] = extra.bot_id
+        if extra.bot_id:
+            if uid not in favor_bots:
+                favor_bots[uid] = set()
+            favor_bots[uid].add(extra.bot_id)
         if isinstance(extra.user_name, str) and extra.user_name.strip():
             names[uid] = extra.user_name.strip()
     lines = _spoken_lines(config, clock)
+    # 过滤跨平台幽灵主人（在当前活跃 bot 域既无发言也无好感记录的主人 ID）
+    active_bot_ids = {line.bot_id for line in lines if line.bot_id}
+    if active_bot_ids:
+        spoken_uids = {line.user_id for line in lines if line.role == "user"}
+        master_set = set(masters)
+        filtered_uids: list[str] = []
+        for uid in user_ids:
+            if uid not in master_set or uid in spoken_uids:
+                filtered_uids.append(uid)
+                continue
+            if uid in favor_bots and bool(favor_bots[uid] & active_bot_ids):
+                filtered_uids.append(uid)
+                continue
+            matched_active_bot = ""
+            for active_bid in active_bot_ids:
+                if await UserFavorability.get_user_favorability(uid, active_bid, persona_name) is not None:
+                    matched_active_bot = active_bid
+                    break
+            if matched_active_bot:
+                if uid not in favor_bot or favor_bot[uid] not in active_bot_ids:
+                    favor_bot[uid] = matched_active_bot
+                filtered_uids.append(uid)
+        user_ids = filtered_uids
     binds: dict[str, dict[str, str]] = {}
     for uid in user_ids:
         bot_id = favor_bot[uid] if uid in favor_bot and favor_bot[uid] else _bot_for(lines, uid)

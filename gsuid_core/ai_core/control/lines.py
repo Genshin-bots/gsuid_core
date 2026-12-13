@@ -266,6 +266,11 @@ def repetition_line(quoted: str) -> str:
     return f"（系统：你最近几条反复说{quoted}，这条若开口别再用。）"
 
 
+def opening_repetition_line(opening: str) -> str:
+    """opening 为近窗反复出现的句首开头词（不含「」）。"""
+    return f"（系统：你最近几条反复用「{opening}」开头，这条换个自然开场直接说。）"
+
+
 def alias_binding_line(body: str) -> str:
     """body 是「表面名→插件」用分号接好的表。"""
     return (

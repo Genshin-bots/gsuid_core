@@ -87,8 +87,8 @@ def fold_protocol_tag_homoglyphs(text: str) -> str:
     return _MALFORMED_MEME_CLOSE_RE.sub(lambda m: f"<meme:{m.group(1).strip()}>", out)
 
 
-# 形如标签：以字母或 `#字母` 开头的名 + 可选属性/自闭合（不含「< 数字」比较）
-_ANGLE_TAG_RE = re.compile(r"</?#?[A-Za-z][\w:.-]*(?:\s[^<>]*?)?/?>")
+# 形如标签：以字母或 `#字母` 开头，含半/全角冒号变体（排除 `http://` URL 与 `< 数字` 比较）
+_ANGLE_TAG_RE = re.compile(r"</?#?[A-Za-z][\w:.-]*(?:[：:](?!//)[^<>\n]*?|\s[^<>]*?)?/?>")
 # 模型自造非 ASCII 控制标签（含中文/泰文/西里尔等）：比较符 `1 < 2` 不命中。
 _NON_ASCII_ANGLE_TAG_RE = re.compile(r"</?[^\W\d_A-Za-z][^<>]{0,80}>")
 # 内嵌思考块：出站前连同内部思考正文一并本地剥除，防思考文本泄露到群聊。

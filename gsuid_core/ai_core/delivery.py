@@ -623,6 +623,7 @@ async def send_chat_result(
                 if not kept:
                     continue
                 segments = kept
+            segments = _strip_redundant_bare_at(segments)
             segments = _ensure_at_trailing_space(segments)
 
             if _plan_turn is not None:
@@ -919,13 +920,78 @@ async def _send_prepared_meme(
             reset_outbound_image_label(label_token)
 
 
+_NO_SPACE_AFTER_AT_PREFIXES = (
+    " ",
+    "\t",
+    "\n",
+    "，",
+    "。",
+    "！",
+    "？",
+    "；",
+    "：",
+    "、",
+    "…",
+    ",",
+    ".",
+    "!",
+    "?",
+    ";",
+    ":",
+)
+
+
+_BARE_AT_CJK_LEFT_PUNCT = "，。！？、；：…"
+_BARE_AT_RIGHT_PUNCT = "，。！？!?、,.；;：:…"
+
+
+def _strip_redundant_bare_at(segments: list[Message]) -> list[Message]:
+    """当本气泡已含某 5 位以上纯数字 ID 的 at 段时，剥掉正文里重复的裸 @ID。"""
+    covered = {
+        uid for s in segments if s.type == "at" and (uid := str(s.data or "").strip()).isdigit() and len(uid) >= 5
+    }
+    if not covered:
+        return segments
+    pattern = re.compile(
+        r"([ \t]*)(?<![A-Za-z0-9._%+-])@(?:"
+        + "|".join(re.escape(uid) for uid in sorted(covered, key=len, reverse=True))
+        + r")(?=\s|$|["
+        + re.escape(_BARE_AT_RIGHT_PUNCT)
+        + r"])([ \t]*)"
+    )
+    out: list[Message] = []
+    for seg in segments:
+        if seg.type != "text":
+            out.append(seg)
+            continue
+        raw = str(seg.data or "")
+
+        def _drop_at(m: re.Match[str]) -> str:
+            before = raw[m.start() - 1] if m.start() > 0 else ""
+            after = raw[m.end()] if m.end() < len(raw) else ""
+            if not before or not after:
+                return ""
+            if after in _BARE_AT_RIGHT_PUNCT or after == "\n":
+                return ""
+            if before in _BARE_AT_CJK_LEFT_PUNCT or before == "\n":
+                return ""
+            return " " if (m.group(1) or m.group(2)) else ""
+
+        cleaned = pattern.sub(_drop_at, raw)
+        if cleaned != raw:
+            cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+        if cleaned:
+            out.append(MessageSegment.text(cleaned))
+    return out
+
+
 def _ensure_at_trailing_space(segments: list[Message]) -> list[Message]:
-    """确保 at 消息段后紧跟的 text 消息段以空格开头，防止各平台粘连。"""
+    """确保 at 消息段后紧跟的非标点 text 消息段以空格开头，防止各平台粘连。"""
     result = list(segments)
     for i in range(len(result) - 1):
         if result[i].type == "at" and result[i + 1].type == "text":
             txt = str(result[i + 1].data or "")
-            if txt and not txt.startswith((" ", "\t", "\n")):
+            if txt and not txt.startswith(_NO_SPACE_AFTER_AT_PREFIXES):
                 result[i + 1] = MessageSegment.text(" " + txt)
     return result
 

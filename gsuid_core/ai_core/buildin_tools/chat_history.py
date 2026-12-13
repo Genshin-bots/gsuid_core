@@ -49,6 +49,18 @@ def _is_private(ev: Event) -> bool:
     return ev.user_type == "direct"
 
 
+def _autonomy_allowed_groups(current: Event) -> set[str] | None:
+    """自主行动期间返回本轮底片允许的群号集合；非自主行动身份返回 None。"""
+    if not str(current.user_id or "").startswith("autonomy:"):
+        return None
+    from gsuid_core.ai_core.autonomy.tools import get_active_guard
+
+    guard = get_active_guard()
+    if guard is None:
+        return None
+    return set(guard.allowed_groups)
+
+
 def _may_read(current: Event, target: Event, *, is_master: bool) -> bool:
     """群聊锁死仅当前群；私聊只可读本人私聊，以及各群中与本人相关的消息片段。"""
     del is_master
@@ -58,6 +70,9 @@ def _may_read(current: Event, target: Event, *, is_master: bool) -> bool:
         return target.session_id == current.session_id
     if _is_private(target):
         return str(target.user_id) == str(current.user_id)
+    allowed_groups = _autonomy_allowed_groups(current)
+    if allowed_groups is not None:
+        return bool(target.group_id and str(target.group_id) in allowed_groups)
     return True
 
 
@@ -71,6 +86,9 @@ def _visible_records_for_caller(
     if not records:
         return []
     if _is_private(current) and not _is_private(target):
+        allowed_groups = _autonomy_allowed_groups(current)
+        if allowed_groups is not None and target.group_id and str(target.group_id) in allowed_groups:
+            return records
         from gsuid_core.ai_core.memory.privacy import filter_records_for_user
 
         uid = str(current.user_id or "")

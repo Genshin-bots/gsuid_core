@@ -11,7 +11,7 @@ from collections import Counter
 from gsuid_core.message_history import MessageRecord
 from gsuid_core.ai_core.history_format import is_persona_speech
 
-_PERSONA_WINDOW = 8
+_PERSONA_WINDOW = 12
 _MIN_PERSONA_LINES = 4
 _MIN_REPEATS = 3
 # 窗口前紧邻的少量用户发言也算「群友说过」：复述当前话题词不算复读。
@@ -23,12 +23,23 @@ _NOISE_RE = re.compile(r"\[[^\]]*\]|【[^】]*】|<[^>]*>|@\S+")
 _HAN_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _HAN_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _CLAUSE_SPLIT_RE = re.compile(r"[，。！？!?；;：:…、,~～\s]+")
+_OPENING_LEAD_RE = re.compile(r"^([\u4e00-\u9fff]{1,2})(?:[…~～，,！!]+|\.{2,})")
 # 现代汉语高频虚词/代词/轻动词闭类表（不含任何角色口癖或业务词，AGENTS §1.9）
 _STOP_CHARS = frozenset(
     "的了是我你他她它这那在有就也还都吧呢啦呀吗嘛喔欸唔呼哼哈唉哦噢"
     "不没别很真太更最要能会可以去来着过个只条次点些好大少多上下里外中前后"
     "再又才并而且但和与或把被让给对向从到比跟同说看听想做干弄吃喝拿用叫问答觉得知道"
 )
+
+
+def han_core_bigrams(text: str) -> set[str]:
+    """提取不含高频虚词的汉字二字片段，供复读与话题疲劳归并共用。"""
+    grams: set[str] = set()
+    for run in _HAN_RUN_RE.findall(text):
+        for i in range(len(run) - 1):
+            if run[i] not in _STOP_CHARS and run[i + 1] not in _STOP_CHARS:
+                grams.add(run[i : i + 2])
+    return grams
 
 
 def _han_bigrams(text: str) -> set[str]:
@@ -51,9 +62,12 @@ def _fragment_around(clause: str, gram: str) -> str:
     return clause[start : start + _FRAGMENT_MAX]
 
 
-def _repeated_fragments(persona_lines: Sequence[str], heard: Sequence[str]) -> list[str]:
+def _recent_clean_lines(persona_lines: Sequence[str]) -> list[str]:
+    return [s for s in (_NOISE_RE.sub(" ", x).strip() for x in persona_lines) if s][-_PERSONA_WINDOW:]
+
+
+def _repeated_fragments(lines: Sequence[str], heard: Sequence[str]) -> list[str]:
     """近几条人格发言里 ≥3 条都有、``heard`` 里没有的片段；按出现次数排，至多 3 个。"""
-    lines = [s for s in (_NOISE_RE.sub(" ", x).strip() for x in persona_lines) if s][-_PERSONA_WINDOW:]
     if len(lines) < _MIN_PERSONA_LINES:
         return []
     counts: Counter[str] = Counter()
@@ -83,6 +97,22 @@ def _repeated_fragments(persona_lines: Sequence[str], heard: Sequence[str]) -> l
     return picked
 
 
+def _repeated_opening(lines: Sequence[str], exempt_terms: Sequence[str] = ()) -> str:
+    """近窗人格发言中同一非豁免句首语气开场出现 ≥3 次时返回该开头词（纯位置统计，零词表）。"""
+    if len(lines) < _MIN_PERSONA_LINES:
+        return ""
+    exempt = {term.strip() for term in exempt_terms if term and term.strip()}
+    counts: Counter[str] = Counter()
+    for line in lines:
+        m = _OPENING_LEAD_RE.match(line.lstrip("「『\"'（( "))
+        if m is not None and m.group(1) not in exempt:
+            counts[m.group(1)] += 1
+    if not counts:
+        return ""
+    top_head, top_n = counts.most_common(1)[0]
+    return top_head if top_n >= _MIN_REPEATS else ""
+
+
 def self_repetition_hint(
     records: Sequence[MessageRecord],
     *,
@@ -104,10 +134,19 @@ def self_repetition_hint(
         heard.append(rec.content)
         if rec.user_name:
             heard.append(rec.user_name)
-    fragments = _repeated_fragments([records[i].content for i in window], heard)
-    if not fragments:
+    clean_lines = _recent_clean_lines([records[i].content for i in window])
+    fragments = _repeated_fragments(clean_lines, heard)
+    opening = _repeated_opening(clean_lines, exempt_terms=exempt_terms)
+    if opening and any(opening in frag for frag in fragments):
+        opening = ""
+    if not fragments and not opening:
         return ""
-    from gsuid_core.ai_core.control.lines import repetition_line
+    from gsuid_core.ai_core.control.lines import repetition_line, opening_repetition_line
 
-    quoted = "".join(f"「{f}」" for f in fragments)
-    return repetition_line(quoted)
+    parts: list[str] = []
+    if fragments:
+        quoted = "".join(f"「{f}」" for f in fragments)
+        parts.append(repetition_line(quoted))
+    if opening:
+        parts.append(opening_repetition_line(opening))
+    return "\n".join(parts)

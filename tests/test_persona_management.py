@@ -2109,7 +2109,7 @@ def test_autonomy_send_context_isolation_and_rate_guards(
                 )
                 assert dm_both_prompt.count("[最近的私聊上下文]") == 1
 
-            # 近期发信防重摘要走短话题，不回灌长串数值
+            # 近期发信防重摘要走短话题，且过滤跨平台幽灵主人（活跃 bot 域既无发言也无好感）
             await AIAutonomyActivity.insert_activity(
                 persona_name="alpha",
                 bot_id="onebot",
@@ -2128,9 +2128,100 @@ def test_autonomy_send_context_isolation_and_rate_guards(
                 session_id="autonomy:alpha:test",
                 created_at=now - 120.0,
             )
-            obs_digest = await auto_obs.build_observation("alpha", now=now)
+            from gsuid_core.ai_core.database.models import UserFavorability
+
+            await UserFavorability.restore_rows(
+                [
+                    UserFavorability(
+                        user_id="300000003",
+                        bot_id="discord",
+                        persona_name="alpha",
+                        user_name="测试主人C",
+                        favorability=95,
+                        last_eval_at=200,
+                    ),
+                    UserFavorability(
+                        user_id="300000003",
+                        bot_id="onebot",
+                        persona_name="alpha",
+                        user_name="测试主人C",
+                        favorability=10,
+                        last_eval_at=100,
+                    ),
+                ]
+            )
+            grp_ev = Event(
+                bot_id="onebot",
+                bot_self_id="10001",
+                user_id="100000001",
+                group_id="group_speak_1",
+                user_type="group",
+                WS_BOT_ID="ws1",
+            )
+            with monkeypatch.context() as mp_obs, isolated_history(grp_ev) as hm_obs:
+                hm_obs.add_message(grp_ev, "user", "测试项目提问", user_name="测试用户A")
+                mp_obs.setattr(auto_obs, "_master_ids", lambda: ["100000001", "300000003", "200000099"])
+                obs_digest = await auto_obs.build_observation("alpha", now=now)
             assert any("测试话题甲" in item for item in obs_digest.recent_proactive_records)
             assert all("99.9%" not in item for item in obs_digest.recent_proactive_records)
+            obs_care_ids = {t.user_id for t in obs_digest.care_targets}
+            assert "100000001" in obs_care_ids and "300000003" in obs_care_ids and "200000099" not in obs_care_ids
+
+            # 话题疲劳重叠归并（换措辞仍冷却，无关话题保持独立）与句首复读提示（纯位置、零词表）
+            from gsuid_core.message_history import MessageRecord
+            from gsuid_core.ai_core.persona.homeostasis import PersonaHomeostasis, touch_topic, cooled_topics
+            from gsuid_core.ai_core.persona.self_repetition import self_repetition_hint
+
+            hs = PersonaHomeostasis()
+            touch_topic(hs, "夜间拉伸方法", now)
+            touch_topic(hs, "拉伸能不能助眠", now + 60.0)
+            touch_topic(hs, "周末露营装备", now + 120.0)
+            assert cooled_topics(hs) == ["夜间拉伸方法"]
+            assert len(hs.topic_fatigue) == 2
+
+            rep_recs = [
+                MessageRecord(role="user", content="测试问题一", user_id="100000001", user_name="测试用户A"),
+                MessageRecord(role="assistant", content="欸…先看第一条", user_id="bot"),
+                MessageRecord(role="assistant", content="欸…再看第二条", user_id="bot"),
+                MessageRecord(role="assistant", content="欸，第三条也这样", user_id="bot"),
+                MessageRecord(role="assistant", content="直接说结论", user_id="bot"),
+            ]
+            rep_hint = self_repetition_hint(rep_recs, query="继续", exempt_terms=("alpha",))
+            assert "「欸」开头" in rep_hint
+            # 豁免称呼不计句首复读；单句点不误判；已被片段提醒覆盖的二字开场不重复提醒
+            exempt_recs = [
+                MessageRecord(role="user", content="测试问题三", user_id="100000001", user_name="测试用户A"),
+                MessageRecord(role="assistant", content="主人，晴天适合出门", user_id="bot"),
+                MessageRecord(role="assistant", content="主人！午饭记得吃", user_id="bot"),
+                MessageRecord(role="assistant", content="主人，晚上早点歇", user_id="bot"),
+                MessageRecord(role="assistant", content="直接说结论", user_id="bot"),
+            ]
+            assert self_repetition_hint(exempt_recs, query="继续", exempt_terms=("主人",)) == ""
+            dot_recs = [
+                MessageRecord(role="user", content="测试问题四", user_id="100000001", user_name="测试用户A"),
+                MessageRecord(role="assistant", content="欸. 晴天出门", user_id="bot"),
+                MessageRecord(role="assistant", content="欸. 午饭吃面", user_id="bot"),
+                MessageRecord(role="assistant", content="欸. 晚上散步", user_id="bot"),
+                MessageRecord(role="assistant", content="直接说结论", user_id="bot"),
+            ]
+            assert self_repetition_hint(dot_recs, query="继续", exempt_terms=()) == ""
+            dup_recs = [
+                MessageRecord(role="user", content="测试问题五", user_id="100000001", user_name="测试用户A"),
+                MessageRecord(role="assistant", content="哈哈，晴天出门", user_id="bot"),
+                MessageRecord(role="assistant", content="哈哈，午饭吃面", user_id="bot"),
+                MessageRecord(role="assistant", content="哈哈，晚上散步", user_id="bot"),
+                MessageRecord(role="assistant", content="直接说结论", user_id="bot"),
+            ]
+            dup_hint = self_repetition_hint(dup_recs, query="继续", exempt_terms=())
+            assert "「哈哈」" in dup_hint and "开头" not in dup_hint
+            diverse_recs = [
+                MessageRecord(role="user", content="测试问题二", user_id="100000001", user_name="测试用户A"),
+                MessageRecord(role="assistant", content="早安今天晴", user_id="bot"),
+                MessageRecord(role="assistant", content="午饭吃面条", user_id="bot"),
+                MessageRecord(role="assistant", content="晚上去散步", user_id="bot"),
+                MessageRecord(role="assistant", content="直接说结论", user_id="bot"),
+            ]
+            assert self_repetition_hint(diverse_recs, query="继续", exempt_terms=("alpha",)) == ""
 
             # silence 按目标锁、error 不计已发、MAX_SPEAK_ATTEMPTS 限流
             emitted_calls.clear()

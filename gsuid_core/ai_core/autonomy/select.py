@@ -20,7 +20,7 @@ ASSISTANT_RECENT_SECONDS = 10 * 60
 GROUP_FRESH_SECONDS = 30 * 60
 CARE_CAP = 10
 GROUP_CAP = 5
-AUTONOMY_DIGEST_MAX_CHARS = 2800
+AUTONOMY_DIGEST_MAX_CHARS = 3600
 GROUP_LINE_CAP = 6
 GROUP_LINE_CHARS = 100
 _MEDIA_ONLY_RE = re.compile(r"^(?:\[(?:图片|表情|语音|视频|文件)[^\]]*\]\s*)+$")
@@ -198,7 +198,7 @@ def render_digest(digest: ObservationDigest, *, now: float) -> str:
         "文末必须单独六行：",
         "DRIVE: care_user|group_topic|self_explore|rest",
         "TARGET: 用户ID 或 群ID（休息留空）",
-        "TOPIC: 本轮话题（几个字，休息留空）",
+        "TOPIC: 本轮核心词（2–6字名词短语，休息留空）",
         "OUTCOME: found|confused|distracted|wrong_guess|pending",
         "FACT: 一句话，只写工具真实返回",
         "TAKE: 一句第一人称感受（≤80字）",
@@ -211,6 +211,16 @@ def render_digest(digest: ObservationDigest, *, now: float) -> str:
         lines.append("最近已主动发信记录（请勿重复打扰）：")
         for rec in digest.recent_proactive_records[:4]:
             lines.append(f"- {' '.join(rec.split())[:80]}")
+    if digest.active_arc is not None:
+        arc = digest.active_arc
+        line = f"你上次在琢磨「{arc['topic_key']}」，已经跟了 {arc['hop_count']}/{digest.arc_max_hops} 轮。"
+        if int(arc["hop_count"]) >= digest.arc_max_hops - 1:
+            line += "这一轮要收尾。"
+        lines.append(line)
+    if digest.cooled_topics:
+        lines.append("这些话题最近琢磨得太多了，这轮别再选：" + "、".join(digest.cooled_topics[:6]))
+    if digest.curiosity_focus == "whimsical":
+        lines.append("这轮更想按兴趣随便逛逛，先看看人格自述里写过的兴趣。")
     if digest.care_targets:
         lines.append("关心对象：")
         for target in digest.care_targets:
@@ -255,16 +265,6 @@ def render_digest(digest: ObservationDigest, *, now: float) -> str:
                 shown_grp += 1
     else:
         lines.append("群近况：无")
-    if digest.active_arc is not None:
-        arc = digest.active_arc
-        line = f"你上次在琢磨「{arc['topic_key']}」，已经跟了 {arc['hop_count']}/{digest.arc_max_hops} 轮。"
-        if int(arc["hop_count"]) >= digest.arc_max_hops - 1:
-            line += "这一轮要收尾。"
-        lines.append(line)
-    if digest.cooled_topics:
-        lines.append("这些话题最近琢磨得太多了，这轮别再选：" + "、".join(digest.cooled_topics[:6]))
-    if digest.curiosity_focus == "whimsical":
-        lines.append("这轮更想按兴趣随便逛逛，先看看人格自述里写过的兴趣。")
     if digest.recently_used_tools:
         lines.append("最近用过的工具：" + "、".join(digest.recently_used_tools[:6]))
     if digest.self_journal_summary:

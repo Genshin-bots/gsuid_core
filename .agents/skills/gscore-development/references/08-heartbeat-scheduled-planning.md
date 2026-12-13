@@ -114,7 +114,10 @@ MIN_INTERVAL_SECONDS = 300        # 循环最小间隔 5 分钟
 
 `execute_scheduled_task(task_id)`：读 DB → 建 Event → `get_ai_session(ev)` 加载 persona →
 `session.run()` 执行 → 按类型更新状态（循环则 +`current_executions`、重算 `next_run_time`、
-重注册）→ 记 `record_trigger("scheduled")` → 推送结果。
+重注册）→ 记 `record_trigger("scheduled")` → 推送结果（出站正文不附带内部 `task_id` 尾注，
+`task_id` 留存在 `extra_metadata`（`source_label` / `trigger_reason`）与主会话同步历史；
+群内 `once` 任务若正文中没有可解析的 `<@数字ID>`，前置称呼闸门与推送均自动以
+`at_user_id=task.user_id` 兜底防昵称提及失灵）。
 
 `reload_pending_tasks()`（启动时）：查所有 `pending`，未过期的重注册；**已过期的不再立即执行**
 （2026-07-12 起，防启动惊群 B1）——排进「错峰 + 抖动」补偿窗口：`_OVERDUE_BASE_DELAY`(20s)
@@ -247,8 +250,8 @@ APScheduler 任务 `ai_autonomy_tick`，每 5 分钟最多挑一个到期人格�
 预算允许、距上一行审计已过 `autonomy_interval_minutes`（15–720，默认 45）再乘 0.8–1.2。
 表是空的时，首次延迟 10–20 分钟。这些门没过不写审计行。底片是空的则写一行休息，不打模型。
 
-一轮四段：观察底片（好感达到 `autonomy_care_min_zone` 的用户，主人始终留下；群摘要）
-→ 一次性 Agent（`create_by="Autonomy"`，工具表关闭，思考轮数用 `task_max_iterations`）
+一轮四段：观察底片（好感达到 `autonomy_care_min_zone` 的用户，当前活跃 bot 域有发言或好感记录的主人始终留下；底片预算 3600 字，活跃弧与冷却话题排在群近况之前防截断；话题疲劳按子串或非虚词二字片段归并防换词绕过）
+→ 一次性 Agent（`create_by="Autonomy"`，工具表关闭，思考轮数用 `task_max_iterations`；调用 `read_chat_history` 读本轮 `allowed_groups` 时走群全量视角，不走私聊隐私过滤，底片外群仍拒读）
 → 只认成功工具的事实 → 交付。没做成事、或动力是休息，只记审计。
 
 交付三条：亲近或主人且对方没在说话，立刻把摘要发出去；熟人、配额满或对方正忙，挂到下次开口

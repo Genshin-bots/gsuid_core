@@ -30,7 +30,6 @@ from gsuid_core.bot import Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
-from gsuid_core.ai_core.control.lines import SCHEDULED_TASK_FOOTER_PREFIX
 from gsuid_core.ai_core.configs.task_kinds import TASK_SCHEDULED
 from gsuid_core.ai_core.persona_reset.guard import is_persona_frozen
 
@@ -41,6 +40,28 @@ if TYPE_CHECKING:
     from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
 
 TZ_SHANGHAI = timezone("Asia/Shanghai")
+
+
+def _has_valid_mention_id(text: str) -> bool:
+    """检查文本是否已包含可解析的 <@用户ID> 或 [CQ:at,qq=...] 标记。"""
+    from gsuid_core.ai_core.outbound import (
+        is_mention_id,
+        iter_mentions,
+        rewrite_cq_at,
+        normalize_mention_token,
+    )
+
+    return any(is_mention_id(normalize_mention_token(m.group(1))) for m in iter_mentions(rewrite_cq_at(text)))
+
+
+def _resolve_fallback_at(task: AIScheduledTask, text: str) -> str | None:
+    """群内一次性任务正文未显式写出可解析 @ 时，兜底 @ 任务创建者。"""
+    if task.task_type != "once" or not task.group_id or not task.user_id:
+        return None
+    if _has_valid_mention_id(text):
+        return None
+    return str(task.user_id).strip() or None
+
 
 # 修复 B1「启动惊群」：已过期任务原先逐个立即执行会瞬时打满 provider（每个拉起子 agent）。
 # 改为排进近未来「错峰 + 抖动」补偿窗口，把「立即全部执行」变成「限流补偿」。
@@ -146,7 +167,11 @@ async def _gate_scheduled_output(
     def _eval(text: str) -> tuple[str, SpeechContext, GateResult]:
         rewritten_at = rewrite_cq_at(text)
         speech_ctx = build_proactive_speech_context(
-            ev, rewritten_at, source="scheduled_task", persona_name=task.persona_name
+            ev,
+            rewritten_at,
+            source="scheduled_task",
+            persona_name=task.persona_name,
+            at_user_id=_resolve_fallback_at(task, rewritten_at),
         )
         extra: dict[str, object] = {EXPOSED_TOOLS_EXTRA_KEY: exposed}
         if task.persona_name:
@@ -413,7 +438,11 @@ async def execute_scheduled_task(task_id: str) -> None:
         from gsuid_core.ai_core.proactive.emitter import build_proactive_speech_context
 
         _ban_title = build_proactive_speech_context(
-            ev, "", source="scheduled_task", persona_name=task.persona_name
+            ev,
+            "",
+            source="scheduled_task",
+            persona_name=task.persona_name,
+            at_user_id=_resolve_fallback_at(task, ""),
         ).forbid_title
         if _ban_title:
             task_message += f"\n\n{master_title_ban_line(_ban_title)}"
@@ -572,7 +601,7 @@ async def execute_scheduled_task(task_id: str) -> None:
                     r=result_stripped[:200],
                 )
             )
-            fail_text = f"这次的定时任务没能执行成功，稍后再让我试试吧{SCHEDULED_TASK_FOOTER_PREFIX} {task_id}"
+            fail_text = "这次的定时任务没能执行成功，稍后再让我试试吧"
             await emit_proactive_message(
                 event=ev,
                 message=fail_text,
@@ -583,16 +612,16 @@ async def execute_scheduled_task(task_id: str) -> None:
                 suppress_when_heartbeat_recent=False,
             )
         elif result_stripped:
-            # 溯源尾注（§5）。不用整行（…），避免和人设可见心声抢形态。
-            message_with_source = f"{result_stripped}{SCHEDULED_TASK_FOOTER_PREFIX} {task_id}"
+            fallback_at = _resolve_fallback_at(task, result_stripped)
             sent = await emit_proactive_message(
                 event=ev,
-                message=message_with_source,
+                message=result_stripped,
                 source="scheduled_task",
                 trigger_reason=f"task_id={task_id}",
                 generator_log_files=sub_agent_log_files,
                 bot=bot_instance,
                 suppress_when_heartbeat_recent=False,
+                at_user_id=fallback_at,
                 persona_name=task.persona_name,
                 user_text=task.task_prompt or "",
             )

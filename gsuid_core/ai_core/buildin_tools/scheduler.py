@@ -120,7 +120,7 @@ async def schedule_task(
     Args:
         ctx: 上下文
         mode: "once"(填 run_time) 或 "interval"(填 start_time、interval_value)
-        task_prompt: 提醒内容
+        task_prompt: 提醒内容（群内需 @ 某人时必须写 <@数字ID>，勿写昵称）
         run_time: once 触发时间 YYYY-MM-DD HH:MM:SS
         start_time: interval 首次时间 YYYY-MM-DD HH:MM:SS
         interval_value: interval 间隔值(≥5分钟)
