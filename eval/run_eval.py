@@ -337,6 +337,15 @@ async def _lm_ingest_prod(args: argparse.Namespace) -> None:
                         status = resp["status"]
                         msg = resp["msg"]
                         stats = resp["data"] if resp["data"] is not None else {}
+                        if (
+                            status == 0
+                            and stats
+                            and (stats["entities"] if "entities" in stats else 0) == 0
+                            and (stats["edges"] if "edges" in stats else 0) == 0
+                            and (stats["threads"] if "threads" in stats else 0) == 0
+                        ):
+                            status = 1
+                            msg = "zero-structure extraction (likely quota exhausted)"
                 rec: _ProdProgressRecord = {
                     "question_id": qid,
                     "status": "ok" if status == 0 else "fail",
