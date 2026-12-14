@@ -362,6 +362,16 @@ async def reinject_approved(row: AIApprovalRequest, result_text: str) -> None:
             return
         if return_mode == "return":
             await _settle_capability(row, final_text, bot, finalize_turn=_finalize_resumed)
+        else:
+            from gsuid_core.ai_core.async_delivery import note_delivery_followup_if_sent
+
+            note_delivery_followup_if_sent(
+                agent,
+                session_id=sid,
+                ev=ev,
+                owner=row.operator_user_id.strip(),
+                is_group=bool(ev.group_id),
+            )
     finally:
         if return_mode == "return" and not finalized:
             from gsuid_core.ai_core.approval.models import session_has_pending

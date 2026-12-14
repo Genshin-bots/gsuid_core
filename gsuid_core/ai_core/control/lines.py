@@ -429,6 +429,9 @@ def background_tool_failure_wake_line(
     return failure_wake_line(delivery, at_hint, title_ban)
 
 
+APPROVAL_RESUME_PREFIX: Final[str] = "审批续作。"
+
+
 def approval_resume_line(
     *,
     task_id: str,
@@ -448,7 +451,7 @@ def approval_resume_line(
     done = " ".join(happened.split())[:1500]
     extra = f"\n同会话已拒/超时（请勿重试）：{closed_note}" if closed_note else ""
     return (
-        "审批续作。\n"
+        f"{APPROVAL_RESUME_PREFIX}\n"
         f"任务：{task_id} #{ordinal} {display_name}\n"
         f"目标：{goal}\n"
         f"审批 #{short_id}。批准后：{effect}\n"

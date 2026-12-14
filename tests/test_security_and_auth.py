@@ -1768,6 +1768,74 @@ def test_capability_agent_tool_approval_suspend_resume_and_reject(
                 assert cancelled_task is not None and cancelled_task.status == "failed"
                 assert after_run_events[-1][:3] == (sid_c, child_c.id, "failed")
                 assert after_run_events[-1][3].startswith(CAPABILITY_AGENT_ERROR_PREFIX)
+
+                # ── 6) 群聊主会话审批续作：沉默不开窗，发出可见回复后为操作者打开免唤醒续聊窗 ──
+                from gsuid_core.ai_core.followup_window import _states as fw_states, in_followup_window
+
+                main_sid = "ws_test:console:100000000:group:group_1"
+                main_uid = "100000001"
+                main_agent = object.__new__(gs_agent_mod.GsCoreAIAgent)
+                main_agent.session_id = main_sid
+                main_agent._run_sent_texts = set()
+                main_agent._last_attempt_image_sent = False
+                emit_visible = False
+
+                async def _main_resume_run(
+                    self: gs_agent_mod.GsCoreAIAgent,
+                    user_message: object,
+                    **_kw: object,
+                ) -> str:
+                    assert isinstance(user_message, str)
+                    self._run_sent_texts.clear()
+                    self._last_attempt_image_sent = False
+                    if emit_visible:
+                        self._run_sent_texts.add("审批续作已回复")
+                        return "审批续作已回复"
+                    return "<SILENCE>"
+
+                class _FakeIntCfgItem:
+                    def __init__(self, data: int) -> None:
+                        self.data = data
+
+                def _cfg_with_followup(k: str) -> object:
+                    if k == "enable":
+                        return _FakeCfgItem()
+                    if k == "follow_up_window":
+                        return _FakeIntCfgItem(60)
+                    if k == "follow_up_max_total":
+                        return _FakeIntCfgItem(300)
+                    return orig_get_config(k)
+
+                monkeypatch.setattr(ai_cfg_mod.ai_config, "get_config", _cfg_with_followup)
+                monkeypatch.setattr(gs_agent_mod.GsCoreAIAgent, "run", _main_resume_run)
+                reg = delivery_mod.get_ai_session_registry()
+                reg.set_ai_session(main_sid, main_agent)
+                fw_key = f"{main_sid}::{main_uid}"
+                fw_states.pop(fw_key, None)
+                try:
+                    main_row = AIApprovalRequest(
+                        request_id="req_main_resume_fw",
+                        short_id="MF01",
+                        category="tool_call",
+                        title="主会话工具审批",
+                        audience="user",
+                        bot_id="console",
+                        bot_self_id="100000000",
+                        user_type="group",
+                        group_id="group_1",
+                        operator_user_id=main_uid,
+                        origin_session_id=main_sid,
+                        created_at=100,
+                    )
+                    await delivery_mod.reinject_approved(main_row, "执行完成")
+                    assert in_followup_window(main_sid, main_uid, 60, 300) is False
+
+                    emit_visible = True
+                    await delivery_mod.reinject_approved(main_row, "执行完成")
+                    assert in_followup_window(main_sid, main_uid, 60, 300) is True
+                finally:
+                    reg._ai_sessions.pop(main_sid, None)
+                    fw_states.pop(fw_key, None)
             finally:
                 await ac_mod.shutdown_approval_tasks()
                 drop_hooks_for_kit(kit_id)

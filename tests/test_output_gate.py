@@ -228,9 +228,14 @@ _BULLET_REPORT = (
 def test_report_speech_and_allow_render_gate() -> None:
     """精简话术环仅保留硬底线：常规多段/带数回复零误杀，非主人误喊主人称呼必拦。"""
     from gsuid_core.ai_core.output_gate import pre_send_gate
+    from gsuid_core.ai_core.control.lines import approval_resume_line
     from gsuid_core.ai_core.control.directive import GateDecision
     from gsuid_core.ai_core.control.policy_ring import master_title_directive
-    from gsuid_core.ai_core.agent_run.speech_policy import SpeechContext, evaluate_speech_policy
+    from gsuid_core.ai_core.agent_run.speech_policy import (
+        SpeechContext,
+        resolve_speech_policy,
+        evaluate_speech_policy,
+    )
 
     ctx_free = SpeechContext(policy="free")
     assert pre_send_gate(_BULLET_REPORT, {}, channel="main", speech_ctx=ctx_free).decision is GateDecision.ALLOW
@@ -250,6 +255,28 @@ def test_report_speech_and_allow_render_gate() -> None:
 
     rw_title = master_title_directive("主人")
     assert rw_title.reason_code == "master_title" and "主人" in rw_title.observation
+
+    resume_card = approval_resume_line(
+        task_id="tool_a",
+        ordinal=0,
+        display_name="tool_call",
+        goal_line="测试工具调用",
+        short_id="ab12cd34",
+        effect="调用工具 tool_a",
+        happened="执行完成",
+        phase="已执行",
+        next_step="按结果继续。",
+        handle_line="无句柄，正文如下",
+    )
+    resume_policy = resolve_speech_policy(
+        is_framework=True,
+        fake_done_retry=False,
+        is_status_inquiry=False,
+        has_active_task=False,
+        user_text=resume_card,
+    )
+    assert resume_policy == "framework_deliver"
+    assert evaluate_speech_policy(SpeechContext(policy=resume_policy), "已查到结果，请选一项。") == (False, "ok")
 
 
 def test_settle_policy_ring_skips_rewrite_after_direct_send() -> None:

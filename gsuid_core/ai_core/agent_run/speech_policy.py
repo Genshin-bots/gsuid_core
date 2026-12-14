@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from collections.abc import Mapping, MutableMapping
 
 from gsuid_core.ai_core.content_guard import is_observation_untrusted
-from gsuid_core.ai_core.control.lines import RES_HANDLE_RE
+from gsuid_core.ai_core.control.lines import RES_HANDLE_RE, APPROVAL_RESUME_PREFIX
 from gsuid_core.ai_core.capability_agents.delegation_contracts import (
     is_timeless_aggregate as _is_timeless_aggregate,
     fact_pack_is_multi_point as _fact_lines_multi_point,
@@ -39,13 +39,13 @@ def resolve_speech_policy(
 ) -> SpeechPolicy:
     """根据本轮入口解析话术策略。"""
     if is_framework:
-        # 任务完成回灌 vs 纠正 nudge：完成回灌含「任务完成」/产物句柄卡
+        # 任务完成/审批续作回灌 vs 纠正 nudge：非纠正交付帧允许回复
         low = (user_text or "").lstrip()
         if low.startswith("（系统校验"):
             return "framework_nudge"
         if "任务完成" in low or "子任务交付" in low or "产物句柄" in low:
             return "framework_deliver"
-        if low.startswith("[框架·"):
+        if low.startswith(("[框架·", APPROVAL_RESUME_PREFIX)):
             return "framework_deliver"
         return "framework_nudge"
     if fake_done_retry:
