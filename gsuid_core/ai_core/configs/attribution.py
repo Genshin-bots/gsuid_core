@@ -29,6 +29,7 @@ import hashlib
 from typing import Tuple, Mapping, Callable, Optional
 from dataclasses import dataclass
 
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.models.openai import OpenAIChatModelSettings
 
 from gsuid_core.i18n import t
@@ -43,8 +44,10 @@ FORWARD_HASHED = "hashed"
 FORWARD_RAW = "raw"
 FORWARD_MODES: Tuple[str, ...] = (FORWARD_OFF, FORWARD_HASHED, FORWARD_RAW)
 
-#: 唯一支持终端用户标识的 provider（``user`` 是 OpenAI 协议字段）
+#: 支持请求体 ``user`` 字段的 provider（OpenAI 协议标准字段）
 ATTRIBUTION_PROVIDER = "openai"
+#: 允许触发归属解析与 ``extra_headers`` 透传的 provider 集合
+ATTRIBUTION_PROVIDERS: Tuple[str, ...] = ("openai", "gemini", "anthropic")
 
 #: 摘要标识保留长度（32 hex = 128 bit，碰撞概率可忽略且日志里不至于太长）
 _HASH_HEX_LEN = 32
@@ -126,11 +129,14 @@ def split_provider_config_name(full_name: str) -> Tuple[str, str]:
     return ATTRIBUTION_PROVIDER, full_name
 
 
-def read_forward_config(config_name: str) -> Tuple[str, str]:
+def read_forward_config(
+    config_name: str,
+    provider: str = ATTRIBUTION_PROVIDER,
+) -> Tuple[str, str]:
     """读取 (forward_mode, salt)；旧配置文件缺 key 时 get_config 自动补模板默认值。"""
-    oconfig = provider_manager("openai").get_config(config_name)
-    mode = str(oconfig.get_config("forward_end_user_id").data).strip().lower()
-    salt = str(oconfig.get_config("end_user_id_salt").data)
+    pconfig = provider_manager(provider).get_config(config_name)
+    mode = str(pconfig.get_config("forward_end_user_id").data).strip().lower()
+    salt = str(pconfig.get_config("end_user_id_salt").data)
     return (mode if mode in FORWARD_MODES else FORWARD_OFF), salt
 
 
@@ -154,35 +160,31 @@ def default_end_user_id(req: AttributionRequest) -> str:
     给宿主解析器用：只想追加请求头、归属仍沿用配置语义（raw/hashed）时调它，
     这样 salt 不必交到解析器手里。
     """
-    _mode, salt = read_forward_config(req.config_name)
+    _mode, salt = read_forward_config(req.config_name, req.provider)
     attribution = default_attribution(req, salt)
     if attribution is None or not attribution.end_user_id:
         return ""
     return attribution.end_user_id
 
 
-def resolve_attribution_settings(
+def _resolve_call_attribution(
     *,
     config_full_name: str,
     task_level: str,
     scope: Optional[Tuple[str, str, str]],
     session_id: str,
     create_by: str,
-) -> Optional[OpenAIChatModelSettings]:
-    """解析本次 run 需要叠加的 ModelSettings 增量；不透传时返回 ``None``。
-
-    返回 None 的全部情形：无激活配置 / 非 openai provider / 开关 off / 无归属可用 /
-    解析器弃权或抛错。调用方按 ``merge_model_settings`` 叠加即可，None 是空操作。
-    """
+) -> Optional[Tuple[str, str, str, CallAttribution]]:
+    """解析 (provider, config_name, forward_mode, CallAttribution)；不透传返回 None。"""
     if not config_full_name:
         return None
 
     provider, config_name = split_provider_config_name(config_full_name)
-    if provider != ATTRIBUTION_PROVIDER:
+    if provider not in ATTRIBUTION_PROVIDERS:
         return None
 
     # 白名单而非 != off：任何非法/未知模式都按不透传处理（宁可少发，不可误发）
-    forward_mode, salt = read_forward_config(config_name)
+    forward_mode, salt = read_forward_config(config_name, provider)
     if forward_mode not in (FORWARD_HASHED, FORWARD_RAW):
         return None
 
@@ -212,13 +214,70 @@ def resolve_attribution_settings(
 
     if attribution is None:
         return None
+    return provider, config_name, forward_mode, attribution
 
-    settings = OpenAIChatModelSettings()
-    if attribution.end_user_id:
-        settings["openai_user"] = attribution.end_user_id
+
+def resolve_attribution_headers(
+    *,
+    config_full_name: str,
+    task_level: str,
+    scope: Optional[Tuple[str, str, str]],
+    session_id: str,
+    create_by: str,
+) -> dict[str, str]:
+    """仅解析附加请求头（供 Files API 等非 Agent 直调复用归属透传）。"""
+    resolved = _resolve_call_attribution(
+        config_full_name=config_full_name,
+        task_level=task_level,
+        scope=scope,
+        session_id=session_id,
+        create_by=create_by,
+    )
+    if resolved is None:
+        return {}
+    _, _, _, attribution = resolved
+    return dict(attribution.extra_headers) if attribution.extra_headers else {}
+
+
+def resolve_attribution_settings(
+    *,
+    config_full_name: str,
+    task_level: str,
+    scope: Optional[Tuple[str, str, str]],
+    session_id: str,
+    create_by: str,
+) -> Optional[ModelSettings]:
+    """解析本次 run 需要叠加的 ModelSettings 增量；不透传时返回 ``None``。
+
+    OpenAI 透传 ``openai_user`` 与 ``extra_headers``；Gemini / Anthropic 仅透传
+    ``extra_headers``（无 OpenAI ``user`` 请求体字段）。调用方按
+    ``merge_model_settings`` 叠加即可，None 是空操作。
+    """
+    resolved = _resolve_call_attribution(
+        config_full_name=config_full_name,
+        task_level=task_level,
+        scope=scope,
+        session_id=session_id,
+        create_by=create_by,
+    )
+    if resolved is None:
+        return None
+    provider, config_name, forward_mode, attribution = resolved
+
     headers = dict(attribution.extra_headers) if attribution.extra_headers else {}
-    if headers:
-        settings["extra_headers"] = headers
+    settings: ModelSettings
+    if provider == ATTRIBUTION_PROVIDER:
+        oai_settings = OpenAIChatModelSettings()
+        if attribution.end_user_id:
+            oai_settings["openai_user"] = attribution.end_user_id
+        if headers:
+            oai_settings["extra_headers"] = headers
+        settings = oai_settings
+    else:
+        if not headers:
+            return None
+        settings = ModelSettings(extra_headers=headers)
+
     if not settings:
         return None
 

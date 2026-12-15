@@ -676,11 +676,28 @@ def get_anthropic_chat_model_by_name(config_name: str, *, fast: bool = False) ->
 GEMINI_OFFICIAL_BASE_URL = "https://generativelanguage.googleapis.com"
 
 
+#: google-genai SDK 会自行拼接 /v1beta/models/...，误填后缀时自动剥离
+_GEMINI_BASE_URL_SUFFIXES: tuple[str, ...] = (
+    "/v1beta/models",
+    "/v1alpha/models",
+    "/v1/models",
+    "/v1beta",
+    "/v1alpha",
+    "/v1",
+)
+
+
 def normalize_gemini_base_url(base_url: str) -> str:
-    """官方默认地址归一为空串(SDK 用内建默认);中转地址原样返回。"""
-    if base_url.strip().rstrip("/") == GEMINI_OFFICIAL_BASE_URL:
+    """剥离 SDK 自拼的版本/models 后缀；官方默认地址归一为空串。"""
+    cleaned = base_url.strip().rstrip("/")
+    low = cleaned.lower()
+    for suffix in _GEMINI_BASE_URL_SUFFIXES:
+        if low.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].rstrip("/")
+            break
+    if cleaned == GEMINI_OFFICIAL_BASE_URL:
         return ""
-    return base_url.strip()
+    return cleaned
 
 
 def get_gemini_config_by_name(config_name: str) -> tuple[str, str, str, ThinkingLevel | None]:

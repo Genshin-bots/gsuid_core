@@ -188,7 +188,14 @@ def test_init_steps_and_master_switch_gating(monkeypatch: pytest.MonkeyPatch, tm
         ("gsuid_core.ai_core.buildin_tools.approval_tools", ("ask_user", "ask_user_form")),
         (
             "gsuid_core.ai_core.configs.attribution",
-            ("AttributionRequest", "CallAttribution", "default_end_user_id", "register_attribution_resolver"),
+            (
+                "AttributionRequest",
+                "CallAttribution",
+                "default_end_user_id",
+                "register_attribution_resolver",
+                "resolve_attribution_headers",
+                "resolve_attribution_settings",
+            ),
         ),
         ("gsuid_core.ai_core.content_guard", ("annotate_untrusted_message_ex",)),
         ("gsuid_core.ai_core.control.lines", ("MSG_SECTION_HEAD",)),
@@ -226,6 +233,48 @@ def test_init_steps_and_master_switch_gating(monkeypatch: pytest.MonkeyPatch, tm
 
     assert asyncio.run(_download_with_httpx_v1()) == 200
     assert (tmp_path / "a.bin").read_bytes() == b"ok-v1"
+
+    from gsuid_core.ai_core.configs import attribution as attr_mod
+    from gsuid_core.ai_core.configs.models import normalize_gemini_base_url
+
+    assert normalize_gemini_base_url("https://generativelanguage.googleapis.com") == ""
+    assert normalize_gemini_base_url("https://generativelanguage.googleapis.com/v1beta/models") == ""
+    assert normalize_gemini_base_url("https://proxy.example/gw/v1beta/models/") == "https://proxy.example/gw"
+    assert normalize_gemini_base_url("https://proxy.example/gw/v1beta") == "https://proxy.example/gw"
+    assert normalize_gemini_base_url("https://proxy.example/gw/") == "https://proxy.example/gw"
+
+    monkeypatch.setattr(attr_mod, "read_forward_config", lambda _name, _prov="openai": ("raw", ""))
+    prev_resolver = attr_mod.get_attribution_resolver()
+    attr_mod.register_attribution_resolver(
+        lambda req: attr_mod.CallAttribution(
+            end_user_id=req.user_id,
+            extra_headers={"Authorization": f"Bearer tok-{req.user_id}"},
+        )
+    )
+    try:
+        g_settings = attr_mod.resolve_attribution_settings(
+            config_full_name="gemini++DemoGemini",
+            task_level="high",
+            scope=("group_1", "100000001", "bot_1"),
+            session_id="sess_1",
+            create_by="Test",
+        )
+        assert g_settings is not None
+        assert "openai_user" not in g_settings
+        assert "extra_headers" in g_settings
+        assert g_settings["extra_headers"] == {"Authorization": "Bearer tok-100000001"}
+        assert attr_mod.resolve_attribution_headers(
+            config_full_name="gemini++DemoGemini",
+            task_level="high",
+            scope=("group_1", "100000001", "bot_1"),
+            session_id="sess_1",
+            create_by="Test",
+        ) == {"Authorization": "Bearer tok-100000001"}
+    finally:
+        if prev_resolver is None:
+            attr_mod.unregister_attribution_resolver()
+        else:
+            attr_mod.register_attribution_resolver(prev_resolver)
 
     for ai_enabled in (False, True):
         imported: list[str] = []

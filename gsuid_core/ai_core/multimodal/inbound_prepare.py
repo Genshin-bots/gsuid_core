@@ -33,6 +33,8 @@ class InboundMediaContext:
     session_id: str = ""
     persona_name: str | None = None
     disable_direct_image: bool = False
+    active_config_name: str = ""
+    create_by: str = ""
 
 
 def is_video_item(item: UserContent) -> bool:
@@ -131,7 +133,15 @@ async def _convert_one_video(
         if isinstance(item, VideoUrl) and is_gemini_file_uri(item.url):
             return [UploadedFile(file_id=item.url, provider_name="google-gla", media_type="video/mp4")]
         data, mime = await _video_item_to_bytes(item)
-        file_uri = await upload_media_for_task(data, mime, ctx.task_level, ctx.task_kind)
+        file_uri = await upload_media_for_task(
+            data,
+            mime,
+            ctx.task_level,
+            ctx.task_kind,
+            config_full_name=ctx.active_config_name,
+            session_id=ctx.session_id,
+            create_by=ctx.create_by,
+        )
         return [UploadedFile(file_id=file_uri, provider_name="google-gla", media_type=mime)]
 
     if mode == "openai_file":

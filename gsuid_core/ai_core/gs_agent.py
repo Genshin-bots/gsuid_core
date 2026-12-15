@@ -680,6 +680,8 @@ class GsCoreAIAgent(RunOnceMixin):
             session_id=self.session_id,
             persona_name=self.persona_name,
             disable_direct_image=self._disable_direct_image_in_run,
+            active_config_name=self._active_config_name or "",
+            create_by=self.create_by,
         )
 
     async def _prepare_video_content(

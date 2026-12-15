@@ -330,12 +330,33 @@ ANTHROPIC_CONFIG_TEMPLATE: dict[str, GSC] = {
         data="on",
         options=["off", "on"],
     ),
+    "forward_end_user_id": GsStrConfig(
+        title="透传终端用户标识",
+        desc=(
+            "是否启用调用方归属透传（经归属解析器附加自定义请求头，不发送 OpenAI user 字段）: "
+            "off=不启用(默认); hashed=传递加盐摘要; raw=传递原始标识(仅建议对自建网关开启)"
+        ),
+        data="off",
+        options=["off", "hashed", "raw"],
+    ),
+    "end_user_id_salt": GsStrConfig(
+        title="终端用户标识盐值",
+        desc=(
+            "hashed 模式计算摘要用的盐值。留空则为无密钥摘要, "
+            "标识空间小(纯数字账号)时可被枚举反查, 只起混淆作用; 需要抗反查请填一段随机字符串"
+        ),
+        data="",
+        secret=True,
+    ),
 }
 
 GEMINI_CONFIG_TEMPLATE: dict[str, GSC] = {
     "base_url": GsStrConfig(
         title="Gemini API基础URL",
-        desc="指定Gemini API的基础URL, 官方为 https://generativelanguage.googleapis.com",
+        desc=(
+            "指定Gemini API的基础URL, 官方为 https://generativelanguage.googleapis.com"
+            "（勿附带 /v1beta/models，SDK 会自动拼接）"
+        ),
         data="https://generativelanguage.googleapis.com",
         options=[
             # 官方默认地址 (Google AI Studio / Generative Language API)
@@ -395,6 +416,24 @@ GEMINI_CONFIG_TEMPLATE: dict[str, GSC] = {
         data=1,
         max_value=10,
         options=[1, 2, 3, 4, 5, 6, 8, 10],
+    ),
+    "forward_end_user_id": GsStrConfig(
+        title="透传终端用户标识",
+        desc=(
+            "是否启用调用方归属透传（经归属解析器附加自定义请求头，不发送 OpenAI user 字段）: "
+            "off=不启用(默认); hashed=传递加盐摘要; raw=传递原始标识(仅建议对自建网关开启)"
+        ),
+        data="off",
+        options=["off", "hashed", "raw"],
+    ),
+    "end_user_id_salt": GsStrConfig(
+        title="终端用户标识盐值",
+        desc=(
+            "hashed 模式计算摘要用的盐值。留空则为无密钥摘要, "
+            "标识空间小(纯数字账号)时可被枚举反查, 只起混淆作用; 需要抗反查请填一段随机字符串"
+        ),
+        data="",
+        secret=True,
     ),
 }
 

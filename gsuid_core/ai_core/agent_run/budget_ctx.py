@@ -20,6 +20,11 @@ def budget_scope_from_event(ev: Event) -> BudgetScope:
     return (str(ev.group_id) if ev.group_id else "", str(ev.user_id), ev.bot_id or "")
 
 
+def get_budget_scope_context() -> Optional[BudgetScope]:
+    """读取当前 task 上的预算归属 scope（无则 None）。"""
+    return _current_budget_scope.get()
+
+
 def set_budget_scope_context(scope: Optional[BudgetScope]) -> contextvars.Token:
     """为后台自主 LLM 调用设置当前预算归属 scope；结束时须 reset。"""
     return _current_budget_scope.set(scope)

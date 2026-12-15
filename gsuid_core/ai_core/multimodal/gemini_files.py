@@ -21,6 +21,7 @@ from __future__ import annotations
 import io
 import asyncio
 from typing import Literal
+from collections.abc import Mapping
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
@@ -43,6 +44,8 @@ async def upload_media_to_gemini(
     mime_type: str,
     api_key: str,
     base_url: str = "",
+    *,
+    headers: Mapping[str, str] | None = None,
 ) -> str:
     """把媒体字节上传到 Gemini Files API, 轮询至 ACTIVE 后返回 ``file_uri``。
 
@@ -51,9 +54,10 @@ async def upload_media_to_gemini(
         mime_type: MIME 类型, 如 "video/mp4"。
         api_key: Gemini API 密钥。
         base_url: API 基础 URL; 空串用官方默认。
+        headers: 可选附加 HTTP 请求头（如调用方归属鉴权头）。
 
     Returns:
-        文件 URI(``https://generativelanguage.googleapis.com/v1beta/files/...``)。
+        文件 URI（官方或中转 Files API 返回的可访问 URI）。
 
     Raises:
         RuntimeError: 未安装 google-genai / 上传失败 / 处理失败或超时。
@@ -66,12 +70,17 @@ async def upload_media_to_gemini(
             t('🎬 [GeminiFiles] 需要安装 google-genai 依赖: pip install "pydantic-ai-slim[google]" ({e})', e=e)
         ) from e
 
-    http_options = HttpOptions(base_url=base_url) if base_url else None
+    extra_headers = dict(headers) if headers else None
+    http_options = (
+        HttpOptions(base_url=base_url or None, headers=extra_headers) if (base_url or extra_headers) else None
+    )
     client = genai.Client(api_key=api_key, http_options=http_options)
 
+    # 分片续传只读 UploadFileConfig.http_options.headers，需一并透传
+    upload_http_options = HttpOptions(headers=extra_headers) if extra_headers else None
     uploaded = await client.aio.files.upload(
         file=io.BytesIO(data),
-        config=UploadFileConfig(mime_type=mime_type),
+        config=UploadFileConfig(mime_type=mime_type, http_options=upload_http_options),
     )
     name = uploaded.name or ""
     logger.info(
@@ -109,6 +118,10 @@ async def upload_media_for_task(
     mime_type: str,
     task_level: Literal["high", "low"] = "high",
     task_kind: str | None = None,
+    *,
+    config_full_name: str = "",
+    session_id: str = "",
+    create_by: str = "",
 ) -> str:
     """用指定任务级别当前激活的 gemini 配置上传媒体, 返回 ``file_uri``。
 
@@ -117,22 +130,36 @@ async def upload_media_for_task(
         RuntimeError: 上传/处理失败。
     """
     from gsuid_core.ai_core.configs.models import (
-        get_provider_for_task,
         get_config_name_for_task,
         get_gemini_config_by_name,
         normalize_gemini_base_url,
         parse_provider_config_name,
     )
+    from gsuid_core.ai_core.configs.attribution import resolve_attribution_headers
+    from gsuid_core.ai_core.agent_run.budget_ctx import get_budget_scope_context
 
-    provider = get_provider_for_task(task_level, task_kind)
+    full_name = config_full_name or get_config_name_for_task(task_level, task_kind)
+    provider, config_name = parse_provider_config_name(full_name)
     if provider != "gemini":
         raise ValueError(
             t("🎬 [GeminiFiles] {p0}级配置的 provider 是 {provider}, 不是 gemini", p0=task_level, provider=provider)
         )
-    _, config_name = parse_provider_config_name(get_config_name_for_task(task_level, task_kind))
     base_url, api_key, _, _ = get_gemini_config_by_name(config_name)
+    extra_headers = resolve_attribution_headers(
+        config_full_name=full_name,
+        task_level=task_level,
+        scope=get_budget_scope_context(),
+        session_id=session_id,
+        create_by=create_by,
+    )
     # 官方默认地址不传 base_url(用 SDK 内建默认,避免 URL 拼接差异)
-    return await upload_media_to_gemini(data, mime_type, api_key=api_key, base_url=normalize_gemini_base_url(base_url))
+    return await upload_media_to_gemini(
+        data,
+        mime_type,
+        api_key=api_key,
+        base_url=normalize_gemini_base_url(base_url),
+        headers=extra_headers or None,
+    )
 
 
 __all__ = [
