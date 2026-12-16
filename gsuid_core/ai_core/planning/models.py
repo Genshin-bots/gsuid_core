@@ -50,6 +50,7 @@ class TaskNodeKind(StrEnum):
 class RecurringStatus(StrEnum):
     NONE = ""
     ARMED = "armed"
+    PAUSED = "paused"
     DISARMED = "disarmed"
 
 
@@ -232,8 +233,8 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
     # template_subtask_id：与 template_root_id 对称——指向"模板子任务"。
     # 模板子任务 (recurring_trigger 非空 + node_kind="subtask") 自身值=None；
     template_subtask_id: Optional[str] = Field(default=None, max_length=36, index=True)
-    # 周期状态：armed=已挂上 APScheduler；disarmed=主人手动停止/recurring_until 到期；
-    # 空=非周期任务。模板子任务长期处于 armed，执行实例子任务此字段保持空。
+    # 周期状态：armed=已挂上 APScheduler；paused=人工暂停可恢复；disarmed=永久停用/到期；
+    # 空=非周期任务或尚未首次 arm。执行实例子任务此字段保持空。
     recurring_status: str = Field(default="", max_length=16)
     # 模板被开火的次数（每次克隆 +1，用于做"最多触发 N 次"上限）
     fire_count: int = Field(default=0)
@@ -348,6 +349,37 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
             bucket[status] = n
             counts[root_id] = bucket
         return counts
+
+    @classmethod
+    @with_read_session
+    async def list_recurring_triggers_for_roots(
+        cls,
+        session: AsyncSession,
+        root_ids: Sequence[str],
+    ) -> Dict[str, List[tuple[str, str]]]:
+        """批量查询根任务下的周期子任务模板（root_id -> [(trigger, recurring_status)]）。"""
+        ids = [rid for rid in root_ids if rid]
+        if not ids:
+            return {}
+        stmt = (
+            select(
+                col(cls.root_task_id),
+                col(cls.recurring_trigger),
+                col(cls.recurring_status),
+            )
+            .where(col(cls.node_kind) == "subtask")
+            .where(col(cls.root_task_id).in_(ids))
+            .where(col(cls.recurring_trigger).is_not(None))
+            .where(col(cls.template_subtask_id).is_(None))
+            .order_by(col(cls.created_at).asc())
+        )
+        rows = (await session.execute(stmt)).all()
+        grouped: Dict[str, List[tuple[str, str]]] = {}
+        for rid, trig, status in rows:
+            if isinstance(rid, str) and isinstance(trig, str) and trig:
+                st = status if isinstance(status, str) else ""
+                grouped.setdefault(rid, []).append((trig, st))
+        return grouped
 
     @classmethod
     def root_filter_clauses(

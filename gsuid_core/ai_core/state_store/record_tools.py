@@ -37,9 +37,7 @@ from gsuid_core.logger import logger
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 
-from .store import state_mutate, state_get_value
-
-_KEY_PREFIX = "record:"
+from .store import RECORD_KEY_PREFIX, state_mutate, state_get_value
 
 
 def _collection_key(collection: str) -> str:
@@ -47,7 +45,7 @@ def _collection_key(collection: str) -> str:
     name = (collection or "").strip()
     if not name:
         raise ValueError(t("collection 名称不能为空"))
-    return f"{_KEY_PREFIX}{name}"
+    return f"{RECORD_KEY_PREFIX}{name}"
 
 
 def _resolve_scope(ctx: RunContext[ToolContext], scope: Optional[str]) -> str:

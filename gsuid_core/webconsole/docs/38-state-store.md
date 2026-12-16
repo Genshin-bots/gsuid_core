@@ -17,7 +17,7 @@
 | 字段 | 说明 |
 |------|------|
 | `scope` | 数据隔离范围。代理工具默认按事件来源分组：`user:<user_id>` / `group:<group_id>` / `global` |
-| `state_key` | 业务键名。`state_*` 直接命名；`record_*` 工具自动加 `record:` 前缀（如 `record:myplugin:account`） |
+| `state_key` | 业务键名。`state_*` 直接命名（写工具 `state_set`/`state_append`/`state_delete` 禁止操作 `record:` 前缀）；`record_*` 工具自动加 `record:` 前缀（如 `record:myplugin:account`） |
 | `value` | JSON 序列化后的 value（字符串/数字/列表/字典） |
 | `version` | 乐观锁版本号（`record_*` 写入累加） |
 | `expire_at` | 可选 TTL；为空 = 永久 |

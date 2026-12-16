@@ -15,10 +15,9 @@
 
 调度模型以**事件驱动**为核心——`register_kanban_task` / `respawn_subtask` /
 `resume` 等写操作触发 `kick_root` 一次，把所有依赖已满足的子任务并发派出；
-子任务完成 / 失败后再自动 kick 下游。Kanban **不支持子任务级等待字段**（没有
-`not_before` / 节点级延时），但支持根任务 `recurring_trigger` 周期模板：模板由
-`planning/recurring.py` 桥接 APScheduler 到点克隆一次性实例树，再交给 `kick_root`
-事件驱动执行。单步提醒仍走 `schedule_task`。
+子任务完成 / 失败后再自动 kick 下游。除一次性推进外，Kanban 通过
+`planning/recurring.py` 桥接 APScheduler，支持根任务级 / 子任务级
+`recurring_trigger` 周期模板及子任务 `not_before` 延后唤醒。单步提醒仍走 `schedule_task`。
 
 ---
 
@@ -113,7 +112,7 @@ GET /api/ai/kanban/board
 | `workspace_path` | 该节点的 Artifact Workspace 路径，给"打开工作区"按钮 |
 | `subtask_count` / `subtask_done_count` | 根任务子任务统计；前端进度条 |
 | `trigger_source` / `trigger_actor` / `trigger_ref` | 触发来源审计（创建时固化）：交互 / 自主行动 / 主动播报 / 旧定时任务 / 子代理 / 看板派生 / 管理端 / 周期实例 / 其他；看板或子代理派生时 `ref` 指向父任务 id，其余指向原 session；周期实例的 `ref` 指向模板。历史任务为空字符串 |
-| `recurring_trigger` / `recurring_status` | 周期模板的 cron / interval 规则与 arm 状态；实例为空 |
+| `recurring_trigger` / `recurring_status` | 周期模板的 cron / interval 规则与状态（`""` / `"armed"` / `"paused"` / `"disarmed"`）；克隆实例为空 |
 
 ---
 
@@ -219,8 +218,8 @@ POST /api/ai/kanban/tasks
 
 | 方法 | 路径 | 行为 |
 |------|------|------|
-| POST | `/api/ai/kanban/tasks/{task_id}/pause` | 暂停（根 / 子均可） |
-| POST | `/api/ai/kanban/tasks/{task_id}/resume` | 恢复并 `kick_root` 一次 |
+| POST | `/api/ai/kanban/tasks/{task_id}/pause` | 暂停（根节点级联暂停子树、摘除周期与 `not_before` job、取消在途协程与周期实例；子节点仅停自身并摘除自身 job） |
+| POST | `/api/ai/kanban/tasks/{task_id}/resume` | 恢复暂停节点 / 整树（未过期 `paused` 周期模板与 `not_before` 自动重挂，整树暂停时拒绝单子节点恢复；返回实际 `status`，根周期模板不触发 `kick_root`） |
 | POST | `/api/ai/kanban/tasks/{task_id}/fail` | 软终结（根任务 `cascade=true` 级联标记 failed，保留表数据 / artifact） |
 | DELETE | `/api/ai/kanban/tasks/{task_id}/hard` | **硬删除**单棵任务树（删表 + 可选删 workspace / payload 文件） |
 | DELETE | `/api/ai/kanban/tasks` | **批量硬删除**任务树（按 scope / bot / owner / status 筛选） |

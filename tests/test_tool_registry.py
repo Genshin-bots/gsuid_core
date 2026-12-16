@@ -817,11 +817,36 @@ def test_subagent_kanban_lifecycle_and_seed_integrity(
         await fail_task_tree(ctx, "多步骤阶段分析", "测试结束清理")
         await asyncio.wait_for(runner3, timeout=2.0)
 
-        # 4) 周期模板 disarm 同步摘除 APScheduler
+        # 4) 周期模板 disarm / 暂停恢复与状态机防复活 + not_before 联动 + record: 键写保护
         unscheduled: list[str] = []
+        armed_roots: list[str] = []
+        armed_subs: list[str] = []
+        disarmed_subs: list[str] = []
+        armed_nb: list[str] = []
+        disarmed_nb: list[str] = []
+        monkeypatch.setattr(
+            "gsuid_core.ai_core.planning.recurring.schedule_template",
+            lambda tid, _spec, end_date=None: armed_roots.append(tid) or True,
+        )
         monkeypatch.setattr(
             "gsuid_core.ai_core.planning.recurring.unschedule_template",
             lambda tid: unscheduled.append(tid) or True,
+        )
+        monkeypatch.setattr(
+            "gsuid_core.ai_core.planning.recurring.schedule_subtask_template",
+            lambda sid, _rid, _spec, end_date=None: armed_subs.append(sid) or True,
+        )
+        monkeypatch.setattr(
+            "gsuid_core.ai_core.planning.recurring.unschedule_subtask_template",
+            lambda sid: disarmed_subs.append(sid) or True,
+        )
+        monkeypatch.setattr(
+            "gsuid_core.ai_core.planning.recurring.schedule_not_before_wakeup",
+            lambda sid, _rid, _nb: armed_nb.append(sid) or True,
+        )
+        monkeypatch.setattr(
+            "gsuid_core.ai_core.planning.recurring.unschedule_not_before_wakeup",
+            lambda sid: disarmed_nb.append(sid) or True,
         )
         tpl, _ = await kanban.create_kanban_tree(
             goal="每日晨报汇总",
@@ -831,8 +856,180 @@ def test_subagent_kanban_lifecycle_and_seed_integrity(
             persona_name="测试人格",
             subtasks=[{"description": "汇总数据", "agent_profile": "research_agent"}],
             recurring_trigger="interval:3600",
+            group_id="group_1",
+            user_type="group",
         )
-        assert await kanban.disarm_template(tpl.id) is True and unscheduled == [tpl.id]
+        # 根级周期模板 pause 同步设 paused + PAUSED + 记录原因；上下文不再误报"等 cron 触发"
+        from gsuid_core.ai_core.planning import recurring as kanban_recurring
+
+        assert "已暂停周期 Kanban 树" in await pause_my_kanban_tree(ctx, f"dlg_{tpl.id}", reason="暂缓播报")
+        assert unscheduled == [tpl.id]
+        tpl_paused = await AIAgentTask.get_by_id(tpl.id)
+        assert (
+            tpl_paused is not None
+            and tpl_paused.status == "paused"
+            and tpl_paused.recurring_status == kanban.RecurringStatus.PAUSED
+            and tpl_paused.failure_reason == "暂缓播报"
+        )
+        # 暂停态残留 job 误触发时必须跳过克隆并自动摘除 job
+        await kanban_recurring._fire_template(tpl.id)
+        assert unscheduled == [tpl.id, tpl.id]
+        tpl_after_fire = await AIAgentTask.get_by_id(tpl.id)
+        assert tpl_after_fire is not None and tpl_after_fire.fire_count == 0
+        tpl_ctx = await build_task_context("100000001", current_group_id="group_1")
+        assert "周期模板（已暂停）" in tpl_ctx and "已经先停着了" in tpl_ctx
+        # 根级周期模板恢复必须走 schedule_template，且复位 status="pending" 与 ARMED
+        assert "已恢复周期 Kanban 树" in await resume_my_kanban_tree(ctx, f"dlg_{tpl.id}")
+        tpl_resumed = await AIAgentTask.get_by_id(tpl.id)
+        assert (
+            tpl_resumed is not None
+            and tpl_resumed.status == "pending"
+            and tpl_resumed.recurring_status == kanban.RecurringStatus.ARMED
+        )
+        assert armed_roots == [tpl.id] and armed_subs == []
+        assert await kanban.disarm_template(tpl.id) is True and len(unscheduled) == 3
+        # 已 disarm 的根级周期模板上下文也不得误报"还在弄、还没好"
+        disarmed_ctx = await build_task_context("100000001", current_group_id="group_1")
+        assert "周期模板（已暂停）" in disarmed_ctx and "已经先停着了" in disarmed_ctx
+        assert "还在弄、还没好" not in disarmed_ctx
+        # 已终结的根级周期模板禁止被 pause/resume 复活
+        await kanban.fail_task_tree(tpl.id, "模板作废")
+        assert "⚠️" in await pause_my_kanban_tree(ctx, f"dlg_{tpl.id}")
+        assert "⚠️" in await resume_my_kanban_tree(ctx, f"dlg_{tpl.id}")
+        assert armed_roots == [tpl.id]
+
+        # waiting_approval 与 completed 普通任务树均不可经 pause/resume 绕过或复活
+        assert "⚠️" in await resume_my_kanban_tree(ctx, f"dlg_{root1.id}")
+        wait_root = await _mk_leaf("测试审批态防绕过")
+        await kanban._patch_task(wait_root.id, status="waiting_approval")
+        assert "⚠️" in await pause_my_kanban_tree(ctx, f"dlg_{wait_root.id}")
+        assert "⚠️" in await resume_my_kanban_tree(ctx, f"dlg_{wait_root.id}")
+        wait_row = await AIAgentTask.get_by_id(wait_root.id)
+        assert wait_row is not None and wait_row.status == "waiting_approval"
+        await kanban.fail_task_tree(wait_root.id, "清理")
+
+        # 4b) 子任务级周期树 + not_before + 已停用模板防复活 + 单子节点暂停恢复不死锁
+        future_nb = datetime.now() + timedelta(hours=2)
+        rec_root, rec_children = await kanban.create_kanban_tree(
+            goal="测试周期状态监测任务",
+            owner_user_id="100000001",
+            scope_key="group:group_1",
+            bot_id="OneBot",
+            persona_name="测试人格",
+            subtasks=[
+                {"description": "初始化监测状态", "agent_profile": "research_agent"},
+                {
+                    "description": "每分钟检查一次目标状态",
+                    "agent_profile": "research_agent",
+                    "depends_on": [0],
+                    "recurring_trigger": "cron:* * * * *",
+                },
+                {
+                    "description": "已提前手动停用的对照周期任务",
+                    "agent_profile": "research_agent",
+                    "depends_on": [0],
+                    "recurring_trigger": "interval:1800",
+                },
+                {
+                    "description": "终局收尾汇总",
+                    "agent_profile": "research_agent",
+                    "not_before": future_nb,
+                },
+            ],
+            group_id="group_1",
+            user_type="group",
+            session_id=ev.session_id,
+        )
+        init_sub, tpl_sub, dead_tpl_sub, final_sub = rec_children[0], rec_children[1], rec_children[2], rec_children[3]
+        # 单子节点暂停/恢复：refresh_root_status 不得把根锁死为 paused，且依赖未满时不提前 arm
+        assert await kanban.pause_task(final_sub.id) is True and final_sub.id in disarmed_nb
+        assert await kanban.refresh_root_status(rec_root.id) == "running"
+        assert await kanban.resume_task(final_sub.id) is True and armed_nb == [final_sub.id]
+        armed_nb.clear()
+        disarmed_nb.clear()
+
+        await kanban._patch_task(tpl_sub.id, status="paused", recurring_status=kanban.RecurringStatus.PAUSED)
+        assert await kanban.resume_task(tpl_sub.id) is True and armed_subs == []
+        tpl_waiting_dep = await AIAgentTask.get_by_id(tpl_sub.id)
+        assert tpl_waiting_dep is not None and tpl_waiting_dep.recurring_status == kanban.RecurringStatus.NONE
+
+        await kanban.mark_subtask_completed(init_sub, output_artifact_id="")
+        ok_arm, _ = await kanban.arm_recurring_subtask(tpl_sub, "cron:* * * * *")
+        assert ok_arm is True and armed_subs == [tpl_sub.id]
+        # 对照周期模板在整树暂停前就被永久 disarm，后续暂停+恢复不得复活它
+        assert await kanban.disarm_subtask_template(dead_tpl_sub.id) is True
+        assert await kanban.refresh_root_status(rec_root.id) == "running"
+
+        list_out = await list_my_kanban_tasks(ctx, goal_filter="测试周期状态监测")
+        assert "cron:* * * * *" in list_out and "interval:1800" not in list_out
+
+        fired_inst = await kanban.clone_subtask_for_fire(tpl_sub)
+        assert fired_inst is not None
+        await kanban.mark_subtask_completed(fired_inst, output_artifact_id="")
+        rec_receipt = await kanban_executor.format_task_delivery_receipt(fired_inst, "条件已达成")
+        assert f"任务#{rec_root.ordinal}" in rec_receipt and f"dlg_{rec_root.id}" in rec_receipt
+
+        # 另克隆一个在途周期实例，验证整树暂停时将其置 cancelled 而非 paused（恢复不补跑旧轮次）
+        inflight_inst = await kanban.clone_subtask_for_fire(tpl_sub)
+        assert inflight_inst is not None
+
+        # 竞态防线：即便模板仍 armed、仅根任务处于 paused，clone 必须跳过且不 disarm，refresh 不得复活
+        await kanban._patch_task(rec_root.id, status="paused")
+        assert await kanban.clone_subtask_for_fire(tpl_sub) is None
+        tpl_still_armed = await AIAgentTask.get_by_id(tpl_sub.id)
+        assert tpl_still_armed is not None and tpl_still_armed.recurring_status == kanban.RecurringStatus.ARMED
+        assert await kanban.refresh_root_status(rec_root.id) == "paused"
+        await kanban._patch_task(rec_root.id, status="running")
+
+        pause_rec = await pause_my_kanban_tree(ctx, f"dlg_{rec_root.id}", reason="条件已满足")
+        assert "已暂停周期 Kanban 树" in pause_rec
+        assert tpl_sub.id in disarmed_subs and final_sub.id in disarmed_nb
+        rec_root_paused = await AIAgentTask.get_by_id(rec_root.id)
+        tpl_sub_paused = await AIAgentTask.get_by_id(tpl_sub.id)
+        dead_tpl_paused = await AIAgentTask.get_by_id(dead_tpl_sub.id)
+        inflight_after_pause = await AIAgentTask.get_by_id(inflight_inst.id)
+        assert rec_root_paused is not None and rec_root_paused.status == "paused"
+        assert tpl_sub_paused is not None and tpl_sub_paused.status == "paused"
+        assert tpl_sub_paused.recurring_status == kanban.RecurringStatus.PAUSED
+        assert (
+            dead_tpl_paused is not None
+            and dead_tpl_paused.status == "pending"
+            and dead_tpl_paused.recurring_status == kanban.RecurringStatus.DISARMED
+        )
+        assert inflight_after_pause is not None and inflight_after_pause.status == "cancelled"
+        # 整树已暂停时，禁止单独恢复周期子任务空转挂 job
+        assert await kanban.resume_task(tpl_sub.id) is False
+        assert armed_subs == [tpl_sub.id]
+        await kanban_executor.kick_root(rec_root.id)
+        rec_root_still_paused = await AIAgentTask.get_by_id(rec_root.id)
+        assert rec_root_still_paused is not None and rec_root_still_paused.status == "paused"
+
+        # 恢复后仅重挂 PAUSED 模板与 not_before job，早已 DISARMED 的模板绝不复活
+        assert "已恢复周期 Kanban 树" in await resume_my_kanban_tree(ctx, f"dlg_{rec_root.id}")
+        tpl_sub_resumed = await AIAgentTask.get_by_id(tpl_sub.id)
+        dead_tpl_resumed = await AIAgentTask.get_by_id(dead_tpl_sub.id)
+        assert tpl_sub_resumed is not None and tpl_sub_resumed.recurring_status == kanban.RecurringStatus.ARMED
+        assert dead_tpl_resumed is not None and dead_tpl_resumed.recurring_status == kanban.RecurringStatus.DISARMED
+        assert armed_subs == [tpl_sub.id, tpl_sub.id] and armed_nb == [final_sub.id]
+
+        # 暂停期间过期的周期子模板恢复时自动转 DISARMED，其余普通步骤完成后整树可正常 completed
+        await kanban._patch_task(tpl_sub.id, recurring_until=datetime.now() - timedelta(minutes=5))
+        assert "已暂停周期 Kanban 树" in await pause_my_kanban_tree(ctx, f"dlg_{rec_root.id}", reason="到期前暂停")
+        resumed_expired = await resume_my_kanban_tree(ctx, f"dlg_{rec_root.id}")
+        assert "已过期未重挂" in resumed_expired
+        tpl_sub_expired = await AIAgentTask.get_by_id(tpl_sub.id)
+        assert tpl_sub_expired is not None and tpl_sub_expired.recurring_status == kanban.RecurringStatus.DISARMED
+        await kanban.mark_subtask_completed(final_sub, output_artifact_id="")
+        assert await kanban.refresh_root_status(rec_root.id) == "completed"
+        await kanban.fail_task_tree(rec_root.id, "测试结束清理")
+
+        # 4c) state_set / state_append / state_delete 禁止覆写 record: 集合底键
+        from gsuid_core.ai_core.state_store.tools import state_set, state_append, state_delete
+
+        assert "禁止用 state_set" in await state_set(ctx, "record:test_monitor", '{"opened": true}')
+        assert "禁止用 state_set" in await state_append(ctx, "record:test_monitor", '{"n": 1}')
+        assert "禁止用 state_set" in await state_delete(ctx, "record:test_monitor")
+        assert "已保存状态" in await state_set(ctx, "test_ns:plain_key", '{"ok": true}')
 
         # 5) 终态单次原子认领防双发 + 子代理失败收口 + 专职主工具全失败判定
         wakes_before_claim = len(wakes)

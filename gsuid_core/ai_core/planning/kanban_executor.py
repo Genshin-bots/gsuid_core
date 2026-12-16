@@ -601,6 +601,7 @@ def _format_delivery_for_main_agent(
     arts: Sequence[AIAgentArtifact],
     *,
     allow_render: bool = True,
+    recurring_root_hint: str = "",
 ) -> str:
     """统一终态交付收据格式化（同步纯计算核心）。"""
     from gsuid_core.ai_core.planning.tool_output_store import (
@@ -679,6 +680,8 @@ def _format_delivery_for_main_agent(
     if attr_bits:
         tail_rule = "。本帧产物只发给该发起人，禁止改 user_id，禁止发送其它任务的句柄。" if owner else "。"
         parts.append("｜".join(attr_bits) + tail_rule)
+    if recurring_root_hint:
+        parts.append(recurring_root_hint)
     if cards:
         parts.append("产物句柄卡：")
         parts.extend(cards)
@@ -692,6 +695,35 @@ def _format_delivery_for_main_agent(
         uniq_media = ", ".join(list(dict.fromkeys(direct_media))[:4])
         parts.append(f"💡 媒体资源: {uniq_media} → send_message_by_ai 对应媒体参数发送（勿把句柄写入台词）。")
     return "\n".join(parts)
+
+
+async def _resolve_active_recurring_root_hint(task: AIAgentTask) -> str:
+    """仅当本节点属于仍在 armed 的周期模板时，返回所属周期树提示行。"""
+    from gsuid_core.ai_core.control.lines import recurring_delivery_root_line
+
+    if task.template_subtask_id:
+        tpl_sub = await AIAgentTask.get_by_id(task.template_subtask_id)
+        if tpl_sub is None or tpl_sub.recurring_status != RecurringStatus.ARMED or tpl_sub.status == "paused":
+            return ""
+        root = await AIAgentTask.get_by_id(task.root_task_id) if task.root_task_id else None
+        if root is None or root.status in ("failed", "cancelled", "completed", "paused"):
+            return ""
+        return recurring_delivery_root_line(root.ordinal, root.id)
+
+    tpl_root_id = task.template_root_id or ""
+    if not tpl_root_id and task.root_task_id and task.root_task_id != task.id:
+        parent_root = await AIAgentTask.get_by_id(task.root_task_id)
+        if parent_root is not None and parent_root.template_root_id:
+            tpl_root_id = parent_root.template_root_id
+    if tpl_root_id:
+        tpl_root = await AIAgentTask.get_by_id(tpl_root_id)
+        if (
+            tpl_root is not None
+            and tpl_root.recurring_status == RecurringStatus.ARMED
+            and tpl_root.status not in ("failed", "cancelled", "completed", "paused")
+        ):
+            return recurring_delivery_root_line(tpl_root.ordinal, tpl_root.id)
+    return ""
 
 
 async def format_task_delivery_receipt(
@@ -711,7 +743,14 @@ async def format_task_delivery_receipt(
         resolved_arts = await AIAgentArtifact.list_for_task(task.id)
     else:
         resolved_arts = await AIAgentArtifact.list_for_root(task.root_task_id or task.id)
-    receipt = _format_delivery_for_main_agent(task, raw_result, resolved_arts, allow_render=allow_render)
+    recurring_hint = "" if task.status == "failed" else await _resolve_active_recurring_root_hint(task)
+    receipt = _format_delivery_for_main_agent(
+        task,
+        raw_result,
+        resolved_arts,
+        allow_render=allow_render,
+        recurring_root_hint=recurring_hint,
+    )
     if inline_claimed and task.status == "completed":
         return f"{receipt}\n{_INLINE_CLAIM_DELIVERY_NOTE}"
     return receipt
@@ -1175,7 +1214,7 @@ async def _execute_ready_tasks_detached(root_task_id: str) -> None:
     root, children = await kanban.get_task_tree(root_task_id)
     if root is None:
         return
-    if root.status in ("completed", "failed", "cancelled"):
+    if root.status in ("completed", "failed", "cancelled", "paused"):
         return
     if root.recurring_trigger and root.recurring_status == RecurringStatus.ARMED:
         logger.debug(
@@ -1201,7 +1240,7 @@ async def _execute_ready_tasks_detached(root_task_id: str) -> None:
         return
 
     # 先把"依赖已满足、可以 arm"的周期子任务模板挂到 APScheduler—— 这一步对一棵新树第一次 kick 时把 init
-    await _maybe_arm_recurring_subtasks(root, children)
+    await _maybe_arm_recurring_subtasks(root.id)
 
     ready = kanban.get_ready_child_tasks(children, root_status=root.status)
     if not ready:
@@ -1217,38 +1256,33 @@ async def _execute_ready_tasks_detached(root_task_id: str) -> None:
     await _schedule_continuation(root_task_id, depth=0)
 
 
-async def _maybe_arm_recurring_subtasks(
-    root: AIAgentTask,
-    children: List[AIAgentTask],
-) -> None:
-    """对一棵任务树里所有"依赖已满足、待 arm"的周期子任务模板做一次 arm。
-
-    arm 等于"把模板挂到 APScheduler + 数据库写 recurring_status='armed'"。arm 失败
-    时模板自动转 disarmed，避免阻塞下游。本函数在 ``execute_ready_tasks`` 入口
-    调用，效果是：
-    - 新树第一次 kick：init 子任务派出 + 周期子任务 arm 等到点 fire；
-    - 上游 init 完成后再 kick：刚解锁依赖的周期子任务跟着 arm；
-    - 重复 kick：已 armed 的模板被 ``get_pending_recurring_templates_ready_to_arm``
-      过滤（要求 recurring_status 为空），所以幂等。
-    """
-    ready_templates = kanban.get_pending_recurring_templates_ready_to_arm(children, root_status=root.status)
-    for tpl in ready_templates:
-        try:
-            ok, msg = await kanban.arm_recurring_subtask(tpl, tpl.recurring_trigger or "")
-            if not ok:
-                logger.warning(t("log.ai.kanban_arm_recurring_subtask_fail", p0=tpl.id, p1=root.id, msg=msg))
-        except Exception as e:
-            logger.exception(t("log.ai.kanban_arming_recurring_subtask_fail", p0=tpl.id, p1=root.id, e=e))
+async def _maybe_arm_recurring_subtasks(root_task_id: str) -> None:
+    """持根刷新锁重读最新状态并 arm 依赖已满足的周期子任务模板，防与暂停竞态。"""
+    async with kanban.get_root_refresh_lock(root_task_id):
+        fresh_root, fresh_children = await kanban.get_task_tree(root_task_id)
+        if fresh_root is None:
+            return
+        ready_templates = kanban.get_pending_recurring_templates_ready_to_arm(
+            fresh_children,
+            root_status=fresh_root.status,
+        )
+        for tpl in ready_templates:
+            try:
+                ok, msg = await kanban.arm_recurring_subtask(tpl, tpl.recurring_trigger or "")
+                if not ok:
+                    logger.warning(t("log.ai.kanban_arm_recurring_subtask_fail", p0=tpl.id, p1=fresh_root.id, msg=msg))
+            except Exception as e:
+                logger.exception(t("log.ai.kanban_arming_recurring_subtask_fail", p0=tpl.id, p1=fresh_root.id, e=e))
 
 
 async def _schedule_continuation(root_task_id: str, depth: int) -> None:
     if depth >= 4:
         return
     root, children = await kanban.get_task_tree(root_task_id)
-    if root is None or root.status in ("completed", "failed", "cancelled"):
+    if root is None or root.status in ("completed", "failed", "cancelled", "paused"):
         return
     # 上游子任务刚完成可能解锁周期子任务的依赖 → 再 arm 一遍
-    await _maybe_arm_recurring_subtasks(root, children)
+    await _maybe_arm_recurring_subtasks(root.id)
     new_ready = kanban.get_ready_child_tasks(children, root_status=root.status)
     if not new_ready:
         return

@@ -320,6 +320,15 @@ def delivery_title_ban_hint(title: str) -> str:
     return f"发起人不是主人，整句禁止出现「{title}」字样（第三人称提及时改用昵称或「他/对方」）。"
 
 
+def recurring_delivery_root_line(ordinal: int, root_id: str) -> str:
+    """周期任务实例回灌时附带所属周期树句柄，便于主人格在条件达成后直接停用。"""
+    return (
+        f"所属周期树：任务#{ordinal}（句柄 `dlg_{root_id}`，仍在周期触发中；"
+        "若目标已达成无需继续，调 pause_my_kanban_tree 停用周期触发；任务作废时调 fail_task_tree；"
+        "严禁把任务号/句柄写入台词）。"
+    )
+
+
 def background_tool_detached_ack() -> str:
     """长耗时工具超出宽限自动转后台时的非终态事实回执。"""
     return (

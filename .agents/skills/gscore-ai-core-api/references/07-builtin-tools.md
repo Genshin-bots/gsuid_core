@@ -327,6 +327,8 @@ async def state_append(
 | `"global"` | 全局共享数据 |
 
 > 插件可直接复用底层 API（`from gsuid_core.ai_core.state_store import state_get_value, state_set_value, ...`）来构建有状态功能，无需关心存储细节。
+>
+> **键名保留前缀**：`record:`（`RECORD_KEY_PREFIX`）由 `record_*` 集合工具独占；`state_set` / `state_append` / `state_delete` 会拦截 `record:` 前缀写入（只读 `state_get` / `state_list` 不受影响）。
 
 ---
 

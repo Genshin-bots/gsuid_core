@@ -257,48 +257,61 @@ def parse_trigger_spec(spec: str) -> Tuple[str, dict]:
     raise ValueError(t("recurring_trigger 必须以 'interval:' 或 'cron:' 开头，收到：{spec}", spec=repr(spec)))
 
 
+async def _check_template_fireable(template_root_id: str) -> Optional["AIAgentTask"]:
+    """校验根级周期模板当前仍可开火；不可开火时清理残留 job 或自动 disarm。"""
+    from datetime import datetime
+
+    from .kanban import disarm_template
+    from .models import AIAgentTask, RecurringStatus
+
+    template = await AIAgentTask.get_by_id(template_root_id)
+    if template is None:
+        logger.warning(t("log.ai.kanban_recurring_trigger_template", template_root_id=template_root_id))
+        unschedule_template(template_root_id)
+        return None
+    if template.status in ("failed", "cancelled", "completed"):
+        await disarm_template(template_root_id)
+        return None
+    if template.status == "paused":
+        unschedule_template(template_root_id)
+        return None
+    if template.recurring_status != RecurringStatus.ARMED:
+        logger.info(
+            t(
+                "log.ai.kanban_recurring_trigger_template_skip_2",
+                template_root_id=template_root_id,
+                p0=template.recurring_status,
+            )
+        )
+        unschedule_template(template_root_id)
+        return None
+    if template.recurring_until is not None and template.recurring_until < datetime.now():
+        logger.info(
+            t(
+                "log.ai.kanban_recurring_trigger_template_3",
+                template_root_id=template_root_id,
+            )
+        )
+        await disarm_template(template_root_id)
+        return None
+    return template
+
+
 async def _fire_template(template_root_id: str) -> None:
     """APScheduler 回调：到点触发一次模板的克隆 + 调度。
 
     防御性逻辑：
-    - 模板已 disarmed → 不触发并尝试取消 job；
+    - 模板已 paused / disarmed → 不触发并摘除残留 job；
     - 模板已过期（``recurring_until`` 已过） → disarm + 取消 job；
+    - 门控通过后持根刷新锁二次校验并克隆，防止暂停/终结竞态穿透；
     - 任何异常都不向 APScheduler 抛，避免任务被框架自动暂停。
     """
     try:
-        from datetime import datetime
-
-        from .kanban import (
-            disarm_template,
-            clone_tree_for_fire,
-        )
-        from .models import AIAgentTask, RecurringStatus
+        from .kanban import clone_tree_for_fire, get_root_refresh_lock
         from .kanban_executor import kick_root
 
-        template = await AIAgentTask.get_by_id(template_root_id)
+        template = await _check_template_fireable(template_root_id)
         if template is None:
-            logger.warning(t("log.ai.kanban_recurring_trigger_template", template_root_id=template_root_id))
-            unschedule_template(template_root_id)
-            return
-        if template.recurring_status != RecurringStatus.ARMED:
-            logger.info(
-                t(
-                    "log.ai.kanban_recurring_trigger_template_skip_2",
-                    template_root_id=template_root_id,
-                    p0=template.recurring_status,
-                )
-            )
-            unschedule_template(template_root_id)
-            return
-        if template.recurring_until is not None and template.recurring_until < datetime.now():
-            logger.info(
-                t(
-                    "log.ai.kanban_recurring_trigger_template_3",
-                    template_root_id=template_root_id,
-                )
-            )
-            await disarm_template(template_root_id)
-            unschedule_template(template_root_id)
             return
 
         # 前置门：按树内子任务画像汇总问 gate（根不挂画像），业务日历不满足
@@ -312,7 +325,11 @@ async def _fire_template(template_root_id: str) -> None:
             )
             return
 
-        instance_root, _ = await clone_tree_for_fire(template)
+        async with get_root_refresh_lock(template_root_id):
+            fresh = await _check_template_fireable(template_root_id)
+            if fresh is None:
+                return
+            instance_root, _ = await clone_tree_for_fire(fresh)
         await kick_root(instance_root.id)
     except Exception as e:
         logger.exception(t("log.ai.kanban_recurring_trigger_template_fail", template_root_id=template_root_id, e=e))

@@ -18,6 +18,9 @@ from gsuid_core.logger import logger
 
 from .models import AIPersistentState
 
+# record_* 集合在 AIPersistentState 中的保留键前缀（record_tools 与 state_* 写保护共用）
+RECORD_KEY_PREFIX = "record:"
+
 # state_append_item 乐观锁的最大重试次数
 _APPEND_MAX_RETRY = 5
 

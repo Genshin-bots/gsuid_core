@@ -19,6 +19,7 @@ from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 
 from .store import (
+    RECORD_KEY_PREFIX,
     state_get_value,
     state_list_keys,
     state_set_value,
@@ -49,6 +50,18 @@ def _resolve_scope(ctx: RunContext[ToolContext], scope: Optional[str]) -> str:
         ev.user_id if ev is not None else None,
         scope,
     )
+
+
+def _guard_reserved_record_key(key: str) -> Optional[str]:
+    """拦截通过 KV 写工具直接覆写或删除 `record:` 集合底键。"""
+    stripped = key.strip()
+    if stripped.startswith(RECORD_KEY_PREFIX):
+        coll = stripped[len(RECORD_KEY_PREFIX) :].strip() or "<集合名>"
+        return (
+            f"⚠️ 键名 `{key}` 属于 record 集合内部存储，禁止用 state_set / state_append / state_delete 直接修改。"
+            f"请改用 record_put / record_append / record_update / record_delete(collection={coll!r})。"
+        )
+    return None
 
 
 def _parse_value(value: str) -> Any:
@@ -83,6 +96,9 @@ async def state_set(
     Returns:
         操作结果描述
     """
+    blocked = _guard_reserved_record_key(key)
+    if blocked is not None:
+        return blocked
     real_scope = _resolve_scope(ctx, scope)
     parsed = _parse_value(value)
     try:
@@ -138,6 +154,9 @@ async def state_delete(
     Returns:
         操作结果描述
     """
+    blocked = _guard_reserved_record_key(key)
+    if blocked is not None:
+        return blocked
     real_scope = _resolve_scope(ctx, scope)
     try:
         deleted = await state_delete_value(real_scope, key)
@@ -208,6 +227,9 @@ async def state_append(
     Returns:
         操作结果描述（含追加后的列表长度）
     """
+    blocked = _guard_reserved_record_key(key)
+    if blocked is not None:
+        return blocked
     real_scope = _resolve_scope(ctx, scope)
     parsed = _parse_value(item)
     try:

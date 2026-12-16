@@ -16,7 +16,7 @@ from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
 
 from . import kanban as kanban_manager
-from .models import AIAgentTask
+from .models import AIAgentTask, RecurringStatus
 
 # 每轮最多注入的根任务条数
 _MAX_INJECT = 5
@@ -94,17 +94,21 @@ async def build_task_context(user_id: str, current_group_id: Optional[str] = Non
     for t in tasks[:_MAX_INJECT]:
         upd = t.updated_at.strftime("%m-%d %H:%M") if t.updated_at else ""
         status_cn = _status_cn(t.status)
-        # 周期模板：显式标注"模板态"——主人格看到这种不要 fail 重建
+        # 周期模板：显式标注运行态/暂停态——主人格看到运行模板不要 fail 重建
         is_template = bool(t.recurring_trigger)
-        kind_label = "周期模板（等 cron 触发）" if is_template else "一次性任务"
+        template_paused = is_template and (t.recurring_status != RecurringStatus.ARMED or t.status == "paused")
+        if is_template:
+            kind_label = "周期模板（已暂停）" if template_paused else "周期模板（等 cron 触发）"
+        else:
+            kind_label = "一次性任务"
         # display_name 可能含内部描述：截断且不暴露 profile
         _title = (t.display_name or t.goal or "进行中事项")[:40]
         lines.append(f"事项#{t.ordinal} (dlg_{t.id})｜{_title}｜{status_cn}｜{kind_label}｜更新于{upd}")
         # 用户安全摘要（聊天通道转述用）
-        if t.status in ("running", "pending"):
-            lines.append("  └ 对外可说：还在弄、还没好（勿提内部节点）")
-        elif t.status == "paused":
+        if template_paused or t.status == "paused":
             lines.append("  └ 对外可说：已经先停着了")
+        elif t.status in ("running", "pending"):
+            lines.append("  └ 对外可说：还在弄、还没好（勿提内部节点）")
         elif t.status == "waiting_approval":
             lines.append("  └ 对外可说：卡在等你确认/点一下")
         elif t.status == "failed":

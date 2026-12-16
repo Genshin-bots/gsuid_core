@@ -478,44 +478,50 @@ async def clone_subtask_for_fire(template: AIAgentTask) -> Optional[AIAgentTask]
     Returns:
         新建的执行实例子任务行；模板 disarmed / cancelled / 过期时返回 None。
     """
-    # 状态合法性校验：模板不应被 disarm / 整树 cancel 后还触发
-    fresh = await AIAgentTask.get_by_id(template.id)
-    if fresh is None:
+    if not template.root_task_id:
         return None
-    if fresh.recurring_status != RecurringStatus.ARMED:
-        return None
-    if fresh.recurring_until is not None and fresh.recurring_until < datetime.now():
-        # 模板已过期，自动 disarm
-        await disarm_subtask_template(fresh.id)
-        return None
-    # 整树是否仍活跃
-    root_task = await AIAgentTask.get_by_id(fresh.root_task_id) if fresh.root_task_id else None
-    if root_task is None or root_task.status in ("failed", "cancelled", "completed"):
-        # 根任务已终结，被动 disarm 不再 fire
-        await disarm_subtask_template(fresh.id)
-        return None
+    async with get_root_refresh_lock(template.root_task_id):
+        # 状态合法性校验：持根刷新锁与 pause_task_tree 串行，防暂停间隙落入孤儿实例
+        fresh = await AIAgentTask.get_by_id(template.id)
+        if fresh is None:
+            return None
+        if fresh.recurring_status != RecurringStatus.ARMED:
+            return None
+        if fresh.recurring_until is not None and fresh.recurring_until < datetime.now():
+            # 模板已过期，自动 disarm
+            await disarm_subtask_template(fresh.id)
+            return None
+        # 整树是否仍活跃
+        root_task = await AIAgentTask.get_by_id(fresh.root_task_id) if fresh.root_task_id else None
+        if root_task is None or root_task.status in ("failed", "cancelled", "completed"):
+            # 根任务已终结，被动 disarm 不再 fire
+            await disarm_subtask_template(fresh.id)
+            return None
+        if root_task.status == "paused" or fresh.status == "paused":
+            # 人工暂停态仅跳过本次触发，保留模板以便 resume 恢复
+            return None
 
-    new_child = await _create_task_node(
-        _TaskRouting.from_task(fresh),
-        goal=fresh.goal,
-        display_name=f"{fresh.display_name} #{fresh.fire_count + 1}"[:64],
-        node_kind="subtask",
-        agent_profile=fresh.agent_profile,
-        parent_task_id=fresh.root_task_id,
-        root_task_id=fresh.root_task_id,
-        params_override=dict(fresh.params_override or {}),
-        # 实例不挂依赖、反向指向模板；每次 fire 独立
-        dependency_task_ids=[],
-        template_subtask_id=fresh.id,
-        trigger=TriggerMeta(
-            source="recurring",
-            actor=fresh.persona_name or "",
-            ref=fresh.id,
-        ),
-    )
+        new_child = await _create_task_node(
+            _TaskRouting.from_task(fresh),
+            goal=fresh.goal,
+            display_name=f"{fresh.display_name} #{fresh.fire_count + 1}"[:64],
+            node_kind="subtask",
+            agent_profile=fresh.agent_profile,
+            parent_task_id=fresh.root_task_id,
+            root_task_id=fresh.root_task_id,
+            params_override=dict(fresh.params_override or {}),
+            # 实例不挂依赖、反向指向模板；每次 fire 独立
+            dependency_task_ids=[],
+            template_subtask_id=fresh.id,
+            trigger=TriggerMeta(
+                source="recurring",
+                actor=fresh.persona_name or "",
+                ref=fresh.id,
+            ),
+        )
 
-    # 模板 fire_count +1（条件 UPDATE）
-    await _patch_task(fresh.id, fire_count=fresh.fire_count + 1)
+        # 模板 fire_count +1（条件 UPDATE）
+        await _patch_task(fresh.id, fire_count=fresh.fire_count + 1)
     await AIAgentTaskLog.add_log(
         fresh.id,
         "decision",
@@ -585,6 +591,32 @@ async def disarm_subtask_template(subtask_id: str) -> bool:
     await AIAgentTaskLog.add_log(subtask_id, "decision", "周期子任务已 disarm")
     _drop_subtask_recurring_job(subtask_id)
     return True
+
+
+async def arm_template(template_root: AIAgentTask, trigger_spec: str) -> Tuple[bool, str]:
+    """把一个根任务级周期模板重新挂回 APScheduler 并写库 armed 状态。"""
+    from .recurring import schedule_template
+
+    end_date_iso = template_root.recurring_until.isoformat() if template_root.recurring_until else None
+    ok = schedule_template(template_root.id, trigger_spec, end_date=end_date_iso)
+    now = datetime.now()
+    if not ok:
+        await _patch_task(template_root.id, recurring_status=RecurringStatus.DISARMED, updated_at=now)
+        await AIAgentTaskLog.add_log(
+            template_root.id,
+            "step_failed",
+            f"周期模板 arm 失败：trigger_spec={trigger_spec!r}，保持 disarmed",
+        )
+        return False, f"周期模板 arm 失败：trigger_spec={trigger_spec!r}"
+    await _patch_task(
+        template_root.id,
+        status="pending",
+        recurring_status=RecurringStatus.ARMED,
+        failure_reason="",
+        updated_at=now,
+    )
+    await AIAgentTaskLog.add_log(template_root.id, "decision", f"周期模板已 armed: trigger={trigger_spec}")
+    return True, "armed"
 
 
 async def disarm_template(template_root_id: str) -> bool:
@@ -851,9 +883,8 @@ async def refresh_root_status(root_task_id: str) -> Optional[str]:
     汇总规则：
     - 全部 completed / skipped → completed
     - 任一 waiting_approval → waiting_approval
-    - 任一 paused → paused
-    - 任一 pending / running → running
-    - 根任务被人工 failed / cancelled 时不被覆盖
+    - 任一 pending / running → running（单子节点 paused 不自动升格为整树 paused）
+    - 根任务被人工 paused / failed / cancelled 时不被覆盖
     - **叶子根**（``agent_profile`` 非空、无子任务）→ 状态由 ``_run_one_task_node``
       直接维护（pending → running → completed / failed），本函数不动它。
     """
@@ -861,18 +892,26 @@ async def refresh_root_status(root_task_id: str) -> Optional[str]:
         root, children = await get_task_tree(root_task_id)
         if root is None:
             return None
-        # 人工终结状态保留，不被汇总覆盖
-        if root.status in ("failed", "cancelled"):
+        # 人工终结/暂停状态保留，不被汇总覆盖
+        if root.status in ("failed", "cancelled", "paused"):
             return root.status
         # 叶子根的 status 由执行器直接维护，不在此处汇总
         if is_leaf_root(root, len(children)):
             return root.status
 
-        statuses = [c.status for c in children]
+        effective_children = [
+            c
+            for c in children
+            if not (is_recurring_subtask_template(c) and c.recurring_status == RecurringStatus.DISARMED)
+            and not (c.template_subtask_id and c.status == "cancelled")
+        ]
+        statuses = [c.status for c in effective_children]
         has_armed_recurring = has_active_recurring_subtask(children)
         new_status: str
-        if not statuses:
+        if not children:
             new_status = root.status
+        elif not statuses:
+            new_status = "running" if has_armed_recurring else "completed"
         elif has_armed_recurring and any(s in ("pending", "running", "waiting_approval", "paused") for s in statuses):
             # 周期子任务模板存在且还有正在跑/等待的兄弟节点 → 保持 running
             # 注意：周期模板自身 status 永远是 pending，不计入"全 completed"判断。
@@ -882,8 +921,6 @@ async def refresh_root_status(root_task_id: str) -> Optional[str]:
             new_status = "running" if has_armed_recurring else "completed"
         elif any(s == "waiting_approval" for s in statuses):
             new_status = "waiting_approval"
-        elif any(s == "paused" for s in statuses):
-            new_status = "paused"
         elif any(s in ("pending", "running") for s in statuses):
             new_status = "running"
         elif all(s == "failed" for s in statuses):
@@ -940,29 +977,304 @@ async def _distill_root_terminal(
 # 任务级状态操作：暂停 / 恢复 / 终止（webconsole 与主人格句柄都走这里）
 
 
+@dataclass(frozen=True, slots=True)
+class TreeStateActionResult:
+    """整树暂停 / 恢复的结构化结果，供工具与控制台统一消费。"""
+
+    ok: bool
+    is_recurring: bool
+    is_leaf: bool = False
+    detail: str = ""
+
+
+def _rearm_not_before_job(subtask_id: str, root_task_id: str, not_before: Optional[datetime], now: datetime) -> None:
+    """恢复暂停子任务时，若延后时刻未到则重新挂回 APScheduler 单次唤醒。"""
+    if not_before is None or not_before <= now:
+        return
+    from .recurring import schedule_not_before_wakeup
+
+    schedule_not_before_wakeup(subtask_id, root_task_id, not_before)
+
+
+async def _pause_tree_nodes_atomic(
+    root_task_id: str,
+    reason: str,
+    armed_tpl_ids: List[str],
+    now: datetime,
+) -> None:
+    """在单事务内落盘整树暂停：根与待跑普通节点置 paused，活跃周期模板置 PAUSED，在途周期实例置 cancelled。"""
+    async with async_maker() as session:
+        await session.execute(
+            update(AIAgentTask)
+            .where(col(AIAgentTask.id) == root_task_id)
+            .values(
+                status="paused",
+                failure_reason=reason or "paused by owner",
+                updated_at=now,
+            )
+        )
+        if armed_tpl_ids:
+            await session.execute(
+                update(AIAgentTask)
+                .where(col(AIAgentTask.id).in_(armed_tpl_ids))
+                .values(
+                    status="paused",
+                    recurring_status=RecurringStatus.PAUSED,
+                    updated_at=now,
+                )
+            )
+        # 暂停时中断的周期克隆实例直接 cancelled，避免数小时后恢复整树时误补跑过期轮次
+        await session.execute(
+            update(AIAgentTask)
+            .where(col(AIAgentTask.root_task_id) == root_task_id)
+            .where(col(AIAgentTask.node_kind) == "subtask")
+            .where(col(AIAgentTask.template_subtask_id).is_not(None))
+            .where(col(AIAgentTask.status).in_(("pending", "running")))
+            .values(status="cancelled", updated_at=now)
+        )
+        # 普通子节点与尚未首次 arm 的周期模板置 paused；已永久 disarmed 模板不触碰，防恢复误复活
+        await session.execute(
+            update(AIAgentTask)
+            .where(col(AIAgentTask.root_task_id) == root_task_id)
+            .where(col(AIAgentTask.node_kind) == "subtask")
+            .where(col(AIAgentTask.template_subtask_id).is_(None))
+            .where(
+                (col(AIAgentTask.recurring_status).is_(None))
+                | (col(AIAgentTask.recurring_status) != RecurringStatus.DISARMED)
+            )
+            .where(col(AIAgentTask.status).in_(("pending", "running")))
+            .values(status="paused", updated_at=now)
+        )
+        await session.commit()
+
+
+async def _resume_subtask_locked(
+    child: AIAgentTask,
+    root_task_id: str,
+    siblings: List[AIAgentTask],
+    now: datetime,
+) -> Optional[str]:
+    """在持根锁状态下恢复单个已暂停子节点，并按需重挂 not_before 与 PAUSED 周期模板。"""
+    await _patch_task(child.id, status="pending", updated_at=now)
+    child.status = "pending"
+    _rearm_not_before_job(child.id, root_task_id, child.not_before, now)
+    # 仅重挂 PAUSED 模板；早已永久 DISARMED 的模板绝不复活
+    if not is_recurring_subtask_template(child) or child.recurring_status != RecurringStatus.PAUSED:
+        return None
+    if child.recurring_until is not None and child.recurring_until < now:
+        await _patch_task(child.id, recurring_status=RecurringStatus.DISARMED, updated_at=now)
+        child.recurring_status = RecurringStatus.DISARMED
+        return f"子任务#{child.ordinal}已过期未重挂"
+    if deps_satisfied_for(child, siblings):
+        ok_sub, msg_sub = await arm_recurring_subtask(child, child.recurring_trigger or "")
+        if ok_sub:
+            child.recurring_status = RecurringStatus.ARMED
+            return None
+        child.recurring_status = RecurringStatus.DISARMED
+        return msg_sub
+    await _patch_task(child.id, recurring_status=RecurringStatus.NONE, updated_at=now)
+    child.recurring_status = RecurringStatus.NONE
+    return None
+
+
+async def pause_task_tree(root_task_id: str, *, reason: str = "") -> TreeStateActionResult:
+    """暂停整棵任务树：持根刷新锁完成状态校验、摘除定时/延后 job 与在途取消。"""
+    async with get_root_refresh_lock(root_task_id):
+        root, children = await get_task_tree(root_task_id)
+        if root is None:
+            return TreeStateActionResult(ok=False, is_recurring=False, detail="任务不存在")
+        if root.status in ("completed", "failed", "cancelled"):
+            return TreeStateActionResult(ok=False, is_recurring=False, detail=f"任务已处于终态 {root.status}")
+        if root.status == "waiting_approval":
+            return TreeStateActionResult(ok=False, is_recurring=False, detail="任务等待审批，不可直接暂停")
+
+        now = datetime.now()
+        if root.recurring_trigger:
+            if root.recurring_status != RecurringStatus.ARMED:
+                return TreeStateActionResult(ok=False, is_recurring=True, detail="周期模板未处于运行态")
+            from .recurring import unschedule_template
+
+            await _patch_task(
+                root.id,
+                status="paused",
+                recurring_status=RecurringStatus.PAUSED,
+                failure_reason=reason or "paused by owner",
+                updated_at=now,
+            )
+            unschedule_template(root.id)
+            await AIAgentTaskLog.add_log(root.id, "decision", f"周期模板已暂停：{reason or 'paused by owner'}")
+            logger.info(t("log.ai.kanban_task_id_paused", task_id=root.id))
+            return TreeStateActionResult(ok=True, is_recurring=True)
+
+        can_pause = root.status in ("pending", "running") or (
+            root.status == "paused" and has_active_recurring_subtask(children)
+        )
+        if not can_pause:
+            return TreeStateActionResult(ok=False, is_recurring=False, detail=f"任务当前状态 {root.status} 不可暂停")
+
+        has_recurring = any(
+            is_recurring_subtask_template(c) and c.recurring_status != RecurringStatus.DISARMED for c in children
+        )
+        armed_tpl_ids = [
+            child.id
+            for child in children
+            if is_recurring_subtask_template(child) and child.recurring_status == RecurringStatus.ARMED
+        ]
+        await _pause_tree_nodes_atomic(root.id, reason, armed_tpl_ids, now)
+        for tpl_id in armed_tpl_ids:
+            _drop_subtask_recurring_job(tpl_id)
+            await AIAgentTaskLog.add_log(tpl_id, "decision", "周期子任务随整树暂停")
+        for child in children:
+            if child.not_before is not None and child.status in ("pending", "running"):
+                _drop_not_before_job(child.id)
+
+        from .kanban_executor import cancel_running_root
+
+        cancel_running_root(root.id, clear_delivery=True)
+        await AIAgentTaskLog.add_log(root.id, "decision", f"任务树已被暂停：{reason or 'paused by owner'}")
+        logger.info(t("log.ai.kanban_task_id_paused", task_id=root.id))
+        return TreeStateActionResult(ok=True, is_recurring=has_recurring)
+
+
+async def resume_task_tree(root_task_id: str) -> TreeStateActionResult:
+    """恢复整棵暂停任务树：持根刷新锁校验前置状态，重挂 PAUSED 周期与 not_before job。"""
+    async with get_root_refresh_lock(root_task_id):
+        root, children = await get_task_tree(root_task_id)
+        if root is None:
+            return TreeStateActionResult(ok=False, is_recurring=False, detail="任务不存在")
+        if root.status in ("completed", "failed", "cancelled"):
+            return TreeStateActionResult(
+                ok=False,
+                is_recurring=bool(root.recurring_trigger),
+                detail=f"任务已处于终态 {root.status}，不可恢复",
+            )
+        if root.status == "waiting_approval":
+            return TreeStateActionResult(
+                ok=False,
+                is_recurring=bool(root.recurring_trigger),
+                detail="任务等待审批，需主人批准后才能继续",
+            )
+
+        now = datetime.now()
+        if root.recurring_trigger:
+            can_resume_tpl = (
+                root.recurring_status in (RecurringStatus.PAUSED, RecurringStatus.DISARMED) or root.status == "paused"
+            )
+            if not can_resume_tpl:
+                return TreeStateActionResult(ok=False, is_recurring=True, detail="周期模板已在运行中")
+            if root.recurring_until is not None and root.recurring_until < now:
+                return TreeStateActionResult(ok=False, is_recurring=True, detail="周期模板已过期，无法恢复")
+            ok, msg = await arm_template(root, root.recurring_trigger)
+            return TreeStateActionResult(ok=ok, is_recurring=True, detail="" if ok else msg)
+
+        if root.status != "paused":
+            return TreeStateActionResult(
+                ok=False,
+                is_recurring=any(
+                    is_recurring_subtask_template(c) and c.recurring_status != RecurringStatus.DISARMED
+                    for c in children
+                ),
+                detail=f"任务当前状态 {root.status} 不在已暂停状态",
+            )
+
+        leaf = is_leaf_root(root, len(children))
+        await _patch_task(
+            root.id,
+            status="pending" if leaf else "running",
+            failure_reason="",
+            updated_at=now,
+        )
+        has_recurring = False
+        rearm_notes: List[str] = []
+        # 先恢复普通暂停节点并重挂未到期 not_before，避免周期模板依赖判定读到旧状态
+        for child in children:
+            if not is_recurring_subtask_template(child) and child.status == "paused":
+                await _resume_subtask_locked(child, root.id, children, now)
+        for child in children:
+            if not is_recurring_subtask_template(child):
+                continue
+            if child.recurring_status != RecurringStatus.DISARMED:
+                has_recurring = True
+            if child.status != "paused":
+                continue
+            note = await _resume_subtask_locked(child, root.id, children, now)
+            if note:
+                rearm_notes.append(note)
+
+        await AIAgentTaskLog.add_log(root.id, "decision", "任务树已被恢复")
+        logger.info(t("log.ai.kanban_task_id_resumed", task_id=root.id))
+        return TreeStateActionResult(ok=True, is_recurring=has_recurring, is_leaf=leaf, detail="；".join(rearm_notes))
+
+
 async def pause_task(task_id: str) -> bool:
     """暂停一个任务（保留进度，可后续 ``resume_task`` 继续）。
 
-    仅暂停 pending / running 状态的任务；返回是否成功暂停。
+    根节点透传至 ``pause_task_tree``；子节点持根锁暂停自身并摘除周期与 not_before job。
     """
     task = await AIAgentTask.get_by_id(task_id)
-    if not task or task.status not in ("pending", "running"):
+    if not task:
         return False
-    await _patch_task(task_id, status="paused", updated_at=datetime.now())
-    from .kanban_executor import cancel_running_node
+    if task.node_kind == "root":
+        res = await pause_task_tree(task.id)
+        return res.ok
+    if not task.root_task_id:
+        return False
+    async with get_root_refresh_lock(task.root_task_id):
+        fresh = await AIAgentTask.get_by_id(task_id)
+        if fresh is None or fresh.status not in ("pending", "running"):
+            return False
+        root = await AIAgentTask.get_by_id(fresh.root_task_id) if fresh.root_task_id else None
+        if root is None or root.status in ("failed", "cancelled", "completed"):
+            return False
+        # 已永久 disarmed 的周期模板不再改写成 paused，避免后续 resume 误复活
+        if is_recurring_subtask_template(fresh) and fresh.recurring_status == RecurringStatus.DISARMED:
+            return False
+        now = datetime.now()
+        if is_recurring_subtask_template(fresh) and fresh.recurring_status == RecurringStatus.ARMED:
+            await _patch_task(
+                task_id,
+                status="paused",
+                recurring_status=RecurringStatus.PAUSED,
+                updated_at=now,
+            )
+            _drop_subtask_recurring_job(task_id)
+        else:
+            await _patch_task(task_id, status="paused", updated_at=now)
+        if fresh.not_before is not None:
+            _drop_not_before_job(task_id)
+        from .kanban_executor import cancel_running_node
 
-    cancel_running_node(task_id)
+        cancel_running_node(task_id)
     await AIAgentTaskLog.add_log(task_id, "decision", "任务已被主人暂停")
     logger.info(t("log.ai.kanban_task_id_paused", task_id=task_id))
     return True
 
 
 async def resume_task(task_id: str) -> bool:
-    """恢复一个先前暂停的任务（非 waiting_approval 才能恢复）。"""
+    """恢复一个先前暂停的任务（整树已暂停/终结时拒绝单子节点恢复）。"""
     task = await AIAgentTask.get_by_id(task_id)
-    if not task or task.status != "paused":
+    if not task:
         return False
-    await _patch_task(task_id, status="running", updated_at=datetime.now())
+    if task.node_kind == "root":
+        res = await resume_task_tree(task.id)
+        return res.ok
+    if not task.root_task_id:
+        return False
+    async with get_root_refresh_lock(task.root_task_id):
+        fresh = await AIAgentTask.get_by_id(task_id)
+        if fresh is None or fresh.status != "paused":
+            return False
+        root = await AIAgentTask.get_by_id(fresh.root_task_id) if fresh.root_task_id else None
+        if root is None or root.status in ("paused", "failed", "cancelled", "completed"):
+            return False
+        siblings = (
+            await _query_children(fresh.root_task_id)
+            if fresh.root_task_id
+            and is_recurring_subtask_template(fresh)
+            and fresh.recurring_status == RecurringStatus.PAUSED
+            else []
+        )
+        await _resume_subtask_locked(fresh, fresh.root_task_id, siblings, datetime.now())
     await AIAgentTaskLog.add_log(task_id, "decision", "任务已被主人恢复")
     logger.info(t("log.ai.kanban_task_id_resumed", task_id=task_id))
     return True
@@ -1114,44 +1426,49 @@ async def approve_subtask(task: AIAgentTask, approved: bool, note: str = "") -> 
 
 
 async def fail_task_tree(root_task_id: str, reason: str) -> bool:
-    """明确终结整棵任务树：根任务 failed + 未完成子任务级联 failed，并取消在途协程。"""
-    root, children = await get_task_tree(root_task_id)
-    if root is None:
-        return False
-    now = datetime.now()
-    root_update: Dict[str, object] = {
-        "status": "failed",
-        "failure_reason": reason[:4000],
-        "updated_at": now,
-    }
-    if root.recurring_trigger and root.recurring_status == RecurringStatus.ARMED:
-        root_update["recurring_status"] = RecurringStatus.DISARMED
-        from .recurring import unschedule_template
-
-        unschedule_template(root.id)
-    await _patch_task(root.id, **root_update)
-    from .kanban_executor import cancel_running_root
-
-    cancel_running_root(root.id, clear_delivery=True)
-    cascaded = 0
-    for c in children:
-        armed_tpl = is_recurring_subtask_template(c) and c.recurring_status == RecurringStatus.ARMED
-        if c.status in ("completed", "skipped", "failed", "cancelled"):
-            if armed_tpl:
-                await _patch_task(c.id, recurring_status=RecurringStatus.DISARMED)
-                _drop_subtask_recurring_job(c.id)
-            continue
-        child_update: Dict[str, object] = {
+    """明确终结整棵任务树：持根刷新锁将根与未完成子任务级联 failed，并取消在途协程。"""
+    async with get_root_refresh_lock(root_task_id):
+        root, children = await get_task_tree(root_task_id)
+        if root is None:
+            return False
+        now = datetime.now()
+        root_update: Dict[str, object] = {
             "status": "failed",
-            "failure_reason": f"根任务被终结：{reason}"[:4000],
+            "failure_reason": reason[:4000],
             "updated_at": now,
         }
-        if armed_tpl:
-            child_update["recurring_status"] = RecurringStatus.DISARMED
-        await _patch_task(c.id, **child_update)
-        cascaded += 1
-        _drop_not_before_job(c.id)
-        _drop_subtask_recurring_job(c.id)
+        if root.recurring_trigger and root.recurring_status in (RecurringStatus.ARMED, RecurringStatus.PAUSED):
+            root_update["recurring_status"] = RecurringStatus.DISARMED
+            from .recurring import unschedule_template
+
+            unschedule_template(root.id)
+        await _patch_task(root.id, **root_update)
+        from .kanban_executor import cancel_running_root
+
+        cancel_running_root(root.id, clear_delivery=True)
+        cascaded = 0
+        for c in children:
+            live_tpl = is_recurring_subtask_template(c) and c.recurring_status in (
+                RecurringStatus.ARMED,
+                RecurringStatus.PAUSED,
+            )
+            if c.status in ("completed", "skipped", "failed", "cancelled"):
+                if live_tpl:
+                    await _patch_task(c.id, recurring_status=RecurringStatus.DISARMED)
+                    _drop_subtask_recurring_job(c.id)
+                continue
+            child_update: Dict[str, object] = {
+                "status": "failed",
+                "failure_reason": f"根任务被终结：{reason}"[:4000],
+                "updated_at": now,
+            }
+            if live_tpl:
+                child_update["recurring_status"] = RecurringStatus.DISARMED
+            await _patch_task(c.id, **child_update)
+            cascaded += 1
+            _drop_not_before_job(c.id)
+            if is_recurring_subtask_template(c):
+                _drop_subtask_recurring_job(c.id)
     await AIAgentTaskLog.add_log(root.id, "decision", f"整棵任务树被终结：{reason} | 级联失败 {cascaded} 子任务")
     logger.info(t("log.ai.kanban_entire_tree_root_task", root_task_id=root_task_id, cascaded=cascaded))
     return True

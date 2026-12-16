@@ -364,10 +364,12 @@ async def pause_kanban_task(task_id: str, _: SessionRecord = Depends(require_adm
     if task is None:
         return {"status": 1, "msg": "任务不存在", "data": None}
     ok = await kanban.pause_task(task_id)
+    latest = await AIAgentTask.get_by_id(task_id) if ok else task
+    status_val = latest.status if latest is not None else task.status
     return {
         "status": 0 if ok else 1,
         "msg": "ok" if ok else "任务不在可暂停的状态",
-        "data": {"task_id": task_id, "status": "paused" if ok else task.status},
+        "data": {"task_id": task_id, "status": status_val},
     }
 
 
@@ -379,10 +381,13 @@ async def resume_kanban_task(task_id: str, _: SessionRecord = Depends(require_ad
     ok = await kanban.resume_task(task_id)
     if not ok:
         return {"status": 1, "msg": "任务不在可恢复的状态", "data": None}
-    import asyncio
+    latest = await AIAgentTask.get_by_id(task_id)
+    status_val = latest.status if latest is not None else task.status
+    if not (task.node_kind == "root" and task.recurring_trigger):
+        import asyncio
 
-    asyncio.create_task(kick_root(task.root_task_id or task.id))
-    return {"status": 0, "msg": "ok", "data": {"task_id": task_id, "status": "running"}}
+        asyncio.create_task(kick_root(task.root_task_id or task.id))
+    return {"status": 0, "msg": "ok", "data": {"task_id": task_id, "status": status_val}}
 
 
 @app.post("/api/ai/kanban/tasks/{task_id}/fail", summary="标记看板任务失败", tags=KANBAN)

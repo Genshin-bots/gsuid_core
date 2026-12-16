@@ -171,9 +171,7 @@ current_task；引用类工具用自然语言句柄（`resolver.resolve_task_ref
 每轮对话由 `planning.context.build_task_context` 注入活跃**根任务**摘要（不含子任务，避免顶层
 概览被污染）。
 
-> **没有定时器**：Kanban 纯事件驱动。需要"明天 6 点触发""每天复盘"等时间条件，用
-> `add_once_task`/`add_interval_task` 在那个时刻把主人格唤醒，再视情况 `register_kanban_task`；
-> **不要把时间塞进子任务字段**。
+> **周期模板与暂停/恢复约束（根级 + 子任务级）**：Kanban 支持根级与子任务级 `recurring_trigger`（`planning/recurring.py` 桥接 APScheduler）以及子任务 `not_before`。暂停、恢复、终结与周期触发统一在 `get_root_refresh_lock` 下串行（覆盖 `pause_task_tree` / `resume_task_tree` / `pause_task` / `resume_task` / `fail_task_tree` / `_fire_template` / `clone_subtask_for_fire` / `_maybe_arm_recurring_subtasks` / `refresh_root_status`）：暂停时在单事务内把根级与子任务级活跃周期模板置为 `status="paused"` + `recurring_status="paused"`、在途周期克隆实例标 `cancelled`、普通待跑节点置 `paused` 并摘除周期与 `not_before` job，已永久 `disarmed` 的模板不触碰、恢复时不复活；`refresh_root_status` 保留人工 `paused`、不把单子节点暂停升格为整树暂停，并在完结汇总时忽略永久 `disarmed` 周期模板与已取消周期实例；单子节点恢复在整树暂停时被拒。恢复时分别按 `arm_template` / `_resume_subtask_locked` 重挂未过期 `PAUSED` 模板及 `not_before`（过期模板转 `DISARMED`）。周期实例交付卡通过 `control/lines.py::recurring_delivery_root_line` 附带所属周期树句柄。此外 `state_set` / `state_append` / `state_delete` 拦截共享前缀 `RECORD_KEY_PREFIX`（`record:`），防止误覆写 `record_*` 集合底键。
 
 ### 能力代理（执行/表达分离）`ai_core/capability_agents/`
 

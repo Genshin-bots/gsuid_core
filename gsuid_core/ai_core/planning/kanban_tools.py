@@ -31,7 +31,7 @@ from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 
 from . import kanban
-from .models import AIAgentTask, AIAgentArtifact
+from .models import AIAgentTask, AIAgentArtifact, RecurringStatus
 from .runtime import PlanRunContext, get_plan_context
 from .trigger import TriggerMeta, normalize_trigger_source
 from .resolver import resolve_task_ref
@@ -492,8 +492,6 @@ async def register_kanban_task(
     spec_dicts: List[Dict[str, Any]] = []
     not_before_errors: List[str] = []
     recurring_errors: List[str] = []
-    # 用于"周期意图强校验"覆盖更广——既看根级 recurring_trigger，也看任意子任务级
-    has_any_subtask_recurring = False
     for i, s in enumerate(subtasks):
         nb_iso: Optional[str] = None
         if s.not_before:
@@ -507,7 +505,6 @@ async def register_kanban_task(
 
         sub_recurring = (s.recurring_trigger or "").strip() or None
         if sub_recurring:
-            has_any_subtask_recurring = True
             from .recurring import parse_trigger_spec
 
             try:
@@ -693,7 +690,7 @@ async def register_kanban_task(
         + "**不要立刻 fail 重建**：要等结果就用 webconsole 看进度或主动让主人追问；"
         "要改 args 用 respawn_subtask；要彻底放弃才用 fail_task_tree。"
     )
-    if has_any_subtask_recurring:
+    if _has_subtask_recurring:
         text += (
             "\n\n📅 本树含**子任务级周期模板**——init 完成后自动 arm 挂 APScheduler，"
             "到点 fire 时框架自动克隆一个执行实例子任务跑一遍（结果写 record_*/artifact 持久化）。"
@@ -1211,9 +1208,6 @@ async def list_my_kanban_tasks(
     if ev is None:
         return "⚠️ 无法获取会话信息。"
     owner = str(ev.user_id)
-    import re as _re
-
-    from .models import AIAgentTask
 
     only_active = status == "active"
     roots = await AIAgentTask.list_for_owner(owner, only_active=only_active, root_only=True)
@@ -1221,7 +1215,7 @@ async def list_my_kanban_tasks(
         return "ℹ️ 当前 owner 名下没有 Kanban 任务树。"
 
     if goal_filter:
-        pat = _re.compile(_re.escape(goal_filter), _re.IGNORECASE)
+        pat = re.compile(re.escape(goal_filter), re.IGNORECASE)
         roots = [r for r in roots if pat.search(r.goal or "")]
 
     if status in ("failed", "completed"):
@@ -1230,12 +1224,40 @@ async def list_my_kanban_tasks(
     if not roots:
         return f"ℹ️ 过滤后无任务（goal_filter={goal_filter!r}, status={status}）。"
 
+    visible_roots = roots[:30]
+    sub_triggers = await AIAgentTask.list_recurring_triggers_for_roots([r.id for r in visible_roots])
     lines = [f"📋 任务树（owner={owner}，{len(roots)} 棵，句柄仅进工具参数、严禁写入台词）：", ""]
     lines.append("| # | 句柄 | goal | 状态 | 周期 | 错误 |")
     lines.append("|---|------|------|------|------|------|")
     safe_bits: list[str] = []
-    for r in roots[:30]:
-        trig = (r.recurring_trigger or "-")[:24]
+
+    def _fmt_trig(spec: str, st: str, limit: int = 28) -> str:
+        stopped = st in (RecurringStatus.PAUSED, RecurringStatus.DISARMED)
+        suffix = "(停)" if stopped else ""
+        head_max = max(1, limit - len(suffix))
+        return f"{spec[:head_max]}{suffix}"
+
+    for r in visible_roots:
+        if r.recurring_trigger:
+            st = RecurringStatus.PAUSED if r.status == "paused" else r.recurring_status
+            trig = _fmt_trig(r.recurring_trigger, st)
+        elif r.id in sub_triggers:
+            eff_items = [
+                (tr, RecurringStatus.PAUSED if r.status == "paused" and not st else st) for tr, st in sub_triggers[r.id]
+            ]
+            if len(eff_items) == 1:
+                trig = _fmt_trig(eff_items[0][0], eff_items[0][1])
+            else:
+                active_trigs = [
+                    tr for tr, st in eff_items if st not in (RecurringStatus.PAUSED, RecurringStatus.DISARMED)
+                ]
+                if active_trigs:
+                    trig = ",".join(active_trigs)[:28]
+                else:
+                    joined = ",".join(tr for tr, _ in eff_items)
+                    trig = f"{joined[:25]}(停)"
+        else:
+            trig = "-"
         err = (r.failure_reason or "")[:40]
         lines.append(f"| #{r.ordinal} | dlg_{r.id} | {(r.goal or '')[:50]} | {r.status} | {trig} | {err} |")
         # 聊天通道转述：状态人话，禁止原样念 goal/节点
@@ -1264,10 +1286,10 @@ async def pause_my_kanban_tree(
     task_ref: str,
     reason: str = "",
 ) -> str:
-    """暂停当前 owner 的某棵 Kanban 周期树（disarm，不删除树）。
+    """暂停当前 owner 的某棵 Kanban 任务树（保留树，可后续恢复）。
 
-    对一次性任务等价于 fail_task_tree；对周期模板会 disarm_template 让其
-    不再 fire，但任务树本身保留。
+    根级或子任务级活跃周期模板都会同步置为 paused 并摘除 APScheduler job，
+    不再继续触发；在途执行协程立即取消。
 
     Args:
         task_ref: 任务引用（同 respawn_subtask 的 subtask_ref；留空取最近一棵）
@@ -1283,34 +1305,11 @@ async def pause_my_kanban_tree(
     if root is None:
         return f"⚠️ 无法解析根任务: {task_ref!r}"
 
-    from . import kanban
-
-    # 周期模板 → disarm；一次性 → mark paused
-    if root.recurring_trigger:
-        ok = await kanban.disarm_template(root.id)
-        if ok:
-            return f"⏸️ 已暂停周期 Kanban 树【任务#{root.ordinal}｜{root.display_name}】：{reason or '无原因'}"
-        return f"⚠️ disarm 失败: 任务#{root.ordinal}"
-
-    # 一次性任务 → 暂停根与活跃子节点，并立即中断在途协程
-    from datetime import datetime as _dt
-
-    from .models import AIAgentTask
-    from .kanban_executor import cancel_running_root
-
-    now = _dt.now()
-    _, children = await kanban.get_task_tree(root.id)
-    await AIAgentTask.update_data_by_data(
-        select_data={"id": root.id},
-        update_data={"status": "paused", "failure_reason": reason or "paused by owner", "updated_at": now},
-    )
-    for child in children:
-        if child.status in ("pending", "running"):
-            await AIAgentTask.update_data_by_data(
-                select_data={"id": child.id},
-                update_data={"status": "paused", "updated_at": now},
-            )
-    cancel_running_root(root.id, clear_delivery=True)
+    res = await kanban.pause_task_tree(root.id, reason=reason)
+    if not res.ok:
+        return f"⚠️ 暂停失败: 任务#{root.ordinal}（{res.detail or '未知原因'}）"
+    if res.is_recurring:
+        return f"⏸️ 已暂停周期 Kanban 树【任务#{root.ordinal}｜{root.display_name}】：{reason or '无原因'}"
     return f"⏸️ 已暂停一次性任务【任务#{root.ordinal}｜{root.display_name}】"
 
 
@@ -1321,8 +1320,7 @@ async def resume_my_kanban_tree(
 ) -> str:
     """恢复被暂停的 Kanban 任务树。
 
-    周期模板：arm_recurring_subtask 重挂 APScheduler
-    一次性任务：状态置回可执行态并重新派发执行
+    根级或子任务级周期模板重挂 APScheduler；一次性任务置回可执行态并重新派发。
     """
     ev = ctx.deps.ev
     if ev is None:
@@ -1334,36 +1332,22 @@ async def resume_my_kanban_tree(
     if root is None:
         return f"⚠️ 无法解析根任务: {task_ref!r}"
 
-    from . import kanban
-
+    res = await kanban.resume_task_tree(root.id)
+    if not res.ok:
+        return f"⚠️ 恢复失败: {res.detail or f'任务#{root.ordinal}'}"
     if root.recurring_trigger:
-        ok, msg = await kanban.arm_recurring_subtask(root, root.recurring_trigger)
-        if ok:
-            return f"▶️ 已恢复周期 Kanban 树【任务#{root.ordinal}｜{root.display_name}】"
-        return f"⚠️ arm 失败: {msg}"
+        return f"▶️ 已恢复周期 Kanban 树【任务#{root.ordinal}｜{root.display_name}】"
 
     import asyncio
-    from datetime import datetime as _dt
 
-    from .models import AIAgentTask
     from .kanban_executor import kick_root, mark_deferred_main_delivery
 
-    now = _dt.now()
-    _, children = await kanban.get_task_tree(root.id)
-    leaf = kanban.is_leaf_root(root, len(children))
-    await AIAgentTask.update_data_by_data(
-        select_data={"id": root.id},
-        update_data={"status": "pending" if leaf else "running", "failure_reason": "", "updated_at": now},
-    )
-    for child in children:
-        if child.status == "paused":
-            await AIAgentTask.update_data_by_data(
-                select_data={"id": child.id},
-                update_data={"status": "pending", "updated_at": now},
-            )
-    if leaf and (root.session_id or "").strip():
+    if res.is_leaf and (root.session_id or "").strip():
         mark_deferred_main_delivery(root.id)
     asyncio.create_task(kick_root(root.id))
+    if res.is_recurring:
+        tail = f"（{res.detail}）" if res.detail else ""
+        return f"▶️ 已恢复周期 Kanban 树【任务#{root.ordinal}｜{root.display_name}】{tail}"
     return f"▶️ 已重新派发一次性任务【任务#{root.ordinal}｜{root.display_name}】"
 
 
