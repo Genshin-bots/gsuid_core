@@ -67,6 +67,7 @@ gsuid_core/
 加载后把 `api` 及其已加载的**全部子模块**同步挂到 `sys.modules[<目录名>]` / `sys.modules[<目录名>.*]`，并安装 `_MetaAliasFinder` 将运行期惰性导入的 `<目录名>.*` 重定向回真实长路径模块，避免二次执行触发 SQLModel 重复注册；卸载或热重载时由 `_drop_aliases` 统一清扫所有 `<目录名>.*` 键。`import_api()` 只查询已登记加载的元插件，不会对磁盘上未加载目录做隐式导入。
 运行期热安装/热重载（`reload_plugin_async`）在导入前自动 `flush_pending_installs()`，导入后若检测到
 `SQLModel.metadata` 新增表则自动执行 `ensure_core_database_tables()` 及该插件的 `@on_core_start_before` 钩子。
+安装预检（`install_plan._build_raw_pyproject_urls`）与 `clone_plugin_only` 保持同一分支语义：空值或商店历史默认值 `"main"` 统一归一为默认分支并优先探测远端 `HEAD`（同时复用同一缓存键），再回退 `main`/`master`；组合安装（`install_plugin_bundle`）在克隆落盘后以本地 `pyproject.toml` 对比预检计划（`has_post_clone_manifest_delta`），仅当预检未命中远端 TOML 或落盘清单存在新增/升级依赖与新推荐项时触发补检，既防分支/缓存滞后漏装强依赖，又避免正常路径重复构建计划或误拦已批准第三方依赖。
 这是**运行时别名**，不是把插件装进 site-packages。`--dev` 只给目录名以 `-dev`
 结尾的插件改模块名前缀；未带后缀的 meta 仍用 `plugins.<目录>.<目录>.*`，避免和
 `<目录>-dev` 开发副本抢键。

@@ -70,9 +70,11 @@ from .install_plan import (
     ManifestFetcher,
     InstallPlanDepDict,
     dep_to_dict,
+    load_store_map,
     build_install_plan,
     find_plugin_dependents,
     build_plan_from_local_dir,
+    has_post_clone_manifest_delta,
 )
 from .reload_plugin import reload_plugin_async
 
@@ -746,12 +748,9 @@ def has_hot_reload_conflict(plugin_names: Sequence[str], paths: Sequence[Path] =
     return False
 
 
-_has_hot_reload_conflict = has_hot_reload_conflict
-
-
 async def load_installed_plugin(plugin_name: str, *, flush_deps: bool = True) -> str:
     """插件目录已落地后，热加载它并返回统一结果文案。"""
-    if _has_hot_reload_conflict((plugin_name,)):
+    if has_hot_reload_conflict((plugin_name,)):
         return f"✅ 插件{plugin_name}已安装落盘，当前进程正在运行旧版米哈游兼容模型，请重启 Core 后启用!"
     retcode = (
         await reload_plugin_async(plugin_name)
@@ -1135,7 +1134,7 @@ async def _finalize_reloads_for_bundle(
                 msg=msg,
             )
 
-    if _has_hot_reload_conflict(
+    if has_hot_reload_conflict(
         [n for n, _r, _p in ordered_to_reload],
         [p for _n, _r, p in ordered_to_reload],
     ):
@@ -1196,6 +1195,7 @@ async def install_plugin_bundle(
         approved_keys = frozenset(_normalize_repo_approval_key(r) for r in approved_third_party_repos if r.strip())
         selected_rec_keys = {r.strip().lower() for r in selected_recommendations if r.strip()}
 
+        active_store: StoreMap | None = store_map
         if mode in ("recommendations_only", "repair_required"):
             local_target = plugin_registry.find_by_identifier(plugin_id, include_disabled=False)
             if local_target is None:
@@ -1205,22 +1205,26 @@ async def install_plugin_bundle(
                     target_id=plugin_id,
                     target_ok=False,
                 )
+            if active_store is None:
+                active_store = await load_store_map()
             plan = await build_plan_from_local_dir(
                 local_target.path,
                 plugin_name=local_target.name,
                 interactive=interactive,
                 registry=plugin_registry,
-                store_map=store_map,
+                store_map=active_store,
                 manifest_fetcher=manifest_fetcher,
             )
         else:
+            if active_store is None:
+                active_store = await load_store_map()
             plan = await build_install_plan(
                 plugin_id=plugin_id,
                 url=url,
                 branch=branch,
                 interactive=interactive,
                 registry=plugin_registry,
-                store_map=store_map,
+                store_map=active_store,
                 manifest_fetcher=manifest_fetcher,
             )
 
@@ -1254,6 +1258,7 @@ async def install_plugin_bundle(
                 reload_queue.append((name, role, path))
 
         # Step 1：按后序拓扑处理必需依赖（full 与 repair_required）。
+        handled_req_keys: set[str] = set()
         if mode in ("full", "repair_required"):
             for dep in plan.required:
                 item, dep_path, actual_name = await _materialize_dep(
@@ -1273,6 +1278,10 @@ async def install_plugin_bundle(
                         upgraded_ids=tuple(upgraded_ids),
                         items=tuple(items),
                     )
+                handled_req_keys.add(dep.id.lower())
+                handled_req_keys.add(actual_name.lower())
+                if dep.provides:
+                    handled_req_keys.add(dep.provides.strip().lower())
                 if not item.skipped and dep_path is not None:
                     if item.action == "upgrade":
                         upgraded_ids.append(actual_name)
@@ -1325,65 +1334,93 @@ async def install_plugin_bundle(
             if local_t is not None and reload_queue:
                 _enqueue_reload(local_t.name, "target", local_t.path)
 
-        # Step 3：Post-clone 安全网（补检远端未拉到 pyproject.toml 时落盘暴露的依赖与推荐）。
+        # Step 3：Post-clone 安全网：仅预检未拿远端 TOML 或落盘清单有新增/升级差集时复核。
         post_recs: list[InstallPlanDep] = []
-        if mode == "full" and target_path is not None and plan.manifest_source != "remote_toml":
-            local_plan = await build_plan_from_local_dir(
-                target_path,
-                plugin_name=target_id,
-                interactive=False,
-                registry=plugin_registry,
-                store_map=store_map,
-                manifest_fetcher=manifest_fetcher,
+        post_handled_req_keys: set[str] = set()
+        if mode == "full" and target_path is not None:
+            local_manifest = await asyncio.to_thread(read_plugin_manifest, target_path)
+            has_local_decls = bool(local_manifest.require_plugins or local_manifest.recommend_plugins)
+            need_post_recheck = has_local_decls and (
+                plan.manifest_source != "remote_toml"
+                or has_post_clone_manifest_delta(
+                    local_manifest,
+                    plan,
+                    registry=plugin_registry,
+                    store_map=active_store,
+                )
             )
-            if not local_plan.can_install:
-                if target_path.exists():
-                    await asyncio.to_thread(remove_tree, target_path)
-                    await plugin_registry.refresh_one(target_id, with_commit=False)
-                reasons = "；".join(local_plan.blocking_reasons)
-                return BundleInstallResult(
-                    ok=False,
-                    msg=f"❌ 补检必需依赖未通过（已回滚清理）：{reasons}",
-                    target_id=target_id,
-                    target_ok=False,
-                    installed_ids=tuple(i for i in installed_ids if i != target_id),
-                    upgraded_ids=tuple(upgraded_ids),
-                    items=tuple(items),
-                )
-            handled_req_keys = {item.id.lower() for item in items}
-            for post_dep in local_plan.required:
-                if post_dep.id.lower() in handled_req_keys or post_dep.status == "installed":
-                    continue
-                p_item, p_path, p_name = await _materialize_dep(
-                    post_dep,
-                    role="required",
-                    approved_keys=approved_keys,
+            if need_post_recheck:
+                local_plan = await build_plan_from_local_dir(
+                    target_path,
+                    plugin_name=target_id,
                     interactive=False,
+                    registry=plugin_registry,
+                    store_map=active_store,
+                    manifest_fetcher=manifest_fetcher,
                 )
-                items.append(p_item)
-                if not p_item.ok:
+
+                async def _rollback_target(err_msg: str) -> BundleInstallResult:
                     if target_path.exists():
                         await asyncio.to_thread(remove_tree, target_path)
                         await plugin_registry.refresh_one(target_id, with_commit=False)
+                    for idx, it in enumerate(items):
+                        if it.role == "target":
+                            items[idx] = BundleInstallItem(
+                                id=it.id,
+                                role=it.role,
+                                action=it.action,
+                                ok=False,
+                                skipped=False,
+                                msg=err_msg,
+                            )
                     return BundleInstallResult(
                         ok=False,
-                        msg=f"❌ 补检必需依赖 {post_dep.id} 失败（已回滚清理）：\n{p_item.msg}",
+                        msg=err_msg,
                         target_id=target_id,
                         target_ok=False,
                         installed_ids=tuple(i for i in installed_ids if i != target_id),
                         upgraded_ids=tuple(upgraded_ids),
                         items=tuple(items),
                     )
-                if not p_item.skipped and p_path is not None:
-                    if p_item.action == "upgrade":
-                        upgraded_ids.append(p_name)
-                    else:
-                        installed_ids.append(p_name)
-                    _enqueue_reload(p_name, "required", p_path)
-            known_rec_keys = {rec.id.lower() for rec in plan.recommended}
-            for rec in local_plan.recommended:
-                if rec.id.lower() not in known_rec_keys and rec.status in ("not_installed", "outdated"):
-                    post_recs.append(rec)
+
+                if not local_plan.can_install:
+                    reasons = "；".join(local_plan.blocking_reasons)
+                    return await _rollback_target(f"❌ 补检必需依赖未通过（已回滚清理）：{reasons}")
+                for post_dep in local_plan.required:
+                    dep_key = post_dep.id.lower()
+                    if post_dep.status == "installed":
+                        continue
+                    if post_dep.status != "outdated" and dep_key in handled_req_keys:
+                        continue
+                    p_item, p_path, p_name = await _materialize_dep(
+                        post_dep,
+                        role="required",
+                        approved_keys=frozenset(),
+                        interactive=False,
+                    )
+                    items.append(p_item)
+                    if not p_item.ok:
+                        return await _rollback_target(
+                            f"❌ 补检必需依赖 {post_dep.id} 失败（已回滚清理）：\n{p_item.msg}"
+                        )
+                    handled_req_keys.add(dep_key)
+                    handled_req_keys.add(p_name.lower())
+                    post_handled_req_keys.add(dep_key)
+                    post_handled_req_keys.add(p_name.lower())
+                    if post_dep.provides:
+                        prov_low = post_dep.provides.strip().lower()
+                        handled_req_keys.add(prov_low)
+                        post_handled_req_keys.add(prov_low)
+                    if not p_item.skipped and p_path is not None:
+                        if p_item.action == "upgrade":
+                            upgraded_ids.append(p_name)
+                        else:
+                            installed_ids.append(p_name)
+                        _enqueue_reload(p_name, "required", p_path)
+                known_rec_keys = {rec.id.lower() for rec in plan.recommended}
+                for rec in local_plan.recommended:
+                    if rec.id.lower() not in known_rec_keys and rec.status in ("not_installed", "outdated"):
+                        post_recs.append(rec)
 
         if mode == "full" and target_path is not None:
             _enqueue_reload(target_id, "target", target_path)
@@ -1393,7 +1430,8 @@ async def install_plugin_bundle(
         materialized_extras: dict[str, tuple[bool, str]] = {}
         rec_extra_deps: dict[str, set[str]] = {}
         for rec in plan.recommended:
-            if rec.id.lower() not in selected_rec_keys:
+            rec_key = rec.id.lower()
+            if rec_key not in selected_rec_keys or rec_key in post_handled_req_keys:
                 continue
             extra_failed = False
             this_rec_extras: set[str] = set()
@@ -1559,7 +1597,7 @@ async def _install_required_deps_for_local_plan(
 
         await asyncio.to_thread(_collect_py_deps_for_paths, [p for _n, p in reloaded])
         await asyncio.to_thread(flush_pending_installs)
-        if _has_hot_reload_conflict([n for n, _p in reloaded], [p for _n, p in reloaded]):
+        if has_hot_reload_conflict([n for n, _p in reloaded], [p for _n, p in reloaded]):
             for dep_name, _dep_path in reloaded:
                 logs.append(
                     f"📦 已自动补装/升级必需依赖 {dep_name}（当前进程运行旧版米哈游兼容模型，请重启 Core 后启用）"
@@ -2177,7 +2215,7 @@ async def install_plugin_from_zip(
 
             await plugin_registry.refresh_one(plugin_name, with_commit=False)
             logger.info(t("log.plugin.zip_install_extracted", plugin_name=plugin_name))
-            if not restart_recommended and _has_hot_reload_conflict((plugin_name,), (target,)):
+            if not restart_recommended and has_hot_reload_conflict((plugin_name,), (target,)):
                 restart_recommended = True
             if restart_recommended:
                 msg = f"✅ 插件{plugin_name}及必需依赖已安装落盘，当前进程运行旧版米哈游兼容模型，请重启 Core 后启用!"

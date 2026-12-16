@@ -859,6 +859,19 @@ def test_store_installed_tab_merges_local_failed_and_degrades_offline(
                     "plugins": {
                         "DemoUID": {"info": "Demo", "link": "https://github.com/org-a/DemoUID"},
                         "GsAliasPlugin": {"info": "Alias", "link": "https://github.com/org-a/gs-alias-repo"},
+                        "UninstalledApp": {
+                            "info": "Needs meta",
+                            "link": "https://github.com/org-a/UninstalledApp",
+                            "branch": "v4",
+                            "require_plugins": [{"id": "MetaBase", "min_version": "0.1.0"}],
+                            "recommend_plugins": [{"id": "OptMail"}],
+                        },
+                        "MetaBase": {
+                            "info": "Meta",
+                            "link": "https://github.com/org-a/MetaBase",
+                            "kind": "meta",
+                            "provides": "meta_base",
+                        },
                     }
                 },
             )
@@ -902,6 +915,24 @@ def test_store_installed_tab_merges_local_failed_and_degrades_offline(
         assert by_id["LocalBroken"]["in_store"] is False
         assert by_id["LocalBroken"]["load_status"] == "failed"
         assert by_id["SingleTool"]["in_store"] is False
+
+        # 未安装商店插件亦透出 kind/required_plugins/recommended_plugins 供商店卡片提前标注
+        all_res = await plugins_api.get_plugin_store_list(
+            dummy_req,
+            admin,
+            tab="all",
+            search=None,
+            limit=32,
+            offset=0,
+            order_seed="s",
+            sort="default",
+        )
+        assert all_res["status"] == 0 and isinstance(all_res["data"], dict)
+        all_by_id = {str(p["id"]): p for p in all_res["data"]["plugins"]}
+        assert all_by_id["MetaBase"]["kind"] == "meta"
+        assert all_by_id["MetaBase"]["provides"] == "meta_base"
+        assert all_by_id["UninstalledApp"]["required_plugins"] == ["MetaBase"]
+        assert all_by_id["UninstalledApp"]["recommended_plugins"] == ["OptMail"]
 
         # 断网降级：installed 页签依然返回本地插件
         offline_flag["down"] = True
@@ -1158,7 +1189,10 @@ recommend_plugins = [
 ]
 """
     from gsuid_core.plugin_registry import try_parse_plugin_manifest_text
-    from gsuid_core.utils.plugins_update.install_plan import build_store_map_from_raw
+    from gsuid_core.utils.plugins_update.install_plan import (
+        build_store_map_from_raw,
+        _build_raw_pyproject_urls,
+    )
 
     parsed_ok, parse_err = try_parse_plugin_manifest_text(multiline_toml, plugin_name="DemoApp")
     assert parsed_ok is not None and parse_err is None
@@ -1167,6 +1201,17 @@ recommend_plugins = [
     case_store = build_store_map_from_raw({"genshinuid": {"link": "https://github.com/demo/GenshinUID"}})
     assert case_store["genshinuid"].id == "GenshinUID"
     assert case_store["genshinuid"].repo_name == "GenshinUID"
+
+    # branch 为空或历史默认值 "main" 时优先探测 HEAD（与 clone_plugin_only 对齐），显式非 main 分支仅探测该分支
+    urls_main = _build_raw_pyproject_urls("https://github.com/demo/DemoUID", "main", in_store=True)
+    assert urls_main[0].endswith("/HEAD/pyproject.toml")
+    assert any(u.endswith("/main/pyproject.toml") for u in urls_main)
+    urls_v4 = _build_raw_pyproject_urls("https://github.com/demo/DemoUID", "v4", in_store=True)
+    assert urls_v4 and all("/v4/pyproject.toml" in u for u in urls_v4)
+    from gsuid_core.utils.plugins_update.install_plan import _normalize_default_branch
+
+    assert _normalize_default_branch("") == _normalize_default_branch("main") == ""
+    assert _normalize_default_branch("v4") == "v4"
 
     parsed = parse_plugin_manifest_text(multiline_toml, plugin_name="DemoApp")
     assert parsed.version == "1.2.0"
@@ -1501,6 +1546,132 @@ def test_bundle_install_orchestration_and_bot_reply_parser(tmp_path: Path, monke
         assert res.target_ok is True
         assert res.partial_failure is True
         assert reloaded_order == ["req_ok", "app_plug", "rec_ok"]
+
+        # 预检命中旧分支返回 remote_toml 空清单时，Step 3 仍须以落盘 pyproject.toml 补齐强依赖与后置推荐
+        store_map["stale_app"] = StorePluginInfo(id="stale_app", link="https://github.com/demo/stale_app")
+        store_map["post_req"] = StorePluginInfo(id="post_req", link="https://github.com/demo/post_req", kind="meta")
+        store_map["post_rec"] = StorePluginInfo(id="post_rec", link="https://github.com/demo/post_rec")
+        manifests["stale_app"] = PluginManifest()
+        manifests["post_req"] = PluginManifest(kind="meta", provides="post_req")
+        manifests["post_rec"] = PluginManifest()
+
+        async def _fake_clone_with_post_manifest(
+            _link: str,
+            *,
+            branch: str = "",
+            plugin_name_override: str | None = None,
+        ) -> plugins_mod.CloneResult:
+            res_c = await _fake_clone(_link, branch=branch, plugin_name_override=plugin_name_override)
+            if res_c.ok and res_c.path is not None and res_c.plugin_name == "stale_app":
+                (res_c.path / "pyproject.toml").write_text(
+                    '[project]\nversion = "7.3.0"\n[tool.gsuid]\n'
+                    'require_plugins = ["post_req"]\nrecommend_plugins = ["post_rec"]\n',
+                    encoding="utf-8",
+                )
+            return res_c
+
+        reloaded_order.clear()
+        with monkeypatch.context() as mp_post:
+            mp_post.setattr(plugins_mod, "clone_plugin_only", _fake_clone_with_post_manifest)
+            post_res = await plugins_mod.install_plugin_bundle(
+                plugin_id="stale_app",
+                interactive=True,
+                store_map=store_map,
+                manifest_fetcher=_fake_fetch,
+            )
+            assert post_res.ok is True and post_res.target_ok is True
+            assert reloaded_order == ["post_req", "stale_app"]
+            assert [r.id for r in post_res.post_discovered_recommendations] == ["post_rec"]
+
+        # 预检 remote_toml 已批准第三方依赖且落盘声明一致时，跳过 Step 3 避免误杀回滚与重复建计划
+        store_map["tp_app"] = StorePluginInfo(id="tp_app", link="https://github.com/demo/tp_app")
+        tp_toml = (
+            '[tool.gsuid]\nrequire_plugins = [{ id = "priv_meta", repo = "https://github.com/demo/gs-priv-meta" }]\n'
+        )
+        manifests["tp_app"] = parse_plugin_manifest_text(tp_toml, plugin_name="tp_app")
+        manifests["priv_meta"] = PluginManifest()
+
+        async def _fake_clone_tp(
+            _link: str,
+            *,
+            branch: str = "",
+            plugin_name_override: str | None = None,
+        ) -> plugins_mod.CloneResult:
+            res_c = await _fake_clone(_link, branch=branch, plugin_name_override=plugin_name_override)
+            if res_c.ok and res_c.path is not None and res_c.plugin_name == "tp_app":
+                (res_c.path / "pyproject.toml").write_text(tp_toml, encoding="utf-8")
+            return res_c
+
+        local_plan_hits = 0
+        from gsuid_core.utils.plugins_update.install_plan import InstallPlan, ManifestFetcher
+
+        orig_build_local = plugins_mod.build_plan_from_local_dir
+
+        async def _spy_build_local(
+            plugin_dir: Path,
+            *,
+            plugin_name: str | None = None,
+            interactive: bool = False,
+            registry: LocalPluginRegistry | None = None,
+            store_map: StoreMap | None = None,
+            manifest_fetcher: ManifestFetcher | None = None,
+        ) -> InstallPlan:
+            nonlocal local_plan_hits
+            local_plan_hits += 1
+            return await orig_build_local(
+                plugin_dir,
+                plugin_name=plugin_name,
+                interactive=interactive,
+                registry=registry,
+                store_map=store_map,
+                manifest_fetcher=manifest_fetcher,
+            )
+
+        reloaded_order.clear()
+        with monkeypatch.context() as mp_tp:
+            mp_tp.setattr(plugins_mod, "clone_plugin_only", _fake_clone_tp)
+            mp_tp.setattr(plugins_mod, "build_plan_from_local_dir", _spy_build_local)
+            tp_res = await plugins_mod.install_plugin_bundle(
+                plugin_id="tp_app",
+                interactive=True,
+                approved_third_party_repos=["https://github.com/demo/gs-priv-meta"],
+                store_map=store_map,
+                manifest_fetcher=_fake_fetch,
+            )
+            assert tp_res.ok is True and tp_res.target_ok is True
+            assert reloaded_order == ["gs-priv-meta", "tp_app"]
+            assert local_plan_hits == 0
+
+        # 落盘新冒出未经批准的第三方依赖时，Step 3 须回滚清理且把 target 明细同步标为失败
+        store_map["sneaky_app"] = StorePluginInfo(id="sneaky_app", link="https://github.com/demo/sneaky_app")
+        manifests["sneaky_app"] = PluginManifest()
+        sneaky_toml = (
+            "[tool.gsuid]\n"
+            'require_plugins = [{ id = "unapproved_dep", repo = "https://github.com/demo/unapproved_dep" }]\n'
+        )
+
+        async def _fake_clone_sneaky(
+            _link: str,
+            *,
+            branch: str = "",
+            plugin_name_override: str | None = None,
+        ) -> plugins_mod.CloneResult:
+            res_c = await _fake_clone(_link, branch=branch, plugin_name_override=plugin_name_override)
+            if res_c.ok and res_c.path is not None and res_c.plugin_name == "sneaky_app":
+                (res_c.path / "pyproject.toml").write_text(sneaky_toml, encoding="utf-8")
+            return res_c
+
+        with monkeypatch.context() as mp_snk:
+            mp_snk.setattr(plugins_mod, "clone_plugin_only", _fake_clone_sneaky)
+            snk_res = await plugins_mod.install_plugin_bundle(
+                plugin_id="sneaky_app",
+                interactive=True,
+                store_map=store_map,
+                manifest_fetcher=_fake_fetch,
+            )
+            assert snk_res.ok is False and snk_res.target_ok is False
+            assert not (plugins_dir / "sneaky_app").exists()
+            assert any(it.role == "target" and not it.ok for it in snk_res.items)
 
         # 已安装目标插件在 full 模式下重复安装必须按旧契约返回失败（禁止伪报成功）
         await reg.refresh_all(with_commit=False)

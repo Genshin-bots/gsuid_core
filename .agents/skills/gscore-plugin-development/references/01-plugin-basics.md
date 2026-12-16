@@ -264,6 +264,7 @@ default_checked = true
 - `reason`（别名 `impact`）：说明作用或不装的影响（≤ 300 字）；推荐项省略时展示默认说明。
 - `default_checked`：仅推荐项有效，默认 `true`。
 - `repo` / `branch`：仅未上架官方商店的私有/第三方仓库才需填写；仅网页控制台弹窗经管理员显式确认后拉取，启动自愈与自动更新不会静默拉取非商店第三方仓库。
+- **商店索引同步**：提交至 `plugin_list.json` 时，非 `main` 默认分支应填写真实分支（如 `v4`），元插件可补填 `kind = "meta"` / `provides`，业务插件可同步填写 `require_plugins` / `recommend_plugins` 以便在未安装前的商店卡片上提前展示标注。
 - **元插件编写注意**：框架提供 `_MetaAliasFinder` 将短路径 `<meta>.*` 重定向至真实模块，但定义 SQLModel 表的子模块仍建议在 `api/__init__.py` 中显式急切导入，且 `import_api()` 仅查询已登记加载的元插件，不会从磁盘隐式导入未加载包。
 
 ### 1.6.4 迁移至 `core_mihoyo` 元插件

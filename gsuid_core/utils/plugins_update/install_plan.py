@@ -347,6 +347,32 @@ def _resolve_display_store_id(
     return raw_id
 
 
+def parse_store_entry_deps(
+    raw_entry: Mapping[str, object],
+    *,
+    self_names: frozenset[str] = frozenset(),
+) -> tuple[tuple[PluginDepSpec, ...], tuple[PluginDepSpec, ...]]:
+    """从商店插件条目提取去重后的 (require_plugins, recommend_plugins)。"""
+    req_raw: list[object] = []
+    for k in ("require_plugins", "require_plugin"):
+        if k in raw_entry:
+            val = raw_entry[k]
+            if isinstance(val, list):
+                req_raw.extend(val)
+    rec_raw: list[object] = []
+    for k in ("recommend_plugins", "recommend_plugin"):
+        if k in raw_entry:
+            val = raw_entry[k]
+            if isinstance(val, list):
+                rec_raw.extend(val)
+
+    required = parse_dep_spec_list(req_raw, is_recommended=False, self_names=self_names)
+    req_keys = {item.id.lower() for item in required}
+    raw_rec = parse_dep_spec_list(rec_raw, is_recommended=True, self_names=self_names)
+    recommended = tuple(item for item in raw_rec if item.id.lower() not in req_keys)
+    return required, recommended
+
+
 def build_store_map_from_raw(
     raw_plugins: Mapping[str, object],
     *,
@@ -385,19 +411,7 @@ def build_store_map_from_raw(
         provides = raw_provides if raw_provides else (pid if kind == "meta" else None)
 
         self_names = frozenset({pid.lower(), *({provides.lower()} if provides else set())})
-        req_raw: list[object] = []
-        for k in ("require_plugins", "require_plugin"):
-            if k in raw_entry and isinstance(raw_entry[k], list):
-                req_raw.extend(raw_entry[k])
-        rec_raw: list[object] = []
-        for k in ("recommend_plugins", "recommend_plugin"):
-            if k in raw_entry and isinstance(raw_entry[k], list):
-                rec_raw.extend(raw_entry[k])
-
-        required = parse_dep_spec_list(req_raw, is_recommended=False, self_names=self_names)
-        req_keys = {item.id.lower() for item in required}
-        raw_rec = parse_dep_spec_list(rec_raw, is_recommended=True, self_names=self_names)
-        recommended = tuple(item for item in raw_rec if item.id.lower() not in req_keys)
+        required, recommended = parse_store_entry_deps(raw_entry, self_names=self_names)
 
         result[pid.lower()] = StorePluginInfo(
             id=pid,
@@ -460,11 +474,23 @@ def lookup_store_plugin(store_map: StoreMap, identifier: str) -> StorePluginInfo
     return None
 
 
+def _normalize_default_branch(branch: str) -> str:
+    """与 clone_plugin_only 对齐：空值与历史默认占位 'main' 统一视作远端默认分支。"""
+    clean = branch.strip()
+    return "" if not clean or clean == "main" else clean
+
+
+def _resolve_manifest_probe_branches(branch: str, *, allow_head: bool) -> list[str]:
+    explicit = _normalize_default_branch(branch)
+    if explicit:
+        return [explicit]
+    return ["HEAD", "main", "master"] if allow_head else ["main", "master"]
+
+
 def _build_raw_pyproject_urls(repo_url: str, branch: str, *, in_store: bool) -> list[str]:
     ident = parse_repo_identity(repo_url)
     if ident is None:
         return []
-    branches = [branch.strip()] if branch.strip() else ["main", "master"]
     host = ident.host.lower()
     urls: list[str] = []
 
@@ -475,6 +501,7 @@ def _build_raw_pyproject_urls(repo_url: str, branch: str, *, in_store: bool) -> 
     if host == GITHUB_HOST:
         from .git_mirror import get_current_mirror_mode
 
+        branches = _resolve_manifest_probe_branches(branch, allow_head=True)
         git_mirror = core_plugins_config.get_config("GitMirror").data.strip()
         mirror_mode = resolve_target_mirror_mode(git_mirror, get_current_mirror_mode())
 
@@ -503,16 +530,16 @@ def _build_raw_pyproject_urls(repo_url: str, branch: str, *, in_store: bool) -> 
         return urls
 
     if host == "cnb.cool":
-        for br in branches:
+        for br in _resolve_manifest_probe_branches(branch, allow_head=True):
             _add(f"https://cnb.cool/{ident.owner}/{ident.repo}/-/git/raw/{br}/pyproject.toml")
     elif host == "gitcode.com":
-        for br in branches:
+        for br in _resolve_manifest_probe_branches(branch, allow_head=True):
             _add(f"https://gitcode.com/{ident.owner}/{ident.repo}/raw/{br}/pyproject.toml")
     elif "gitlab" in host:
-        for br in branches:
+        for br in _resolve_manifest_probe_branches(branch, allow_head=True):
             _add(f"https://{host}/{ident.owner}/{ident.repo}/-/raw/{br}/pyproject.toml")
     elif "gitea" in host or "forgejo" in host:
-        for br in branches:
+        for br in _resolve_manifest_probe_branches(branch, allow_head=False):
             _add(f"https://{host}/{ident.owner}/{ident.repo}/raw/branch/{br}/pyproject.toml")
     return urls
 
@@ -556,7 +583,10 @@ async def fetch_remote_manifest(
 ) -> tuple[PluginManifest, ManifestSource, str | None]:
     """镜像感知拉取远端 pyproject.toml，非合法 TOML 继续回退，失败时降级到商店扩展字段。"""
     ident = parse_repo_identity(repo_url)
-    cache_key = (ident.canonical_url.lower() if ident is not None else repo_url.strip().lower(), branch.strip().lower())
+    cache_key = (
+        ident.canonical_url.lower() if ident is not None else repo_url.strip().lower(),
+        _normalize_default_branch(branch).lower(),
+    )
     now = time.time()
     if cache_key in _manifest_cache:
         cached_at, cached_manifest, cached_src, cached_warn = _manifest_cache[cache_key]
@@ -1381,6 +1411,72 @@ async def build_install_plan(
         store_map=active_store,
         fetcher=fetcher,
     )
+
+
+def has_post_clone_manifest_delta(
+    local_manifest: PluginManifest,
+    plan: InstallPlan,
+    *,
+    registry: LocalPluginRegistry | None = None,
+    store_map: StoreMap | None = None,
+) -> bool:
+    """判断落盘本地清单相对预检计划是否存在新增/升级强依赖、声明错误或新推荐项。"""
+    active_registry = registry if registry is not None else plugin_registry
+    active_store = store_map if store_map is not None else {}
+
+    root_aliases: set[str] = {plan.target.id.strip().lower(), plan.target.name.strip().lower()}
+    if plan.target.provides:
+        root_aliases.add(plan.target.provides.strip().lower())
+    root_aliases.discard("")
+
+    planned_req_entries: list[tuple[set[str], str]] = []
+    for dep in plan.required:
+        dep_local = active_registry.find_by_identifier(dep.id, include_disabled=True)
+        dep_store = lookup_store_plugin(active_store, dep.id)
+        dep_aliases = _dep_alias_keys(dep.id, dep_local, dep_store)
+        if dep.provides:
+            dep_aliases.add(dep.provides.strip().lower())
+        planned_req_entries.append((dep_aliases, dep.min_version))
+
+    for spec in local_manifest.require_plugins:
+        if not spec.id.strip():
+            continue
+        if spec.version_error or spec.repo_error:
+            return True
+        spec_local = active_registry.find_by_identifier(spec.id, include_disabled=True)
+        spec_store = lookup_store_plugin(active_store, spec.id)
+        spec_aliases = _dep_alias_keys(spec.id, spec_local, spec_store)
+        if spec_aliases & root_aliases:
+            continue
+        matched_min: str | None = None
+        for req_aliases, req_min in planned_req_entries:
+            if spec_aliases & req_aliases:
+                matched_min = req_min if matched_min is None else max_min_version(matched_min, req_min)
+        if matched_min is None:
+            return True
+        if spec.min_version and max_min_version(matched_min, spec.min_version) != matched_min:
+            return True
+
+    known_rec_aliases: set[str] = set(root_aliases)
+    for req_aliases, _req_min in planned_req_entries:
+        known_rec_aliases.update(req_aliases)
+    for rec in plan.recommended:
+        rec_local = active_registry.find_by_identifier(rec.id, include_disabled=True)
+        rec_store = lookup_store_plugin(active_store, rec.id)
+        known_rec_aliases.update(_dep_alias_keys(rec.id, rec_local, rec_store))
+        if rec.provides:
+            known_rec_aliases.add(rec.provides.strip().lower())
+
+    for spec in local_manifest.recommend_plugins:
+        if not spec.id.strip():
+            continue
+        spec_local = active_registry.find_by_identifier(spec.id, include_disabled=True)
+        spec_store = lookup_store_plugin(active_store, spec.id)
+        spec_aliases = _dep_alias_keys(spec.id, spec_local, spec_store)
+        if not (spec_aliases & known_rec_aliases):
+            return True
+
+    return False
 
 
 async def build_plan_from_local_dir(

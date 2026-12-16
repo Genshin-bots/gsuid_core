@@ -74,6 +74,7 @@ from gsuid_core.utils.plugins_update.install_plan import (
     install_plan_to_dict,
     count_plugin_dep_gaps,
     find_plugin_dependents,
+    parse_store_entry_deps,
     dependencies_snapshot_to_dict,
     build_installed_plugin_dependencies,
 )
@@ -1308,6 +1309,8 @@ def _build_local_only_store_entry(
         "installed_version": meta.version if meta is not None else "",
         "missing_recommended_count": missing_rec,
         "unmet_required_count": unmet_req,
+        "required_plugins": [spec.id for spec in meta.require_plugins] if meta is not None else [],
+        "recommended_plugins": [spec.id for spec in meta.recommend_plugins] if meta is not None else [],
         "local_plugin_name": meta.name if meta is not None else display_name,
         "local_source_kind": source_kind,
         "local_upstream_url": upstream_url,
@@ -1427,6 +1430,15 @@ async def get_plugin_store_list(
             elif local_meta is not None and local_meta.meta_provides is not None:
                 store_provides = local_meta.meta_provides
 
+            if local_meta is not None:
+                declared_req = [spec.id for spec in local_meta.require_plugins]
+                declared_rec = [spec.id for spec in local_meta.recommend_plugins]
+            else:
+                self_names = frozenset({pid_lower, *({store_provides.lower()} if store_provides else set())})
+                store_req, store_rec = parse_store_entry_deps(plugin_info, self_names=self_names)
+                declared_req = [spec.id for spec in store_req]
+                declared_rec = [spec.id for spec in store_rec]
+
             formatted_plugins.append(
                 {
                     "id": plugin_id,
@@ -1438,6 +1450,8 @@ async def get_plugin_store_list(
                     "provides": store_provides,
                     "missing_recommended_count": missing_rec,
                     "unmet_required_count": unmet_req,
+                    "required_plugins": declared_req,
+                    "recommended_plugins": declared_rec,
                     "author": author,
                     "tags": raw_alias,
                     "icon": plugin_info["icon"]
