@@ -68,6 +68,7 @@ def _running_list_item(trace_id: str, meta: Dict[str, object]) -> CommandTraceLi
     return {
         "trace_id": trace_id,
         "command": command,
+        "plugin": trace_meta.plugin if trace_meta else "",
         "user_id": user_id,
         "group_id": trace_meta.group_id if trace_meta else None,
         "start_time": float(start_time),
@@ -190,6 +191,7 @@ def _detail_from_disk(trace_id: str, day: str) -> dict[str, object] | None:
     return {
         "trace_id": trace_id,
         "command": _str_field(meta, "command"),
+        "plugin": _str_field(meta, "plugin"),
         "user_id": _str_field(meta, "user_id"),
         "group_id": _optional_str_field(meta, "group_id"),
         "bot_id": _str_field(meta, "bot_id"),
@@ -227,6 +229,7 @@ async def get_trace_detail(
             "data": {
                 "trace_id": trace_id,
                 "command": meta.command if meta else "",
+                "plugin": meta.plugin if meta else "",
                 "user_id": meta.user_id if meta else "",
                 "group_id": meta.group_id if meta else None,
                 "bot_id": meta.bot_id if meta else "",

@@ -1592,9 +1592,7 @@ async def get_plugin_store_list(
                 or (isinstance(p["tags"], list) and any(keyword in str(tag).lower() for tag in p["tags"]))
             ]
 
-        effective_sort = (
-            sort if sort in ("stars_desc", "stars_asc", "listed_desc", "listed_asc") else "default"
-        )
+        effective_sort = sort if sort in ("stars_desc", "stars_asc", "listed_desc", "listed_asc") else "default"
         if effective_sort in ("stars_desc", "stars_asc"):
             from gsuid_core.webconsole.github_auth_api import parse_github_repo, resolve_repo_star_counts
 

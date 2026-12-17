@@ -17,6 +17,7 @@ from gsuid_core.day_jsonl_store import (
 class CommandTraceListItem(TypedDict):
     trace_id: str
     command: str
+    plugin: str
     user_id: str
     group_id: str | None
     start_time: float
@@ -56,6 +57,7 @@ def write_trace_meta(
         "group_id": meta.group_id,
         "bot_id": meta.bot_id,
         "session_id": meta.session_id,
+        "plugin": meta.plugin,
         # 落盘墙钟时间戳（Unix 秒），供前端直接展示；perf_counter 单调时钟不可跨进程/展示
         "start_time": meta.start_ts,
         "status": status,
@@ -103,9 +105,11 @@ def _list_row(record: Dict[str, object]) -> Optional[CommandTraceListItem]:
             group_id = raw_group
         elif raw_group is not None:
             return None
+    plugin = record["plugin"] if "plugin" in record and isinstance(record["plugin"], str) else ""
     return {
         "trace_id": tid,
         "command": command,
+        "plugin": plugin,
         "user_id": user_id,
         "group_id": group_id,
         "start_time": float(start_time),

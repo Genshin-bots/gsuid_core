@@ -434,6 +434,7 @@ GET /api/traces?date=2026-05-28&page=1&per_page=100
             {
                 "trace_id": "a1b2c3d4-xxx",
                 "command": "签到",
+                "plugin": "GenshinUID",
                 "user_id": "12345",
                 "group_id": "67890",
                 "start_time": 1748356800.123,
@@ -452,6 +453,7 @@ GET /api/traces?date=2026-05-28&page=1&per_page=100
 **字段说明**：
 - `status`: `running` 表示仍在执行中，`completed` 表示已结束
 - `duration_ms`: 已完成时有值，running 时为 `null`
+- `plugin`: 触发命令所属插件名；无法归属时为空串，旧记录缺该字段时按空串处理
 
 ### 7.8.2 获取追踪详情
 ```
@@ -471,6 +473,7 @@ GET /api/traces/{trace_id}?date=2026-05-28
     "data": {
         "trace_id": "e5f6g7h8-xxx",
         "command": "我的自选",
+        "plugin": "SayuStock",
         "user_id": "12345",
         "group_id": "67890",
         "bot_id": "Bot",
@@ -493,6 +496,7 @@ GET /api/traces/{trace_id}?date=2026-05-28
     "data": {
         "trace_id": "a1b2c3d4-xxx",
         "command": "签到",
+        "plugin": "GenshinUID",
         "user_id": "12345",
         "group_id": "67890",
         "bot_id": "Bot",

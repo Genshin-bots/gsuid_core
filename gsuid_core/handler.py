@@ -390,6 +390,7 @@ async def handle_meta_event(ws: _Bot, msg: MessageReceive) -> None:
             group_id=_event.group_id,
             bot_id=_event.bot_id,
             session_id=_event.session_id,
+            plugin=trigger.sv.plugins.name if trigger.sv is not None else "",
             start_time=time.perf_counter(),
             start_ts=time.time(),
         )
@@ -937,6 +938,7 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
                 group_id=_event.group_id,
                 bot_id=_event.bot_id,
                 session_id=_event.session_id,
+                plugin=trigger.sv.plugins.name if trigger.sv is not None else "",
                 start_time=time.perf_counter(),
                 start_ts=time.time(),
             )
