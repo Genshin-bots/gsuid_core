@@ -1959,7 +1959,7 @@ async def uninstall_plugin(
             }
 
         result = await _uninstall_plugin(found.path, force=force)
-        if "❌" in result:
+        if "❌" in result or "✅" not in result:
             return {"status": 1, "msg": result}
         return {"status": 0, "msg": result}
     except Exception as e:

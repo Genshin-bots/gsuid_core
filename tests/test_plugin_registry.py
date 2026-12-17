@@ -980,6 +980,42 @@ def test_store_installed_tab_merges_local_failed_and_degrades_offline(
             assert alias_un["status"] == 0 and not (plugins / "gs-alias-repo").exists()
             assert reg.get("gs-alias-repo") is None
 
+            # 卸载目录含只读文件（如 Windows .git pack）时应正常删除；被锁定时原子失败且 API 返回 status=1
+            import stat
+
+            from gsuid_core.utils.plugins_update import _plugins as plugins_mod
+
+            ro_dir = plugins / "RoGitPlugin"
+            pack_dir = ro_dir / ".git" / "objects" / "pack"
+            pack_dir.mkdir(parents=True)
+            pack_file = pack_dir / "pack-test.pack"
+            pack_file.write_bytes(b"pack")
+            pack_file.chmod(stat.S_IREAD)
+            was_dir, ro_err = plugins_mod._remove_plugin_path(ro_dir)
+            assert was_dir is True and ro_err == "" and not ro_dir.exists()
+
+            locked_dir = plugins / "LockedPlugin"
+            (locked_dir / "inner.py").parent.mkdir(parents=True)
+            (locked_dir / "inner.py").write_text("x = 1\n", encoding="utf-8")
+            await reg.refresh_one("LockedPlugin", with_commit=False)
+
+            def _deny_rename(_self: Path, _target: Path) -> Path:
+                raise PermissionError("locked")
+
+            with monkeypatch.context() as lock_mp:
+                lock_mp.setattr(Path, "rename", _deny_rename)
+                locked_res = await plugins_api.uninstall_plugin(dummy_req, "LockedPlugin", _user=admin)
+                assert locked_res["status"] == 1 and "锁定" in locked_res["msg"]
+                assert (locked_dir / "inner.py").exists()
+
+            async def _warn_only_uninstall(_path: Path, *, force: bool = False) -> str:
+                return "⚠️ 插件目录 LockedPlugin 部分文件被锁定,请手动删除或重启后重试!"
+
+            with monkeypatch.context() as warn_mp:
+                warn_mp.setattr(plugins_mod, "uninstall_plugin", _warn_only_uninstall)
+                warn_res = await plugins_api.uninstall_plugin(dummy_req, "LockedPlugin", _user=admin)
+                assert warn_res["status"] == 1 and "锁定" in warn_res["msg"]
+
         # 存量无缓存冷启动时，ensure_store_catalog_loaded 自动拉取商店索引并恢复官方归属
         cold_plugins = tmp_path / "cold_plugins"
         cold_plugins.mkdir()

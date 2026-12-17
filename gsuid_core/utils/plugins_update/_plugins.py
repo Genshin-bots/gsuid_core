@@ -1,5 +1,6 @@
 import os
 import ast
+import stat
 import time
 import uuid
 import shutil
@@ -293,44 +294,58 @@ async def check_plugin_exist(name: str):
     return None
 
 
+def _clear_readonly_tree(root: Path) -> None:
+    """递归解除目录树内的只读位（兼容 Windows `.git/objects/pack`）。"""
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        for fname in filenames:
+            fpath = os.path.join(dirpath, fname)
+            try:
+                os.chmod(fpath, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+        for dname in dirnames:
+            dpath = os.path.join(dirpath, dname)
+            try:
+                os.chmod(dpath, stat.S_IRWXU)
+            except OSError:
+                pass
+    try:
+        os.chmod(root, stat.S_IRWXU)
+    except OSError:
+        pass
+
+
 def _remove_plugin_path(path: Path) -> tuple[bool, str]:
     """同步删除插件目录 / 文件，返回 (是否为目录, 错误信息)。
 
-    rmtree + chmod 重试都是阻塞调用，调用方必须放进 asyncio.to_thread（见 §4.2）。
+    rmtree + chmod 都是阻塞调用，调用方必须放进 asyncio.to_thread（见 §4.2）。
     """
     name = path.name
     was_dir = path.is_dir()
     if not was_dir:
-        path.unlink()
+        try:
+            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+        try:
+            path.unlink()
+        except OSError:
+            return False, f"❌ 插件文件 {name} 被占用/锁定，请关闭占用进程或重启后重试!"
         return False, ""
-    locked_msg = f"⚠️ 插件目录 {name} 部分文件被锁定,请手动删除或重启后重试!"
-
-    # Windows下处理被锁定的文件
-    def onerror(func, path, exc):
-        """处理删除文件时的权限错误"""
-        import stat
-
-        # 检查文件是否只读
-        if not os.access(path, os.W_OK):
-            # 尝试移除只读属性
-            try:
-                os.chmod(path, stat.S_IWUSR)
-                func(path)
-            except Exception:
-                pass  # 忽略二次错误
-        else:
-            raise exc
+    locked_msg = f"❌ 插件目录 {name} 部分文件被占用/锁定，请关闭占用进程或重启后重试!"
+    # 先原子改名到隐藏暂存目录：Windows 若存在打开句柄会立刻失败，避免删掉一半破坏插件。
+    staging = path.parent / f".{name}.uninstalling.{uuid.uuid4().hex[:8]}"
+    try:
+        path.rename(staging)
+    except OSError:
+        return True, locked_msg
 
     try:
-        shutil.rmtree(path)
-    except PermissionError:
-        try:
-            shutil.rmtree(path, onerror=onerror)
-            if path.exists():
-                _try_manual_delete(path)
-        except Exception:
-            return True, locked_msg
-    if path.exists():
+        _clear_readonly_tree(staging)
+        shutil.rmtree(staging)
+    except OSError:
+        _try_manual_delete(staging)
+    if staging.exists():
         return True, locked_msg
     return True, ""
 
@@ -352,6 +367,8 @@ async def uninstall_plugin(path: Path, *, force: bool = False) -> str:
     meta_info = await asyncio.to_thread(read_meta_plugin_info, path)
     was_dir, err = await asyncio.to_thread(_remove_plugin_path, path)
     if err:
+        refresh_key = path.stem if not was_dir else path.name
+        await plugin_registry.refresh_one(refresh_key, with_commit=False)
         return err
 
     warn = ""
