@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 
 from gsuid_core.ai_core.memory.privacy import is_assistant_episode as _assistant_turn
 from gsuid_core.ai_core.memory.retrieval.types import Episode
@@ -430,14 +430,39 @@ def collapse_document_episodes(items: list[Episode]) -> list[Episode]:
     return out
 
 
-def pack_sum_episodes(episodes: list[Episode], query: str, cap: int = 48) -> list[Episode]:
-    # 加总题保留各主题带数字或关键原话，支持多实体求和并集
+def _episode_passes_semantic_floor(ep: Episode) -> bool:
+    """判断片段自身语义分（精排或已在向量出口校准的稠密余弦）是否达到相关度下限。"""
+    from gsuid_core.ai_core.memory.config import memory_config
+
+    floor = memory_config.memory_relevance_floor
+    if "rerank_score" in ep and isinstance(ep["rerank_score"], (int, float)):
+        return float(ep["rerank_score"]) >= floor
+    if "dense_score" in ep and isinstance(ep["dense_score"], (int, float)):
+        return float(ep["dense_score"]) >= floor
+    return False
+
+
+def _naive_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def pack_sum_episodes(
+    episodes: list[Episode],
+    query: str,
+    cap: int = 48,
+    *,
+    time_range: tuple[datetime, datetime] | None = None,
+) -> list[Episode]:
+    # 加总题保留各主题带数字或关键原话，相关命中（优先时间窗内）排前，无关邻条严禁挤占首页。
     cands = topic_pin_tokens(query, limit=6)
     users: list[Episode] = []
     seen_line: set[str] = set()
     for ep in episodes:
         raw = ep["content"] or ""
-        if _assistant_turn(raw):
+        is_chunk = bool(ep["is_chunk"]) if "is_chunk" in ep else False
+        if _assistant_turn(raw) and not is_chunk:
             continue
         key = _normalized_line(raw)
         if key in seen_line:
@@ -447,7 +472,7 @@ def pack_sum_episodes(episodes: list[Episode], query: str, cap: int = 48) -> lis
     valued = [ep for ep in users if states_a_value(ep["content"] or "")]
 
     chosen_ids: set[str] = set()
-    chosen: list[Episode] = []
+    matched_group: list[Episode] = []
     per_cand = max(8, cap // max(len(cands), 1))
     for cand in cands:
         cand_low = cand.lower()
@@ -460,18 +485,40 @@ def pack_sum_episodes(episodes: list[Episode], query: str, cap: int = 48) -> lis
                 continue
             if eid:
                 chosen_ids.add(eid)
-            chosen.append(ep)
+            matched_group.append(ep)
 
+    for ep in users:
+        eid = str(ep["id"]) if "id" in ep else ""
+        if eid and eid in chosen_ids:
+            continue
+        if _episode_passes_semantic_floor(ep):
+            if eid:
+                chosen_ids.add(eid)
+            matched_group.append(ep)
+
+    if time_range is not None and not _is_full_history_window(time_range):
+        t0, t1 = _naive_utc(time_range[0]), _naive_utc(time_range[1])
+        in_win: list[Episode] = []
+        out_win: list[Episode] = []
+        for ep in matched_group:
+            raw_dt = parse_episode_valid_at(ep["valid_at"] or "")
+            if raw_dt is not None and t0 <= _naive_utc(raw_dt) < t1:
+                in_win.append(ep)
+            else:
+                out_win.append(ep)
+        matched_group = in_win + out_win
+
+    tail_group: list[Episode] = []
     for ep in valued + users:
-        if len(chosen) >= cap:
+        if len(matched_group) + len(tail_group) >= cap:
             break
         eid = str(ep["id"]) if "id" in ep else ""
         if eid and eid not in chosen_ids:
             chosen_ids.add(eid)
-            chosen.append(ep)
+            tail_group.append(ep)
 
-    chosen.sort(key=effective_event_at)
-    return chosen[:cap]
+    tail_group.sort(key=effective_event_at)
+    return (matched_group + tail_group)[:cap]
 
 
 def _plain_topic_phrase(raw: str, *, line_chars: int = 88) -> str:
@@ -665,7 +712,7 @@ def _pack_without_sweep(
     if covered:
         return merge_coverage_with_metric_hits(covered, eps, max_chat=8)
     if looks_like_sum_query(query, memory_intent=memory_intent):
-        return pack_sum_episodes(eps, query)
+        return pack_sum_episodes(eps, query, time_range=time_range if temporal_mode else None)
     if looks_like_set_query(query, memory_intent=memory_intent):
         return pack_coverage_episodes(eps, query)
     asked = query_only_item_cap(query)
@@ -676,13 +723,20 @@ def _pack_without_sweep(
     def _in_explicit_window(items: list[Episode]) -> list[Episode]:
         if not true_temporal or time_range is None:
             return items
-        t0, t1 = time_range
-        kept: list[Episode] = []
+        t0, t1 = _naive_utc(time_range[0]), _naive_utc(time_range[1])
+        in_win: list[Episode] = []
+        retro: list[Episode] = []
         for e in items:
-            dt = parse_episode_valid_at(e["valid_at"] or "")
-            if dt is not None and t0 <= dt < t1:
-                kept.append(e)
-        return kept
+            raw_dt = parse_episode_valid_at(e["valid_at"] or "")
+            if raw_dt is None:
+                continue
+            dt = _naive_utc(raw_dt)
+            if t0 <= dt < t1:
+                in_win.append(e)
+            elif dt >= t1 and (_episode_passes_semantic_floor(e) or text_has_query_needles(query, e["content"] or "")):
+                # 回溯总结常在周期结束后说出（如五月复盘四月数据），保留高相关回溯条并限额防噪声淹没。
+                retro.append(e)
+        return in_win + retro[:8]
 
     if memory_intent == "timeline_order" and (asked is not None or not true_temporal):
         cap = asked if asked is not None else 12
@@ -694,7 +748,11 @@ def _pack_without_sweep(
     if (true_temporal or memory_intent == "timeline_order") and not (
         looks_like_count_query(query) or looks_like_sum_query(query, memory_intent=memory_intent)
     ):
-        user = [e for e in _in_explicit_window(eps) if not _assistant_turn(e["content"] or "")]
+        user = [
+            e
+            for e in _in_explicit_window(eps)
+            if not _assistant_turn(e["content"] or "") or bool(e["is_chunk"] if "is_chunk" in e else False)
+        ]
         user.sort(key=effective_event_at)
         return pack_timeline_episodes(user, cap=20, query=query)
     if memory_intent == "version_diff":

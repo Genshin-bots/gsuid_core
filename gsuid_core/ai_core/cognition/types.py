@@ -31,8 +31,8 @@ class CogKind(str, Enum):
     OUTBOUND = "outbound"
 
 
-# 工具回执里单条非文档片段正文上限（入库文档摘录仍保留 3200）。
-EPISODE_BODY_BUDGET = 360
+# 工具回执里单条非文档片段正文上限（超长片段居中摘录并挂 episode: 句柄供 read_handle 深读）。
+EPISODE_BODY_BUDGET = 560
 
 # 面向模型的中文标签（进 prompt 的那一份）
 KIND_LABEL: Dict[CogKind, str] = {
@@ -115,6 +115,8 @@ class CognitiveHit:
     high_confidence: bool = False
     # kb_kbdoc 的分片序号。插件条目为 -1，全文从开头读。
     chunk_index: int = -1
+    # 显式正文字符上限（>0 时覆盖按 kind 推导的默认帽，如合成 fact-sheet 1200 字内联）。
+    body_budget: int = 0
 
     @property
     def label(self) -> str:
@@ -125,7 +127,9 @@ class CognitiveHit:
         # 片段无 title：40 字会切掉专名，800 字会把邻条闲聊整段摊开。
         # 入库文档摘录要留表格换行，240 字从开头切会把问到的行切掉。
         ingested = self.kind is CogKind.EPISODE and "【文档" in f"{self.title}{self.summary}"
-        if ingested:
+        if self.body_budget > 0:
+            body_budget = self.body_budget
+        elif ingested:
             body_budget = 3200
         elif self.kind is CogKind.EPISODE:
             body_budget = EPISODE_BODY_BUDGET

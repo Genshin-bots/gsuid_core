@@ -960,17 +960,20 @@ def test_cognition_rendering_and_hub_selection(tmp_path: Path, monkeypatch: pyte
         )
         assert cat_txt.count("<untrusted") == 1 and "章节一" in cat_txt and "章节二" in cat_txt
 
-        # 结构化事实排在对话片段前，单页总字符不超过 2000（整条分页）
+        # 结构化事实排在对话片段前，单页总字符不超过 4000（整条分页），且 buildin_tools 同步登记 read_handle
+        from gsuid_core.ai_core import buildin_tools as _bt
+
+        assert hasattr(_bt, "read_handle") and hasattr(_bt, "list_persisted_outputs")
         big_eps = [
             CognitiveHit(
-                kind=CogKind.EPISODE, id=f"ep_big_{i}", title="", summary="甲" * 340, score=0.9, high_confidence=True
+                kind=CogKind.EPISODE, id=f"ep_big_{i}", title="", summary="甲" * 520, score=0.9, high_confidence=True
             )
-            for i in range(8)
+            for i in range(10)
         ]
         ordered_pages = line_pages([*big_eps, strong_fact])
         assert ordered_pages and ordered_pages[0][0].id == "fact_1"
         assert len(ordered_pages) >= 2 and all(
-            sum(len(h.render_line(i + 1)) for i, h in enumerate(p)) <= 2050 for p in ordered_pages
+            sum(len(h.render_line(i + 1)) for i, h in enumerate(p)) <= 4050 for p in ordered_pages
         )
         # 故事线单页至多让位至少 3 槽给事实/偏好，避免旧故事线占满 OTHER_PAGE=6 挤掉近期事实
         six_threads = [

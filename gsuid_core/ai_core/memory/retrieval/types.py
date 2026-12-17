@@ -20,6 +20,7 @@ class Episode(TypedDict):
     dense_score: NotRequired[float]
     rerank_score: NotRequired[float]
     retraction_note: NotRequired[str]
+    is_chunk: NotRequired[bool]
 
 
 class Entity(TypedDict):

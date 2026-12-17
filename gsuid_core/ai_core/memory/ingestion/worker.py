@@ -31,6 +31,7 @@ from gsuid_core.ai_core.persona_reset.guard import is_scope_frozen
 from gsuid_core.ai_core.memory.database.models import AIMemThread, AIMemEpisode
 
 _WINDOW_IDLE_MIN_RECORDS = 6
+WINDOW_MAX_CHARS = 8000
 _SHUTDOWN_FLUSH_TIMEOUT = 20.0
 _TIMER_INTERVAL = 10.0
 
@@ -40,6 +41,7 @@ class _ScopeWindowBuffer:
 
     def __init__(self) -> None:
         self.records: list[ObservationRecord] = []
+        self.total_chars: int = 0
         self.first_at = time.time()
         self.last_activity = self.first_at
 
@@ -47,6 +49,7 @@ class _ScopeWindowBuffer:
         if not self.records:
             self.first_at = time.time()
         self.records.append(record)
+        self.total_chars += len(record.raw_content)
         self.last_activity = time.time()
 
     def snapshot(self) -> list[ObservationRecord]:
@@ -60,6 +63,8 @@ class _ScopeWindowBuffer:
             return False
         if len(self.records) >= memory_config.window_max_messages:
             return True
+        if len(self.records) >= 2 and self.total_chars >= WINDOW_MAX_CHARS:
+            return True
         if (
             len(self.records) >= _WINDOW_IDLE_MIN_RECORDS
             and (now - self.last_activity) >= memory_config.window_idle_seconds
@@ -70,6 +75,7 @@ class _ScopeWindowBuffer:
     def drain(self) -> list[ObservationRecord]:
         records = self.records
         self.records = []
+        self.total_chars = 0
         self.first_at = time.time()
         self.last_activity = self.first_at
         return records
@@ -80,6 +86,7 @@ class _ScopeWindowBuffer:
             return
         had_newer = bool(self.records)
         self.records = [*records, *self.records]
+        self.total_chars = sum(len(r.raw_content) for r in self.records)
         if not had_newer:
             now = time.time()
             self.first_at = now
@@ -97,25 +104,32 @@ def split_observe_windows(
     idle_seconds: int,
     max_age_seconds: int,
     idle_min_records: int = _WINDOW_IDLE_MIN_RECORDS,
+    max_chars: int = 0,
 ) -> list[list[ObservationRecord]]:
-    """按生产窗口规则切分历史回放：条数 / 静默间隔 / 窗口最长驻留，全部按记录时间戳计算。"""
+    """按生产窗口规则切分历史回放：条数 / 字符预算 / 静默间隔 / 最长驻留，全部按记录时间戳计算。"""
     if not records:
         return []
     ordered = sorted(records, key=lambda item: _aware_ts(item.timestamp))
     windows: list[list[ObservationRecord]] = []
     current: list[ObservationRecord] = []
+    current_chars = 0
     for record in ordered:
+        rec_chars = len(record.raw_content)
         if current:
             gap = (_aware_ts(record.timestamp) - _aware_ts(current[-1].timestamp)).total_seconds()
             age = (_aware_ts(record.timestamp) - _aware_ts(current[0].timestamp)).total_seconds()
+            char_exceeded = max_chars > 0 and len(current) >= 2 and (current_chars + rec_chars) > max_chars
             if (
                 len(current) >= max(1, max_messages)
+                or char_exceeded
                 or (len(current) >= max(1, idle_min_records) and gap >= max(1, idle_seconds))
                 or age >= max(1, max_age_seconds)
             ):
                 windows.append(current)
                 current = []
+                current_chars = 0
         current.append(record)
+        current_chars += rec_chars
     if current:
         windows.append(current)
     return windows

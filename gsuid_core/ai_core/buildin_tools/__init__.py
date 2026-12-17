@@ -254,6 +254,12 @@ from gsuid_core.ai_core.buildin_tools.life_journal import read_life_journal
 # 视频读取工具 - 通道核；有视频且模型声明 video 才露
 from gsuid_core.ai_core.buildin_tools.video_reader import read_video
 
+# 统一句柄读取与产物检索（随 buildin_tools 同步登记，避免 _init_planning 之前主会话缺 read_handle）
+from gsuid_core.ai_core.planning.tool_output_tools import (
+    read_handle,
+    list_persisted_outputs,
+)
+
 # 控制面工具 - 查在途委派（非用户可见通道）
 from gsuid_core.ai_core.buildin_tools.control_tools import check_delegation
 from gsuid_core.ai_core.buildin_tools.memory_period import (
@@ -308,8 +314,10 @@ from gsuid_core.ai_core.buildin_tools.dynamic_tool_discovery import find_tools
 __all__ = [
     # 工具装饰器
     "ai_tools",
-    # 认知检索（主人格唯一「回想」动词）+ RAG 图片检索
+    # 认知检索（主人格唯一「回想」动词）+ 统一句柄读取 + RAG 图片检索
     "search_cognition",
+    "read_handle",
+    "list_persisted_outputs",
     "search_image",
     "recall_session",
     "search_turns",

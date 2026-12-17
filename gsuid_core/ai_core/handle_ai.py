@@ -28,6 +28,7 @@ from gsuid_core.ai_core.thread_view import render_delta
 from gsuid_core.ai_core.relationship import RelationshipView, fetch_relationship, collect_priority_speakers
 from gsuid_core.message_history.link import EventLink
 from gsuid_core.ai_core.content_guard import GuardFlags, annotate_untrusted_message_ex
+from gsuid_core.ai_core.protocol_text import is_silence_marker
 from gsuid_core.ai_core.turn_pipeline import (
     evaluate_budget,
     check_budget_gate,
@@ -593,12 +594,24 @@ async def run_interactive_turn(
                 if _uid_pb:
                     record_agent_engaged(_gid_pb, _uid_pb)
 
+    delivered_parts: list[str] = []
+    if not is_error:
+        for sent in session._run_sent_order:
+            s_clean = sent.strip()
+            if s_clean and not is_silence_marker(s_clean) and s_clean not in delivered_parts:
+                delivered_parts.append(s_clean)
+        if result_text and not is_silence:
+            r_clean = result_text.strip()
+            if r_clean and r_clean not in delivered_parts:
+                delivered_parts.append(r_clean)
+    delivered_text = "\n".join(delivered_parts)
     if settle and session.persona_name:
         hook_ctx.tool_names_called = tuple(session._last_attempt_tool_calls)
         # 入档/蒸馏用的是剥签台词；<reply #n> 只留给出站路由。
         from gsuid_core.ai_core.const import THINKING_TEXT_MAX
 
         hook_ctx.result_text = strip_protocol_tags(result_text).strip()[:200]
+        hook_ctx.delivered_text = strip_protocol_tags(delivered_text).strip() if delivered_text else ""
         _think = session._last_attempt_thinking or ""
         hook_ctx.thinking_text = _think[-THINKING_TEXT_MAX:] if _think else ""
         await _settle_and_fire_after_run(
@@ -616,9 +629,6 @@ async def run_interactive_turn(
             is_error=is_error,
             persona_name=session.persona_name or "",
         )
-    delivered_text = result_text if (result_text and not is_silence and not is_error) else ""
-    if not delivered_text and not is_error and session._run_sent_order:
-        delivered_text = "\n".join(s for s in session._run_sent_order if s.strip())
     return InteractiveTurnResult(
         chat_result,
         result_text,

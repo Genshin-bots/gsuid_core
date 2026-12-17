@@ -123,6 +123,7 @@ def render_cognition_block(
     weak_n = 0
     shown = 0
     ep_shown = 0
+    has_episode_handle = False
     shown_lines: List[str] = []
     has_strong_ep = any(h.kind is CogKind.EPISODE and h.high_confidence for h in hits)
     has_any_strong = any(h.high_confidence for h in hits)
@@ -135,6 +136,8 @@ def render_cognition_block(
             shown += 1
             if hit.kind is CogKind.EPISODE:
                 ep_shown += 1
+                if hit.handle.startswith("episode:"):
+                    has_episode_handle = True
             rendered = hit.render_line(shown)
             lines.append(rendered)
             shown_lines.append(rendered)
@@ -142,6 +145,10 @@ def render_cognition_block(
             weak_n += 1
     if weak_n:
         lines.append(f"（另有 {weak_n} 条弱相关，未展开。）")
+    if has_episode_handle:
+        lines.append(
+            "（长片段预览含 … 且带 episode: 句柄时，若需完整列表、数值或原话细节，请调 read_handle 展开全文。）"
+        )
     if coverage_note:
         # 覆盖度打已剥触发词的问句。原句里的唤醒词结果里本来就没有。
         scored = hint_query if hint_query else query

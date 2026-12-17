@@ -14,6 +14,11 @@ from datetime import datetime, timezone
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.utils import extract_json_from_text
+from gsuid_core.ai_core.memory.prompts import (
+    PromptLang,
+    detect_dialogue_language,
+    get_window_route_prompts,
+)
 from gsuid_core.ai_core.configs.task_kinds import TASK_MEMORY_WINDOW_ROUTER
 
 if TYPE_CHECKING:
@@ -34,19 +39,30 @@ class WindowRouteOutput(TypedDict):
     suspected_bots: NotRequired[list[str]]
 
 
-def format_window_line(index: int, record: "ObservationRecord") -> str:
+def _is_assistant_record(record: "ObservationRecord") -> bool:
+    sid = (record.speaker_id or "").strip().casefold()
+    return record.is_assistant_context or sid.startswith("__assistant_") or sid == "assistant"
+
+
+def format_window_line(index: int, record: "ObservationRecord", *, lang: PromptLang = "zh") -> str:
     ts = record.timestamp.astimezone().strftime("%H:%M")
-    if record.is_assistant_context or record.speaker_id.startswith("__assistant_"):
-        head = f"[#{index} {ts} 助手上下文(禁抽事实)]"
+    if _is_assistant_record(record):
+        ctx_tag = "assistant context (no fact extraction)" if lang == "en" else "助手上下文(禁抽事实)"
+        head = f"[#{index} {ts} {ctx_tag}]"
     else:
         name = record.speaker_name or record.speaker_id
         head = f"[#{index} {ts} {name}({record.speaker_id})]"
     if record.reply_to_msg_id or record.reply_preview:
-        label = "引用助手前文" if record.reply_to_bot else "引用前文"
-        quote = f" -> {label}「{record.reply_preview}」" if record.reply_preview else f" -> {label}"
+        if lang == "en":
+            label = "reply to assistant" if record.reply_to_bot else "reply to"
+            quote = f' -> {label} "{record.reply_preview}"' if record.reply_preview else f" -> {label}"
+        else:
+            label = "引用助手前文" if record.reply_to_bot else "引用前文"
+            quote = f" -> {label}「{record.reply_preview}」" if record.reply_preview else f" -> {label}"
         head += quote
     if record.at_targets:
-        head += f" @{'、'.join(record.at_targets)}"
+        sep = ", " if lang == "en" else "、"
+        head += f" @{sep.join(record.at_targets)}"
     return f"{head}: {record.raw_content}"
 
 
@@ -80,19 +96,23 @@ def _extract_bot_uid(raw: str, allowed_speaker_ids: frozenset[str] | set[str] | 
     return ""
 
 
-def format_thread_cards(threads: list["AIMemThread"], now_ts: float) -> str:
+def format_thread_cards(threads: list["AIMemThread"], now_ts: float, *, lang: PromptLang = "zh") -> str:
     if not threads:
-        return "（无）"
+        return "(none)" if lang == "en" else "（无）"
     lines: list[str] = []
     for i, th in enumerate(threads[:15], start=1):
         when = (
             th.last_at.replace(tzinfo=timezone.utc).timestamp() if th.last_at.tzinfo is None else th.last_at.timestamp()
         )
         hours = max(0.0, (now_ts - when) / 3600)
-        alias = f" (别名: {'/'.join(th.aliases[:3])})" if th.aliases else ""
         summary = " ".join((th.summary or "").split())[:_THREAD_CARD_SUMMARY_LIMIT]
         tail = f" — {summary}" if summary else ""
-        lines.append(f"[T{i}] {th.title or '未命名'}{alias} (上次活跃: {hours:.1f}h前){tail}")
+        if lang == "en":
+            alias = f" (aliases: {'/'.join(th.aliases[:3])})" if th.aliases else ""
+            lines.append(f"[T{i}] {th.title or 'untitled'}{alias} (last active: {hours:.1f}h ago){tail}")
+        else:
+            alias = f" (别名: {'/'.join(th.aliases[:3])})" if th.aliases else ""
+            lines.append(f"[T{i}] {th.title or '未命名'}{alias} (上次活跃: {hours:.1f}h前){tail}")
     return "\n".join(lines)
 
 
@@ -197,7 +217,9 @@ def _parse_output(
 _TRIVIAL_SINGLE_MAX_CHARS = 6
 _CORRECTION_OR_PREF_RE = re.compile(
     r"以后|以后别|不要再|别再|记住|偏好|习惯|称呼|叫我|纠正|取消|不买了|退掉|"
-    r"不是我|没说过|辟谣|澄清|改叫|改用|别用|不要用|禁止|永远|下次"
+    r"不是我|没说过|辟谣|澄清|改叫|改用|别用|不要用|禁止|永远|下次|"
+    r"\b(?:prefer|always|never|from now on|remember|call me|cancel|canceled|cancelled|stop doing)\b",
+    re.IGNORECASE,
 )
 _NOISE_ONLY_RE = re.compile(
     r"^(?:\s*(?:\[图片[^\]]*\]|https?://\S+|[\W_]+|"
@@ -208,7 +230,7 @@ _NOISE_ONLY_RE = re.compile(
 
 def _should_skip_window_router(records: list["ObservationRecord"]) -> bool:
     """全为纯图片/链接/短寒暄，或单条极短无数字无纠错闲聊时跳过 LLM 路由，避免误伤安静私聊事实抽提。"""
-    human = [r for r in records if not (r.is_assistant_context or r.speaker_id.startswith("__assistant_"))]
+    human = [r for r in records if not _is_assistant_record(r)]
     if not human:
         return True
     texts = [(r.raw_content or "").strip() for r in human]
@@ -250,20 +272,19 @@ async def route_window(
     if not get_config_name_for_task("low", TASK_MEMORY_WINDOW_ROUTER):
         return fallback
 
-    from gsuid_core.ai_core.memory.prompts import (
-        WINDOW_ROUTE_USER,
-        WINDOW_ROUTE_SYSTEM,
-    )
+    human_texts = [r.raw_content for r in records if not _is_assistant_record(r)]
+    lang = detect_dialogue_language(human_texts or [r.raw_content for r in records])
+    system_prompt, user_tmpl = get_window_route_prompts(lang)
 
-    dialogue = "\n".join(format_window_line(i, r) for i, r in enumerate(records))
-    prompt = WINDOW_ROUTE_USER.format(
-        thread_cards=format_thread_cards(threads, datetime.now(timezone.utc).timestamp()),
+    dialogue = "\n".join(format_window_line(i, r, lang=lang) for i, r in enumerate(records))
+    prompt = user_tmpl.format(
+        thread_cards=format_thread_cards(threads, datetime.now(timezone.utc).timestamp(), lang=lang),
         dialogue=dialogue,
     )
     try:
         # thinking 模型的 reasoning 也计入 max_tokens，4096 会在复杂窗口被顶爆。
         agent = GsCoreAIAgent(
-            system_prompt=WINDOW_ROUTE_SYSTEM,
+            system_prompt=system_prompt,
             max_tokens=12000,
             create_by="MemWindowRouter",
             task_kind=TASK_MEMORY_WINDOW_ROUTER,
@@ -280,9 +301,7 @@ async def route_window(
         finally:
             agent._session_logger.close()
         speaker_ids = frozenset(
-            r.speaker_id.strip()
-            for r in records
-            if r.speaker_id.strip() and not (r.is_assistant_context or r.speaker_id.startswith("__assistant_"))
+            r.speaker_id.strip() for r in records if r.speaker_id.strip() and not _is_assistant_record(r)
         )
         parsed = _parse_output(
             raw if isinstance(raw, str) else str(raw),

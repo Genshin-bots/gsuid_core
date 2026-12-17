@@ -40,12 +40,26 @@ class KnownStaticModel:
     hf_repo: str
     dim: int
     model_file: str = "model.safetensors"
+    max_length: int = STATIC_MAX_LENGTH
+    dense_score_scale: float = 0.55
 
 
 KNOWN_STATIC_MODELS: tuple[KnownStaticModel, ...] = (
     KnownStaticModel("minishlab/potion-base-8M", "minishlab/potion-base-8M", 256),
-    KnownStaticModel("minishlab/potion-retrieval-32M", "minishlab/potion-retrieval-32M", 512),
+    KnownStaticModel(
+        "minishlab/potion-retrieval-32M",
+        "minishlab/potion-retrieval-32M",
+        512,
+        dense_score_scale=0.70,
+    ),
     KnownStaticModel("minishlab/potion-multilingual-128M", "minishlab/potion-multilingual-128M", 256),
+    KnownStaticModel("minishlab/blink-multilingual-64M", "minishlab/blink-multilingual-64M", 256, max_length=8192),
+    KnownStaticModel(
+        "minishlab/blink-multilingual-64M-int8",
+        "minishlab/blink-multilingual-64M-int8",
+        256,
+        max_length=8192,
+    ),
 )
 
 
@@ -143,8 +157,12 @@ def load_safetensors(path: Path, *, use_mmap: bool = True) -> dict[str, NDArray[
     return tensors
 
 
-def load_static_tokenizer(model_dir: Path) -> tuple[Tokenizer, int | None]:
-    """加载 tokenizer.json（截断至 512，不 padding），并解析 unk_token_id。"""
+def load_static_tokenizer(
+    model_dir: Path,
+    *,
+    max_length: int = STATIC_MAX_LENGTH,
+) -> tuple[Tokenizer, int | None]:
+    """加载 tokenizer.json（按模型 max_length 截断，不 padding），并解析 unk_token_id。"""
     from tokenizers import Tokenizer
 
     tokenizer_path = model_dir / "tokenizer.json"
@@ -152,7 +170,7 @@ def load_static_tokenizer(model_dir: Path) -> tuple[Tokenizer, int | None]:
         raise FileNotFoundError(f"未找到 tokenizer.json: {model_dir}")
 
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
-    tokenizer.enable_truncation(max_length=STATIC_MAX_LENGTH)
+    tokenizer.enable_truncation(max_length=max_length)
     tokenizer.no_padding()
 
     raw_doc = json.loads(tokenizer_path.read_text(encoding="utf-8"))
@@ -185,7 +203,14 @@ def _l2_normalize(matrix: NDArray[np.float32]) -> NDArray[np.float32]:
 class StaticMmapEmbedding:
     """直读 safetensors 的静态嵌入模型，数值输出与 fastembed StaticTextEmbedding 一致。"""
 
-    def __init__(self, model_dir: Path, model_file: str = "model.safetensors", *, use_mmap: bool = True) -> None:
+    def __init__(
+        self,
+        model_dir: Path,
+        model_file: str = "model.safetensors",
+        *,
+        use_mmap: bool = True,
+        max_length: int = STATIC_MAX_LENGTH,
+    ) -> None:
         self._model_dir = model_dir
         self._use_mmap = use_mmap
         tensors = load_safetensors(model_dir / Path(model_file).name, use_mmap=use_mmap)
@@ -194,7 +219,7 @@ class StaticMmapEmbedding:
         self.embeddings: NDArray[np.generic] | None = tensors["embeddings"]
         self.weights: NDArray[np.generic] | None = tensors["weights"] if "weights" in tensors else None
         self.token_mapping: NDArray[np.generic] | None = tensors["mapping"] if "mapping" in tensors else None
-        self.tokenizer, self.unk_token_id = load_static_tokenizer(model_dir)
+        self.tokenizer, self.unk_token_id = load_static_tokenizer(model_dir, max_length=max_length)
 
     def _token_ids(self, documents: Sequence[str]) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
         import numpy as np

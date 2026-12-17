@@ -961,6 +961,10 @@ async def search_tools(
     except Exception as e:
         logger.warning(i18n_t("log.rag.tools_vector_retrieval_skipping", e=e))
 
+    from gsuid_core.ai_core.rag.base import scale_dense_threshold
+
+    eff_threshold = scale_dense_threshold(threshold) if threshold > 0 else None
+
     async def _query_tools():
         # 如果启用 debug，使用大 limit 获取所有工具以便查看分数
         if debug:
@@ -973,7 +977,7 @@ async def search_tools(
             collection_name=TOOLS_COLLECTION_NAME,
             query=list(query_vec),
             limit=recall_limit,
-            score_threshold=threshold if threshold > 0 else None,
+            score_threshold=eff_threshold,
         )
 
     response_points = []
@@ -1013,7 +1017,7 @@ async def search_tools(
         if not isinstance(name, str) or not name:
             continue
         score = float(point.score)
-        if debug and threshold > 0 and score < threshold:
+        if debug and eff_threshold is not None and score < eff_threshold:
             all_scores_info.append(f"{name}={score:.4f}(未达阈值)")
             continue
         # 同一工具的多片只留最高分，避免名字在候选里重复。

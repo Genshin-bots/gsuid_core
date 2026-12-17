@@ -1512,7 +1512,7 @@ async def query_knowledge(
     )
 
     # dense 分支余弦门（方案六）：挡跨域低相关条目（金融问题召回游戏词条等）。
-    # 只门 dense 分支，BM25 精确词命中不受影响；RRF 融合分仍不做余弦硬筛。
+    # 只门 dense 分支，BM25 精确词命中不受影响；刻度缩放由 hybrid_query 统一处理。
     from gsuid_core.ai_core.configs.ai_config import ai_config
 
     _dense_floor = float(ai_config.get_config("knowledge_recall_threshold").data)

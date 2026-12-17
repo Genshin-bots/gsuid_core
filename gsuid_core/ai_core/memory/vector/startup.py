@@ -24,7 +24,7 @@ def _vector_names_for_collection(collection_name: str) -> tuple[str, ...]:
 
 def _extra_keyword_indexes(collection_name: str) -> tuple[str, ...]:
     if collection_name == MEMORY_EPISODES_COLLECTION:
-        return ("speaker_ids", "session_id")
+        return ("speaker_ids", "session_id", "episode_id")
     if collection_name == MEMORY_ENTITIES_COLLECTION:
         return ("entity_kind",)
     if collection_name == MEMORY_EDGES_COLLECTION:

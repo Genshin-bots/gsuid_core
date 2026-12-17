@@ -289,16 +289,22 @@ async def observe(
     if is_self_speech:
         if group_id and group_id in observer_blacklist:
             return
-        if not is_ai_list_allowed("", group_id):
+        dm_target = at_targets[0].strip() if (not group_id and at_targets and at_targets[0].strip()) else ""
+        if not is_ai_list_allowed(dm_target, group_id):
             return
         stripped = content.strip()
         if not stripped or _is_system_or_error_echo(stripped):
             return
+        from gsuid_core.ai_core.mcp.pii import has_credential_form, is_credential_command
+
+        if is_credential_command(stripped) or has_credential_form(stripped):
+            logger.trace(t("log.memory.observer_credential_filtered"))
+            return
         # 群聊助手发言写回本群 scope，私聊助手发言写回对应用户 scope，不再污染全局 self:
         if group_id:
             scope_key = make_scope_key(ScopeType.GROUP, group_id)
-        elif at_targets and at_targets[0].strip():
-            scope_key = make_scope_key(ScopeType.USER_GLOBAL, at_targets[0].strip())
+        elif dm_target:
+            scope_key = make_scope_key(ScopeType.USER_GLOBAL, dm_target)
         elif message_type == "private_msg":
             logger.debug(t("log.memory.observer_skip_dm_assistant_no_target"))
             return
@@ -321,7 +327,7 @@ async def observe(
     if is_scope_frozen(scope_key):
         return
 
-    if not is_self_speech and group_id:
+    if group_id:
         from gsuid_core.ai_core.mcp.pii import mask_pii
 
         content = mask_pii(content)

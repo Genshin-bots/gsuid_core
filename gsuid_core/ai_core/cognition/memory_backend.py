@@ -10,6 +10,7 @@ from dataclasses import field, dataclass
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.cognition.types import (
+    EPISODE_BODY_BUDGET,
     DEFAULT_RECALL_KINDS,
     SPEAKER_RECALL_KINDS,
     CogKind,
@@ -326,6 +327,141 @@ def _append_preference_hits(bag: _HitBag, preferences: Sequence[PreferencePrompt
         )
 
 
+def _find_token_positions(low_text: str, tok: str) -> list[tuple[int, int, str]]:
+    """按词边界查找 token 在原文中的出现位置，避免短数字如 100 误命中 1000。"""
+    key = tok.casefold()
+    if not key:
+        return []
+    if key.isdigit():
+        pat = re.compile(rf"(?<!\d){re.escape(key)}(?!\d)")
+    elif key.isascii() and " " not in key and "-" not in key and len(key) < 8:
+        pat = re.compile(rf"(?<![a-z0-9_]){re.escape(key)}(?![a-z0-9_])")
+    else:
+        pat = re.compile(re.escape(key))
+    out: list[tuple[int, int, str]] = []
+    for match in pat.finditer(low_text):
+        out.append((match.start(), match.end() - match.start(), key))
+        if len(out) >= 12:
+            break
+    return out
+
+
+def _center_excerpt_single_line(text: str, query: str, max_chars: int) -> str:
+    """超长片段按 query 多词共现密度最高的窗口居中裁剪，避免只剩片头寒暄。"""
+    if len(text) <= max_chars:
+        return text
+    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens
+
+    low = text.casefold()
+    toks = list(dict.fromkeys(tok for tok in query_tokens(query) if len(tok) >= 2))
+    hits: list[tuple[int, int, str]] = []
+    for tok in toks[:16]:
+        hits.extend(_find_token_positions(low, tok))
+    if not hits:
+        return text[: max(1, max_chars - 1)] + "…"
+    half_win = max(40, (max_chars - 2) // 2)
+    best_pos = hits[0][0]
+    best_len = hits[0][1]
+    best_score = -1.0
+    for pos, hlen, _ in hits:
+        w_lo = max(0, pos - half_win)
+        w_hi = min(len(text), pos + hlen + half_win)
+        seen_toks = {k for p2, _, k in hits if w_lo <= p2 <= w_hi}
+        score = sum(2.0 if (len(k) >= 5 or any(c.isdigit() for c in k)) else 1.0 for k in seen_toks)
+        if score > best_score:
+            best_score = score
+            best_pos = pos
+            best_len = hlen
+    if best_pos < max_chars // 2 and best_pos + best_len <= max_chars - 1:
+        return text[: max(1, max_chars - 1)] + "…"
+    start = max(0, best_pos - half_win)
+    end = min(len(text), start + max_chars - 2)
+    if end == len(text):
+        start = max(0, end - (max_chars - 1))
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(text) else ""
+    return f"{prefix}{text[start:end].strip()}{suffix}"
+
+
+def _excerpt_episode_for_hit(
+    rendered: str,
+    *,
+    query: str,
+    max_chars: int,
+    speaker_names: Sequence[str],
+) -> tuple[str, bool]:
+    """对超长非文档片段做查询中心窗口摘录，返回 (展示文本, 是否发生裁剪)。"""
+    if "【文档" in rendered or len(rendered) <= max_chars:
+        return rendered, False
+    from gsuid_core.ai_core.memory.retrieval.prompt_render import _excerpt_dialogue_window
+
+    lines = [ln.rstrip() for ln in rendered.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return _center_excerpt_single_line(rendered, query, max_chars), True
+    sp_anchors = frozenset(s.strip() for s in speaker_names if isinstance(s, str) and len(s.strip()) >= 2)
+    # 先留足多行预算选出命中行，若首条命中行本身超长再做字符级居中裁剪。
+    window = _excerpt_dialogue_window(
+        rendered,
+        query=query,
+        speaker_anchors=sp_anchors,
+        fact_anchors=frozenset(),
+        max_chars=max(max_chars * 4, 2400),
+        radius=2,
+    )
+    if len(window) <= max_chars:
+        return window, True
+    win_lines = [ln for ln in window.splitlines() if ln.strip() and ln.strip() != "…"]
+    flat = " ".join(ln.strip() for ln in win_lines) if win_lines else window
+    return _center_excerpt_single_line(flat, query, max_chars), True
+
+
+_MEMORY_BAG_ROUND_QUOTAS: tuple[tuple[CogKind, int], ...] = (
+    (CogKind.PREFERENCE, 2),
+    (CogKind.THREAD, 2),
+    (CogKind.FACT, 4),
+    (CogKind.EPISODE, 4),
+    (CogKind.ENTITY, 2),
+)
+_MEMORY_BAG_KNOWN_KINDS: FrozenSet[CogKind] = frozenset(k for k, _ in _MEMORY_BAG_ROUND_QUOTAS)
+
+
+def _interleave_memory_bag(bag: _HitBag, limit: int) -> _BackendResult:
+    """按语义类型分桶轮转归并，防止大量低分 FACT 在上游截断时饿死高相关 EPISODE。"""
+    if len(bag.ids) <= 1:
+        return bag.result(limit)
+    buckets: dict[CogKind, list[str]] = {}
+    other_ids: list[str] = []
+    for hid in bag.ids:
+        hit = bag.hits[hid]
+        if hit.kind in _MEMORY_BAG_KNOWN_KINDS:
+            buckets.setdefault(hit.kind, []).append(hid)
+        else:
+            other_ids.append(hid)
+    cursors: dict[CogKind, int] = {k: 0 for k in buckets}
+    ordered: list[str] = []
+    while len(ordered) < limit:
+        progressed = False
+        for kind, quota in _MEMORY_BAG_ROUND_QUOTAS:
+            items = buckets[kind] if kind in buckets else None
+            if not items:
+                continue
+            cur = cursors[kind]
+            if cur >= len(items):
+                continue
+            take = min(quota, len(items) - cur, limit - len(ordered))
+            ordered.extend(items[cur : cur + take])
+            cursors[kind] = cur + take
+            progressed = True
+            if len(ordered) >= limit:
+                break
+        if not progressed:
+            break
+    if other_ids and len(ordered) < limit:
+        ordered.extend(other_ids[: limit - len(ordered)])
+    kept_hits = {hid: bag.hits[hid] for hid in ordered}
+    return ordered, kept_hits
+
+
 def _append_episode_hits(
     bag: _HitBag,
     episodes: Sequence[Episode],
@@ -345,6 +481,7 @@ def _append_episode_hits(
         format_episode_display_time,
         _filter_point_lookup_episodes,
     )
+    from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import is_fact_sheet
 
     ep_list = list(episodes)
     is_point = memory_intent == "point_latest" and not looks_like_count_query(search_q)
@@ -372,29 +509,58 @@ def _append_episode_hits(
         raw_id = str(ep["id"]) if "id" in ep else ""
         has_needles = text_has_query_needles(search_q, content)
         dense_sc, rerank_sc = _episode_relevance_scores(ep)
-        sem_score = rerank_sc if rerank_sc is not None else dense_sc
-        if raw_id and raw_id in neighbor_ep_ids and raw_id not in seed_ep_ids:
+        if rerank_sc is not None:
+            cal_sem: float | None = max(0.0, min(1.0, rerank_sc))
+        elif dense_sc is not None:
+            cal_sem = max(0.0, min(1.0, dense_sc))
+        else:
+            cal_sem = None
+        if is_fact_sheet(ep):
+            ep_score = _EPISODE_SEED_SCORE
+        elif raw_id and raw_id in neighbor_ep_ids and raw_id not in seed_ep_ids:
             ep_score = _EPISODE_NEIGHBOR_SCORE
         elif memory_intent in ("timeline_order", "broad_summary"):
             ep_score = _EPISODE_SEED_SCORE
-        elif has_needles or (sem_score is not None and sem_score >= memory_config.memory_relevance_floor):
-            ep_score = _EPISODE_SEED_SCORE
+        elif has_needles:
+            ep_score = (
+                round(max(0.75, min(1.0, 0.55 + 0.45 * cal_sem)), 4) if cal_sem is not None else _EPISODE_SEED_SCORE
+            )
+        elif cal_sem is not None and cal_sem >= memory_config.memory_relevance_floor:
+            ep_score = round(max(0.55, min(0.95, cal_sem)), 4)
         else:
-            ep_score = _EPISODE_WEAK_ANCHOR_SCORE
+            ep_score = (
+                round(min(_EPISODE_WEAK_ANCHOR_SCORE, max(0.10, cal_sem * 0.8)), 4)
+                if cal_sem is not None
+                else _EPISODE_WEAK_ANCHOR_SCORE
+            )
         ep_sk = ep["scope_key"] if "scope_key" in ep else ""
         retract_prefix = ep["retraction_note"] if "retraction_note" in ep and ep["retraction_note"] else ""
         ep_as_of = (
             format_episode_display_time(str(ep["valid_at"]), now=scope.clock_at)[0][:16] if "valid_at" in ep else ""
         )
+        scoped_content = _render_scoped_text(scope, ep_sk, content)
+        ep_is_sheet = is_fact_sheet(ep)
+        raw_budget = 1200 if ep_is_sheet else EPISODE_BODY_BUDGET
+        excerpt_budget = max(80, raw_budget - len(retract_prefix))
+        preview_text, was_truncated = _excerpt_episode_for_hit(
+            scoped_content,
+            query=search_q,
+            max_chars=excerpt_budget,
+            speaker_names=speaker_names,
+        )
+        is_chunk = bool(ep["is_chunk"]) if "is_chunk" in ep else False
+        ep_handle = f"episode:{raw_id}" if ((was_truncated or is_chunk) and raw_id and not ep_is_sheet) else ""
         bag.add(
             CognitiveHit(
                 kind=CogKind.EPISODE,
                 id=f"ep_{ep['id']}" if "id" in ep else f"ep_{i}",
                 title="",
-                summary=f"{retract_prefix}{_render_scoped_text(scope, ep_sk, content)}",
+                summary=f"{retract_prefix}{preview_text}",
                 score=ep_score,
                 as_of=ep_as_of,
+                handle=ep_handle,
                 source="memory",
+                body_budget=1200 if ep_is_sheet else 0,
             )
         )
 
@@ -1111,7 +1277,15 @@ async def _append_thread_hits(
         if tok_hits == 0 and not member_hit:
             continue
         fresh_bonus = 0.03 if th.status == "active" else (0.01 if th.status == "dormant" else 0.0)
-        scored_hits.append((0.72 + min(0.2, tok_hits * 0.06) + (0.12 if member_hit else 0.0) + fresh_bonus, th))
+        maturity_bonus = (
+            (0.08 if th.episode_count >= 2 else 0.0)
+            + (0.06 if th.n_sessions >= 2 else 0.0)
+            + (0.04 if th.milestone_count >= 1 else 0.0)
+            - (0.08 if th.episode_count <= 1 and th.milestone_count == 0 else 0.0)
+        )
+        scored_hits.append(
+            (0.72 + min(0.2, tok_hits * 0.06) + (0.12 if member_hit else 0.0) + fresh_bonus + maturity_bonus, th)
+        )
     scored_hits.sort(key=lambda pair: pair[0], reverse=True)
     cap = 10 if memory_intent in ("broad_summary", "timeline_order") else 6
     direct_picked: list[tuple[float, AIMemThread]] = list(scored_hits[:cap])
@@ -1416,4 +1590,4 @@ async def _search_memory(
         for ent_hit, ent_key in kind_ent_hits:
             bag.add(ent_hit, dedup_key=ent_key)
         _append_entity_hits(bag, ctx.entities, scope, speaker_ids)
-    return bag.result(limit * 2)
+    return _interleave_memory_bag(bag, limit * 2)

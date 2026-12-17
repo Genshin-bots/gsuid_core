@@ -173,7 +173,7 @@ async def _retain_episodes() -> tuple[int, int]:
     """
     from sqlmodel import col, func, select
 
-    from gsuid_core.ai_core.memory.vector.ops import MEMORY_EPISODES_COLLECTION, delete_points_by_ids
+    from gsuid_core.ai_core.memory.vector.ops import delete_episode_vectors_by_ids
     from gsuid_core.utils.database.base_models import async_maker
     from gsuid_core.ai_core.memory.database.models import AIMemEpisode
 
@@ -198,7 +198,7 @@ async def _retain_episodes() -> tuple[int, int]:
                 continue
             ids = [v[0] for v in victims]
             await AIMemEpisode.purge_episodes_by_ids(ids)
-            await delete_points_by_ids(MEMORY_EPISODES_COLLECTION, [v[1] for v in victims])
+            await delete_episode_vectors_by_ids([v[1] for v in victims])
             purged += len(ids)
     return 0, purged
 
@@ -228,6 +228,7 @@ async def _reconcile_dangling_vectors() -> int:
         MEMORY_EPISODES_COLLECTION,
         scroll_point_ids,
         delete_points_by_ids,
+        scroll_episode_point_refs,
     )
     from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemEntity, AIMemEpisode
 
@@ -241,11 +242,19 @@ async def _reconcile_dangling_vectors() -> int:
     for collection, model in targets:
         dangling: list[str] = []
         try:
-            async for page_ids in scroll_point_ids(collection, batch_size=RECONCILE_SCROLL_BATCH):
-                if not page_ids:
-                    continue
-                existing = await _filter_existing_qdrant_ids(model, page_ids)
-                dangling.extend(pid for pid in page_ids if pid not in existing)
+            if collection == MEMORY_EPISODES_COLLECTION:
+                async for page_refs in scroll_episode_point_refs(batch_size=RECONCILE_SCROLL_BATCH):
+                    if not page_refs:
+                        continue
+                    owners = list({owner for _, owner in page_refs})
+                    existing = await _filter_existing_qdrant_ids(model, owners)
+                    dangling.extend(pid for pid, owner in page_refs if owner not in existing)
+            else:
+                async for page_ids in scroll_point_ids(collection, batch_size=RECONCILE_SCROLL_BATCH):
+                    if not page_ids:
+                        continue
+                    existing = await _filter_existing_qdrant_ids(model, page_ids)
+                    dangling.extend(pid for pid in page_ids if pid not in existing)
         except Exception as e:
             logger.warning(i18n_t("log.memory.lifecycle_reconciliation_scan_collection", collection=collection, e=e))
             continue

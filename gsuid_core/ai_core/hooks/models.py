@@ -88,6 +88,8 @@ class AgentHookContext:
     thinking_text: str = ""
     tool_names_called: Tuple[str, ...] = ()
     result_text: str = ""
+    # H08 完整可见回复原文（剥协议标签、未截断），供记忆等套件观察助手发言。
+    delivered_text: str = ""
     # dispatcher 在调用每个 hook 前写入，用于 hint 归属与日志
     current_kit_id: Optional[str] = None
 

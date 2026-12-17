@@ -414,6 +414,15 @@ class AIMemEpisode(SQLModel, table=True):
     )
 
     @classmethod
+    @with_read_session
+    async def get_by_id(cls, session: AsyncSession, episode_id: str) -> Optional["AIMemEpisode"]:
+        eid = (episode_id or "").strip()
+        if not eid:
+            return None
+        stmt = select(cls).where(col(cls.id) == eid).limit(1)
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    @classmethod
     async def create_episode(
         cls,
         scope_key: str,

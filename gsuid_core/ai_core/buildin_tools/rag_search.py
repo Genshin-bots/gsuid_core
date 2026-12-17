@@ -33,7 +33,7 @@ EPISODE_PAGE = 6
 OTHER_PAGE = 6
 THREAD_PER_PAGE = 3
 KNOWLEDGE_CATALOG = 5
-_COGNITION_PAGE_MAX_CHARS = 2000
+_COGNITION_PAGE_MAX_CHARS = 4000
 PREVIEW_LINES = 3
 PREVIEW_LINE_CHARS = 80
 POOL_LIMIT = 96
@@ -140,18 +140,24 @@ def format_knowledge_catalog(rows: list[_CatalogRow], offsets: dict[tuple[str, i
     return wrap_untrusted("knowledge", "\n".join(body_lines))
 
 
-def _line_source(hits: list[CognitiveHit]) -> list[CognitiveHit]:
+def _line_source(hits: list[CognitiveHit]) -> tuple[list[CognitiveHit], list[CognitiveHit]]:
+    """返回 (主层候选, 语义扩展次层候选)。首页只出主层，翻页才进入次层。"""
     pool = [hit for hit in hits if hit.kind is not CogKind.KNOWLEDGE]
     has_strong_ep = any(hit.kind is CogKind.EPISODE and hit.high_confidence for hit in pool)
     has_strong_other = any(hit.kind is not CogKind.EPISODE and hit.high_confidence for hit in pool)
     if not has_strong_ep and not has_strong_other:
-        return pool
-    return [hit for hit in pool if hit.high_confidence or (hit.kind is CogKind.EPISODE and not has_strong_ep)]
+        return pool, []
+    primary = [hit for hit in pool if hit.high_confidence or (hit.kind is CogKind.EPISODE and not has_strong_ep)]
+    secondary = (
+        [hit for hit in pool if hit.kind is CogKind.EPISODE and not hit.high_confidence and hit.score >= 0.4]
+        if has_strong_ep
+        else []
+    )
+    return primary, secondary
 
 
-def line_pages(hits: list[CognitiveHit]) -> list[list[CognitiveHit]]:
+def _paginate_hits(source: list[CognitiveHit]) -> list[list[CognitiveHit]]:
     """结构化事实/偏好在前（≤6，故事线单页至多 3 槽让位事实），片段在后（≤6），按字符上限分页。"""
-    source = _line_source(hits)
     others = [hit for hit in source if hit.kind is not CogKind.EPISODE]
     episodes = [hit for hit in source if hit.kind is CogKind.EPISODE]
     pages: list[list[CognitiveHit]] = []
@@ -195,6 +201,15 @@ def line_pages(hits: list[CognitiveHit]) -> list[list[CognitiveHit]]:
         if not page:
             break
         pages.append(page)
+    return pages
+
+
+def line_pages(hits: list[CognitiveHit]) -> list[list[CognitiveHit]]:
+    """主层分页在前，语义扩展次层片段紧跟在后续页（不混入首页）。"""
+    primary, secondary = _line_source(hits)
+    pages = _paginate_hits(primary)
+    if secondary:
+        pages.extend(_paginate_hits(secondary))
     return pages
 
 
@@ -422,7 +437,7 @@ async def search_cognition(
     entity_kind: Optional[str] = None,
     source_seq: int = 0,
 ) -> str:
-    """回想过往记忆、故事线、手账归档、偏好、知识库与落盘产物（不查外网；知识库与故事线全文用 read_handle）。
+    """回想过往记忆、故事线、手账归档、偏好、知识库与落盘产物（不查外网；知识库/故事线/长片段全文用 read_handle）。
 
     遇到隐含/指代/猜谜式问句时，先把 query 改写成声明式检索词（对象/地点/事件/类别）再查；
     需要按类别跨时间排查（无论几天前还是一年前）可填 entity_kind（location/person/project/item/org/concept/event）；
@@ -520,7 +535,8 @@ async def search_cognition(
             entity_kind=norm_kind,
         )
         _store_pool(ctx.deps.extra, pool_key, hits)
-    page, next_offset = page_at(line_pages(hits), start)
+    all_pages = line_pages(hits)
+    page, next_offset = page_at(all_pages, start)
     from gsuid_core.ai_core.cognition.hub import expand_hub, render_expand_result
 
     # 路径卡和知识目录只跟第一页。后面的页再挂全文，主会话会被同一篇占满。
@@ -563,7 +579,11 @@ async def search_cognition(
     if catalog:
         parts.append(catalog)
     if next_offset is not None:
-        parts.append(f"（还有没展开的片段。下一批把 offset 设为 {next_offset}。）")
+        remaining = max(0, sum(len(p) for p in all_pages) - next_offset)
+        parts.append(
+            f"（另有 {remaining} 条匹配结果未展示；"
+            f"若需计数、盘点全部记录或未找全，请将 offset 设为 {next_offset} 翻页。）"
+        )
     return "\n\n".join(parts) if parts else hits_block
 
 

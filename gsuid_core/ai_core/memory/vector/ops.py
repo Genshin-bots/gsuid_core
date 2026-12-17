@@ -162,6 +162,127 @@ def _scope_filter(scope_keys: str | list[str]) -> Optional[Filter]:
     return Filter(must=[FieldCondition(key="scope_key", match=MatchAny(any=scope_keys))])
 
 
+EPISODE_VECTOR_CHUNK_CHARS: int = 700
+EPISODE_VECTOR_MAX_CHUNKS: int = 24
+_EPISODE_OVERLAP_LINE_MAX: int = 260
+
+
+def _episode_chunk_point_id(episode_id: str, chunk_index: int) -> str:
+    """分块 0 复用 episode_id（兼容单点历史与向量拉取），其余分块用确定性 UUID5。"""
+    if chunk_index <= 0:
+        return episode_id
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"gscore:episode_chunk:{episode_id}:{chunk_index}"))
+
+
+def _split_oversized_line(line: str, max_chars: int) -> list[str]:
+    """单行超长时按空白/标点就近切段，避免在英文单词中间硬截。"""
+    out: list[str] = []
+    pos = 0
+    total = len(line)
+    while pos < total:
+        end = min(total, pos + max_chars)
+        if end < total:
+            cut = max(
+                line.rfind("。", pos + max_chars // 2, end),
+                line.rfind(". ", pos + max_chars // 2, end),
+                line.rfind(" ", pos + max_chars // 2, end),
+            )
+            if cut > pos:
+                end = cut + 1
+        seg = line[pos:end].strip()
+        if seg:
+            out.append(seg)
+        pos = end
+    return out
+
+
+def split_episode_vector_chunks(
+    content: str,
+    *,
+    max_chars: int = EPISODE_VECTOR_CHUNK_CHARS,
+    max_chunks: int = EPISODE_VECTOR_MAX_CHUNKS,
+) -> list[str]:
+    """按话轮行界把长 Episode 切分为聚焦向量子块（短文本原样返回单块）。"""
+    text = (content or "").strip()
+    if not text or max_chars <= 0 or len(text) <= max_chars:
+        return [text] if text else [""]
+
+    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    units: list[str] = []
+    for ln in raw_lines:
+        if len(ln) <= max_chars:
+            units.append(ln)
+        else:
+            units.extend(_split_oversized_line(ln, max_chars))
+
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for unit in units:
+        add_len = len(unit) + (1 if cur else 0)
+        if len(chunks) < max_chunks - 1 and cur and cur_len + add_len > max_chars:
+            chunks.append("\n".join(cur))
+            if len(chunks) >= max_chunks - 1:
+                cur = [unit]
+                cur_len = len(unit)
+                continue
+            prev_tail = cur[-1]
+            if len(prev_tail) <= _EPISODE_OVERLAP_LINE_MAX and len(prev_tail) + 1 + len(unit) <= max_chars:
+                cur = [prev_tail, unit]
+                cur_len = len(prev_tail) + 1 + len(unit)
+            else:
+                cur = [unit]
+                cur_len = len(unit)
+        else:
+            if len(chunks) >= max_chunks - 1 and cur_len >= max_chars * 2:
+                break
+            cur.append(unit)
+            cur_len += add_len
+    if cur:
+        tail_text = "\n".join(cur)
+        if len(chunks) >= max_chunks - 1:
+            chunks.append(tail_text[: max_chars * 2])
+        else:
+            chunks.append(tail_text)
+    return chunks or [text]
+
+
+def _expand_episode_chunks(episodes_data: Sequence[Mapping[str, object]]) -> list[tuple[str, str, dict[str, object]]]:
+    """把每条 Episode 展开为待写入的 (point_id, chunk_text, payload) 列表。"""
+    expanded: list[tuple[str, str, dict[str, object]]] = []
+    for d in episodes_data:
+        ep_id = str(d["episode_id"])
+        content = str(d["content"])
+        chunks = split_episode_vector_chunks(content)
+        total = len(chunks)
+        for idx, chunk_text in enumerate(chunks):
+            pid = _episode_chunk_point_id(ep_id, idx)
+            payload = _episode_payload(d, content_override=chunk_text, chunk_index=idx, chunk_total=total)
+            expanded.append((pid, chunk_text, payload))
+    return expanded
+
+
+async def _build_episode_points(episodes_data: Sequence[Mapping[str, object]]) -> list[PointStruct]:
+    """展开分块并在写锁外计算 dense + sparse 向量，构造待写入 Qdrant 的 PointStruct 列表。"""
+    expanded = _expand_episode_chunks(episodes_data)
+    if not expanded:
+        return []
+    texts = [chunk_text for _, chunk_text, _ in expanded]
+    dense_vectors = await _embed_batch_async(texts)
+    sparse_vectors = await sparse_embed_batch_async(texts)
+    points: list[PointStruct] = []
+    for i, (pid, _, payload) in enumerate(expanded):
+        sv = sparse_vectors[i]
+        points.append(
+            PointStruct(
+                id=pid,
+                vector={"dense": dense_vectors[i]} if sv is None else {"dense": dense_vectors[i], "sparse": sv},
+                payload=payload,
+            )
+        )
+    return points
+
+
 async def upsert_episode_vector(
     episode_id: str,
     content: str,
@@ -177,58 +298,42 @@ async def upsert_episode_vector(
     if client is None:
         return
 
-    # 1. 锁外计算 Embedding (CPU耗时操作，使用线程池避免阻塞事件循环)
-    vector = await _embed_async(content)
-    sparse_vector = await sparse_embed_single(content)
-
-    # 2. 锁内写入 (防止并发破坏索引长度同步)
-    async with _QDRANT_LOCKS[MEMORY_EPISODES_COLLECTION]:
-        try:
-            payload: dict[str, object] = {
+    # 1. 锁外计算 Embedding（失败直接上抛，避免误报为 Qdrant 写失败）
+    points = await _build_episode_points(
+        [
+            {
+                "episode_id": episode_id,
                 "content": content,
                 "scope_key": scope_key,
                 "valid_at_ts": valid_at_ts,
                 "speaker_ids": speaker_ids,
+                "session_id": session_id,
                 "turn_index": turn_index,
+                "thread_id": thread_id,
             }
-            if session_id:
-                payload["session_id"] = session_id
-            if thread_id:
-                payload["thread_id"] = thread_id
-            point = PointStruct(
-                id=episode_id,
-                vector={"dense": vector} if sparse_vector is None else {"dense": vector, "sparse": sparse_vector},
-                payload=payload,
-            )
-            await client.upsert(
-                collection_name=MEMORY_EPISODES_COLLECTION,
-                points=[point],
-            )
+        ]
+    )
+    if not points:
+        return
+
+    # 2. 锁内写入 Qdrant
+    async with _QDRANT_LOCKS[MEMORY_EPISODES_COLLECTION]:
+        try:
+            await _upsert_locked(MEMORY_EPISODES_COLLECTION, points)
         except Exception as e:
             logger.error(t("log.memory.qdrant_write_episode", e=e))
 
 
-async def upsert_episode_vectors_batch(episodes_data: list[dict]):
-    """批量写入 Episode 向量到 Qdrant。"""
+async def upsert_episode_vectors_batch(episodes_data: Sequence[Mapping[str, object]]):
+    """批量写入 Episode 向量到 Qdrant（长片段按话轮子块建多点索引，短片段保持单点）。"""
     from gsuid_core.ai_core.rag.base import client
 
     if client is None or not episodes_data:
         return
 
-    texts = [str(d["content"]) for d in episodes_data]
-    dense_vectors = await _embed_batch_async(texts)
-    sparse_vectors = await sparse_embed_batch_async(texts)
-
-    points = []
-    for i, d in enumerate(episodes_data):
-        sv = sparse_vectors[i]
-        points.append(
-            PointStruct(
-                id=d["episode_id"],
-                vector={"dense": dense_vectors[i]} if sv is None else {"dense": dense_vectors[i], "sparse": sv},
-                payload=_episode_payload(d),
-            )
-        )
+    points = await _build_episode_points(episodes_data)
+    if not points:
+        return
 
     async with _QDRANT_LOCKS[MEMORY_EPISODES_COLLECTION]:
         try:
@@ -238,10 +343,19 @@ async def upsert_episode_vectors_batch(episodes_data: list[dict]):
             raise
 
 
-def _episode_payload(d: dict[str, object]) -> dict[str, object]:
+def _episode_payload(
+    d: Mapping[str, object],
+    *,
+    content_override: str | None = None,
+    chunk_index: int = 0,
+    chunk_total: int = 1,
+) -> dict[str, object]:
     speakers = d["speaker_ids"] if "speaker_ids" in d and isinstance(d["speaker_ids"], list) else []
     payload: dict[str, object] = {
-        "content": d["content"],
+        "episode_id": str(d["episode_id"]),
+        "chunk_index": chunk_index,
+        "chunk_total": chunk_total,
+        "content": content_override if content_override is not None else d["content"],
         "scope_key": d["scope_key"],
         "valid_at_ts": d["valid_at_ts"],
         "speaker_ids": speakers,
@@ -729,18 +843,27 @@ async def _hybrid_search_episodes(
     extra_must: list[Condition] = []
     if speaker_id:
         extra_must.append(FieldCondition(key="speaker_ids", match=MatchValue(value=speaker_id)))
+    # 多子块索引时过采样后按父 episode_id 去重，保证不同片段不被同一长片段的多块挤出。
+    fetch_k = max(top_k * 2, top_k + 8)
     results = await _hybrid_search_impl(
         MEMORY_EPISODES_COLLECTION,
         query,
         scope_keys,
-        top_k,
+        fetch_k,
         score_threshold=score_threshold,
         ts_range=ts_range,
         session_ids=session_ids,
         extra_must=extra_must or None,
     )
     episodes: list["Episode"] = []
+    seen_ep_ids: set[str] = set()
+    need_head: list[tuple[int, str]] = []
     for r in results:
+        raw_parent = r["episode_id"] if "episode_id" in r else None
+        ep_id = str(raw_parent).strip() if isinstance(raw_parent, str) and raw_parent.strip() else str(r["id"])
+        if ep_id in seen_ep_ids:
+            continue
+        seen_ep_ids.add(ep_id)
         # valid_at_ts 是存储的时间戳，需要转换为字符串格式
         valid_at_ts = r["valid_at_ts"] if "valid_at_ts" in r else None
         if isinstance(valid_at_ts, (int, float)):
@@ -750,12 +873,18 @@ async def _hybrid_search_episodes(
         else:
             valid_at_str = ""
         ep: Episode = {
-            "id": str(r["id"]),
+            "id": ep_id,
             "content": r["content"] if "content" in r and isinstance(r["content"], str) else "",
             "valid_at": valid_at_str,
             "scope_key": r["scope_key"] if "scope_key" in r and isinstance(r["scope_key"], str) else "",
             "embedding": [],
         }
+        raw_total = r["chunk_total"] if "chunk_total" in r else None
+        if isinstance(raw_total, int) and raw_total > 1:
+            ep["is_chunk"] = True
+        raw_chunk_idx = r["chunk_index"] if "chunk_index" in r else None
+        if isinstance(raw_chunk_idx, int) and raw_chunk_idx > 0 and ep_id:
+            need_head.append((len(episodes), ep_id))
         raw_score = r["score"] if "score" in r else None
         if isinstance(raw_score, (int, float)):
             ep["score"] = float(raw_score)
@@ -772,7 +901,59 @@ async def _hybrid_search_episodes(
         if isinstance(spks, list):
             ep["speaker_ids"] = [str(s) for s in spks if s is not None]
         episodes.append(ep)
+        if len(episodes) >= top_k:
+            break
+    if need_head:
+        await _attach_chunk_opening_context(episodes, need_head)
     return episodes
+
+
+_CHUNK_HEAD_ANCHOR_CHARS = 240
+
+
+async def _attach_chunk_opening_context(
+    episodes: list["Episode"],
+    need_head: Sequence[tuple[int, str]],
+) -> None:
+    """命中非首子块时批量取回 chunk 0 开场锚点，避免后段助手长文遮蔽开头用户前提。"""
+    from gsuid_core.ai_core.rag.base import client
+
+    if client is None or not need_head:
+        return
+    ids = list(dict.fromkeys(ep_id for _, ep_id in need_head if _is_valid_qdrant_point_id(ep_id)))
+    if not ids:
+        return
+    try:
+        records = await client.retrieve(
+            collection_name=MEMORY_EPISODES_COLLECTION,
+            ids=ids,
+            with_payload=True,
+            with_vectors=False,
+        )
+    except _QDRANT_WRITE_ERRORS as e:
+        logger.warning(t("log.memory.qdrant_retrieve_hot_episode_fail", e=e))
+        return
+    head_by_id: dict[str, str] = {}
+    for rec in records:
+        if rec.payload is None:
+            continue
+        raw = rec.payload["content"] if "content" in rec.payload else ""
+        if isinstance(raw, str) and raw.strip():
+            head_by_id[str(rec.id)] = raw.strip()
+    if not head_by_id:
+        return
+    for idx, ep_id in need_head:
+        if ep_id not in head_by_id:
+            continue
+        head_full = head_by_id[ep_id]
+        body = episodes[idx]["content"] or ""
+        first_line = head_full.splitlines()[0].strip() if head_full else ""
+        head_snippet = (
+            first_line[:_CHUNK_HEAD_ANCHOR_CHARS] if len(first_line) >= 40 else head_full[:_CHUNK_HEAD_ANCHOR_CHARS]
+        ).strip()
+        if not head_snippet or head_snippet[:48] in body:
+            continue
+        episodes[idx]["content"] = f"{head_snippet}\n…\n{body}" if body else head_snippet
 
 
 def _r_str(data: Mapping[str, object], key: str) -> str:
@@ -824,8 +1005,8 @@ async def search_entities_dense_cosine(
     top_k: int = 5,
     score_threshold: float = 0.0,
 ) -> list["Entity"]:
-    """纯稠密余弦检索 Entity（直查 ``name_dense``，返回真实余弦分用于实体去重）。"""
-    from gsuid_core.ai_core.rag.base import client
+    """纯稠密余弦检索 Entity（直查 ``name_dense``，返回校准后余弦分用于实体去重）。"""
+    from gsuid_core.ai_core.rag.base import client, calibrate_dense_score
 
     if client is None or not scope_keys or not query.strip():
         return []
@@ -839,7 +1020,10 @@ async def search_entities_dense_cosine(
         query_filter=_scope_filter(scope_keys),
         dense_score_threshold=score_threshold if score_threshold > 0 else None,
     )
-    return [_entity_from_payload(str(p.id), p.payload or {}, float(p.score), include_meta=True) for p in points]
+    return [
+        _entity_from_payload(str(p.id), p.payload or {}, calibrate_dense_score(float(p.score)), include_meta=True)
+        for p in points
+    ]
 
 
 async def _hybrid_search_entities(
@@ -989,11 +1173,10 @@ async def _hybrid_search_impl(
 ) -> list[dict[str, object]]:
     """Qdrant Hybrid Search 实现：Dense + Sparse(BM25) 原生 RRF 融合
 
-    检索机制（RRF 融合 / 稀疏降级纯 dense / 结构异常·索引崩溃降级空结果）统一走
-    ``rag.hybrid.hybrid_query``。本函数仅负责 scope 过滤、嵌入、阈值后筛与 dict 映射。
-    ``score_threshold`` 是对融合分的**后置过滤**（保持原语义），不下推到 dense 分支。
+    检索机制统一走 ``rag.hybrid.hybrid_query``（dense 分支按模型刻度下推 ``score_threshold``）；
+    返回项中的 ``dense_score`` 已按当前嵌入模型刻度校准回标准 ``[0, 1]`` 区间。
     """
-    from gsuid_core.ai_core.rag.base import client
+    from gsuid_core.ai_core.rag.base import client, calibrate_dense_score
 
     # AI 未初始化（client/provider 同生命周期一起置位）时直接返回，避免 _embed_async 因
     # provider 未就绪抛 RuntimeError（保持原 `client is None → []` 语义）。
@@ -1025,7 +1208,7 @@ async def _hybrid_search_impl(
         must.extend(extra_conds)
         scope_filter = Filter(must=must or None, should=should_conds)
 
-    # 混合 RRF 时顺带取回 dense 向量以还原原始余弦分，避免 RRF 名次分污染相关度门。
+    # 混合 RRF 时顺带取回 dense 向量以还原并校准余弦分，避免 RRF 名次分与静态模型刻度污染相关度门。
     use_pure_dense = query_sparse is None
     points = await hybrid_query(
         collection_name,
@@ -1041,11 +1224,11 @@ async def _hybrid_search_impl(
     for r in points:
         row: dict[str, object] = {"id": r.id, "score": r.score, **(r.payload or {})}
         if use_pure_dense:
-            row["dense_score"] = float(r.score)
+            row["dense_score"] = calibrate_dense_score(float(r.score))
         else:
             vec = _dense_from_point_vector(r.vector, dense_vector_name)
             if vec:
-                row["dense_score"] = round(_cosine_sim(query_dense, vec), 6)
+                row["dense_score"] = calibrate_dense_score(round(_cosine_sim(query_dense, vec), 6))
         results.append(row)
     return results
 
@@ -1229,6 +1412,71 @@ async def scroll_point_ids(collection_name: str, batch_size: int = 500):
             yield [str(r.id) for r in records]
         if offset is None:
             return
+
+
+async def scroll_episode_point_refs(batch_size: int = 500):
+    """分页返回 memory_episodes 的 (point_id, owner_episode_id)，兼容多子块与历史单点。"""
+    from gsuid_core.ai_core.rag.base import client
+
+    if client is None:
+        return
+
+    offset = None
+    while True:
+        try:
+            records, offset = await client.scroll(
+                collection_name=MEMORY_EPISODES_COLLECTION,
+                limit=batch_size,
+                offset=offset,
+                with_payload=["episode_id"],
+                with_vectors=False,
+            )
+        except Exception as e:
+            logger.warning(
+                t("log.memory.qdrant_scroll_collection_name", collection_name=MEMORY_EPISODES_COLLECTION, e=e)
+            )
+            return
+        if records:
+            page: list[tuple[str, str]] = []
+            for r in records:
+                pid = str(r.id)
+                owner = pid
+                if r.payload and "episode_id" in r.payload and isinstance(r.payload["episode_id"], str):
+                    val = r.payload["episode_id"].strip()
+                    if val:
+                        owner = val
+                page.append((pid, owner))
+            yield page
+        if offset is None:
+            return
+
+
+async def delete_episode_vectors_by_ids(episode_ids: list[str]) -> int:
+    """按父 episode_id 删除全部子块及历史单点向量。"""
+    from gsuid_core.ai_core.rag.base import client
+
+    if client is None or not episode_ids:
+        return 0
+    valid = [eid for eid in episode_ids if eid]
+    if not valid:
+        return 0
+    async with _QDRANT_LOCKS[MEMORY_EPISODES_COLLECTION]:
+        deleted = await delete_points_by_ids(MEMORY_EPISODES_COLLECTION, valid)
+        try:
+            await client.delete(
+                collection_name=MEMORY_EPISODES_COLLECTION,
+                points_selector=Filter(must=[FieldCondition(key="episode_id", match=MatchAny(any=valid))]),
+            )
+        except Exception as e:
+            logger.warning(
+                t(
+                    "log.memory.qdrant_collection_name_delete_fail",
+                    collection_name=MEMORY_EPISODES_COLLECTION,
+                    p0=len(valid),
+                    e=e,
+                )
+            )
+    return deleted
 
 
 async def delete_points_by_ids(collection_name: str, point_ids: list[str]) -> int:

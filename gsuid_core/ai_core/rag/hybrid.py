@@ -66,11 +66,17 @@ async def hybrid_query(
     Returns:
         原始 ``ScoredPoint`` 列表；client 未就绪或降级时返回 ``[]``。
     """
-    from gsuid_core.ai_core.rag.base import client
+    from gsuid_core.ai_core.rag.base import client, scale_dense_threshold
     from gsuid_core.ai_core.rag.collection_migration import is_vector_structure_error
 
     if client is None:
         return []
+
+    eff_dense_threshold = (
+        scale_dense_threshold(dense_score_threshold)
+        if dense_score_threshold is not None and dense_score_threshold > 0
+        else dense_score_threshold
+    )
 
     # 纯 dense：无稀疏向量且无额外召回分支时，单路 dense 查询（命名向量需指定 using）。
     use_pure_dense = query_sparse is None and not extra_prefetch
@@ -83,7 +89,7 @@ async def hybrid_query(
                 using=dense_using,
                 query_filter=query_filter,
                 limit=limit,
-                score_threshold=dense_score_threshold,
+                score_threshold=eff_dense_threshold,
                 with_payload=with_payload,
                 with_vectors=with_vectors,
             )
@@ -93,7 +99,7 @@ async def hybrid_query(
                     query=query_dense,
                     using=dense_using,
                     filter=query_filter,
-                    score_threshold=dense_score_threshold,
+                    score_threshold=eff_dense_threshold,
                     limit=limit * prefetch_multiplier,
                 )
             ]

@@ -67,6 +67,11 @@ class EmbeddingProvider(ABC):
         return 512
 
     @property
+    def dense_score_scale(self) -> float:
+        """余弦分数相对默认各向异性模型（BGE）的刻度比；各向同性静态模型按模型规格校准。"""
+        return 1.0
+
+    @property
     def supported_modalities(self) -> set["EmbeddingModality"]:
         """对外声明本 provider 支持的模态，默认仅文本。
 

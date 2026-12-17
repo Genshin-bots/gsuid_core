@@ -304,6 +304,47 @@ def get_dimension() -> int:
     return DEFAULT_DIMENSION
 
 
+# 检索门槛（<=0.85）按线性刻度缩放，高分段（>0.85，如实体去重 0.92）平滑映回 [pivot, 1.0] 防误合并与饱和。
+_DENSE_CALIBRATION_PIVOT: Final[float] = 0.85
+
+
+def get_dense_score_scale() -> float:
+    """当前嵌入模型相对默认各向异性模型（BGE）的余弦刻度比；未初始化时返回 1.0。"""
+    if embedding_provider is not None:
+        scale = embedding_provider.dense_score_scale
+        if 0.0 < scale <= 1.0:
+            return scale
+    return 1.0
+
+
+def scale_dense_threshold(threshold: float) -> float:
+    """按当前嵌入模型余弦刻度映射稠密门槛（与 calibrate_dense_score 互为 [0, 1] 严格反函数）。"""
+    if threshold <= 0.0:
+        return threshold
+    scale = get_dense_score_scale()
+    if scale >= 1.0:
+        return round(threshold, 4)
+    clamped = min(1.0, threshold)
+    if clamped <= _DENSE_CALIBRATION_PIVOT:
+        return round(clamped * scale, 4)
+    raw_pivot = _DENSE_CALIBRATION_PIVOT * scale
+    tail_ratio = (clamped - _DENSE_CALIBRATION_PIVOT) / (1.0 - _DENSE_CALIBRATION_PIVOT)
+    return round(raw_pivot + tail_ratio * (1.0 - raw_pivot), 4)
+
+
+def calibrate_dense_score(score: float) -> float:
+    """将原始稠密余弦分严格单调映射回标准 [0, 1] 区间，保留高分排序区分度。"""
+    scale = get_dense_score_scale()
+    if scale >= 1.0:
+        return score
+    clamped = max(0.0, min(1.0, score))
+    raw_pivot = _DENSE_CALIBRATION_PIVOT * scale
+    if clamped <= raw_pivot:
+        return round(clamped / scale, 6)
+    tail_ratio = (clamped - raw_pivot) / (1.0 - raw_pivot)
+    return round(_DENSE_CALIBRATION_PIVOT + tail_ratio * (1.0 - _DENSE_CALIBRATION_PIVOT), 6)
+
+
 def get_strict_dimension() -> int:
     """严格获取当前嵌入维度；未知时直接报错，禁止创建错误维度 Collection。"""
     if embedding_provider is None:

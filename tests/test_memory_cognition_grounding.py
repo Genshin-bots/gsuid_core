@@ -2007,4 +2007,482 @@ def test_period_overview_thread_handle_milestones_and_backfill(tmp_path: Path, m
             )
             assert len(fb_map["th_hot_starve"]) == 2 and len(fb_map["th_cold_starve"]) == 2
 
+            # 7) P0 防 FACT 饿死 EPISODE 分桶归并 + 长片段居中摘录 + episode:<id> 句柄与隐私 ACL
+            from gsuid_core.ai_core.cognition.types import CogKind as _CK, CogScope as _CS, CognitiveHit as _CH
+            from gsuid_core.ai_core.cognition.memory_backend import (
+                _HitBag as _HB,
+                _append_episode_hits,
+                _interleave_memory_bag,
+            )
+
+            starve_bag = _HB()
+            for i in range(120):
+                starve_bag.add(_CH(kind=_CK.FACT, id=f"fact_{i}", title=f"事实{i}", summary="", score=0.7))
+            for i in range(6):
+                starve_bag.add(_CH(kind=_CK.EPISODE, id=f"ep_{i}", title="", summary=f"片段{i}", score=0.8))
+            interleaved_ids, interleaved_hits = _interleave_memory_bag(starve_bag, 96)
+            kept_eps = [hid for hid in interleaved_ids if interleaved_hits[hid].kind is _CK.EPISODE]
+            assert len(kept_eps) == 6 and interleaved_ids[:6].count("ep_0") <= 1
+
+            long_dialogue = (
+                "测试用户A(100000001): " + ("无关寒暄铺垫。" * 180) + "\n"
+                "测试用户A(100000001): 本次实验关键代号 ALPHA-7788，一共测试了 4 套模型方案。\n"
+                "测试用户A(100000001): " + ("后续杂谈收尾。" * 180)
+            )
+            short_dialogue = "测试用户A(100000001): 简短记录 ALPHA-7788。"
+            ep_bag = _HB()
+            _append_episode_hits(
+                ep_bag,
+                [
+                    _episode("ep_long_1", long_dialogue, "user_global:100000001", score=0.85),
+                    _episode("ep_short_1", short_dialogue, "user_global:100000001", score=0.85),
+                ],
+                _CS(user_id="100000001", group_id=None),
+                "ALPHA-7788 模型方案",
+                "point_latest",
+                {"ep_long_1", "ep_short_1"},
+                set(),
+            )
+            long_hit = ep_bag.hits["ep_ep_long_1"]
+            short_hit = ep_bag.hits["ep_ep_short_1"]
+            assert "ALPHA-7788" in long_hit.summary and long_hit.handle == "episode:ep_long_1"
+            assert "read_handle('episode:ep_long_1')" in long_hit.render_line(1)
+            assert short_hit.handle == ""
+
+            async with maker() as session:
+                session.add_all(
+                    [
+                        AIMemEpisode(
+                            id="ep_dm_priv",
+                            scope_key="user_global:100000001",
+                            content=long_dialogue,
+                            speaker_ids=["100000001"],
+                            valid_at=now - timedelta(days=1),
+                            qdrant_id="ep_dm_priv",
+                        ),
+                        AIMemEpisode(
+                            id="ep_grp_mix",
+                            scope_key="group:200000001",
+                            content=(
+                                "测试用户A(100000001): 我提交了第一版测试方案。\n"
+                                "测试用户B(100000002): 我这边记录了绝密私事B。"
+                            ),
+                            speaker_ids=["100000001", "100000002"],
+                            valid_at=now - timedelta(days=1),
+                            qdrant_id="ep_grp_mix",
+                        ),
+                    ]
+                )
+                await session.commit()
+            dm_self_ep = await read_handle(
+                make_run_ctx(ev=ev_dm_u1), handle_id="episode:ep_dm_priv", query="ALPHA-7788"
+            )
+            assert "ALPHA-7788" in dm_self_ep and "4 套模型方案" in dm_self_ep
+            assert "无权限读取" in await read_handle(make_run_ctx(ev=ev_dm_u9), handle_id="episode:ep_dm_priv")
+            assert "无权限读取" in await read_handle(make_run_ctx(ev=ev_g1), handle_id="episode:ep_dm_priv")
+            grp_same_ep = await read_handle(make_run_ctx(ev=ev_g1), handle_id="episode:ep_grp_mix")
+            assert "第一版测试方案" in grp_same_ep and "绝密私事B" in grp_same_ep
+            assert "无权限读取" in await read_handle(make_run_ctx(ev=ev_g2), handle_id="episode:ep_grp_mix")
+            dm_mix_ep = await read_handle(make_run_ctx(ev=ev_dm_u1), handle_id="episode:ep_grp_mix")
+            assert "第一版测试方案" in dm_mix_ep and "绝密私事B" not in dm_mix_ep
+            dm_nonpart_ep = await read_handle(make_run_ctx(ev=ev_dm_u9), handle_id="episode:ep_grp_mix")
+            assert "句柄不存在" in dm_nonpart_ep or "无权限读取" in dm_nonpart_ep
+
+            # 8) 中/英双套记忆摄入 Prompt 路由与格式化契约
+            from gsuid_core.ai_core.memory.prompts import (
+                get_algebra_prompts,
+                detect_dialogue_language,
+                get_window_route_prompts,
+            )
+            from gsuid_core.ai_core.memory.ingestion.window_router import format_window_line, format_thread_cards
+
+            assert detect_dialogue_language(["今天把 FastAPI 接口联调完了"]) == "zh"
+            assert detect_dialogue_language(["We finished the Python benchmark yesterday afternoon."]) == "en"
+            assert detect_dialogue_language(["ok"]) == "zh"
+            wr_sys_en, wr_usr_en = get_window_route_prompts("en")
+            al_sys_en, al_usr_en = get_algebra_prompts("en")
+            assert "English" in wr_sys_en and "English" in al_sys_en
+            assert "[Window Dialogue]" in wr_usr_en.format(thread_cards="(none)", dialogue="line0")
+            assert "[Known Edges]" in al_usr_en.format(
+                reference_date="2026-06-01", thread_card="(none)", known_edges="(none)", dialogue="line0"
+            )
+            from gsuid_core.ai_core.memory.observer import ObservationRecord
+
+            asst_rec = ObservationRecord(
+                raw_content="Suggested three options.",
+                speaker_id="__assistant_eval",
+                group_id=None,
+                scope_key="user_global:100000001",
+                timestamp=now,
+                message_type="private_msg",
+                is_assistant_context=True,
+            )
+            assert "assistant context (no fact extraction)" in format_window_line(0, asst_rec, lang="en")
+            assert format_thread_cards([], now.timestamp(), lang="en") == "(none)"
+
+            # 9) 窗口字符预算切窗 + episode: 句柄展开提示 + 故事线成熟度加权排序
+            from gsuid_core.ai_core.cognition.render import render_cognition_block
+            from gsuid_core.ai_core.memory.ingestion.worker import _ScopeWindowBuffer, split_observe_windows
+
+            long_recs = [
+                ObservationRecord(
+                    raw_content="A" * 1800,
+                    speaker_id="100000001",
+                    group_id=None,
+                    scope_key="user_global:100000001",
+                    timestamp=now + timedelta(seconds=i),
+                    message_type="private_msg",
+                )
+                for i in range(4)
+            ]
+            split_wins = split_observe_windows(
+                long_recs, max_messages=50, idle_seconds=480, max_age_seconds=3600, max_chars=4000
+            )
+            assert len(split_wins) == 2 and [len(w) for w in split_wins] == [2, 2]
+            buf = _ScopeWindowBuffer()
+            for idx in range(5):
+                buf.push(
+                    ObservationRecord(
+                        raw_content="B" * 2000,
+                        speaker_id="100000001",
+                        group_id=None,
+                        scope_key="user_global:100000001",
+                        timestamp=now + timedelta(seconds=idx),
+                        message_type="private_msg",
+                    )
+                )
+            assert buf.should_flush(now.timestamp()) is True
+            buf.drain()
+            assert buf.total_chars == 0
+
+            rendered_ep_hint = render_cognition_block("ALPHA-7788", [long_hit])
+            assert "episode: 句柄" in rendered_ep_hint and "read_handle" in rendered_ep_hint
+            assert "episode: 句柄" not in render_cognition_block("ALPHA-7788", [short_hit])
+
+            async with maker() as session:
+                session.add_all(
+                    [
+                        AIMemThread(
+                            id="th_micro_only",
+                            scope_key="group:200000001",
+                            title="测试专题单次微线",
+                            summary="单次聊到测试专题",
+                            status="active",
+                            episode_count=1,
+                            n_sessions=1,
+                            milestone_count=0,
+                            first_at=now - timedelta(days=1),
+                            last_at=now - timedelta(days=1),
+                            participant_uids_json='["100000001"]',
+                            qdrant_id="",
+                        ),
+                        AIMemThread(
+                            id="th_mature_main",
+                            scope_key="group:200000001",
+                            title="测试专题持续主线",
+                            summary="跨多次推进测试专题",
+                            status="active",
+                            episode_count=5,
+                            n_sessions=3,
+                            milestone_count=2,
+                            first_at=now - timedelta(days=20),
+                            last_at=now - timedelta(days=2),
+                            participant_uids_json='["100000001"]',
+                            qdrant_id="",
+                        ),
+                    ]
+                )
+                await session.commit()
+            th_rank_bag = _HB()
+            await _append_thread_hits(
+                th_rank_bag,
+                scope=_CS(user_id="100000001", group_id="200000001"),
+                search_q="测试专题",
+                matched_member_uids=set(),
+            )
+            assert th_rank_bag.ids[0] == "thread_th_mature_main"
+
+            # 10) Episode 长片段向量子块切分、严格上限、静态模型刻度校准、回溯窗口与 blink-64M-int8 8192 规格
+            from gsuid_core.ai_core.rag import base as rag_base_mod
+            from gsuid_core.ai_core.memory.vector.ops import (
+                _episode_chunk_point_id,
+                split_episode_vector_chunks,
+            )
+            from gsuid_core.ai_core.rag.embedding.local import resolve_fastembed_model_spec
+            from gsuid_core.ai_core.buildin_tools.rag_search import line_pages
+            from gsuid_core.ai_core.memory.retrieval.lexical_pack import (
+                pack_sum_episodes,
+                apply_query_episode_pack,
+            )
+
+            assert split_episode_vector_chunks("短对话一行") == ["短对话一行"]
+            multi_turn = "\n".join(f"测试用户A: 第{idx}轮讨论内容 " + ("X" * 240) for idx in range(6))
+            ep_chunks = split_episode_vector_chunks(multi_turn, max_chars=700)
+            assert len(ep_chunks) >= 3 and all(len(c) <= 700 for c in ep_chunks)
+            huge_turn = "\n".join(f"测试用户A: 超长行{idx} " + ("Y" * 300) for idx in range(40))
+            assert len(split_episode_vector_chunks(huge_turn, max_chars=700, max_chunks=6)) <= 6
+            assert _episode_chunk_point_id("ep-root-1", 0) == "ep-root-1"
+            assert _episode_chunk_point_id("ep-root-1", 1) != "ep-root-1"
+            assert _episode_chunk_point_id("ep-root-1", 1) == _episode_chunk_point_id("ep-root-1", 1)
+
+            strong_ep = _CH(
+                kind=_CK.EPISODE, id="ep_s1", title="", summary="主层片段", score=0.85, high_confidence=True
+            )
+            sec_ep = _CH(
+                kind=_CK.EPISODE, id="ep_sec", title="", summary="次层语义片段", score=0.45, high_confidence=False
+            )
+            low_ep = _CH(kind=_CK.EPISODE, id="ep_low", title="", summary="低分噪声", score=0.2, high_confidence=False)
+            paged = line_pages([strong_ep, sec_ep, low_ep])
+            assert len(paged) == 2 and [h.id for h in paged[0]] == ["ep_s1"]
+            assert [h.id for h in paged[1]] == ["ep_sec"]
+
+            from gsuid_core.ai_core.rag.embedding.local import _configured_max_tokens
+
+            blink_spec = resolve_fastembed_model_spec("minishlab/blink-multilingual-64M-int8")
+            assert (
+                blink_spec.is_static is True
+                and blink_spec.static_max_tokens == 8192
+                and blink_spec.dense_score_scale == 0.55
+            )
+            assert _configured_max_tokens(str(tmp_path), "minishlab/blink-multilingual-64M-int8", blink_spec) == 8192
+            ret32_spec = resolve_fastembed_model_spec("minishlab/potion-retrieval-32M")
+            assert ret32_spec.is_static is True and ret32_spec.dense_score_scale == 0.70
+            assert rag_base_mod.scale_dense_threshold(0.45) == 0.45
+
+            # 显式时间窗（含 tz-aware 边界）保留周期结束后高相关回溯总结，且不抛 naive/aware 比较异常
+            ep_retro = _episode("ep_retro_1", "测试用户A: 上个月一共花了 10 小时学 Rust", "user_global:100000001")
+            ep_retro["valid_at"] = "2026-05-20T10:00:00+00:00"
+            ep_retro["dense_score"] = 0.72
+            packed_retro = apply_query_episode_pack(
+                [ep_retro],
+                "上个月学 Rust 花了多少小时",
+                temporal_mode=True,
+                time_range=(
+                    datetime(2026, 4, 1, tzinfo=timezone.utc),
+                    datetime(2026, 5, 1, tzinfo=timezone.utc),
+                ),
+            )
+            assert [e["id"] for e in packed_retro] == ["ep_retro_1"]
+
+            # 加总打包：时间窗内相关命中排在早期无关邻条之前
+            ep_old_noise = _episode("ep_old_noise", "测试用户A: 买了 2 斤核桃", "user_global:100000001")
+            ep_old_noise["valid_at"] = "2026-01-05T08:00:00+00:00"
+            ep_win_hit = _episode("ep_win_hit", "测试用户A: 本周慢跑 3 小时", "user_global:100000001")
+            ep_win_hit["valid_at"] = "2026-05-12T08:00:00+00:00"
+            ep_win_hit["dense_score"] = 0.65
+            sum_packed = pack_sum_episodes(
+                [ep_old_noise, ep_win_hit],
+                "这周慢跑一共多少小时",
+                time_range=(
+                    datetime(2026, 5, 10, tzinfo=timezone.utc),
+                    datetime(2026, 5, 17, tzinfo=timezone.utc),
+                ),
+            )
+            assert sum_packed[0]["id"] == "ep_win_hit"
+
+            # 合成 fact-sheet 不挂伪 episode:fact-sheet 句柄，且渲染保留 1200 字内联不被 560 帽截断
+            fs_bag = _HB()
+            ep_sheet = _episode(
+                "fact-sheet",
+                "[2026-05-01] 测试用户A: 参加了两次测试研讨会 " + ("详情" * 400),
+                "user_global:100000001",
+            )
+            ep_sheet["kind"] = "fact_sheet"
+            _append_episode_hits(
+                fs_bag,
+                [ep_sheet],
+                _CS(user_id="100000001", group_id=None),
+                "测试研讨会",
+                "point_latest",
+                set(),
+                set(),
+            )
+            fs_hit = fs_bag.hits["ep_fact-sheet"]
+            assert fs_hit.handle == "" and fs_hit.score >= 0.8 and len(fs_hit.render_line(1)) > 700
+
+            # 11) episode: self: 水位线 ACL + 助手行私聊裁剪保留 + H08 助手回复观察 + 统一刻度校准
+            from gsuid_core.ai_core.kits import memory as _mk_mod
+            from gsuid_core.ai_core.memory import observer as _obs_mod
+            from gsuid_core.ai_core.migrations import cross_group_isolation_v1 as _iso_mod
+            from gsuid_core.ai_core.kits.memory import MemoryKit as _MK
+            from gsuid_core.ai_core.hooks.models import AgentHookContext as _AHC
+            from gsuid_core.ai_core.hooks.points import AgentHookPoint as _AHP
+            from gsuid_core.ai_core.memory.privacy import (
+                filter_dm_episodes_for_user as _filter_dm_eps,
+                excise_group_episode_content_for_user as _excise,
+            )
+
+            wm_now = now.timestamp()
+
+            async def _fake_wm() -> float:
+                return wm_now
+
+            monkeypatch.setattr(_iso_mod, "ensure_isolation_watermark_ts", _fake_wm)
+            async with maker() as session:
+                session.add_all(
+                    [
+                        AIMemEpisode(
+                            id="ep_self_pre_wm",
+                            scope_key="self:bot1:default",
+                            content="测试用户A(100000001): 旧私事\n测试用户B(100000002): 他人旧私事",
+                            speaker_ids=["100000001", "100000002"],
+                            valid_at=now - timedelta(days=5),
+                            qdrant_id="ep_self_pre_wm",
+                        ),
+                        AIMemEpisode(
+                            id="ep_self_post_wm",
+                            scope_key="self:bot1:default",
+                            content="公共背景记录：新版本说明。",
+                            speaker_ids=[],
+                            valid_at=now + timedelta(minutes=5),
+                            qdrant_id="ep_self_post_wm",
+                        ),
+                    ]
+                )
+                await session.commit()
+            assert "无权限读取" in await read_handle(make_run_ctx(ev=ev_g1), handle_id="episode:ep_self_pre_wm")
+            dm_self_pre = await read_handle(make_run_ctx(ev=ev_dm_u1), handle_id="episode:ep_self_pre_wm")
+            assert "旧私事" in dm_self_pre and "他人旧私事" not in dm_self_pre
+            assert "新版本说明" in await read_handle(make_run_ctx(ev=ev_g2), handle_id="episode:ep_self_post_wm")
+
+            dm_filtered_self = _filter_dm_eps(
+                [
+                    _episode(
+                        "ep_self_pre_wm",
+                        "测试用户A(100000001): 旧私事\n测试用户B(100000002): 他人旧私事",
+                        "self:bot1:default",
+                        valid_at=(now - timedelta(days=5)).isoformat(),
+                        speaker_ids=["100000001", "100000002"],
+                    )
+                ],
+                user_id="100000001",
+                watermark_ts=wm_now,
+            )
+            assert (
+                len(dm_filtered_self) == 1
+                and "旧私事" in dm_filtered_self[0]["content"]
+                and "他人旧私事" not in dm_filtered_self[0]["content"]
+            )
+
+            mixed_asst = (
+                "测试用户A(100000001): 推荐一本工具书\n"
+                "助手(__assistant_bot1__): 推荐《测试指南A》\n"
+                "测试用户B(100000002): 推荐另一本\n"
+                "助手(__assistant_bot1__): 推荐《绝密书B》"
+            )
+            excised_u1 = _excise(mixed_asst, "100000001", ["100000001", "__assistant_bot1__", "100000002"])
+            assert excised_u1 is not None and "测试指南A" in excised_u1 and "绝密书B" not in excised_u1
+
+            class _StaticScaleProv:
+                dense_score_scale: float = 0.55
+
+            monkeypatch.setattr(rag_base_mod, "embedding_provider", _StaticScaleProv())
+            assert rag_base_mod.scale_dense_threshold(0.45) == 0.2475
+            assert rag_base_mod.scale_dense_threshold(0.85) == 0.4675
+            assert rag_base_mod.scale_dense_threshold(0.92) == 0.716
+            assert abs(rag_base_mod.calibrate_dense_score(0.716) - 0.92) < 1e-4
+            c_lo = rag_base_mod.calibrate_dense_score(0.48)
+            c_mid = rag_base_mod.calibrate_dense_score(0.60)
+            c_hi = rag_base_mod.calibrate_dense_score(0.85)
+            assert 0.85 <= c_lo < c_mid < c_hi < 1.0
+            monkeypatch.setattr(rag_base_mod, "embedding_provider", None)
+
+            # upsert_episode_vector 嵌入失败直接上抛，_attach_chunk_opening_context 跳过非法 point ID
+            from gsuid_core.ai_core.memory.vector import ops as _vec_ops
+
+            async def _boom_embed(_texts: list[str]) -> list[list[float]]:
+                raise RuntimeError("embed_down")
+
+            monkeypatch.setattr(rag_base_mod, "client", object())
+            monkeypatch.setattr(_vec_ops, "_embed_batch_async", _boom_embed)
+            embed_raised = False
+            try:
+                await _vec_ops.upsert_episode_vector(
+                    "ep_err", "测试文本", "user_global:100000001", wm_now, ["100000001"]
+                )
+            except RuntimeError as exc:
+                embed_raised = "embed_down" in str(exc)
+            assert embed_raised
+            ep_invalid_head = [_episode("not-a-uuid", "正文", "user_global:100000001")]
+            await _vec_ops._attach_chunk_opening_context(ep_invalid_head, [(0, "not-a-uuid")])
+            assert ep_invalid_head[0]["content"] == "正文"
+            monkeypatch.setattr(rag_base_mod, "client", None)
+
+            # H08 observe_assistant_reply：范围门控、白名单、PII 脱敏、凭据拦截与队列卫生
+            from gsuid_core.ai_core.memory.config import memory_config as _mc
+            from gsuid_core.ai_core.configs.ai_config import ai_config as _ac, memory_config as _mrc
+
+            monkeypatch.setattr(_ac.get_config("enable_memory"), "data", True)
+            monkeypatch.setattr(_mc, "observer_enabled", True)
+            monkeypatch.setattr(_mrc.get_config("memory_mode"), "data", ["被动感知", "主动会话"])
+            monkeypatch.setattr(_mrc.get_config("memory_session"), "data", "全部群聊")
+            q_obj = _obs_mod.get_observation_queue()
+            pre_items: list[object] = []
+            while not q_obj.empty():
+                pre_items.append(q_obj.get_nowait())
+            try:
+                kit = _MK(kit_id="gscore.memory", slot="memory", display_name="长期记忆")
+                # 默认双模式下越出被动感知范围的 session 不得入窗
+                monkeypatch.setattr(_mk_mod, "_in_observe_scope", lambda *_a, **_kw: False)
+                await kit.observe_assistant_reply(
+                    _AHC(point=_AHP.AFTER_RUN, ev=ev_g1, persona_name="测试人格", delivered_text="越界群回复")
+                )
+                assert q_obj.qsize() == 0
+
+                # 仅主动会话模式不依赖 observer_enabled 与被动感知范围
+                monkeypatch.setattr(_mrc.get_config("memory_mode"), "data", ["主动会话"])
+                monkeypatch.setattr(_mc, "observer_enabled", False)
+                await kit.observe_assistant_reply(
+                    _AHC(point=_AHP.AFTER_RUN, ev=ev_dm_u1, persona_name="测试人格", delivered_text="纯主动模式回复")
+                )
+                assert q_obj.qsize() == 1 and q_obj.get_nowait().raw_content == "纯主动模式回复"
+
+                # 恢复双模式 + 白名单私聊放行 + 静默跳过 + 群聊 PII 脱敏 + 凭据拦截
+                monkeypatch.setattr(_mrc.get_config("memory_mode"), "data", ["被动感知", "主动会话"])
+                monkeypatch.setattr(_mc, "observer_enabled", True)
+                monkeypatch.setattr(_mk_mod, "_in_observe_scope", lambda *_a, **_kw: True)
+                monkeypatch.setattr(_ac.get_config("white_list"), "data", ["100000001", "200000001"])
+                await kit.observe_assistant_reply(
+                    _AHC(
+                        point=_AHP.AFTER_RUN,
+                        ev=ev_dm_u1,
+                        persona_name="测试人格",
+                        delivered_text="我刚刚推荐了方案A和方案B。",
+                    )
+                )
+                await kit.observe_assistant_reply(
+                    _AHC(point=_AHP.AFTER_RUN, ev=ev_dm_u1, persona_name="测试人格", delivered_text="<SILENCE>")
+                )
+                await kit.observe_assistant_reply(
+                    _AHC(
+                        point=_AHP.AFTER_RUN,
+                        ev=ev_g1,
+                        persona_name="测试人格",
+                        delivered_text="联系电话 13800138000 已记下",
+                    )
+                )
+                await kit.observe_assistant_reply(
+                    _AHC(
+                        point=_AHP.AFTER_RUN,
+                        ev=ev_g1,
+                        persona_name="测试人格",
+                        delivered_text="你的配置是 api_key=test_secret_token_12345",
+                    )
+                )
+                pushed = [q_obj.get_nowait() for _ in range(q_obj.qsize())]
+                assert len(pushed) == 2
+                asst_dm, asst_grp = pushed[0], pushed[1]
+                assert (
+                    asst_dm.is_assistant_context is True
+                    and asst_dm.speaker_id.startswith("__assistant_")
+                    and asst_dm.scope_key == "user_global:100000001"
+                    and "方案A和方案B" in asst_dm.raw_content
+                )
+                assert asst_grp.scope_key == "group:200000001" and "13800138000" not in asst_grp.raw_content
+            finally:
+                while not q_obj.empty():
+                    q_obj.get_nowait()
+                for item in pre_items:
+                    q_obj.put_nowait(item)
+
     asyncio.run(scenario())

@@ -202,7 +202,7 @@ async def read_handle(
 
 实现在 `planning/tool_output_tools.py`，启动时随 planning 注册，**不是**
 `read_persisted_output` 别名。`to_` / `sa_` / `res_` / `img_` / `dlg_` /
-`note:` / `journal:` / `thread:` / `kb_plugin:` / `kb_kbdoc:` 都走这里；落盘属主、手账与故事线 ACL 在句柄解析层（私聊读群 `thread:` 仅限参与人并自动裁剪他人原话）。
+`note:` / `journal:` / `thread:` / `episode:` / `kb_plugin:` / `kb_kbdoc:` 都走这里；落盘属主、手账、故事线与原始片段 ACL 在句柄解析层（私聊读群 `thread:` / `episode:` 仅限参与人并自动裁剪他人原话）。
 列举 / grep 落盘、`search_image`、`search_meme`、`artifact_get` 对主人格
 `visible_when=visible_to_capability_only`；主人格深读只留 `read_handle`。
 

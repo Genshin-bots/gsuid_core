@@ -212,9 +212,11 @@ async def search_cognition(
             bfloor = btop * floor_ratio if btop > 0 else 0.0
             confident = hit.score >= bfloor
             body = hit.summary or hit.title
+            # 过语义地板的片段（score >= 0.50）交给相对分地板裁决，弱锚点/邻条仍需词面命中。
             if (
                 hit.kind is CogKind.EPISODE
                 and memory_intent not in ("timeline_order", "broad_summary")
+                and hit.score < 0.50
                 and not text_has_query_needles(search_q, body)
             ):
                 confident = False
@@ -247,18 +249,18 @@ async def search_cognition(
             for h in final
             if h.kind is not CogKind.TOOL_OUTPUT or _token_overlap_score(search_q, f"{h.title} {h.summary}") >= 0.35
         ]
-    # 弱相关片段收口：有强命中只留强命中；无强命中时保留前几条高分语义候选，避免同义/跨语问句只剩1条。
+    # 弱相关片段收口：保留全部强命中 + 至多 6 条高分语义次候选供翻页扩展，不污染首页。
     has_strong_ep = any(h.kind is CogKind.EPISODE and h.high_confidence for h in final)
+    ep_secondary = sorted(
+        (h for h in final if h.kind is CogKind.EPISODE and not h.high_confidence and h.score > 0),
+        key=lambda h: h.score,
+        reverse=True,
+    )[:6]
+    keep_sec_ids = {h.id for h in ep_secondary}
     if has_strong_ep:
-        final = [h for h in final if h.kind is not CogKind.EPISODE or h.high_confidence]
+        final = [h for h in final if h.kind is not CogKind.EPISODE or h.high_confidence or h.id in keep_sec_ids]
     else:
-        ep_candidates = sorted(
-            (h for h in final if h.kind is CogKind.EPISODE and h.score > 0),
-            key=lambda h: h.score,
-            reverse=True,
-        )[:6]
-        keep_ep_ids = {h.id for h in ep_candidates}
-        final = [h for h in final if h.kind is not CogKind.EPISODE or h.id in keep_ep_ids]
+        final = [h for h in final if h.kind is not CogKind.EPISODE or h.id in keep_sec_ids]
     logger.debug(t("log.ai.cognition_hits", n=len(final), backends=",".join(labels)))
     return final
 

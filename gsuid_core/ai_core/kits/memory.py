@@ -282,6 +282,7 @@ class MemoryKit(AgentKit):
         on_agent_hook(AgentHookPoint.AFTER_SESSION, priority=150, kit_id=self.kit_id)(self.observe_active_session)
         on_agent_hook(AgentHookPoint.RETRIEVE_CONTEXT, priority=110, kit_id=self.kit_id)(self.retrieve)
         on_agent_hook(AgentHookPoint.COMPOSE_CONTEXT, priority=150, kit_id=self.kit_id)(self.inject)
+        on_agent_hook(AgentHookPoint.AFTER_RUN, priority=150, kit_id=self.kit_id)(self.observe_assistant_reply)
 
     async def observe(self, ctx: AgentHookContext) -> None:
         """入站被动感知（原 ``handler.py`` 的 Memory Observer Hook）。
@@ -366,6 +367,45 @@ class MemoryKit(AgentKit):
             persona_name=ctx.persona_name or "",
             message_id=str(ev.msg_id) if ev.msg_id else None,
             **_observe_meta(ev, link=ctx.inbound_link),
+        )
+
+    async def observe_assistant_reply(self, ctx: AgentHookContext) -> None:
+        """H08 助手可见回复入观察窗：同窗落入 Episode 可供回想，但打 self-speech 标禁作事实源。"""
+        from gsuid_core.ai_core.memory import observe
+        from gsuid_core.ai_core.agent_errors import is_agent_error_text
+        from gsuid_core.ai_core.memory.config import memory_config
+        from gsuid_core.ai_core.protocol_text import is_silence_marker
+        from gsuid_core.ai_core.configs.ai_config import ai_config
+
+        ev = ctx.ev
+        if ev is None or not ai_config.get_config("enable_memory").data:
+            return
+        modes = memory_config.memory_mode
+        if "被动感知" in modes:
+            # 与入站 observe() 保持同一门控：开被动感知时一律校验开关与 memory_session 范围。
+            if not memory_config.observer_enabled:
+                return
+            if not _in_observe_scope(ev.session_id, memory_config.memory_session, ev):
+                return
+        elif "主动会话" not in modes:
+            return
+        if ev.user_type != "direct" and not ctx.group_id:
+            return
+        reply = (ctx.delivered_text or "").strip()
+        if not reply or is_silence_marker(reply) or is_agent_error_text(reply):
+            return
+        bid = str(ev.bot_self_id or ctx.bot_id or "bot").strip()
+        await observe(
+            content=reply,
+            speaker_id=f"__assistant_{bid}__",
+            speaker_name=ctx.persona_name or "assistant",
+            group_id=ctx.group_id,
+            bot_self_id=str(ev.bot_self_id),
+            observer_blacklist=memory_config.observer_blacklist,
+            message_type="group_msg" if ctx.group_id else "private_msg",
+            bot_id=str(ev.bot_id),
+            persona_name=ctx.persona_name or "",
+            at_targets=(ctx.user_id,) if (not ctx.group_id and ctx.user_id) else (),
         )
 
     async def retrieve(self, ctx: AgentHookContext) -> None:

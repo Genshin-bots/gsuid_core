@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.utils import extract_json_from_text
+from gsuid_core.ai_core.memory.prompts import PromptLang, get_algebra_prompts, detect_dialogue_language
 from gsuid_core.ai_core.memory.identity import (
     AliasTrack,
     is_human_speaker_id,
@@ -371,7 +372,7 @@ def _parse_output(raw: str) -> AlgebraExtractOutput | None:
             aliases.append({"user_id": uid.strip(), "alias": alias.strip()[:32], "evidence": ev})
 
     raw_tsum = data["thread_summary"] if "thread_summary" in data and isinstance(data["thread_summary"], str) else ""
-    thread_summary = raw_tsum.strip()[:120]
+    thread_summary = raw_tsum.strip()[:240]
 
     if not entities and not edges and not preferences and not aliases and not thread_summary:
         return None
@@ -384,12 +385,59 @@ def _parse_output(raw: str) -> AlgebraExtractOutput | None:
     }
 
 
+async def _semantic_prefetch_edges(
+    scope_key: str,
+    query_text: str,
+    exclude_ids: set[str],
+    *,
+    limit: int = 30,
+) -> list[AIMemEdge]:
+    """按当前窗口语义召回同 scope 历史活跃边，弥补时间 Top-N 预取看不到远期旧槽的盲区。"""
+    if not query_text.strip():
+        return []
+    from gsuid_core.ai_core.rag import base as rag_base
+    from gsuid_core.ai_core.memory.vector.ops import search_edges
+
+    if rag_base.client is None or rag_base.embedding_provider is None:
+        return []
+    vec_hits = await search_edges(query_text[:600], [scope_key], top_k=limit)
+    cand_ids = [str(e["id"]) for e in vec_hits if "id" in e and str(e["id"]) and str(e["id"]) not in exclude_ids]
+    if not cand_ids:
+        return []
+    async with async_maker() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(AIMemEdge).where(
+                        col(AIMemEdge.scope_key) == scope_key,
+                        col(AIMemEdge.id).in_(cand_ids),
+                        col(AIMemEdge.invalid_at).is_(None),
+                        col(AIMemEdge.resolution_state).in_(["active", "staging"]),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    by_id = {row.id: row for row in rows}
+    return [by_id[eid] for eid in cand_ids if eid in by_id]
+
+
 async def _prefetch(
-    scope_key: str, records: list["ObservationRecord"]
+    scope_key: str,
+    records: list["ObservationRecord"],
+    *,
+    lines: Sequence[int] | None = None,
 ) -> tuple[dict[str, str], list[AIMemEdge], dict[str, str]]:
     speaker_ids = list({r.speaker_id for r in records if r.speaker_id and is_human_speaker_id(r.speaker_id)})
     speaker_names = list({r.speaker_name for r in records if r.speaker_name and not r.is_assistant_context})
     lookup_names = list(set(speaker_ids + speaker_names))
+    cluster_recs = [records[i] for i in lines if 0 <= i < len(records)] if lines is not None else records
+    sem_query = " ".join(
+        r.raw_content.strip()
+        for r in cluster_recs
+        if r.raw_content.strip() and not r.is_assistant_context and is_human_speaker_id(r.speaker_id)
+    )[:600]
     async with async_maker() as session:
         entity_rows = await session.execute(
             select(AIMemEntity).where(
@@ -404,14 +452,27 @@ async def _prefetch(
         )
         entities = list(entity_rows.scalars().all())
         entity_ids = [e.id for e in entities]
-        edges = await AIMemEdge.prefetch_active_edges(scope_key, entity_ids, limit=80)
-        names = await AIMemEntity.get_names_by_ids(list({e.source_entity_id for e in edges}))
+        recent_edges = await AIMemEdge.prefetch_active_edges(scope_key, entity_ids, limit=80)
+    seen_ids = {e.id for e in recent_edges[:50]}
+    sem_edges = await _semantic_prefetch_edges(scope_key, sem_query, seen_ids, limit=30)
+    if sem_edges:
+        edges = [*recent_edges[:50], *sem_edges]
+        merged_ids = {e.id for e in edges}
+        for tail_edge in recent_edges[50:]:
+            if len(edges) >= 80:
+                break
+            if tail_edge.id not in merged_ids:
+                merged_ids.add(tail_edge.id)
+                edges.append(tail_edge)
+    else:
+        edges = recent_edges
+    names = await AIMemEntity.get_names_by_ids(list({e.source_entity_id for e in edges}))
     return {e.name: e.id for e in entities}, edges, names
 
 
-def _format_known_edges(edges: list[AIMemEdge], names: dict[str, str]) -> str:
+def _format_known_edges(edges: list[AIMemEdge], names: dict[str, str], *, lang: PromptLang = "zh") -> str:
     if not edges:
-        return "（无）"
+        return "(none)" if lang == "en" else "（无）"
     lines: list[str] = []
     for edge in edges:
         name = names[edge.source_entity_id] if edge.source_entity_id in names else edge.source_entity_id[:8]
@@ -424,10 +485,10 @@ def _format_known_edges(edges: list[AIMemEdge], names: dict[str, str]) -> str:
     return "\n".join(lines)
 
 
-def _format_dialogue(records: list["ObservationRecord"], lines: list[int]) -> str:
+def _format_dialogue(records: list["ObservationRecord"], lines: list[int], *, lang: PromptLang = "zh") -> str:
     from gsuid_core.ai_core.memory.ingestion.window_router import format_window_line
 
-    return "\n".join(format_window_line(i, records[i]) for i in lines if 0 <= i < len(records))
+    return "\n".join(format_window_line(i, records[i], lang=lang) for i in lines if 0 <= i < len(records))
 
 
 def _resolve_preference_user_id(
@@ -1151,12 +1212,21 @@ async def extract_cluster(
     if not lines:
         return {"entities": 0, "edges": 0, "preferences": 0, "thread_id": ""}
     from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
-    from gsuid_core.ai_core.memory.prompts import ALGEBRA_USER, ALGEBRA_SYSTEM
 
     thread_list = threads if threads is not None else []
-    _, known_edges, names = await _prefetch(scope_key, records)
+    _, known_edges, names = await _prefetch(scope_key, records, lines=lines)
 
-    thread_card = f"[新故事线] {topic_title}" if (thread_ref == "new" and topic_title) else "（未关联故事线）"
+    cluster_recs = [records[i] for i in lines if 0 <= i < len(records)]
+    human_texts = [
+        r.raw_content for r in cluster_recs if not r.is_assistant_context and is_human_speaker_id(r.speaker_id)
+    ]
+    lang = detect_dialogue_language(human_texts or [r.raw_content for r in cluster_recs])
+    system_prompt, user_tmpl = get_algebra_prompts(lang)
+
+    if thread_ref == "new" and topic_title:
+        thread_card = f"[New Thread] {topic_title}" if lang == "en" else f"[新故事线] {topic_title}"
+    else:
+        thread_card = "(none)" if lang == "en" else "（未关联故事线）"
     if thread_ref is not None and thread_ref.startswith("T"):
         try:
             index = int(thread_ref[1:]) - 1
@@ -1170,16 +1240,16 @@ async def extract_cluster(
         (_utc_dt(records[i].timestamp) for i in lines if 0 <= i < len(records)),
         default=datetime.now(timezone.utc),
     )
-    prompt = ALGEBRA_USER.format(
+    prompt = user_tmpl.format(
         reference_date=ref_dt.strftime("%Y-%m-%d"),
         thread_card=thread_card,
-        known_edges=_format_known_edges(known_edges, names),
-        dialogue=_format_dialogue(records, lines),
+        known_edges=_format_known_edges(known_edges, names, lang=lang),
+        dialogue=_format_dialogue(records, lines, lang=lang),
     )
     try:
         # thinking 模型的 reasoning 也计入 max_tokens，4096 会在复杂窗口被顶爆。
         agent = GsCoreAIAgent(
-            system_prompt=ALGEBRA_SYSTEM,
+            system_prompt=system_prompt,
             max_tokens=12000,
             create_by="MemAlgebra",
             task_kind=TASK_MEMORY_ALGEBRA,

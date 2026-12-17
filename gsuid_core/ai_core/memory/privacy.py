@@ -124,6 +124,11 @@ def episode_belongs_to_user(speaker_ids: Sequence[str], content: str, user_id: s
     return bool(content) and _contains_exact_uid(content, uid)
 
 
+def _is_assistant_uid(uid: str) -> bool:
+    low = (uid or "").strip().casefold()
+    return low.startswith("__assistant_") or low == "assistant"
+
+
 def _line_speaker_uid(line: str) -> str:
     m = _LINE_SPEAKER_RE.match(line)
     if m is not None:
@@ -135,7 +140,7 @@ def _speaker_uids(content: str, speaker_ids: Sequence[str]) -> set[str]:
     """Episode 里出现的全部非助手说话人：元数据 speaker_ids + 正文「名(uid):」标注。"""
     found = {str(s).strip() for s in speaker_ids}
     found |= {m.group("uid").strip() for m in _INLINE_SPEAKER_RE.finditer(content or "")}
-    return {s for s in found if s and not s.startswith("__assistant_")}
+    return {s for s in found if s and not _is_assistant_uid(s)}
 
 
 def excise_group_episode_content_for_user(
@@ -160,8 +165,13 @@ def excise_group_episode_content_for_user(
     last_was_uid = False
     for ln in lines:
         luid = _line_speaker_uid(ln)
-        # 行内出现他人「(uid):」说话标注（如单行多段会话摘要）：整行不可归属，拒放
-        if {m.group("uid").strip() for m in _INLINE_SPEAKER_RE.finditer(ln)} - {uid}:
+        # 行内出现他人「(uid):」说话标注（如单行多段会话摘要）：整行不可归属，拒放（排除助手标识）
+        inline_humans = {
+            m.group("uid").strip()
+            for m in _INLINE_SPEAKER_RE.finditer(ln)
+            if not _is_assistant_uid(m.group("uid").strip())
+        }
+        if inline_humans - {uid}:
             last_kept = False
             last_was_uid = False
             continue
@@ -169,7 +179,7 @@ def excise_group_episode_content_for_user(
             if last_kept:
                 kept.append(ln)
             continue
-        if luid.startswith("__assistant_"):
+        if _is_assistant_uid(luid):
             last_kept = last_was_uid or _contains_exact_uid(ln, uid)
             if last_kept:
                 kept.append(ln)
@@ -371,8 +381,16 @@ def filter_dm_episodes_for_user(
             out.append(ep)
         elif _is_self_or_empty(sk):
             ts = parse_iso_ts(ep["valid_at"] if "valid_at" in ep else "")
-            if watermark_ts <= 0.0 or ts >= watermark_ts or episode_belongs_to_user(spks, content, uid):
+            if watermark_ts <= 0.0 or ts >= watermark_ts:
                 out.append(ep)
+            elif episode_belongs_to_user(spks, content, uid):
+                # 水位线前旧 self: 混装多人发言时与群片段对齐裁剪，避免私聊泄露他人原话。
+                if _speaker_uids(content, spks) - {uid}:
+                    excised = excise_group_episode_content_for_user(content, uid, spks)
+                    if excised is not None:
+                        out.append({**ep, "content": excised} if excised != content else ep)
+                else:
+                    out.append(ep)
         elif sk.startswith("group:"):
             excised = excise_group_episode_content_for_user(content, uid, spks)
             if excised is not None:

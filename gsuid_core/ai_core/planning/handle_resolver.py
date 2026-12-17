@@ -34,15 +34,19 @@ class ResolvedHandle:
     size_bytes: int
     root_task_id: str = ""
     task_id: str = ""
+    valid_at_ts: float = 0.0
 
 
-HandleKind = Literal["tool_output", "artifact", "image", "delegation", "knowledge", "journal", "thread", "unknown"]
+HandleKind = Literal[
+    "tool_output", "artifact", "image", "delegation", "knowledge", "journal", "thread", "episode", "unknown"
+]
 
 _PREFIX_KINDS: tuple[tuple[str, HandleKind], ...] = (
     ("kb_plugin:", "knowledge"),
     ("kb_kbdoc:", "knowledge"),
     ("journal:", "journal"),
     ("thread:", "thread"),
+    ("episode:", "episode"),
     ("to_", "tool_output"),
     ("sa_", "tool_output"),
     ("res_", "artifact"),
@@ -388,6 +392,71 @@ async def resolve_thread_handle(
     )
 
 
+async def resolve_episode_handle(
+    handle_id: str,
+    *,
+    viewer_user_id: str = "",
+    is_private: bool = False,
+) -> Optional[ResolvedHandle]:
+    """将 ``episode:<id>`` 解析为完整对话原文（私聊跨群按说话人行级裁剪）。"""
+    hid = (handle_id or "").strip()
+    if not hid.startswith("episode:"):
+        return None
+    eid = hid[len("episode:") :].strip()
+    if not eid:
+        return None
+    from gsuid_core.ai_core.memory.privacy import (
+        _speaker_uids,
+        utc_timestamp,
+        excise_group_episode_content_for_user,
+    )
+    from gsuid_core.ai_core.memory.database.models import AIMemEpisode
+    from gsuid_core.ai_core.memory.retrieval.thread_recall import format_utc_local_day
+
+    ep = await AIMemEpisode.get_by_id(eid)
+    if ep is None:
+        return None
+    spks = [str(s).strip() for s in ep.speaker_ids if str(s).strip()] if isinstance(ep.speaker_ids, list) else []
+    content = ep.content or ""
+    ep_ts = utc_timestamp(ep.valid_at) or 0.0
+    if is_private and ep.scope_key.startswith("group:"):
+        uid = (viewer_user_id or "").strip()
+        if not uid:
+            return None
+        excised = excise_group_episode_content_for_user(content, uid, spks)
+        if excised is None:
+            return None
+        content = excised
+    elif is_private and ep.scope_key.startswith("self:"):
+        from gsuid_core.ai_core.migrations.cross_group_isolation_v1 import ensure_isolation_watermark_ts
+
+        wm = await ensure_isolation_watermark_ts()
+        if wm > 0.0 and ep_ts < wm:
+            uid = (viewer_user_id or "").strip()
+            if not uid:
+                return None
+            # 水位线前 self: 混装多群记录；出现他人发言时与 group: 对齐做行级裁剪。
+            if _speaker_uids(content, spks) - {uid}:
+                excised = excise_group_episode_content_for_user(content, uid, spks)
+                if excised is None:
+                    return None
+                content = excised
+    day = format_utc_local_day(ep.valid_at) if ep.valid_at is not None else ""
+    summary = f"历史对话片段 ({day})" if day else "历史对话片段"
+    return ResolvedHandle(
+        id=hid,
+        source="episode",
+        mime="text/plain",
+        summary=summary,
+        owner_user_id=",".join(spks),
+        scope_key=ep.scope_key,
+        payload_inline=content,
+        payload_path="",
+        size_bytes=len(content.encode("utf-8")),
+        valid_at_ts=ep_ts,
+    )
+
+
 async def resolve_handle(handle_id: str) -> Optional[ResolvedHandle]:
     hid = (handle_id or "").strip()
     if not hid:
@@ -448,6 +517,8 @@ async def resolve_handle(handle_id: str) -> Optional[ResolvedHandle]:
         return None
     if hid.startswith("thread:"):
         return await resolve_thread_handle(hid)
+    if hid.startswith("episode:"):
+        return await resolve_episode_handle(hid)
     if hid.startswith("note:"):
         _, _, rest = hid.partition(":")
         pname, _, title = rest.partition(":")
