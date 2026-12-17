@@ -37,7 +37,7 @@ GET /api/plugin-store/list
 | limit | integer | 否 | 单页条数（1–200）；**不传则返回全量** |
 | offset | integer | 否 | 偏移量，默认 0 |
 | order_seed | string | 否 | 随机排序种子，长度 1–128；同一种子保持跨页顺序稳定 |
-| sort | string | 否 | 排序方式：`default`（默认，复用 order_seed）/ `stars_desc`（Star 从高到低）/ `stars_asc`（Star 从低到高） |
+| sort | string | 否 | 排序方式：`default`（默认，复用 order_seed）/ `stars_desc`（Star 从高到低）/ `stars_asc`（Star 从低到高）/ `listed_desc`（上架时间从新到旧）/ `listed_asc`（上架时间从旧到新） |
 
 **响应**（成功）：
 ```json
@@ -92,6 +92,7 @@ GET /api/plugin-store/list
 | `data.plugins[].link` | `string` | 插件仓库 URL（GitHub 等） |
 | `data.plugins[].branch` | `string` | 默认分支 |
 | `data.plugins[].installed` | `boolean` | 是否已在本地安装 |
+| `data.plugins[].listed_at` | `string` / `null` | 上架时间（ISO 8601，来自远端商店 JSON 的 `listed_at`）；非商店本地插件与远端未补该字段时为 `null` |
 | `data.plugins[].status` | `string` | `installed` / `not_installed` |
 | `data.fun_plugins` | `array` | 娱乐插件分类 |
 | `data.tool_plugins` | `array` | 工具插件分类 |
@@ -101,14 +102,17 @@ GET /api/plugin-store/list
 | `data.limit` / `data.offset` | `integer` / `null` | 本次请求的分页参数；`limit` 为 null 表示未分页 |
 | `data.has_more` | `boolean` | 是否还有下一页 |
 | `data.order_seed` | `string` / `null` | 后端采用的随机排序种子；未传时为 null |
-| `data.sort` | `string` | 实际生效的排序方式：`default` / `stars_desc` / `stars_asc`（非法值自动回退为 `default`） |
+| `data.sort` | `string` | 实际生效的排序方式：`default` / `stars_desc` / `stars_asc` / `listed_desc` / `listed_asc`（非法值自动回退为 `default`） |
 | `data.store_offline` | `boolean` | 远程商店不可达且在 `tab="installed"` 降级仅返回本地已安装插件时为 `true` |
 
 > `tab="installed"` 会由后端统一合并非商店本地插件、单下划线禁用插件与加载失败插件（`in_store: false`，附带 `is_git` / `local_source_kind` / `local_upstream_url` / `local_upstream_host` / `load_status` / `last_error`），并计入 `counts.installed`。活跃本地插件同时按 `store_plugin_id` 与 `-dev` 基名对齐商店条目（附带 `local_plugin_name`），商店同名条目在本地为 Fork 时附带 `local_source_kind: "fork"` 与本地真实上游地址。
 
 > 前端应在进入页面时生成一个 `order_seed`，并在翻页期间复用该值。后端先筛选完整列表，
 > 再全局排序，最后分页。停止维护的插件始终排在最后；`sort` 为 `stars_desc` / `stars_asc`
-> 时按仓库 star 数排序（已知 star 数排在无数据之前，同 star 数按 `order_seed` 稳定排序）。
+> 时按仓库 star 数排序（已知 star 数排在无数据之前，同 star 数按 `order_seed` 稳定排序）；
+> `sort` 为 `listed_desc` / `listed_asc` 时按 `listed_at` 排序（**不使用** `order_seed`，
+> 同一时刻上架的条目保持商店列表原顺序；`listed_at` 为 `null` 的条目排在有时间条目之后，
+> 彼此同样保持列表原顺序）。
 
 **错误响应**：
 ```json
