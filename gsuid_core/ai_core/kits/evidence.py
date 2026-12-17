@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import time
 from typing import TYPE_CHECKING, Sequence
-from datetime import datetime
 
 from gsuid_core.ai_core.hooks import AgentHookPoint, AgentHookContext, on_agent_hook
 from gsuid_core.ai_core.kits.base import AgentKit
+from gsuid_core.ai_core.time_display import to_display
 from gsuid_core.ai_core.kits.registry import register_agent_kit
 
 if TYPE_CHECKING:
@@ -24,7 +24,7 @@ _OBS_LIMIT = 6
 
 def _fmt_rel(now: float, ts: float) -> str:
     delta = max(0, int(now - ts))
-    clock = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+    clock = to_display(ts).strftime("%H:%M:%S")
     if delta < 60:
         return f"{delta} 秒前"
     if delta < 3600:

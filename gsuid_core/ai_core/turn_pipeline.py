@@ -30,6 +30,7 @@ from gsuid_core.ai_core.agent_errors import (
     notify_master_of_agent_error,
     notify_master_of_budget_block,
 )
+from gsuid_core.ai_core.time_display import to_display, display_now
 from gsuid_core.ai_core.control.lines import MSG_SECTION_HEAD
 from gsuid_core.ai_core.protocol_text import is_silence_marker
 from gsuid_core.ai_core.persona.settings import persona_name_from_event
@@ -176,7 +177,7 @@ def current_time_line(now: datetime | None = None) -> str:
     user 侧每轮补上。两条入口各自拼这行的话，漏掉的那条会让模型只知道日期不知道
     时刻——问「现在几点」时它只能答「不知道」，而且**没有任何报错**。
     """
-    dt = now if now is not None else datetime.now()
+    dt = to_display(now) if now is not None else display_now()
     extra = f" {_WEEKDAYS[dt.weekday()]}" if now is not None else ""
     return f"[当前时间：{dt.strftime('%Y-%m-%d %H:%M:%S')}]{extra}"
 

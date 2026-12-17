@@ -34,6 +34,12 @@ AI_CONFIG: Dict[str, GSC] = {
         "指定是否启用记忆功能",
         True,
     ),
+    "display_timezone": GsStrConfig(
+        "显示时区",
+        "模型看到的当前时间、记忆日期、定时任务所用时区",
+        "Asia/Shanghai",
+        options=["Asia/Shanghai", "UTC", "Asia/Tokyo", "America/New_York", "Europe/London"],
+    ),
     "high_level_provider_config_name": GsStrConfig(
         title="高级任务AI模型配置名称",
         desc="指定用于高级任务(工具调用)的AI配置文件名称，格式为 'provider++config_name'（如 'openai++MiniMAX'）",

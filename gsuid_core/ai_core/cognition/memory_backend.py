@@ -9,6 +9,7 @@ from dataclasses import field, dataclass
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.time_display import to_display
 from gsuid_core.ai_core.cognition.types import (
     EPISODE_BODY_BUDGET,
     DEFAULT_RECALL_KINDS,
@@ -1400,7 +1401,7 @@ def _append_edge_hits(
         fact = str(edge["fact"]) if "fact" in edge else ""
         ts = edge["valid_at_ts"] if "valid_at_ts" in edge else None
         as_of = (
-            datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+            to_display(ts).strftime("%Y-%m-%d %H:%M")
             if isinstance(ts, (int, float)) and 0 < ts <= 4_102_444_800
             else ""
         )

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Protocol, runtime_checkable
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -898,7 +898,7 @@ async def expand_lexical_recall(
         topic = temporal_search_query(body)
         if topic:
             search_q = topic
-    clock_used = clock if clock is not None else datetime.now()
+    clock_used = clock if clock is not None else datetime.now(timezone.utc).replace(tzinfo=None)
     # 无显式日期的排序/摘要不按墙上相对日切窗。
     if orderish:
         window = query_explicit_time_range(body)

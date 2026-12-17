@@ -37,6 +37,7 @@ from gsuid_core.webconsole._local_test_gate import (
     require_auth_or_local_test,
 )
 from gsuid_core.webconsole.ai_memory_curation import (
+    ReconcileResult,
     patch_entity_record,
     merge_entity_records,
     split_entity_records,
@@ -449,9 +450,9 @@ async def _find_episode_id_in_range(scope_key: str, start_ts: datetime, end_ts: 
         return ""
 
 
-async def _reconcile_scope_index(scope_key: str) -> Dict[str, Any]:
-    """零 LLM 全量主键游标对账：FTS5 重建 + Qdrant 全量缺失向量补偿。"""
-    return dict(await reconcile_scope_index_full(scope_key))
+async def _reconcile_scope_index(scope_key: str, *, vectors_only: bool = False) -> ReconcileResult:
+    """零 LLM 全量主键游标对账：FTS5 重建 + Qdrant 向量补偿。"""
+    return await reconcile_scope_index_full(scope_key, vectors_only=vectors_only)
 
 
 async def _count_entities_edges(scope_key: str) -> Tuple[int, int]:
@@ -2055,6 +2056,7 @@ async def get_hiergraph_status(
 async def trigger_hiergraph_rebuild(
     group_id: Optional[str] = None,
     scope_key: Optional[str] = None,
+    vectors_only: bool = False,
     _: Optional[Dict[str, Any]] = Depends(require_auth_or_local_test),
 ) -> Dict[str, Any]:
     try:
@@ -2063,7 +2065,7 @@ async def trigger_hiergraph_rebuild(
             actual_scope_key = make_scope_key(ScopeType.GROUP, group_id)
         if actual_scope_key is None:
             return {"status": 1, "msg": "必须提供 group_id 或 scope_key", "data": None}
-        stats = await _reconcile_scope_index(actual_scope_key)
+        stats = await _reconcile_scope_index(actual_scope_key, vectors_only=vectors_only)
         return {"status": 0, "msg": "ok", "data": stats}
     except _RUNTIME_ERRORS as e:
         return {"status": 1, "msg": f"索引对账失败: {str(e)}", "data": None}

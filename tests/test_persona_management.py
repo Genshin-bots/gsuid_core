@@ -937,6 +937,7 @@ def test_journal_sanitization_routing_and_shard_isolation(
         jstorage._SHARD_CACHE.clear()
         dm_view = jm.read_life_journal_view("iso_p", group_id=None, user_id="100000001")
         assert "私聊专属健康清单" in dm_view and "昨日私聊整理了体检报告" in dm_view and "跟进健身计划" in dm_view
+        assert dm_view.endswith(jm.JOURNAL_SELF_RECORD_NOTE)
         assert "私聊专属健康清单" not in jm.read_life_journal_view("iso_p", group_id=None, user_id="100000002")
         assert "私聊专属健康清单" not in jm.read_life_journal_view("iso_p", group_id="group_a", user_id="100000001")
 

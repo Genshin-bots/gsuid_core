@@ -496,7 +496,7 @@ async def resolve_handle(handle_id: str) -> Optional[ResolvedHandle]:
             or _re.fullmatch(r"\d{4}-\d{2}(?:-\d{2})?", date_key) is None
         ):
             return None
-        from gsuid_core.ai_core.journal.manager import read_archived_journal_handle
+        from gsuid_core.ai_core.journal.manager import JOURNAL_SELF_RECORD_NOTE, read_archived_journal_handle
         from gsuid_core.ai_core.journal.storage import SELF_SHARD_ID
 
         eff_shard = shard_id or SELF_SHARD_ID
@@ -507,7 +507,7 @@ async def resolve_handle(handle_id: str) -> Optional[ResolvedHandle]:
                 id=hid,
                 source="journal",
                 mime="text/markdown",
-                summary=f"{pname} 的手账归档 ({date_key})",
+                summary=f"{pname} 的手账归档 ({date_key})；{JOURNAL_SELF_RECORD_NOTE}",
                 owner_user_id=owner_uid,
                 scope_key="" if eff_shard == SELF_SHARD_ID else eff_shard,
                 payload_inline=text,

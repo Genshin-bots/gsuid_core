@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import math
 from typing import TYPE_CHECKING, TypeVar, Sequence
-from datetime import datetime, timezone
+from datetime import datetime
 
+from gsuid_core.ai_core.time_display import to_display
 from gsuid_core.ai_core.memory.retrieval.types import Episode, MemoryEventCue
 from gsuid_core.ai_core.memory.retrieval.event_time import (
     effective_event_at,
@@ -395,7 +396,7 @@ def format_utc_local_day(
     fmt: str = "%Y-%m-%d",
     preserve_midnight: bool = False,
 ) -> str:
-    """将库内 naive/aware UTC 时间转为本地时区日期串；纯零点日历日期按需保留原日。"""
+    """将库内 naive/aware UTC 时间转为显示时区日期串；纯零点日历日期按需保留原日。"""
     if dt is None:
         return ""
     if (
@@ -407,8 +408,7 @@ def format_utc_local_day(
         and dt.microsecond == 0
     ):
         return dt.strftime(fmt)
-    utc_dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
-    return utc_dt.astimezone().strftime(fmt)
+    return to_display(dt).strftime(fmt)
 
 
 def filter_dm_thread_edges(

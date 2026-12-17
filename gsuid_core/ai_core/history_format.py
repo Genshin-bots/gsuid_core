@@ -13,11 +13,11 @@ from __future__ import annotations
 import re
 import time
 from typing import Dict, List, Optional, Sequence
-from datetime import datetime
 
 from gsuid_core.models import Event
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.message_history import MessageRecord
+from gsuid_core.ai_core.time_display import to_display
 
 
 def history_to_prompt(
@@ -138,8 +138,8 @@ def _format_timestamp(ts: float, ref_ts: Optional[float] = None) -> str:
     if ref_ts is None:
         ref_ts = time.time()
 
-    msg_dt = datetime.fromtimestamp(ts)
-    ref_dt = datetime.fromtimestamp(ref_ts)
+    msg_dt = to_display(ts)
+    ref_dt = to_display(ref_ts)
 
     msg_date = msg_dt.date()
     ref_date = ref_dt.date()

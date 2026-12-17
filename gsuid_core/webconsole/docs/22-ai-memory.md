@@ -897,9 +897,10 @@ POST /api/ai/memory/hiergraph/rebuild
 
 不调用 LLM，对指定 `scope_key`（或 `group_id`）执行：
 1. 重建 SQLite `aimemepisode_fts` 全文检索索引；
-2. 检查并补齐 Qdrant 中缺失的 Episode / Entity / Edge 向量。
+2. 检查并补齐 Qdrant 中缺失的 Episode / Entity / Edge 向量；
+3. Episode 任一向量分块缺失或 chunk 0 的 `chunk_total` 漂移时，先按父 `episode_id` 删除再重写全部预期分块。
 
-**Query 参数**: 必须提供 `group_id` 或 `scope_key` 之一。
+**Query 参数**: 必须提供 `group_id` 或 `scope_key` 之一；`vectors_only=true` 时跳过第 1 步，只补偿 Qdrant 向量。
 
 **响应**:
 ```json

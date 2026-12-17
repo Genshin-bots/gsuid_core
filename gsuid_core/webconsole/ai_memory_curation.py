@@ -818,37 +818,38 @@ async def split_entity_records(
     return False, "拆分实体失败", None
 
 
-async def reconcile_scope_index_full(scope_key: str) -> ReconcileResult:
-    """全量主键游标对账（修复原先 .limit(200) 与 [:512] 截断）：FTS5 全建 + Qdrant 全量补齐。"""
+async def reconcile_scope_index_full(scope_key: str, *, vectors_only: bool = False) -> ReconcileResult:
+    """全量主键游标对账：FTS5 全建 + Qdrant 全量补齐；vectors_only 时跳过 FTS。"""
     started = _time.perf_counter()
     if async_maker is None:
         return {"scope_key": scope_key, "fts_rows": 0, "vectors_repaired": 0, "elapsed_ms": 0.0}
     fts_rows = 0
     batch_size = 256
 
-    async with async_maker() as session:
-        await ensure_fts_table(session)
-        if _db_type == "sqlite":
-            await session.execute(
-                sql_text("DELETE FROM aimemepisode_fts WHERE scope_key = :sk"),
-                {"sk": scope_key},
-            )
-        last_ep_id = ""
-        while True:
-            ep_stmt = (
-                select(AIMemEpisode)
-                .where(col(AIMemEpisode.scope_key) == scope_key, col(AIMemEpisode.id) > last_ep_id)
-                .order_by(col(AIMemEpisode.id).asc())
-                .limit(batch_size)
-            )
-            chunk = list((await session.execute(ep_stmt)).scalars().all())
-            if not chunk:
-                break
-            for episode in chunk:
-                await index_episode(session, episode)
-                fts_rows += 1
-            last_ep_id = chunk[-1].id
-        await session.commit()
+    if not vectors_only:
+        async with async_maker() as session:
+            await ensure_fts_table(session)
+            if _db_type == "sqlite":
+                await session.execute(
+                    sql_text("DELETE FROM aimemepisode_fts WHERE scope_key = :sk"),
+                    {"sk": scope_key},
+                )
+            last_ep_id = ""
+            while True:
+                ep_stmt = (
+                    select(AIMemEpisode)
+                    .where(col(AIMemEpisode.scope_key) == scope_key, col(AIMemEpisode.id) > last_ep_id)
+                    .order_by(col(AIMemEpisode.id).asc())
+                    .limit(batch_size)
+                )
+                chunk = list((await session.execute(ep_stmt)).scalars().all())
+                if not chunk:
+                    break
+                for episode in chunk:
+                    await index_episode(session, episode)
+                    fts_rows += 1
+                last_ep_id = chunk[-1].id
+            await session.commit()
 
     repaired = 0
     try:
@@ -859,10 +860,14 @@ async def reconcile_scope_index_full(scope_key: str) -> ReconcileResult:
             MEMORY_ENTITIES_COLLECTION,
             MEMORY_EPISODES_COLLECTION,
             EdgeLifecycleUpdate,
+            _utc_ts,
+            episode_chunk_point_ids,
             set_entity_payloads_batch,
             upsert_edge_vectors_batch,
+            episode_vector_rewrite_ids,
             upsert_entity_vectors_batch,
             upsert_episode_vectors_batch,
+            delete_episode_vectors_by_ids,
             update_edge_lifecycle_payloads,
         )
 
@@ -893,31 +898,44 @@ async def reconcile_scope_index_full(scope_key: str) -> ReconcileResult:
             if not ep_rows:
                 break
             last_id = ep_rows[-1].id
-            ids = [r.qdrant_id or r.id for r in ep_rows]
+            episode_inputs: list[tuple[str, str]] = []
+            expected_point_ids: list[str] = []
+            for r in ep_rows:
+                point_id = r.qdrant_id or r.id
+                chunk_ids = episode_chunk_point_ids(point_id, r.content)
+                episode_inputs.append((point_id, r.content))
+                expected_point_ids.extend(chunk_ids)
             points = await client.retrieve(
                 collection_name=MEMORY_EPISODES_COLLECTION,
-                ids=ids,
-                with_payload=False,
+                ids=expected_point_ids,
+                with_payload=["chunk_total"],
                 with_vectors=False,
             )
-            existing = {str(p.id) for p in points}
-            missing_eps = [
-                {
-                    "episode_id": r.qdrant_id or r.id,
-                    "content": r.content,
-                    "scope_key": r.scope_key,
-                    "valid_at_ts": r.valid_at.timestamp() if r.valid_at else 0.0,
-                    "speaker_ids": r.speaker_ids,
-                    "session_id": r.session_id,
-                    "thread_id": r.thread_id,
-                    "turn_index": r.turn_index,
-                }
-                for r in ep_rows
-                if (r.qdrant_id or r.id) not in existing
-            ]
-            if missing_eps:
-                await upsert_episode_vectors_batch(missing_eps)
-                repaired += len(missing_eps)
+            existing_chunk_totals: dict[str, int | None] = {}
+            for point in points:
+                payload = point.payload if isinstance(point.payload, dict) else {}
+                raw_total = payload["chunk_total"] if "chunk_total" in payload else None
+                existing_chunk_totals[str(point.id)] = int(raw_total) if isinstance(raw_total, (int, float)) else None
+            rewrite_ids = episode_vector_rewrite_ids(episode_inputs, existing_chunk_totals)
+            if rewrite_ids:
+                rewrite_id_set = set(rewrite_ids)
+                rewrite_eps = [
+                    {
+                        "episode_id": r.qdrant_id or r.id,
+                        "content": r.content,
+                        "scope_key": r.scope_key,
+                        "valid_at_ts": _utc_ts(r.valid_at) or 0.0,
+                        "speaker_ids": r.speaker_ids,
+                        "session_id": r.session_id,
+                        "thread_id": r.thread_id,
+                        "turn_index": r.turn_index,
+                    }
+                    for r in ep_rows
+                    if (r.qdrant_id or r.id) in rewrite_id_set
+                ]
+                await delete_episode_vectors_by_ids(rewrite_ids)
+                await upsert_episode_vectors_batch(rewrite_eps)
+                repaired += len(rewrite_eps)
 
         # 2. Entity 全量游标补偿（补缺 + 修复 aliases / entity_kind / avatar_url 等 payload 漂移）
         last_id = ""
@@ -947,7 +965,7 @@ async def reconcile_scope_index_full(scope_key: str) -> ReconcileResult:
             existing_ent_payloads: dict[str, dict[str, object]] = {
                 str(p.id): (p.payload if isinstance(p.payload, dict) else {}) for p in points
             }
-            from gsuid_core.ai_core.memory.vector.ops import _utc_ts, normalize_entity_vector_summary
+            from gsuid_core.ai_core.memory.vector.ops import normalize_entity_vector_summary
 
             missing_ents: list[dict[str, object]] = []
             drifted_ent_patches: list[tuple[str, dict[str, object]]] = []

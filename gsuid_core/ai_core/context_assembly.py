@@ -21,7 +21,7 @@ async def _load_stable_journal_block(event: Event, persona_name: str) -> Tuple[s
     if not persona_name:
         return "", time.time()
     from gsuid_core.pool import to_thread
-    from gsuid_core.ai_core.journal.manager import read_journal_for_context
+    from gsuid_core.ai_core.journal.manager import JOURNAL_SELF_RECORD_NOTE, read_journal_for_context
 
     group_id = event.group_id if event.user_type != "direct" else None
     journal_text, latest_ts = await to_thread(read_journal_for_context)(
@@ -33,7 +33,7 @@ async def _load_stable_journal_block(event: Event, persona_name: str) -> Tuple[s
     ts = latest_ts if latest_ts > 0.0 else time.time()
     if not journal_text:
         return "", ts
-    return f"【生活手账】\n{journal_text}", ts
+    return f"【生活手账】\n{journal_text}\n{JOURNAL_SELF_RECORD_NOTE}", ts
 
 
 async def build_stable_context(

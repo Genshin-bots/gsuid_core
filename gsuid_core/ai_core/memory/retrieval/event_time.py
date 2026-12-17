@@ -9,6 +9,8 @@ import re
 from typing import TYPE_CHECKING
 from datetime import date, datetime, timezone, timedelta
 
+from gsuid_core.ai_core.time_display import to_display
+
 if TYPE_CHECKING:
     from gsuid_core.ai_core.memory.retrieval.types import Episode
 
@@ -530,8 +532,8 @@ def _as_utc(moment: datetime) -> datetime:
 
 
 def preference_written_on(created_at: datetime) -> str:
-    """偏好写入日，用本机本地日历，避免把 UTC 日期直接标给用户。"""
-    return _as_utc(created_at).astimezone().strftime("%Y.%m.%d")
+    """偏好写入日，用显示时区日历，避免把 UTC 日期直接标给用户。"""
+    return to_display(created_at).strftime("%Y.%m.%d")
 
 
 def one_off_schedule_expired(created_at: datetime, *, now: datetime) -> bool:

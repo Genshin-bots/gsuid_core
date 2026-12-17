@@ -721,7 +721,10 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
     assert "[2025-11-25] [2025-11-25]" not in pruned_txt
     assert "AlphaBox 固件昨天升级后重启变快了" in pruned_txt and "闲聊铺垫行 0" not in pruned_txt
 
-    # UTC Episode 展示转本地时钟 + recent_self 2h 窗口不因时区偏移失效 + 合成 naive 时钟保持原样
+    # UTC Episode 按显示时区渲染 + recent_self 2h 窗口不因时区偏移失效；合成 naive 时钟仍当 UTC
+    from gsuid_core.ai_core.configs.ai_config import ai_config
+
+    monkeypatch.setattr(ai_config.get_config("display_timezone"), "data", "Asia/Shanghai")
     tz_plus8 = timezone(timedelta(hours=8))
     ep_utc = _episode(
         "ep_utc_loc",
@@ -749,7 +752,7 @@ def test_observer_gate_rendering_and_memory_invariants(monkeypatch: pytest.Monke
     eval_rendered = MemoryContext(episodes=[ep_utc]).to_prompt_text(
         2000, query="项目现场", now=datetime(2026, 12, 7, 6, 8, 0), wrap_recall=False
     )
-    assert "[2026-12-06 20:59:48]" in eval_rendered
+    assert "[2026-12-07 04:59:48]" in eval_rendered
     # timeline_order 骨架与 version_diff 原话同步使用展示时钟，且零点日历日期在负时区不偏移
     tl_ep_txt = MemoryContext(episodes=[ep_utc]).to_prompt_text(
         2000, query="项目现场顺序", memory_intent="timeline_order", now=now_plus8, wrap_recall=False

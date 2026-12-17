@@ -2206,6 +2206,8 @@ def test_period_overview_thread_handle_milestones_and_backfill(tmp_path: Path, m
             from gsuid_core.ai_core.rag import base as rag_base_mod
             from gsuid_core.ai_core.memory.vector.ops import (
                 _episode_chunk_point_id,
+                episode_chunk_point_ids,
+                episode_vector_rewrite_ids,
                 split_episode_vector_chunks,
             )
             from gsuid_core.ai_core.rag.embedding.local import resolve_fastembed_model_spec
@@ -2224,6 +2226,34 @@ def test_period_overview_thread_handle_milestones_and_backfill(tmp_path: Path, m
             assert _episode_chunk_point_id("ep-root-1", 0) == "ep-root-1"
             assert _episode_chunk_point_id("ep-root-1", 1) != "ep-root-1"
             assert _episode_chunk_point_id("ep-root-1", 1) == _episode_chunk_point_id("ep-root-1", 1)
+            expected_ids = episode_chunk_point_ids("ep-root-1", multi_turn)
+            assert len(expected_ids) == len(ep_chunks)
+            long_input = [("ep-root-1", multi_turn)]
+            assert episode_vector_rewrite_ids(long_input, {"ep-root-1": None}) == ["ep-root-1"]
+            complete_map = {pid: (len(expected_ids) if idx == 0 else None) for idx, pid in enumerate(expected_ids)}
+            assert episode_vector_rewrite_ids(long_input, complete_map) == []
+            missing_child_map = dict(complete_map)
+            del missing_child_map[expected_ids[-1]]
+            assert episode_vector_rewrite_ids(long_input, missing_child_map) == ["ep-root-1"]
+            assert episode_vector_rewrite_ids([("ep-short", "短对话一行")], {"ep-short": 1}) == []
+
+            from gsuid_core.ai_core.time_display import to_display
+            from gsuid_core.ai_core.turn_pipeline import current_time_line
+            from gsuid_core.ai_core.configs.ai_config import ai_config as display_ai_config
+            from gsuid_core.ai_core.memory.retrieval.prompt_render import format_episode_display_time
+
+            display_tz_cfg = display_ai_config.get_config("display_timezone")
+            monkeypatch.setattr(display_tz_cfg, "data", "UTC")
+            naive_utc = datetime(2023, 5, 30, 16, 0, 0)
+            aware_utc = datetime(2023, 5, 30, 16, 0, 0, tzinfo=timezone.utc)
+            assert to_display(naive_utc).strftime("%Y-%m-%d %H:%M:%S%z") == "2023-05-30 16:00:00+0000"
+            assert to_display(aware_utc).strftime("%Y-%m-%d %H:%M:%S%z") == "2023-05-30 16:00:00+0000"
+            assert to_display(aware_utc.timestamp()).strftime("%Y-%m-%d %H:%M:%S%z") == "2023-05-30 16:00:00+0000"
+            assert format_episode_display_time("2023-05-30 16:00:00")[0] == "2023-05-30 16:00:00"
+            assert current_time_line(naive_utc) == "[当前时间：2023-05-30 16:00:00] 星期二"
+            monkeypatch.setattr(display_tz_cfg, "data", "Asia/Shanghai")
+            assert format_episode_display_time("2023-05-30 16:00:00")[0] == "2023-05-31 00:00:00"
+            assert current_time_line(naive_utc) == "[当前时间：2023-05-31 00:00:00] 星期三"
 
             strong_ep = _CH(
                 kind=_CK.EPISODE, id="ep_s1", title="", summary="主层片段", score=0.85, high_confidence=True

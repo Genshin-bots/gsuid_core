@@ -554,7 +554,7 @@ class LocalQdrant:
         *,
         collection_name: str,
         ids: Sequence[PointId],
-        with_payload: bool = True,
+        with_payload: bool | Sequence[str] = True,
         with_vectors: bool | list[str] = False,
     ) -> list[ScoredPoint]:
         raw = await self._run(

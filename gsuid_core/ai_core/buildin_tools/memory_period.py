@@ -17,6 +17,7 @@ from gsuid_core.pool import to_thread
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
+from gsuid_core.ai_core.time_display import display_now
 from gsuid_core.ai_core.memory.privacy import (
     prefix_group_tag,
     resolve_user_entity_ids,
@@ -58,7 +59,7 @@ def _parse_ymd(raw: str) -> ymddate | None:
 
 
 def _resolve_date_range(start_date: str, end_date: str) -> tuple[ymddate, ymddate, str]:
-    today = datetime.now().date()
+    today = display_now().date()
     if end_date.strip():
         parsed_end = _parse_ymd(end_date)
         if parsed_end is None:

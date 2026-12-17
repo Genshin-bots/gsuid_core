@@ -7,11 +7,11 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Sequence
-from datetime import datetime
 from dataclasses import dataclass
 
 from gsuid_core.models import NODE_MARK
 from gsuid_core.message_history import MessageRecord
+from gsuid_core.ai_core.time_display import to_display
 from gsuid_core.ai_core.control.lines import (
     THREAD_AT_MARK,
     THREAD_SENT_MARK,
@@ -246,7 +246,7 @@ def _quote_marker(
             who = _reply_target_name(target, seq_index)
             return f" {THREAD_REPLY_MARK}#{link.reply_to_seq}({THREAD_RECEIPT_TAG} · 由{who}触发 · {ago}){q_imgs}"
         who = _reply_target_name(target, seq_index)
-        when = datetime.fromtimestamp(target.timestamp).strftime("%H:%M")
+        when = to_display(target.timestamp).strftime("%H:%M")
         return (
             f" {THREAD_REPLY_MARK}#{link.reply_to_seq}"
             f"({_you(target, persona_name)}→{who} · {when} · {ago} · {_PERSONA_SPEECH_LABEL}){q_imgs}"

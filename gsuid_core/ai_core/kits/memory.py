@@ -18,13 +18,13 @@ H05 极简自动注入直接调用 ``dual_route_retrieve``（仅查结构化事�
 import time
 import asyncio
 from typing import TYPE_CHECKING, Set, List, TypedDict
-from datetime import datetime
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.ai_core.hooks import AgentHookPoint, AgentHookContext, on_agent_hook
 from gsuid_core.ai_core.kits.base import AgentKit
+from gsuid_core.ai_core.time_display import to_display
 from gsuid_core.ai_core.kits.registry import register_agent_kit
 
 if TYPE_CHECKING:
@@ -114,7 +114,7 @@ async def _retrieve_recent_outbound(ctx: AgentHookContext, search_q: str) -> str
             continue
         if thread_flat and body[:40] in thread_flat:
             continue
-        ts_str = datetime.fromtimestamp(row.ts).strftime("%m-%d %H:%M") if row.ts else ""
+        ts_str = to_display(row.ts).strftime("%m-%d %H:%M") if row.ts else ""
         prefix = f"[{ts_str}] " if ts_str else ""
         lines.append(f"- {prefix}{body[:140]}")
     if not lines:

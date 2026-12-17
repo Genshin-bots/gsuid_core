@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.utils import extract_json_from_text
+from gsuid_core.ai_core.time_display import to_display
 from gsuid_core.ai_core.memory.prompts import (
     PromptLang,
     detect_dialogue_language,
@@ -45,7 +46,7 @@ def _is_assistant_record(record: "ObservationRecord") -> bool:
 
 
 def format_window_line(index: int, record: "ObservationRecord", *, lang: PromptLang = "zh") -> str:
-    ts = record.timestamp.astimezone().strftime("%H:%M")
+    ts = to_display(record.timestamp).strftime("%H:%M")
     if _is_assistant_record(record):
         ctx_tag = "assistant context (no fact extraction)" if lang == "en" else "助手上下文(禁抽事实)"
         head = f"[#{index} {ts} {ctx_tag}]"

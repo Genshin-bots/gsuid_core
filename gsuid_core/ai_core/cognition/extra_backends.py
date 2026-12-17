@@ -8,10 +8,10 @@ from __future__ import annotations
 import re
 import json
 from typing import Dict, List, Tuple
-from datetime import datetime
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.time_display import to_display
 from gsuid_core.ai_core.cognition.types import CogKind, CogScope, CognitiveHit
 
 _BackendResult = Tuple[List[str], Dict[str, CognitiveHit]]
@@ -53,7 +53,7 @@ async def search_history(query: str, *, scope: CogScope, limit: int) -> _Backend
         hid = f"hist_{rec.user_id}_{int(rec.timestamp)}"
         if hid in hits:
             continue
-        as_of = datetime.fromtimestamp(rec.timestamp).strftime("%Y-%m-%d %H:%M")
+        as_of = to_display(rec.timestamp).strftime("%Y-%m-%d %H:%M")
         who = rec.user_name or rec.user_id or rec.role
         hits[hid] = CognitiveHit(
             kind=CogKind.EPISODE,
@@ -220,8 +220,6 @@ async def search_meme_knowledge_backend(query: str, *, scope: CogScope, limit: i
 
 
 async def search_outbound(query: str, *, scope: CogScope, limit: int) -> _BackendResult:
-    from datetime import datetime
-
     from gsuid_core.ai_core.outbound import ledger_group_key
     from gsuid_core.ai_core.database.outbound import OutboundAudit
 
@@ -244,7 +242,7 @@ async def search_outbound(query: str, *, scope: CogScope, limit: int) -> _Backen
     hits: Dict[str, CognitiveHit] = {}
     for row, score in rows:
         hid = f"ob_{row.id}"
-        as_of = datetime.fromtimestamp(row.ts).strftime("%Y-%m-%d %H:%M") if row.ts else ""
+        as_of = to_display(row.ts).strftime("%Y-%m-%d %H:%M") if row.ts else ""
         title = row.topic or "出站"
         summary = " ".join((row.text or title).split())[:160]
         if row.image_handles:

@@ -2650,22 +2650,40 @@ def test_statistics_upsert_no_nested_write_lock_deadlock(
     asyncio.run(_scenario())
 
 
-def test_scheduled_task_weekdays_only_rollforward_and_skip() -> None:
+def test_scheduled_task_weekdays_only_rollforward_and_skip(monkeypatch: pytest.MonkeyPatch) -> None:
     """WP3: AIScheduledTask.weekdays_only 自动顺延周末到周一，非工作日不扣次数。"""
     import datetime
+    from zoneinfo import ZoneInfo
 
+    from gsuid_core.ai_core.configs.ai_config import ai_config
     from gsuid_core.ai_core.scheduled_task.executor import (
-        TZ_SHANGHAI,
+        _ensure_aware,
         next_weekday_dt,
         advance_interval_run_time,
     )
 
-    fri = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 4, 9, 30, 0))  # 周五
-    sat = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 5, 9, 30, 0))  # 周六
-    sun = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 6, 9, 30, 0))  # 周日
-    mon = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 7, 9, 30, 0))  # 周一
-    wed = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 9, 9, 30, 0))  # 周三
-    thu = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 10, 9, 30, 0))  # 周四
+    display_tz_cfg = ai_config.get_config("display_timezone")
+    naive_wall = datetime.datetime(2026, 12, 4, 9, 30, 0)
+    monkeypatch.setattr(display_tz_cfg, "data", "UTC")
+    ensured_utc = _ensure_aware(naive_wall)
+    assert ensured_utc is not None
+    assert ensured_utc.strftime("%Y-%m-%d %H:%M:%S%z") == "2026-12-04 09:30:00+0000"
+    monkeypatch.setattr(display_tz_cfg, "data", "Asia/Shanghai")
+    ensured_shanghai = _ensure_aware(naive_wall)
+    assert ensured_shanghai is not None
+    assert ensured_shanghai.strftime("%Y-%m-%d %H:%M:%S%z") == "2026-12-04 09:30:00+0800"
+    aware_utc = naive_wall.replace(tzinfo=datetime.timezone.utc)
+    converted_shanghai = _ensure_aware(aware_utc)
+    assert converted_shanghai is not None
+    assert converted_shanghai.strftime("%Y-%m-%d %H:%M:%S%z") == "2026-12-04 17:30:00+0800"
+
+    shanghai = ZoneInfo("Asia/Shanghai")
+    fri = datetime.datetime(2026, 12, 4, 9, 30, 0, tzinfo=shanghai)  # 周五
+    sat = datetime.datetime(2026, 12, 5, 9, 30, 0, tzinfo=shanghai)  # 周六
+    sun = datetime.datetime(2026, 12, 6, 9, 30, 0, tzinfo=shanghai)  # 周日
+    mon = datetime.datetime(2026, 12, 7, 9, 30, 0, tzinfo=shanghai)  # 周一
+    wed = datetime.datetime(2026, 12, 9, 9, 30, 0, tzinfo=shanghai)  # 周三
+    thu = datetime.datetime(2026, 12, 10, 9, 30, 0, tzinfo=shanghai)  # 周四
 
     assert next_weekday_dt(fri) == fri
     assert next_weekday_dt(sat) == mon

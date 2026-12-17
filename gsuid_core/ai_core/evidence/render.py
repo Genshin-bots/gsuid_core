@@ -6,8 +6,8 @@
 from __future__ import annotations
 
 from typing import Callable
-from datetime import datetime
 
+from gsuid_core.ai_core.time_display import to_display
 from gsuid_core.ai_core.control.lines import EVIDENCE_STALE_AUTH, EVIDENCE_OUTCOME_LABELS
 from gsuid_core.ai_core.evidence.store import Observation, EvidenceStore, get_evidence_store
 
@@ -38,7 +38,7 @@ def obs_basis_tag(
     who = name_of(obs.requested_by)
     cred = _cred_label(obs, name_of)
     cred_part = f" · {cred}" if cred else ""
-    clock = datetime.fromtimestamp(obs.observed_at).strftime("%H:%M")
+    clock = to_display(obs.observed_at).strftime("%H:%M")
     return f"〔依据: 替{who}查{cred_part} · {_outcome_label(obs, store, bot_id)} · {clock}〕"
 
 

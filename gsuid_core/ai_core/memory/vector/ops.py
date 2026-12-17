@@ -174,6 +174,27 @@ def _episode_chunk_point_id(episode_id: str, chunk_index: int) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"gscore:episode_chunk:{episode_id}:{chunk_index}"))
 
 
+def episode_chunk_point_ids(episode_id: str, content: str) -> list[str]:
+    """按当前切块规则返回一条 Episode 应写入的全部向量 point id。"""
+    return [_episode_chunk_point_id(episode_id, idx) for idx in range(len(split_episode_vector_chunks(content)))]
+
+
+def episode_vector_rewrite_ids(
+    episodes: Sequence[tuple[str, str]],
+    existing_chunk_totals: Mapping[str, int | None],
+) -> list[str]:
+    """按预期分块完整性判断需要重写的 Episode point id。"""
+    rewrite: list[str] = []
+    for episode_id, content in episodes:
+        expected_ids = episode_chunk_point_ids(episode_id, content)
+        expected_total = len(expected_ids)
+        if any(pid not in existing_chunk_totals for pid in expected_ids):
+            rewrite.append(episode_id)
+        elif existing_chunk_totals[episode_id] != expected_total:
+            rewrite.append(episode_id)
+    return rewrite
+
+
 def _split_oversized_line(line: str, max_chars: int) -> list[str]:
     """单行超长时按空白/标点就近切段，避免在英文单词中间硬截。"""
     out: list[str] = []

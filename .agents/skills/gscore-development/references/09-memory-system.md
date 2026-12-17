@@ -21,6 +21,8 @@
         → IngestionWorker 后台消费 → WindowRouter + 五态 Algebra（实体7类 + 开放 tags + 边富化向量）→ SQLAlchemy + Qdrant
 ```
 
+**时间与来源约定**：core 内部的 naive datetime 一律按 UTC 理解；模型看到的当前时间、记忆日期与定时任务时间按 AI 配置 `display_timezone` 转换。生活手账在读取视图、归档句柄与稳定上下文块中附带来源标注，说明它是助手过往回答与行动记录，不是用户事实。
+
 ## 9.2 Scope Key 隔离（`memory/scope.py`）
 
 所有记忆节点带 `scope_key`：
@@ -186,6 +188,8 @@ class MemoryContext:
 
 复用 `rag/base.py` 的 Qdrant 客户端 + `embedding_provider`，3 个独立 Collection：
 `memory_episodes` / `memory_entities` / `memory_edges`。统一建立 `scope_key`（KEYWORD）与 `valid_at_ts`（FLOAT）Payload 索引，并在 `memory_entities` 补建 `entity_kind`、在 `memory_edges` 补建 `target_entity_kind` keyword 索引（`vector/startup.py`）。用 `client.query_points()`，边向量索引串通过 `build_edge_vector_payload` 统一构造。
+
+控制台 `POST /api/ai/memory/hiergraph/rebuild` 对账 Episode 的全部预期向量分块；任一分块缺失或 chunk 0 的 `chunk_total` 漂移时，先按父 `episode_id` 删除再重写。传 `vectors_only=true` 可跳过 FTS 重建，只补偿 Qdrant 向量。
 
 ## 9.9 偏好记忆（Procedural / Preference Memory，2026-06-15，默认开）
 

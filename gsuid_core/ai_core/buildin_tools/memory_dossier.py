@@ -17,6 +17,7 @@ from pydantic_ai import RunContext
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
+from gsuid_core.ai_core.time_display import display_now
 from gsuid_core.ai_core.control.lines import (
     MEMORY_RUMOR_DENIED_TAG,
     MEMORY_RETRACTED_EDGE_TAG,
@@ -209,7 +210,7 @@ async def lookup_person_memory(
             "- 如需回看自己的近期发言请查 read_chat_history；如需看生活手账请调 read_life_journal。"
         )
     extra_sensitive = _get_sensitive_extra_terms()
-    today = datetime.now().date()
+    today = display_now().date()
     act_start = (today - timedelta(days=364)).strftime("%Y-%m-%d")
     act_end = today.strftime("%Y-%m-%d")
 

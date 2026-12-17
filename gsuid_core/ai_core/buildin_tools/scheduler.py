@@ -29,7 +29,6 @@ import uuid
 from typing import Dict, Tuple, Literal, Optional
 from datetime import datetime, timedelta
 
-from pytz import timezone
 from pydantic_ai import RunContext
 
 from gsuid_core.aps import scheduler
@@ -38,9 +37,8 @@ from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
+from gsuid_core.ai_core.time_display import display_tz
 from gsuid_core.ai_core.scheduled_task.models import AIScheduledTask
-
-TZ_SHANGHAI = timezone("Asia/Shanghai")
 
 # 安全限制
 MAX_PENDING_TASKS_PER_USER = 20
@@ -54,6 +52,10 @@ MIN_INTERVAL_SECONDS = 300
 # Key: (session_id, turn_id) — turn_id 由 gs_agent._execute_run 写入
 PER_TURN_ONCE_TASK_LIMIT = 2
 _PER_TURN_ONCE_TASK_COUNT: Dict[Tuple[str, str], int] = {}
+
+
+def _localize_display_time(value: datetime) -> datetime:
+    return value.replace(tzinfo=display_tz())
 
 
 def _get_turn_throttle_key(ctx: RunContext[ToolContext]) -> Optional[Tuple[str, str]]:
@@ -192,16 +194,16 @@ async def _add_once_task_impl(
                 "本次调用已被拒绝。"
             )
 
-    # 解析时间（统一使用 Asia/Shanghai 时区）
+    # 解析时间（统一使用显示时区）
     try:
         trigger_time = datetime.strptime(run_time, "%Y-%m-%d %H:%M:%S")
-        trigger_time = TZ_SHANGHAI.localize(trigger_time)
+        trigger_time = _localize_display_time(trigger_time)
     except ValueError:
         return "⚠️ 时间格式错误，请使用 YYYY-MM-DD HH:MM:SS 格式"
 
-    now_shanghai = datetime.now(TZ_SHANGHAI)
-    if trigger_time <= now_shanghai:
-        return f"⚠️ 预约时间必须在未来，当前时间: {now_shanghai.strftime('%Y-%m-%d %H:%M:%S')}"
+    now_display = datetime.now(display_tz())
+    if trigger_time <= now_display:
+        return f"⚠️ 预约时间必须在未来，当前时间: {now_display.strftime('%Y-%m-%d %H:%M:%S')}"
 
     # 安全检查
     existing_tasks = await AIScheduledTask.select_rows(user_id=ev.user_id)
@@ -286,7 +288,7 @@ async def _add_interval_task_impl(
     if start_time:
         try:
             start_datetime_value = datetime.strptime(start_time, "%Y-%m-%d %H:%M:%S")
-            start_datetime_value = TZ_SHANGHAI.localize(start_datetime_value)
+            start_datetime_value = _localize_display_time(start_datetime_value)
         except ValueError:
             return "⚠️ start_time 格式错误，请使用 'YYYY-MM-DD HH:MM:SS' 格式"
 
@@ -324,7 +326,7 @@ async def _add_interval_task_impl(
     task_id = f"scheduled_task_{uuid.uuid4().hex[:12]}"
 
     try:
-        now_shanghai = datetime.now(TZ_SHANGHAI)
+        now_display = datetime.now(display_tz())
 
         # 计算下次执行时间
         from gsuid_core.ai_core.scheduled_task.executor import next_weekday_dt
@@ -332,18 +334,18 @@ async def _add_interval_task_impl(
         if start_datetime_value is not None:
             # 用户指定了开始时间 (YYYY-MM-DD HH:MM:SS 格式)
             # 从指定时间开始按间隔执行
-            if start_datetime_value <= now_shanghai:
-                return f"⚠️ 开始时间必须在未来，当前时间: {now_shanghai.strftime('%Y-%m-%d %H:%M:%S')}"
+            if start_datetime_value <= now_display:
+                return f"⚠️ 开始时间必须在未来，当前时间: {now_display.strftime('%Y-%m-%d %H:%M:%S')}"
             next_run = next_weekday_dt(start_datetime_value) if weekdays_only else start_datetime_value
             trigger = None
             start_date_for_interval = next_run
             start_time_display = f"从 {next_run.strftime('%Y-%m-%d %H:%M')} 开始"
         else:
             # 使用 interval trigger，从当前时间开始
-            raw_next = now_shanghai + timedelta(seconds=interval_seconds)
+            raw_next = now_display + timedelta(seconds=interval_seconds)
             next_run = next_weekday_dt(raw_next) if weekdays_only else raw_next
             trigger = None
-            start_date_for_interval = next_run if weekdays_only and next_run != raw_next else now_shanghai
+            start_date_for_interval = next_run if weekdays_only and next_run != raw_next else now_display
             start_time_display = None
 
         await AIScheduledTask.full_insert_data(
@@ -362,7 +364,7 @@ async def _add_interval_task_impl(
             interval_seconds=interval_seconds,
             max_executions=max_executions,
             current_executions=0,
-            start_time=now_shanghai,
+            start_time=now_display,
             next_run_time=next_run,
             weekdays_only=bool(weekdays_only),
         )
@@ -710,12 +712,12 @@ async def modify_scheduled_task(
     if run_time is not None:
         try:
             new_trigger_dt = datetime.strptime(run_time, "%Y-%m-%d %H:%M:%S")
-            new_trigger_dt = TZ_SHANGHAI.localize(new_trigger_dt)
+            new_trigger_dt = _localize_display_time(new_trigger_dt)
         except ValueError:
             return "⚠️ 时间格式错误，请使用 YYYY-MM-DD HH:MM:SS 格式"
-        now_shanghai = datetime.now(TZ_SHANGHAI)
-        if new_trigger_dt <= now_shanghai:
-            return f"⚠️ 新的执行时间必须在未来，当前时间: {now_shanghai.strftime('%Y-%m-%d %H:%M:%S')}"
+        now_display = datetime.now(display_tz())
+        if new_trigger_dt <= now_display:
+            return f"⚠️ 新的执行时间必须在未来，当前时间: {now_display.strftime('%Y-%m-%d %H:%M:%S')}"
         update_data["next_run_time"] = new_trigger_dt
         # 一次性任务的触发时间字段也要同步；循环任务仅改下次执行时间，间隔不变
         if task.task_type == "once":
@@ -974,7 +976,7 @@ async def resume_scheduled_task(
         from gsuid_core.ai_core.scheduled_task.executor import next_weekday_dt
 
         execute_scheduled_task = _get_execute_scheduled_task()
-        next_run = datetime.now(TZ_SHANGHAI) + timedelta(seconds=task.interval_seconds or 0)
+        next_run = datetime.now(display_tz()) + timedelta(seconds=task.interval_seconds or 0)
         if task.weekdays_only:
             next_run = next_weekday_dt(next_run)
 

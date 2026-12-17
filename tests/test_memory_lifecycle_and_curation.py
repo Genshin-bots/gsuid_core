@@ -1191,6 +1191,8 @@ def test_phase4_webconsole_curation_and_reconcile_contracts(tmp_path: Path, monk
                     if collection_name == "memory_edges":
                         # ed_hist 模拟 Qdrant 漂移成 active，ed_rumor 模拟缺失待补写
                         return [_FakePoint("ed_hist", {"resolution_state": "active"})] if "ed_hist" in ids else []
+                    if collection_name == "memory_episodes":
+                        return [_FakePoint(pid, {"chunk_total": 1.0}) for pid in ids]
                     return [_FakePoint(pid) for pid in ids]
 
             captured_edge_upserts.clear()
@@ -1222,6 +1224,8 @@ def test_phase4_webconsole_curation_and_reconcile_contracts(tmp_path: Path, monk
                     ]
                 )
                 await session.commit()
+            rec_vec = await cur_mod.reconcile_scope_index_full("group:200000009", vectors_only=True)
+            assert rec_vec["fts_rows"] == 0
             rec_res = await cur_mod.reconcile_scope_index_full("group:200000009")
             assert rec_res["fts_rows"] == 270
 

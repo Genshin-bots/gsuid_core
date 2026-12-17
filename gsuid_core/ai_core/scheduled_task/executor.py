@@ -24,12 +24,11 @@ import random
 from typing import TYPE_CHECKING, Callable, Optional
 from datetime import datetime, timedelta
 
-from pytz import timezone
-
 from gsuid_core.bot import Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.ai_core.time_display import display_tz
 from gsuid_core.ai_core.configs.task_kinds import TASK_SCHEDULED
 from gsuid_core.ai_core.persona_reset.guard import is_persona_frozen
 
@@ -38,8 +37,6 @@ from ..base_prompts import join_framework_constraints
 
 if TYPE_CHECKING:
     from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
-
-TZ_SHANGHAI = timezone("Asia/Shanghai")
 
 
 def _has_valid_mention_id(text: str) -> bool:
@@ -72,17 +69,12 @@ _OVERDUE_MAX_WINDOW = 1800.0  # 秒：补偿窗口上限（30 分钟内摊完，
 
 
 def _ensure_aware(dt: datetime | None) -> datetime | None:
-    """将 offset-naive datetime 转换为 offset-aware datetime（上海时区）
-
-    数据库中存储的 datetime 通常是 offset-naive 的，而代码中使用
-    datetime.now(TZ_SHANGHAI) 生成的是 offset-aware 的。
-    此函数确保两者可以安全比较。
-    """
+    """按显示时区补齐数据库读出的 naive 时间，供 aware 时间安全比较。"""
     if dt is None:
         return None
     if dt.tzinfo is None:
-        return TZ_SHANGHAI.localize(dt)
-    return dt.astimezone(TZ_SHANGHAI)
+        return dt.replace(tzinfo=display_tz())
+    return dt.astimezone(display_tz())
 
 
 def next_weekday_dt(dt: datetime) -> datetime:
@@ -330,11 +322,11 @@ async def execute_scheduled_task(task_id: str) -> None:
 
     # 仅工作日循环任务落在周末时零消耗跳过，不计入已执行次数并顺延至下个工作日。
     if task.task_type == "interval" and task.weekdays_only:
-        now_sh = datetime.now(TZ_SHANGHAI)
-        if now_sh.weekday() >= 5:
+        now_display = datetime.now(display_tz())
+        if now_display.weekday() >= 5:
             interval_sec = task.interval_seconds or 0
             next_run = advance_interval_run_time(
-                _ensure_aware(task.next_run_time), now_sh, interval_sec, weekdays_only=True
+                _ensure_aware(task.next_run_time), now_display, interval_sec, weekdays_only=True
             )
             if task.status == "pending" and interval_sec > 0:
                 _reschedule_interval_job(task_id, interval_sec, next_run)
@@ -529,7 +521,7 @@ async def execute_scheduled_task(task_id: str) -> None:
                     select_data={"task_id": task_id},
                     update_data={
                         "status": "executed",
-                        "executed_at": datetime.now(TZ_SHANGHAI),
+                        "executed_at": datetime.now(display_tz()),
                         "current_executions": current_exec,
                         "result": result,
                         "last_result_summary": result_summary,
@@ -545,11 +537,11 @@ async def execute_scheduled_task(task_id: str) -> None:
             else:
                 # 基于原计划触发锚点步进，消除每日执行耗时漂移与 start_date=now 自撞车告警
                 interval_sec = task.interval_seconds or 0
-                now_sh = datetime.now(TZ_SHANGHAI)
+                now_display = datetime.now(display_tz())
                 anchor = _ensure_aware(task.next_run_time)
                 next_run = advance_interval_run_time(
                     anchor,
-                    now_sh,
+                    now_display,
                     interval_sec,
                     weekdays_only=bool(task.weekdays_only),
                 )
@@ -582,7 +574,7 @@ async def execute_scheduled_task(task_id: str) -> None:
                 select_data={"task_id": task_id},
                 update_data={
                     "status": "executed",
-                    "executed_at": datetime.now(TZ_SHANGHAI),
+                    "executed_at": datetime.now(display_tz()),
                     "result": result,
                     "last_result_summary": result_summary,
                 },
@@ -641,7 +633,7 @@ async def execute_scheduled_task(task_id: str) -> None:
             select_data={"task_id": task_id},
             update_data={
                 "status": "failed",
-                "executed_at": datetime.now(TZ_SHANGHAI),
+                "executed_at": datetime.now(display_tz()),
                 "error_message": str(e),
                 "last_result_summary": f"[上次执行失败] {str(e)[:150]}",
             },
@@ -691,7 +683,7 @@ def _schedule_overdue_job(task_id: str, kind: str, overdue_idx: int) -> None:
     # 超出窗口的序号取模回卷——min 截断会把 idx≥222 的任务全钉在 1800s 同一时刻重造惊群
     spread = (overdue_idx * _OVERDUE_SPACING) % (_OVERDUE_MAX_WINDOW - _OVERDUE_BASE_DELAY)
     delay = _OVERDUE_BASE_DELAY + spread + random.uniform(0, _OVERDUE_JITTER)
-    run_date = datetime.now(TZ_SHANGHAI) + timedelta(seconds=delay)
+    run_date = datetime.now(display_tz()) + timedelta(seconds=delay)
     scheduler.add_job(
         func=execute_scheduled_task,
         trigger="date",
@@ -718,7 +710,7 @@ def _register_pending_task(task: AIScheduledTask, schedule_overdue: Callable[[st
         next_run = _ensure_aware(task.next_run_time)
         if next_run and task.weekdays_only and next_run.weekday() >= 5:
             next_run = next_weekday_dt(next_run)
-        if next_run and next_run > datetime.now(TZ_SHANGHAI):
+        if next_run and next_run > datetime.now(display_tz()):
             scheduler.add_job(
                 func=execute_scheduled_task,
                 trigger="interval",
@@ -741,7 +733,7 @@ def _register_pending_task(task: AIScheduledTask, schedule_overdue: Callable[[st
         return False
 
     trigger = _ensure_aware(task.trigger_time)
-    if trigger and trigger <= datetime.now(TZ_SHANGHAI):
+    if trigger and trigger <= datetime.now(display_tz()):
         schedule_overdue(task.task_id, "一次性任务")
         return False
     if trigger:

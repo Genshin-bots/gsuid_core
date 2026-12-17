@@ -29,6 +29,8 @@
 
 **已下线 / 不再保留**：正则意图分类、System-2 LLM 问答、分层图定时重建、`AIMemCategory` 真实表、`anchor_lore`（人物锚点）、`inject_memory_slice`、`evidence_mode` 配置项。
 
+**时间与来源约定**：core 内部的 naive datetime 一律按 UTC 理解；模型看到的当前时间、记忆日期与定时任务时间按 AI 配置 `display_timezone` 转换。修改 `display_timezone` 后，已创建的待执行定时任务会按新时区重新解释其存储时间，建议在没有待执行任务时修改。生活手账在读取视图、归档句柄与稳定上下文块中附带来源标注，说明它是助手过往回答与行动记录，不是用户事实。
+
 ---
 
 ## 2. 数据模型（四表 + 偏好）
@@ -184,7 +186,7 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 - `GET /api/ai/memory/categories/{category_id}`：上述虚拟节点详情。
 - `GET /api/ai/memory/edges?include_history=true`：包含 staging / superseded。
 - `GET /api/ai/memory/threads`：故事线分页。
-- `POST /api/ai/memory/hiergraph/rebuild`：零 LLM，只做 FTS 与 Qdrant 补偿。
+- `POST /api/ai/memory/hiergraph/rebuild`：零 LLM，重建 FTS 并对账 Qdrant；Episode 任一向量分块缺失或 `chunk_total` 漂移时先删后重写。传 `vectors_only=true` 可跳过 FTS，只重建向量。
 - `POST /api/ai/memory/replay_observe` 与 `GET /api/ai/memory/replay_observe/ready`：仅在 `GSUID_LOCAL_TEST_MODE=1` 开放，用于生产窗口链路历史回放与 worker 就绪轮询。
 - 前端 `gsuid_hub` 的 `src/pages/AIMemoryPage.tsx` 已适配虚拟分类、五态边标签、故事线页签与历史边开关。
 

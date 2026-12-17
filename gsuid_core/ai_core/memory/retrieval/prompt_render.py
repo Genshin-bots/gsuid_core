@@ -12,6 +12,7 @@ from typing import Optional, Sequence, TypedDict
 from datetime import datetime, timezone
 from dataclasses import field, dataclass
 
+from gsuid_core.ai_core.time_display import to_display
 from gsuid_core.ai_core.content_guard import wrap_untrusted
 from gsuid_core.ai_core.control.lines import (
     MEMORY_STAGING_NOTE,
@@ -142,7 +143,7 @@ def coalesce_ts(edge: Edge) -> float:
 def _ts_to_dt(ts: float | int | None) -> datetime | None:
     if not isinstance(ts, (int, float)) or ts <= 0 or ts > _TS_MAX:
         return None
-    return datetime.fromtimestamp(float(ts))
+    return to_display(float(ts)).replace(tzinfo=None)
 
 
 def clock_utc_ts(now: datetime | None = None) -> float:
@@ -163,7 +164,7 @@ def _is_calendar_date_stamp(raw: str) -> bool:
 
 
 def format_episode_display_time(raw: str, *, now: datetime | None = None) -> tuple[str, datetime | None]:
-    """把存储为 UTC 的 Episode valid_at 转为展示时间戳；纯日期或合成时钟不做偏移。"""
+    """把存储为 UTC 的 Episode valid_at 转为显示时区时间戳；纯日期不做偏移。"""
     from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import parse_episode_valid_at
 
     body = (raw or "").strip()
@@ -174,12 +175,7 @@ def format_episode_display_time(raw: str, *, now: datetime | None = None) -> tup
         return body[:19].replace("T", " "), None
     if _is_calendar_date_stamp(body):
         return parsed.strftime("%Y-%m-%d"), parsed
-    if now is None:
-        display_dt = parsed.replace(tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
-    elif now.tzinfo is not None:
-        display_dt = parsed.replace(tzinfo=timezone.utc).astimezone(now.tzinfo).replace(tzinfo=None)
-    else:
-        display_dt = parsed
+    display_dt = to_display(parsed).replace(tzinfo=None)
     return display_dt.strftime("%Y-%m-%d %H:%M:%S"), display_dt
 
 
@@ -190,7 +186,7 @@ def _edge_date_prefix(e: Edge) -> str:
         return ""
     said_str = said.strftime("%Y-%m-%d")
     stamp = coalesce_ts(e)
-    stamp_str = datetime.fromtimestamp(stamp).strftime("%Y-%m-%d") if 0 < stamp <= _TS_MAX else ""
+    stamp_str = to_display(stamp).strftime("%Y-%m-%d") if 0 < stamp <= _TS_MAX else ""
     parts: list[str] = []
     if said_str and said_str != stamp_str:
         parts.append(f"[{said_str}] ")
@@ -335,7 +331,7 @@ def _edge_stamp(edge: Edge) -> str:
     stamp = coalesce_ts(edge)
     if stamp <= 0 or stamp > _TS_MAX:
         return ""
-    return f" · {datetime.fromtimestamp(stamp).strftime('%Y-%m-%d')}"
+    return f" · {to_display(stamp).strftime('%Y-%m-%d')}"
 
 
 def _take_lines(items: list[str], budget: int, *, sep_len: int = 0) -> list[str]:
