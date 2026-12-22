@@ -60,9 +60,9 @@ def tinyfish_api_key_pool() -> list[str]:
     return list(dict.fromkeys(k.strip() for k in _raw_keys() if _KEY_RE.fullmatch(k.strip())))
 
 
-def tinyfish_api_key_state() -> tuple[bool, int]:
-    """返回（是否填写过任何 Key，可用 Key 数），供配置向导区分未配置与无效。"""
-    return bool(_raw_keys()), len(tinyfish_api_key_pool())
+def tinyfish_api_key_state() -> tuple[int, int]:
+    """返回（填写的 Key 数，可用 Key 数），供配置向导区分未配置、无效与部分被忽略。"""
+    return len(dict.fromkeys(k.strip() for k in _raw_keys())), len(tinyfish_api_key_pool())
 
 
 def tinyfish_search_configured() -> bool:
@@ -122,9 +122,10 @@ def _published(raw: object) -> str:
     if iso or not isinstance(raw, str):
         return iso
     try:
-        return datetime.strptime(raw.strip(), "%b %d, %Y").strftime("%Y-%m-%d")
+        parsed = datetime.strptime(raw.strip(), "%b %d, %Y")
     except ValueError:
         return ""
+    return parsed.strftime("%Y-%m-%d") if 1990 <= parsed.year <= 2100 else ""
 
 
 def _parse_results(payload: object, max_results: int) -> list[dict[str, str | float]]:
@@ -245,8 +246,6 @@ async def tinyfish_search(
             if remaining:
                 logger.warning(t("log.ai.websearch_tinyfish_api_key_trying", e=e))
             continue
-        except TinyFishSearchError:
-            raise
         except (httpx2.HTTPError, OSError, ValueError) as e:
             raise TinyFishSearchError(f"TinyFish request failed: {type(e).__name__}") from e
         results = _parse_results(payload, num)

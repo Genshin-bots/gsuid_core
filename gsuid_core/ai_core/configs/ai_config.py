@@ -107,7 +107,8 @@ AI_CONFIG: Dict[str, GSC] = {
         "指定网络搜索的主用提供方。未配置或主用无 Key 时走 AnySearch 匿名额度。"
         "Parallel 无需 API Key，选用后会将搜索词发送给 Parallel。"
         "SpecStream 需在「框架配置 → GsCore AI SpecStream搜索配置」（specstream_config.json）填写 API Key。"
-        "TinyFish 需在「框架配置 → GsCore AI TinyFish搜索配置」（tinyfish_config.json）填写 API Key。"
+        "TinyFish 需在「框架配置 → GsCore AI TinyFish搜索配置」（tinyfish_config.json）填写 API Key，"
+        "选用后会将搜索词发送给 TinyFish。"
         "多源策略非「无」时，失败会按备用顺序切换到其它已配置源",
         "AnySearch",
         options=[
@@ -558,7 +559,8 @@ TINYFISH_CONFIG: Dict[str, GSC] = {
     "api_key": GsListStrConfig(
         "TinyFish API密钥",
         "指定 TinySearch API 的密钥（X-API-Key），仅读取本配置（不读环境变量）。"
-        "请前往 https://agent.tinyfish.ai/api-keys 创建。支持多 Key 池轮询",
+        "请前往 https://agent.tinyfish.ai/api-keys 创建。支持多 Key 池轮询。"
+        "不传地区与语言，结果默认面向美国 / 英文",
         [],
         options=[],
         secret=True,

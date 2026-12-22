@@ -1750,8 +1750,8 @@ def test_parallel_web_search_maps_results_and_falls_back(monkeypatch: pytest.Mon
     assert not outcomes and not requests_with_cookies
 
 
-def test_specstream_opt_in_routing_key_pool_and_wizard(monkeypatch: pytest.MonkeyPatch) -> None:
-    """SpecStream：opt-in 隔离、secret 配置、参数与超时钳制、仅 Key 级错换 Key、结构校验与向导。"""
+def test_keyed_opt_in_search_providers_specstream_tinyfish(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SpecStream（TinyFish 见末尾）：opt-in 隔离、secret 配置、参数与超时钳制、仅 Key 级错换 Key、结构校验与向导。"""
     import httpx2
 
     from gsuid_core.ai_core.web_search import search
@@ -2064,9 +2064,15 @@ def _check_tinyfish_opt_in_routing_key_pool_and_wizard(monkeypatch: pytest.Monke
     monkeypatch.setattr(tinyfish_config.get_config("api_key"), "data", ["   ", "tf_se\ncret"])
     wiz_bad = _check_websearch_config()
     assert wiz_bad["configured"] is False and wiz_bad["issues"] == ["TinyFish API Key 为空或含非法字符"]
+    with pytest.raises(TinyFishSearchError):
+        asyncio.run(tinyfish_search(query, 2))
     assert not seen
 
     # 默认 opt-in 隔离：已填 Key 但未选中或加入备用顺序时不入链
+    monkeypatch.setattr(tinyfish_config.get_config("api_key"), "data", [" tf_good ", "tf_se\ncret"])
+    wiz_partial = _check_websearch_config()
+    assert wiz_partial["configured"] is True
+    assert wiz_partial["issues"] == ["有 1 个 TinyFish API Key 为空或含非法字符，已忽略"]
     monkeypatch.setattr(tinyfish_config.get_config("api_key"), "data", [" tf_good "])
     monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", "AnySearch")
     monkeypatch.setattr(search, "anysearch_search", failing_anysearch)
@@ -2111,8 +2117,8 @@ def _check_tinyfish_opt_in_routing_key_pool_and_wizard(monkeypatch: pytest.Monke
     assert len(asyncio.run(tinyfish_search(query))) == 3
     assert client_opts[-1] == (httpx2.Timeout(5.0), False)
     monkeypatch.setattr(tinyfish_config.get_config("timeout"), "data", 999)
-    replies.append(httpx2.Response(200, json=body))
-    assert len(asyncio.run(tinyfish_search("x" * 2500, 99))) == 3
+    replies.append(httpx2.Response(200, json={"results": [{"url": f"https://r{i}.example.test/"} for i in range(12)]}))
+    assert len(asyncio.run(tinyfish_search("x" * 2500, 99))) == 10
     assert len(seen[-1][4]["query"]) == 2000
     assert client_opts[-1] == (httpx2.Timeout(60.0), False)
     monkeypatch.setattr(tinyfish_config.get_config("timeout"), "data", 30)
@@ -2124,7 +2130,7 @@ def _check_tinyfish_opt_in_routing_key_pool_and_wizard(monkeypatch: pytest.Monke
     assert asyncio.run(tinyfish_search(query, 0)) == []
     assert not seen
 
-    # 去重 + 仅 401/402/403/429 换 Key；日志与报错不含 Key
+    # 去重 + 仅 401/402/403/429 换 Key
     monkeypatch.setattr(tinyfish_config.get_config("api_key"), "data", ["tf_bad", "tf_bad", "tf_good"])
     monkeypatch.setattr("gsuid_core.ai_core.web_search.tinyfish_search.random.choice", lambda keys: keys[0])
     for status in (401, 402, 403, 429):
@@ -2134,12 +2140,12 @@ def _check_tinyfish_opt_in_routing_key_pool_and_wizard(monkeypatch: pytest.Monke
         assert len(asyncio.run(tinyfish_search(query, 2))) == 2
         assert [k for _m, k, _c, _u, _p in seen] == ["tf_bad", "tf_good"]
 
-    # 非 Key 故障直接终止，不换第二把 Key，报错只带异常类型
+    # 非 Key 故障直接终止，不换第二把 Key；网络异常只带异常类型
     for outcome, exc_type, match_pat in (
         (
             httpx2.Response(400, json={"error": {"code": "INVALID_QUERY", "message": "query too long"}}),
             TinyFishRequestError,
-            "query too long",
+            r"^TinyFish bad request HTTP 400: query too long$",
         ),
         (httpx2.Response(302, headers={"Location": "https://redirect.example.test/"}), TinyFishSearchError, "302"),
         (httpx2.Response(503, content=b"<html>\n  bad gateway\n</html>"), TinyFishSearchError, "<html> bad gateway"),
