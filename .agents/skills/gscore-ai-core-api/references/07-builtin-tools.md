@@ -1,281 +1,197 @@
 # 七、内置工具大全
 
-所有内置工具均已注册到全局工具注册表，可直接在插件中使用或让 AI 自动调用。完整 import 块见 [§1.10 内置工具](./01-import-cheatsheet.md)。
-
-`category` 加载机制详见 [§3 工具分类系统](./03-tool-categories.md)。
+所有内置工具均注册在全局工具注册表，插件可复用底层函数或由 AI 按需调用。完整导入路径见 [§1.10 内置工具](./01-import-cheatsheet.md)，分类与永冻通道核装配机制见 [§3 工具分类系统](./03-tool-categories.md)。
 
 ---
 
 ## 7.1 Self 工具（`category="self"`）
 
-只有主Agent能调用，用于核心自我操作。
+仅主 Agent 可执行（子 Agent 禁用）。好感度由框架每轮自动结算，无增量工具；仅主人可通过 §7.3 `set_user_favorability` 设定绝对值。
 
-好感度由框架每轮结算，**没有**增量工具。绝对值覆盖见 §7.3 `set_user_favorability`（仅主人）。
+**已废弃工具对照**：
 
-已删除、不要再找：
-
-| 旧名 | 替代 |
-|------|------|
+| 旧名 | 现行替代 |
+|------|----------|
 | `query_user_memory` | `search_cognition` |
-| `update_user_favorability` | 框架 `settle_turn`；主人绝对值用 `set_user_favorability` |
-| `read_persisted_output` | 保底 `read_handle` |
-| `set_session_reply_mute` / `clear_session_reply_mute` | 主人命令 `ban` / `禁言`（`core_ai_control`），不是 agent 工具 |
+| `update_user_favorability` | 框架 `settle_turn` 自动结算；主人设绝对值用 `set_user_favorability` |
+| `read_persisted_output` | `read_handle` |
+| `set_session_reply_mute` / `clear_session_reply_mute` | 主人命令 `ban` / `禁言`（`core_ai_control`），非 Agent 工具 |
 
 ### `create_subagent` — 委派子 Agent / 能力代理
 
 ```python
-@ai_tools(category="common", capability_domain="长期任务编排")  # 实际 category 以注册为准
+@ai_tools(category="common", capability_domain="长期任务编排")  # 常驻 MAIN_AGENT_CORE_TOOLS
 async def create_subagent(
     ctx: RunContext[ToolContext],
     task: str,
-    agent_profile: str = "",   # node_id 或可 resolve 的自然语言
+    agent_profile: str = "",   # node_id 或可被 resolve_node 解析的自然语言提示
+    source_seq: int = 0,
 ) -> str
 ```
 
-**路由约定（主人格）**：
+| `agent_profile` | 用途 |
+|-----------------|------|
+| `""`（空） | 泛化 Plan-and-Solve 子 Agent |
+| `research_agent` | 外部检索 → 结构化事实包（带来源与时点） |
+| **`render_agent`** | **多数据点美观出图主路径**（禁止主人格自写 HTML 调 `render_*`） |
+| 插件节点（如 `coder_agent` / `stock_report_agent`） | 代码工程或业务专域（由插件 `register_agent_node` 注册） |
 
-| agent_profile | 用途 |
-|---------------|------|
-| （空） | 泛化 Plan-and-Solve 子 Agent |
-| `research_agent` | 外部检索 → 事实包（来源+时点） |
-| **`render_agent`** | **多项数据美观出图**（主路径；禁主人格自渲 HTML） |
-| 插件节点如 `coder_agent` / `stock_report_agent` | 代码工程或业务专域（插件注册） |
+`task` 须自带完整事实包或目标实体；派给 `render_agent` 时须注明「禁止再检索」（详见 [`gscore-plugin-development` §14](../../gscore-plugin-development/references/14-ai-capability-profile.md)）。
 
-`task` 须自带完整事实包或实体；出图任务写明「禁止再检索」。详见
-[gscore-plugin-development §14](../../gscore-plugin-development/references/14-ai-capability-profile.md)。
-
-### `send_message_by_ai` — 主动发送消息
+### `send_message_by_ai` — 主动发送消息与媒体
 
 ```python
-@ai_tools(category="self")
+@ai_tools(category="self", code_callable=False)
 async def send_message_by_ai(
     ctx: RunContext[ToolContext],
-    text: str = "",                          # 文本内容
-    image_ids: Optional[Union[List[str], str]] = None,  # 图片资源ID/URL（最多 9 张）
-    video_id: str = "",                      # 视频资源ID
-    audio_id: str = "",                      # 音频资源ID
-    user_id: Optional[str] = None,           # 目标用户ID，默认当前对话者（§E.3）
+    text: str = "",                                     # 文本内容
+    image_ids: Optional[Union[List[str], str]] = None,  # 图片资源 ID / URL（最多 9 张）
+    video_id: str = "",                                 # 视频资源 ID
+    audio_id: str = "",                                 # 音频资源 ID
+    user_id: Optional[str] = None,                      # 目标用户 ID，默认当前对话者
     image_id: Optional[Union[List[str], str]] = None,   # 兼容旧参数，等同 image_ids
     file_ids: Optional[Union[List[str], str]] = None,   # 文件句柄（fil_/res_，最多 3 个，单文件 ≤10MB）
 ) -> str
 ```
 
-> **统一输出闸门（2026-08）**：`text` 发送前过 `output_gate.pre_send_gate(channel="tool")`
-> ——**尖括号**非法标签（含 `<br>` / `<bubble/>`）打回直至熔断；**OOC** 同轮首次警告、再命中非 never-release 放行。
-> 通过后走 `send_chat_result(..., ooc_check=False)` 做呈现归一化。改造时不要绕过闸门，
-> 详见 [gscore-development §7.12 / §12.22](../../gscore-development/references/07-tool-registry-and-agent.md)。
+> **输出闸门与限流**：`text` 出站前强制过 `output_gate.pre_send_gate(channel="tool")`（拦截 `<br>` / `<bubble/>` 等非法尖括号及 OOC 出戏），通过后走 `send_chat_result(..., ooc_check=False)` 归一化，并受单轮 `PER_TURN_SEND_MESSAGE_LIMIT=2` 节流约束（见 [`gscore-development` §7.12–7.13](../../gscore-development/references/07-tool-registry-and-agent.md)）。
 
 ### `schedule_task` — 定时任务统一创建入口
 
 ```python
-@ai_tools(category="self")
+@ai_tools(category="self", code_callable=False)
 async def schedule_task(
     ctx: RunContext[ToolContext],
     mode: Literal["once", "interval"],  # "once" 一次性 / "interval" 循环
-    task_prompt: str,            # 到点要执行的提醒内容
-    run_time: str = "",          # mode="once" 的触发时间 "YYYY-MM-DD HH:MM:SS"
-    start_time: str = "",        # mode="interval" 的首次触发时间
-    interval_value: int = 0,     # mode="interval" 的间隔数值（最小等价 5 分钟）
-    interval_type: str = "minutes",  # "minutes"/"hours"/"days"
-    max_executions: int = 10,    # 循环最大执行次数（上限 150）
+    task_prompt: str,                   # 到点执行的提醒指令
+    run_time: str = "",                 # mode="once" 触发时间 "YYYY-MM-DD HH:MM:SS"
+    start_time: str = "",               # mode="interval" 首次触发时间
+    interval_value: int = 0,            # mode="interval" 间隔数值（最小等价 5 分钟）
+    interval_type: str = "minutes",     # "minutes" / "hours" / "days"
+    max_executions: int = 10,           # 循环最大执行次数（上限 150）
+    weekdays_only: bool = False,        # 仅工作日执行
+    source_seq: int = 0,
 ) -> str
 ```
 
-> **低俗谐音/钓鱼防线（2026-07-08 定案）**：定时任务**不做**词库内容闸门（初版词库已评审
-> 移除：真实俚语覆盖率≈0 + 误杀严重）。防线在 system prompt 合规层——谐音"怀疑先验"+
-> "绝不为低俗/钓鱼内容调用任何工具"，详见
-> [gscore-development §12.22](../../gscore-development/references/12-developer-pitfalls.md)。
+> 定时任务不做静态敏感词库拦截，低俗谐音与钓鱼请求由 `system_prompt` 合规层统一拒止（见 [`gscore-development` §12.22](../../gscore-development/references/12-developer-pitfalls.md)）。
 
 ---
 
-## 7.1.1 定时任务管理工具（`category="common"`）
+## 7.1.1 定时任务管理工具（`category="self"`）
 
-定时任务的"管理"类工具（列出/查询/修改/取消/暂停/恢复）**不属于保底池**，由 `search_tools()`
-按用户 query 向量检索按需加载——用户使用这些功能时通常会显式带任务 ID 或明确表达"取消任务""暂停任务"
-等需求，向量命中率高。而"创建"入口 `schedule_task` 因口语化触发（"每天下午三点
-半给我推送新闻"）向量难命中，故保留在 `self` 保底池。
-
-> 任务数据模型见 [§9 Scheduled Task](./09-scheduled-tasks.md)。
-
-### `list_scheduled_tasks` — 列出所有定时任务
+创建入口 `schedule_task` 常驻通道核（覆盖口语化提醒请求）；列举、查询与变更工具同属 `self`（仅主 Agent 可调），由状态种子或 `find_tools` → `call_tool` 按需调用。数据模型见 [§9 Scheduled Task](./09-scheduled-tasks.md)。
 
 ```python
-@ai_tools(category="common")
-async def list_scheduled_tasks(
-    ctx: RunContext[ToolContext],
-) -> str
-```
+@ai_tools(category="self")
+async def list_scheduled_tasks(ctx: RunContext[ToolContext]) -> str
 
-### `query_scheduled_task` — 查询任务详情
+@ai_tools(category="self")
+async def query_scheduled_task(ctx: RunContext[ToolContext], task_id: str) -> str
 
-```python
-@ai_tools(category="common")
-async def query_scheduled_task(
-    ctx: RunContext[ToolContext],
-    task_id: str,                # 任务ID
-) -> str
-```
-
-### `modify_scheduled_task` — 修改任务
-
-```python
-@ai_tools(category="common")
+@ai_tools(category="self", code_callable=False)
 async def modify_scheduled_task(
     ctx: RunContext[ToolContext],
-    task_id: str,                # 任务ID
-    task_prompt: Optional[str] = None,    # 新的任务描述
-    max_executions: Optional[int] = None, # 新的最大执行次数（仅循环任务）
+    task_id: str,
+    task_prompt: Optional[str] = None,
+    run_time: Optional[str] = None,
+    max_executions: Optional[int] = None,  # 仅循环任务有效
+    weekdays_only: Optional[bool] = None,
 ) -> str
-```
 
-### `cancel_scheduled_task` — 取消任务
+@ai_tools(category="self", code_callable=False)
+async def cancel_scheduled_task(ctx: RunContext[ToolContext], task_id: str) -> str
 
-```python
-@ai_tools(category="common")
-async def cancel_scheduled_task(
-    ctx: RunContext[ToolContext],
-    task_id: str,                # 任务ID
-) -> str
-```
+@ai_tools(category="self", code_callable=False)
+async def pause_scheduled_task(ctx: RunContext[ToolContext], task_id: str) -> str
 
-### `pause_scheduled_task` — 暂停任务
-
-```python
-@ai_tools(category="common")
-async def pause_scheduled_task(
-    ctx: RunContext[ToolContext],
-    task_id: str,                # 任务ID
-) -> str
-```
-
-### `resume_scheduled_task` — 恢复任务
-
-```python
-@ai_tools(category="common")
-async def resume_scheduled_task(
-    ctx: RunContext[ToolContext],
-    task_id: str,                # 任务ID
-) -> str
+@ai_tools(category="self", code_callable=False)
+async def resume_scheduled_task(ctx: RunContext[ToolContext], task_id: str) -> str
 ```
 
 ---
 
-## 7.2 Buildin 工具（`category="buildin"`）—— 框架保底工具池
+## 7.2 Buildin 工具（`category="buildin"`）
 
-`buildin` 分类下的工具属于**框架保底工具池**，主Agent 无条件全部加载，不受向量搜索影响。
-**多数据点出图已不在 buildin**：见 §7.4 `media` + 能力代理 `render_agent`。
+框架级基础工具。其中 `search_cognition`、`read_handle`、`read_life_journal`、`web_search_tool`、`read_image`、`run_code`、`load_skill` 常驻 `MAIN_AGENT_CORE_TOOLS` 永冻通道核；`attach_article`、`web_fetch_tool`、`record_meme`、`get_self_info`、`state_*` 等经 `find_tools` + `call_tool` 按需调用。多数据点出图见 §7.4 `media` + `render_agent`。
 
-### `search_cognition` — 回想（记忆 / 偏好 / 知识 / 落盘 / 产物 / 近窗 / 记录 / 图片 / 表情）
+### `search_cognition` — 统一回想（记忆 / 偏好 / 知识 / 落盘 / 产物 / 近窗 / 记录 / 图片 / 表情）
 
 ```python
 @ai_tools(category="buildin", capability_domain="回想")
 async def search_cognition(
     ctx: RunContext[ToolContext],
-    query: str,
-    kinds: Optional[str] = None,  # 逗号分隔；留空=全查
-    limit: int = 12,
+    query: str = "",
+    kinds: Optional[str | list[str]] = None,  # 逗号分隔或列表过滤；留空全查
+    limit: int = 64,
+    offset: int = 0,
+    intent: Optional[str] = None,
+    entity_kind: Optional[str] = None,
+    source_seq: int = 0,
 ) -> str
 ```
 
-主人格唯一「回想」动词。不查实时外网。命中公共枢纽时回执带**路径卡**（挂件目录 + 本环境事实）；
-问到某一栏且能唯一选定时同一次返回该篇全文（≤6000 字，超出用 `read_handle`）。
-只问正式名、或同一 slot 命中两篇，都只给路径卡不附全文。
-插件/手动文只读。全文句柄：`kb_plugin:{id}` / `kb_kbdoc:{doc_id}`。
-`to_` 落盘只出现在路径卡，不在工具回执里展开正文（属主 ACL 仍走 `read_handle`）。
-门面 `cognition.facade.search_cognition` 仍返回 `List[CognitiveHit]`，展开在工具层。
-展开失败 fail-open（联邦命中列表仍返回）。
+- 主人格唯一回想入口（不查实时外网）。命中公共认知枢纽时附带**路径卡**（挂件目录 + 本环境事实）；指向唯一栏目单篇时同次内联全文（≤6000 字，超出调 `read_handle`）；只问正式名或同 slot 多篇仅返路径卡。
+- 插件与手动知识只读，全文句柄为 `kb_plugin:{id}` / `kb_kbdoc:{doc_id}`；`to_` 落盘仅列于路径卡，正文须经 `read_handle` 校验属主 ACL。底层门面 `cognition.facade.search_cognition` 返回 `List[CognitiveHit]`，展开失败 fail-open。
+- **不可信包裹**：命中列表与路径卡群事实包裹 `wrap_untrusted("memory_recall", …)`，内联全文包裹 `knowledge_article`；同轮相同 `query` 重入直接短路复用摘要。
 
-> **不可信内容包裹**：命中列表套 `wrap_untrusted("memory_recall", …)`；选定全文另套
-> `knowledge_article`；路径卡里的本群事实同样套 `memory_recall`。同一 query 本轮重入会短路并复述上次摘要；第一次无命中时不得写「含路径卡」。
-
-### `read_handle` — 统一读句柄（全文 / 委派状态）
+### `read_handle` — 统一深读句柄（全文 / 委派状态）
 
 ```python
-@ai_tools(category="buildin", capability_domain="产物")
+@ai_tools(category="buildin", capability_domain="产物", code_callable=True)
 async def read_handle(
     ctx: RunContext[ToolContext],
-    handle_id: str,
+    handle_id: str = "",
     offset: int = 0,
     limit: int = 8000,
+    handle_ids: list[str] | None = None,
+    query: str = "",
+    source_seq: int = 0,
 ) -> str
 ```
 
-实现在 `planning/tool_output_tools.py`，启动时随 planning 注册，**不是**
-`read_persisted_output` 别名。`to_` / `sa_` / `res_` / `img_` / `dlg_` /
-`note:` / `journal:` / `thread:` / `episode:` / `kb_plugin:` / `kb_kbdoc:` 都走这里；落盘属主、手账、故事线与原始片段 ACL 在句柄解析层（私聊读群 `thread:` / `episode:` 仅限参与人并自动裁剪他人原话）。
-列举 / grep 落盘、`search_image`、`search_meme`、`artifact_get` 对主人格
-`visible_when=visible_to_capability_only`；主人格深读只留 `read_handle`。
+实现于 `planning/tool_output_tools.py`，统一解析 `to_` / `sa_` / `res_` / `img_` / `dlg_` / `note:` / `journal:` / `thread:` / `episode:` / `kb_plugin:` / `kb_kbdoc:` 句柄并执行属主 ACL（私聊读群 `thread:` / `episode:` 仅限参与人且自动裁剪他人原话）。`list/grep_persisted_outputs`、`search_image`、`search_meme`、`artifact_get` 对主人格隐藏（`visible_to_capability_only`）。
 
-### `attach_article` — 往公共枢纽挂新文
+### `attach_article` — 向公共认知枢纽挂载文章
 
 ```python
 @ai_tools(category="buildin", capability_domain="回想")
 async def attach_article(
     ctx: RunContext[ToolContext],
-    node_query: str,  # 已有正式名则复用；没有且过门则新建
-
+    node_query: str,     # 优先复用已有正式名枢纽；零命中且过公共名词门才新建 world:agent:…
     title: str,
     content: str,
-    slot: str = "补充",
+    slot: str = "补充",  # 仅限：概要 / 细则 / 资料 / 补充
 ) -> str
 ```
 
-只允许写公共枢纽。插件/手动篇 `writable=false`，硬拒。
-`node_query` **先查已有**枢纽（别名正式名 / title）；零命中且过公共名词门
-（可索引、无歧义、无句读、长度上限）才新建 `world:agent:…`。
-同标题且 `source=agent` + `kbdoc:` 的可写篇才覆盖；网页落盘（`to_`）即使 `writable=true`
-也必须换标题新建。SQL 分片会打标签 `hub:{正式名}`，以便 `rebuild_cognition_mount`
-后扫 agent 源时回挂——**启动扫描**仍不会从 agent 文新建枢纽。
-账号进度、谁持有、谁的状态是环境事实，禁止写成公共百科。
-`slot` 只表示信息结构：概要 / 细则 / 资料 / 补充。
+仅写公共枢纽：插件/手动文（`writable=false`）硬拒改写；仅同标题且 `source=agent` + `kbdoc:` 可覆盖，网页落盘（`to_`）须换标题新建；SQL 分片打 `hub:{正式名}` 标签供 `rebuild_cognition_mount` 回挂（启动扫描不从 agent 文新建枢纽）。个人账号进度等环境事实严禁写入公共百科。
 
-### `web_search_tool` — Web 搜索
+### `web_search_tool` & `web_fetch_tool` — 联网搜索与网页抓取
 
 ```python
 @ai_tools(category="buildin", timeout=100.0)
 async def web_search_tool(
     ctx: RunContext[ToolContext],
-    query: str,                       # 搜索关键词
-    limit: Optional[int] = None,      # 最大结果数；None 时默认 10
+    query: str,
+    limit: Optional[int] = None,  # None 默认 10
 ) -> str
-```
 
-> **注意**：统一走 `web_search()`，默认主用 **AnySearch**（Key 可选，匿名有额度），另支持 Firecrawl（官方 SDK，Key 可选）/ Tavily / Jina（`s.jina.ai`，需 Key）/ Exa / MCP。
-> 调度字段：`websearch_provider` / `websearch_lb_strategy`（默认 `error_switch`）/ `websearch_fallback_order`。
-> **异常或空结果**会在多源策略下切换下一源。工具外层 `timeout=100` 覆盖串行 failover。
-> MCP 时配置 `mcp_tools_config.websearch_mcp_tool_id`。详见 [§11.3](./11-mcp-image-search-and-meme.md)。
->
-> **落盘回想（2026-08-16）**：返回体带 `query:` 行。FileOS 短标题用 query（不是
-> `<search_results>`）；整页结果用规则摘要进落盘 `summary`、`tool_output` 节点和枢纽挂件。
-> 下次 `search_cognition` 用原 query 可命中 FileOS / 路径卡。SERP 全文不晋升百科。
-> query 过公共名词门才弱挂 `world:web:…`；长句/句读只留落盘摘要，不建枢纽。
-
-### `web_fetch_tool` — 网页抓取
-
-```python
 @ai_tools(category="buildin", visible_when=context_has_url, timeout=100.0)
-async def web_fetch_tool(
-    ctx: RunContext[ToolContext],
-    url: str,            # 要抓取的网页 URL
-) -> str
+async def web_fetch_tool(ctx: RunContext[ToolContext], url: str) -> str
 ```
 
-> 默认 **Jina Reader**（`r.jina.ai`，Key 可选）。可选 DeepSeek、Exa Contents、**local** 本机直连；
-> 字段 `webfetch_provider` / `webfetch_lb_strategy` / `webfetch_fallback_order` 与搜索同构。
-> 空正文或抛错会触发换源；外层 `timeout=100`。详见 [§11.3b](./11-mcp-image-search-and-meme.md)。
-> 成功返回同样前缀 `[source=web|staleness_risk=high]\n…`（时效契约同源）。
+- **搜索**：调度 `web_search()`，主用默认 **AnySearch**（免 Key 可匿名），支持 Firecrawl / DeepSeek / Tavily / Exa / Jina（`s.jina.ai`）/ MCP；按 `websearch_provider` + `websearch_lb_strategy`（默认 `error_switch`）在抛错或空结果时自动切源。结果落 FileOS（短标题取 `query`），过公共名词门的 `query` 弱挂 `world:web:…` 供后续 `search_cognition` 命中（SERP 不晋升百科）。
+- **抓取**：默认 **Jina Reader**（`r.jina.ai`，Key 可选），支持 DeepSeek / Exa Contents / `local` 直连（`webfetch_*` 配置同构）；返回带 `[source=web|staleness_risk=high]` 时效标记。详见 [§11.3](./11-mcp-image-search-and-meme.md)。
 
-### `run_code` — 沙箱 Python 汇总只读结果
+### `run_code` — Monty 沙箱 Python 批量汇总
 
 ```python
 @ai_tools(category="buildin", timeout=None, code_callable=False)
 async def run_code(ctx: RunContext[ToolContext], code: str) -> str
 ```
 
-模型写一段 Python，汇总本轮已暴露且 `code_callable=True` 的查询/读取工具。
-`code_callable` 默认 True，插件只读工具不必声明。发消息、写入、委派必须显式
-`code_callable=False`。代码里尽量只查；发消息和写入在代码外直调。
-交回最后一行表达式。`print` 不是返回值。墙钟 230 秒。
+在独立 Monty worker 子进程执行 Python，串联调用本轮已暴露且 `code_callable=True` 的工具（只读工具默认 `True`；发消息、出图、委派、外部副作用工具须显式 `code_callable=False`）。以最后一行表达式作为返回值（`print` 不返回），墙钟上限 230s。
 
 ### `get_self_info` — 获取完整自我认知
 
@@ -284,227 +200,107 @@ async def run_code(ctx: RunContext[ToolContext], code: str) -> str
 async def get_self_info(ctx: RunContext[ToolContext]) -> str
 ```
 
-返回身份、运行框架、能力边界（按分类汇总的已注册工具）、主人列表、当前会话语境标签。
-当用户问"你是谁""你能做什么""你的主人是谁"，或需要判断任务是否在能力范围内时调用。
+返回身份、框架信息、按分类汇总的已注册能力边界、主人列表与当前语境标签。
 
-### `state_get` / `state_set` / `state_delete` / `state_list` / `state_append` — 通用持久状态存储
-
-框架级别的跨会话键值存储，让复杂任务（虚拟账户、任务进度、报名名单等）的结构化状态在会话结束后依然存活。属于框架保底工具，任何 session 默认注入。
+### `state_set` / `state_get` / `state_delete` / `state_list` / `state_append` — 跨会话键值状态
 
 ```python
 @ai_tools(category="buildin")
 async def state_set(
     ctx: RunContext[ToolContext],
-    key: str,                       # 键名，建议格式 "插件名:业务名"
-    value: str,                     # JSON 字符串
-    scope: str = "auto",            # 隔离范围，见下表
-    ttl_days: Optional[int] = None, # 可选，保留天数
+    key: str,                        # 建议格式 "插件名:业务名"（禁写 "record:" 前缀）
+    value: str,                      # JSON 字符串
+    scope: str = "auto",             # "auto"(群->group:{id}, 私->user:{id}) | "user:{id}" | "group:{id}" | "global"
+    ttl_days: Optional[int] = None,
 ) -> str
 
 @ai_tools(category="buildin")
-async def state_get(ctx, key: str, scope: str = "auto") -> str
+async def state_get(ctx: RunContext[ToolContext], key: str, scope: str = "auto") -> str
 
 @ai_tools(category="buildin")
-async def state_delete(ctx, key: str, scope: str = "auto") -> str
+async def state_delete(ctx: RunContext[ToolContext], key: str, scope: str = "auto") -> str
 
 @ai_tools(category="buildin")
-async def state_list(ctx, prefix: str = "", scope: str = "auto") -> str
+async def state_list(ctx: RunContext[ToolContext], prefix: str = "", scope: str = "auto") -> str
 
 @ai_tools(category="buildin")
 async def state_append(
-    ctx, key: str, item: str, scope: str = "auto",
+    ctx: RunContext[ToolContext], key: str, item: str, scope: str = "auto",
     max_length: Optional[int] = None, ttl_days: Optional[int] = None,
-) -> str   # 向列表型状态追加元素，原子操作，避免 get→改→set 的竞态
+) -> str  # 列表原子追加，避免 get→set 竞态
 ```
 
-`scope` 取值：
-
-| scope | 说明 |
-|-------|------|
-| `"auto"` | 按当前会话自动判断：群聊 → `group:{群ID}`，私聊 → `user:{用户ID}` |
-| `"user:{id}"` | 指定用户的私有数据 |
-| `"group:{id}"` | 指定群组的共享数据 |
-| `"global"` | 全局共享数据 |
-
-> 插件可直接复用底层 API（`from gsuid_core.ai_core.state_store import state_get_value, state_set_value, ...`）来构建有状态功能，无需关心存储细节。
->
-> **键名保留前缀**：`record:`（`RECORD_KEY_PREFIX`）由 `record_*` 集合工具独占；`state_set` / `state_append` / `state_delete` 会拦截 `record:` 前缀写入（只读 `state_get` / `state_list` 不受影响）。
+插件可直接调底层 `from gsuid_core.ai_core.state_store import state_get_value, state_set_value, ...`。`record:` 前缀由 `record_*` 集合工具独占，`state_set`/`state_append`/`state_delete` 会拦截该前缀写入。
 
 ---
 
 ## 7.3 Common 工具（`category="common"`）
 
-不属于保底工具池，通过向量检索按需加载，当用户明确需要相关功能时才会出现在工具列表中。
+经向量/BM25 检索与 `find_tools` + `call_tool` 按需调用。
 
-### `search_image` — 图片检索
-
-主人格隐藏（`visible_to_capability_only`）；回想走 `search_cognition(kinds=image)`。
-
-```python
-@ai_tools(category="common", visible_when=visible_to_capability_only)
-async def search_image(
-    ctx: RunContext[ToolContext],
-    query: str,                      # 自然语言查询
-    limit: int = 10,                 # 最大返回数量
-    score_threshold: float = 0.45,   # 相似度阈值（0 到 1）
-) -> str
-```
-
-### `get_self_persona_info` — 获取自身 Persona 资源信息
-
-```python
-@ai_tools(category="common")
-async def get_self_persona_info(
-    ctx: RunContext[ToolContext],
-    info_type: Literal["config", "image", "avatar", "audio"],
-    persona_name: str,              # Persona 名称
-) -> str
-```
-
-**info_type 说明**：`"config"` 返回 config.json 配置；`"image"` / `"avatar"` / `"audio"` 返回对应资源文件路径。
-
-> 完整的自我认知请使用保底工具 `get_self_info`；本工具仅用于获取具体的 Persona 资源文件路径。
-
-### `set_user_favorability` — 设置用户好感度（绝对值）
-
-```python
-@ai_tools(category="common", capability_domain="用户档案", check_func=_set_favor_master_only)
-async def set_user_favorability(
-    ctx: RunContext[ToolContext],
-    value: int,                     # 好感度绝对值（按 FAVOR_FLOOR..FAVOR_CEIL 钳制）
-    user_id: Optional[str] = None,
-) -> str
-```
-
-> **仅主人可用**（2026-07-08）：绝对值设定是管理动作，`check_func` 校验发起者为 master，
-> 普通用户调用返回拒绝文案。
-
-### 发表情 — 回复里的 `<meme:情绪>`
-
-主人格没有 `send_meme` 工具。要发表情，在回复里单独写一行 `<meme:情绪>` 或 `<meme:情绪 场景>`。
-呈现层解析标记、选图并发送。历史写成 `[表情:情绪]`。
-
-### `get_period_overview` — 通用周期概览（纯 SQL 聚合）
+### 档案、概览、Persona 与指令查询
 
 ```python
 @ai_tools(category="common", capability_domain="记忆概览", code_callable=True)
 async def get_period_overview(
     ctx: RunContext[ToolContext],
-    start_date: str = "",          # YYYY-MM-DD，留空默认 end_date 往前 30 天
-    end_date: str = "",            # YYYY-MM-DD，留空默认今天
-    user_id: str = "",             # 可选，本群某成员 UID 或昵称；私聊仅限本人
-    top_n: int = 10,               # 榜单上限（1–20）
-) -> str
-```
+    start_date: str = "",  # YYYY-MM-DD，默认 end_date 往前 30 天
+    end_date: str = "",    # YYYY-MM-DD，默认今天
+    user_id: str = "",     # 群内查指定成员 UID/昵称；私聊仅限本人
+    top_n: int = 10,       # 1–20
+) -> str  # 纯 SQL 聚合活跃趋势、成员排行、高频指令、核心故事线(thread:)与手账索引(journal:)，亦入 INTERNAL_DATA_PACK
 
-纯 SQL 汇总时间窗内各数据源真实覆盖区间、活跃趋势与成员排行（`AIGroupUserActivityStats`）、高频指令（`CoreDataAnalysis`，群内查单人自动跳过防跨群泄露）、按重要度排序的核心故事线与里程碑（附 `thread:<id>` 句柄）、高频热议实体及手账归档索引（附 `journal:` 句柄）。同时纳入 `INTERNAL_DATA_PACK` 供需要内部只读数据的插件节点复用。
-
-### `lookup_person_memory` — 群成员 / 个人长期档案
-
-```python
 @ai_tools(category="common", capability_domain="用户档案", code_callable=True)
 async def lookup_person_memory(
     ctx: RunContext[ToolContext],
     person_query: str,             # 昵称、外号、UID 或「我」
-    include_history: bool = False, # 是否含已更新/已撤回记录与归档故事线
-) -> str
-```
+    include_history: bool = False, # 是否含历史变更与归档故事线
+) -> str  # 群聊查本群成员近一年统计/属性/关系/故事线；私聊仅查本人跨群档案；亦入 INTERNAL_DATA_PACK
 
-群聊仅查本群成员（附近一年活跃统计、属性/关系/传闻及关联故事线里程碑与 `thread:` 句柄）；私聊仅查本人跨群档案；查询机器人自身账号 ID 时返回自身账号说明。
+@ai_tools(category="common", capability_domain="用户档案", check_func=_set_favor_master_only)
+async def set_user_favorability(
+    ctx: RunContext[ToolContext], value: int, user_id: Optional[str] = None
+) -> str  # 仅主人可用，按 FAVOR_FLOOR..FAVOR_CEIL 钳制设定好感绝对值
 
-### `collect_meme` — 收藏表情包
-
-```python
 @ai_tools(category="common")
-async def collect_meme(
+async def get_self_persona_info(
     ctx: RunContext[ToolContext],
-    url: str,                      # 图片URL
-    tags: Optional[str] = None,   # 自定义标签
-) -> str
-```
+    info_type: Literal["config", "image", "avatar", "audio"],
+    persona_name: str,
+) -> str  # 读取指定 Persona 的 config.json 或立绘/头像/语音文件路径
 
-### `search_meme` — 搜索表情包
-
-主人格隐藏（`visible_to_capability_only`）；回想走 `search_cognition(kinds=meme)`。
-
-```python
-@ai_tools(category="common", visible_when=visible_to_capability_only)
-async def search_meme(
-    ctx: RunContext[ToolContext],
-    query: str,                    # 搜索关键词
-) -> str
-```
-
-### `create_persistent_agent_tool` — 创建持久化子Agent
-
-```python
-@ai_tools(category="common")
-async def create_persistent_agent_tool(
-    ctx: RunContext[ToolContext],
-    name: str,                     # Agent 名称
-    system_prompt: str,            # 系统提示词
-    idle_timeout_minutes: int = 60, # 空闲超时时间（分钟）
-) -> str
-```
-
-### `send_agent_task_tool` — 向持久化Agent发送任务
-
-```python
-@ai_tools(category="common")
-async def send_agent_task_tool(
-    ctx: RunContext[ToolContext],
-    agent_name: str,               # Agent 名称
-    task: str,                     # 任务描述
-) -> str
-```
-
-### `list_agents_tool` — 列出所有活跃的持久化Agent
-
-```python
-@ai_tools(category="common")
-async def list_agents_tool(
-    ctx: RunContext[ToolContext],
-) -> str
-```
-
-### `list_plugin_commands` — 查询已加载插件命令列表
-
-```python
 @ai_tools(category="common", capability_domain="机器人指令")
-async def list_plugin_commands(
-    ctx: RunContext[ToolContext],
-    keyword: str = "",             # 可选过滤词（支持空格/逗号多词 OR 匹配）；留空列出前 40 条
-) -> str
+async def list_plugin_commands(ctx: RunContext[ToolContext], keyword: str = "") -> str
+# 返回普通成员可见的插件触发器清单（支持空格/逗号多词 OR 过滤；留空列前 40 条）
 ```
 
-与自主行动复用同一套命令扫描与格式化实现，仅返回普通成员可见的插件触发器。
+### 图片与表情
 
-### `stop_agent_tool` — 停止指定的持久化Agent
+- **发表情协议**：主人格无 `send_meme` 工具；在回复正文单独写一行 `<meme:情绪>` 或 `<meme:情绪 场景>`，由呈现层解析选图发送并记史为 `[表情:情绪]`。
 
 ```python
 @ai_tools(category="common")
-async def stop_agent_tool(
-    ctx: RunContext[ToolContext],
-    agent_name: str,               # Agent 名称
-) -> str
+async def collect_meme(ctx: RunContext[ToolContext], url: str, tags: Optional[str] = None) -> str
+
+@ai_tools(category="common", visible_when=visible_to_capability_only)
+async def search_image(
+    ctx: RunContext[ToolContext], query: str, limit: int = 10, score_threshold: float = 0.45
+) -> str  # 主人格隐藏（回想走 search_cognition(kinds="image")）
+
+@ai_tools(category="common", visible_when=visible_to_capability_only)
+async def search_meme(ctx: RunContext[ToolContext], query: str) -> str  # 主人格隐藏
 ```
 
 ---
 
 ## 7.4 Media 工具（`category="media"`）—— 资料出图（归 `render_agent`）
 
-同属 `capability_domain="资料出图"`。主路径：
+同属 `capability_domain="资料出图"`，由 `render_agent` 白名单持有，交互主人格经 exclusive 剥离后不直调，统一走 `create_subagent(agent_profile="render_agent", task=事实包)`。
 
-```text
-create_subagent(agent_profile="render_agent", task=事实包)
-```
-
-交互主人格经 **exclusive 剥离**后不应直调 `render_*`。
-
-### `render_html_to_image` — 自由 HTML 出图（主渲染工具）
+### `render_html_to_image` — 自由 HTML 出图
 
 ```python
-@ai_tools(category="media", capability_domain="资料出图")
+@ai_tools(category="media", capability_domain="资料出图", code_callable=False)
 async def render_html_to_image(
     ctx: RunContext[ToolContext],
     html_content: str,
@@ -513,370 +309,184 @@ async def render_html_to_image(
 ) -> str | bytes
 ```
 
-- 默认自由 HTML；原生 `<table>` → `table_rewrite` flex 网格；自动嵌 `https`/`icon:`/`img_`/`res_`。
-- 默认逻辑宽 840，2 倍像素比出图；嵌入的位图最长边保留 1280px。全宽大图最多 3 处，整图高宽比不超过 3.8。`render_embed_images` 默认开启，关闭后不再搜图。
-- HTML 用到 `gs-` 类时，渲染前自动注入移动端组件库（`buildin_tools/render_kit.py`）：
-  外层 `<div class="gs-page layout-xxx theme-xxx">`，主题有 paper / ocean / forest / sunset / sakura /
-  violet / slate / ink。agent 自写的 `<style>` 排在组件库之后，可以覆盖。
-- 版式（`RENDER_LAYOUTS`）按内容形态选：`feature` 图文专题、`gallery` 图鉴、`magazine` 专题解读、
-  `dashboard` 数据看板、`ranking` 排行、`compare` 对比、`timeline` 时间线、`brief` 简报。
-  页头组件有 `gs-hero`（照片，`short` / `tall` / `plain`）、`gs-band`（色带）、`gs-split`（左文右图）、
-  `gs-stat-hero`（大数字）；主体另有 `gs-rank`、`gs-compare-*`、`gs-quote`、`gs-steps`、`gs-grid cols-3`。
-- 照片闸门：嵌图开启时，只有 `PHOTO_LAYOUTS`（feature / gallery / magazine）或没声明版式的 HTML
-  必须先 `find_images` 并写进 `img_`，否则拒绝渲染。其余版式照片可选。
-- 涨跌色：组件库 `--gs-up` 红、`--gs-down` 绿（`theme-ink` 用亮一档的同色相），`render_chart_spec(signed=True)` 用同一套值。
-- 图标可带颜色：`icon:mdi/map-marker?color=1d6fb8`（Iconify 出图时着色）。
-- 约束见工具 docstring、[`TAKUMI_HTML_GUIDE.md`](../../../../docs/TAKUMI_HTML_GUIDE.md)。
+- 引擎为无 JS 的 `pytakumi`（2x 像素比，逻辑宽 840，嵌图最长边 1280px，全宽大图 ≤3 处，高宽比 ≤3.8）；原生 `<table>` 自动经 `table_rewrite` 转 flex 网格；支持 `https` / `icon:mdi/xxx?color=hex` / `img_` / `res_` 嵌入。
+- 含 `gs-` 类时自动注入 `render_kit.py` 组件库（`<div class="gs-page layout-xxx theme-xxx">`，8 套主题 `paper/ocean/forest/sunset/sakura/violet/slate/ink`；8 种版式 `feature/gallery/magazine/dashboard/ranking/compare/timeline/brief`）。
+- **照片闸门**：`render_embed_images` 开启时，`feature/gallery/magazine` 或未声明版式的 HTML 必须先调 `find_images` 写入 `img_` 句柄，否则拒渲。规范详见 [`docs/TAKUMI_HTML_GUIDE.md`](../../../../docs/TAKUMI_HTML_GUIDE.md)。
 
-### `find_images` — 按搜索词找配图
+### `find_images` — 搜索并校验配图（仅 `render_agent` 可见）
 
 ```python
 @ai_tools(category="media", capability_domain="资料出图", code_callable=False)
 async def find_images(
     ctx: RunContext[ToolContext],
-    queries: list[str],    # 最多 10 个，每个对象一个词，「范围词 对象名」
-    per_query: int = 2,    # 最多 4
+    queries: list[str],  # 最多 10 个，格式「范围词 对象名」
+    per_query: int = 2,  # 最多 4
 ) -> str
 ```
 
-- 只在 `render_agent` 白名单里；其他能力代理的工具回填会剔除它。
-- 来源按 `ai_config.render_image_sources` 的顺序尝试，前一个凑够张数就停：
-  - `插件图库`：插件用 `ai_image` 登记的图。向量召回后还要求查询里第一个词之后的词
-    都出现在图片描述、标签、插件名或文件名里，避免召回同插件的其他对象。
-  - `Firecrawl`：官方 `sources: images`。没填 Key 时用 v2 同步客户端走免费档，排在 Tavily 前面
-    （`Firecrawl()` / `AsyncFirecrawl()` 在 4.49.3 会先建 v1，没 Key 直接抛错）。
-  - `360`：360 图片搜索的公开接口，不需要 Key，和 Firecrawl 同属免费源。
-  - `Tavily`：配了 Tavily Key 时用 `include_images`，排在免费源后面。
-- 每张图都会下载、解码、校验尺寸（短边 ≥240、长边 ≥400、宽高比 0.4～2.8），
-  按原始字节去重，缩到最长边 1280 后登记成 `img_` 句柄（30 分钟有效）。
-- 返回每个词对应的句柄、横 / 竖 / 方、尺寸和图注；没找到时提示换词或改用图标。
+按 `ai_config.render_image_sources` 顺序依次尝试 `插件图库`（`ai_image` 登记，向量召回 + 首词后词面校验）→ `Firecrawl`（v2 免 Key 免费档）→ `360`（免 Key）→ `Tavily`（配 Key 时启用），凑够即停。自动下载校验尺寸（短边 ≥240、长边 ≥400、宽高比 0.4–2.8）、去重缩放至 1280px 并登记 30 分钟有效的 `img_` 句柄。
 
-### `render_chart_spec` — 声明式图表 → 内联 SVG（2026-08，2026-08-16 编码补强）
+### `render_chart_spec` — 声明式图表转内联 SVG
 
 ```python
-@ai_tools(category="media", capability_domain="资料出图")
+@ai_tools(category="media", capability_domain="资料出图", code_callable=False)
 async def render_chart_spec(
     ctx: RunContext[ToolContext],
-    type: str,                          # line / bar / hbar / pie
-    data: List[Dict[str, Any]] | None = None,   # 单系列 [{label, value}, ...]
-    series: List[Dict[str, Any]] | None = None, # 多系列 [{name, data, color?}, ...]
+    type: str,                                   # line / bar / hbar / pie
+    data: list[ChartPointInput] | None = None,   # 单系列 [{label, value}, ...]
+    series: list[ChartSeriesInput] | None = None,# 多系列 [{name, data, color?}, ...]
     width: int = 640,
     height: int = 360,
     color: str = "",
     dark: bool = True,
-    signed: bool = False,               # True：柱色按正负，系列靠分组+图例
+    signed: bool = False,                        # True 时柱色按正红(--gs-up)/负绿(--gs-down)
     title: str = "",
     legend: bool = True,
+    unit: str = "",                              # 数值单位标签
 ) -> str
 ```
 
-渲染引擎**无 JS**（pytakumi），echarts/canvas 不可用。本工具返回可直接嵌进 HTML 的
-`<svg>…</svg>` 片段，再交给 `render_html_to_image`。`render_agent` 白名单已含本工具；
-≥3 数值点应优先图表而非纯文字表。
-
-编码硬规则（防信息误解）：
-
-- 多实体 × 多指标：**必须** `series`（每实体一个 `name`）+ 图例。禁止把身份拍扁进单柱 label。
-- `signed` 只表达正负（正红负绿，与组件库 `--gs-up` / `--gs-down` 同值）；系列身份不用升/降色。有负值走零轴。
-- 缺测点断线，禁止补 0。一个字段一个值，禁止把分歧来源画成未标注的两根柱。
-- 类目标签保留约 18 字。身份色避开升/降红绿。
-
-### `render_card` / `render_markdown_to_image`
-
-固定 JSON 卡片 / Markdown 出图；同属 media，通常由 `render_agent` 选用。
+因 `pytakumi` 不执行 JS（禁用 echarts/canvas），≥3 个数值点应优先调本工具生成 `<svg>…</svg>` 嵌入 HTML 后交 `render_html_to_image`。**硬规则**：多实体 × 多指标必须用 `series` + 图例（禁拍扁进单柱 label）；`signed` 仅表达正负，系列身份色避开红绿；缺测点断线禁补 `0`；类目标签保留约 18 字。另有 `render_card` / `render_markdown_to_image` 供固定卡片与 Markdown 出图。
 
 ---
 
 ## 7.5 Default 工具（`category="default"`）
 
-框架内置仅保留时间原语（供能力代理在 `tool_names` 中显式声明）；旧内置沙盒文件、脚本与插件开发工具已移除，改由 `GsCoder` 插件提供。
-
-### `_get_current_date` — 获取当前日期时间与跨时区换算
+框架内置仅保留时间原语（供能力代理在 `tool_names` 显式声明；文件/沙盒/工程工具由 `GsCoder` 插件提供）：
 
 ```python
 @ai_tools(code_callable=True)
 async def _get_current_date(
-    format: Optional[str] = None,        # 可选日期格式字符串
-    timezone: Optional[str] = None,      # 可选目标时区（UTC/PST/PDT/EST/EDT/BJT/CST/JST 或 IANA 名）
-    base_time: Optional[str] = None,     # 可选基准时间（支持 ISO 或末尾带时区缩写如 "2026-12-19 16:00 PST"）
-    offset_hours: float = 0.0,           # 可选小时偏移（±876000 内）
-    from_timezone: Optional[str] = None, # 可选源时区（base_time 无偏移/缩写时生效，默认本机展示时区）
+    format: Optional[str] = None,
+    timezone: Optional[str] = None,       # UTC/PST/PDT/EST/EDT/BJT/CST(按UTC+8)/JST 或 IANA 名（美中传 America/Chicago）
+    base_time: Optional[str] = None,      # ISO 或带缩写如 "2026-12-19 16:00 PST"
+    offset_hours: float = 0.0,            # ±876000 内
+    from_timezone: Optional[str] = None,  # base_time 无时区时生效，默认本机展示时区
 ) -> str
 ```
-
-注：`CST` 按中国标准时间（UTC+8）解释，美中时区请传 `America/Chicago`。
 
 ---
 
 ## 7.7 Kanban 任务编排工具（`category="buildin"` / `"self"`）
 
-多步、多代理协作的任务由 `ai_core/planning` 模块的两张持久化表
-（`AIAgentTask` + `AIAgentTaskLog`）和 `AIAgentArtifact` Hub 承载，进程重启不丢。
-插件无需直接操作这些表——以下工具已注册为框架保底工具，主 Agent 自主调用：
+多步多代理协作由 `ai_core/planning` 的 `AIAgentTask`、`AIAgentTaskLog` 与 `AIAgentArtifact` 持久化承载（重启不丢），主 Agent 自主调用以下工具：
 
 | 工具 | 用途 |
 |------|------|
-| `evaluate_agent_mesh_capability` | 创建任务树**前置**：让 capability_evaluator 评估现有画像是否覆盖任务，返回 covered / missing / suggested_subtasks |
-| `register_kanban_task` | 注册一棵任务树（根 + N 子任务节点），事件驱动并发推进 |
-| `respawn_subtask` | 复活 failed 子任务（最多 3 次后强制转 waiting_approval） |
-| `fail_task_tree` | 明确终结整棵任务树 + 级联未完成子任务 |
-| `check_approval` | 查看本会话待审批的状态与剩余时间。不批准，也不返回确认码。见 [§7.10](#710-审批与授权统一审批中心) |
-| `artifact_put` / `artifact_get` / `artifact_list` | 任务树内 Artifact Hub 增 / 取 / 列 |
-| `artifact_get_recent` | 取根任务最近一份 artifact 原文，专给主人格追问溯源用 |
+| `evaluate_agent_mesh_capability` | 建树前置：由 `capability_evaluator` 评估节点覆盖，返回 `covered` / `missing` / `suggested_subtasks` |
+| `register_kanban_task` | 注册任务树（根 + N 子任务节点），事件驱动并发推进 |
+| `respawn_subtask` | 复活 `failed` 子任务（最多 3 次后转 `waiting_approval`） |
+| `fail_task_tree` | 终结整棵任务树并级联取消未完子任务 |
+| `check_approval` | 查看当前会话待审批状态与剩余时间（只读，不批准、不返确认码，见 [§7.10](#710-审批与授权统一审批中心)） |
+| `artifact_put` / `artifact_get` / `artifact_list` | 同一 `root_task_id` 任务树内 Artifact Hub 读写（跨树严格隔离） |
+| `artifact_get_recent` | 读取根任务最近一份 artifact 原文，供主人格追问溯源 |
 
-**关键约束**：
-
-- 真实 ID（`task_id` / `root_task_id`）由框架代管，**绝不作为 LLM 工具参数暴露**；
-  任务引用一律走自然语言句柄 + 框架解析；artifact 用显式 `res_xxx` 句柄。
-- **没有定时器**：Kanban 纯事件驱动，需要"明天 6 点触发""每天复盘"这类时间
-  触发，请用 [§7.1](#71-self-工具categoryself) 的 `schedule_task` 在那个时刻把主人格
-  唤醒，再由主人格视情况调 `register_kanban_task`。
-- artifact 跨 `root_task_id` 严格隔离；同一任务树内才能通过 `artifact_get`
-  互读。
-
-**能力代理推进**：Kanban 调度器把每个子任务派给画像对应的**无人格能力代理**
-（`run_capability_agent`）执行，结果回灌主人格会话交付（无主会话后台任务经去代码清洗后推群）。
-`create_subagent` 也支持 `agent_profile` 参数（即时委派单步任务），见下方 [§7.8](#78-能力代理agentnode-task-mode-节点)。
+- **核心约束**：① `task_id` / `root_task_id` 由框架代管，绝不作为工具参数暴露给 LLM（任务引用走自然语言句柄，产物走 `res_xxx`）；② Kanban 纯事件驱动无定时器，定时触发须先用 `schedule_task` 到点唤醒主人格再建树；③ 子任务由 `run_capability_agent` 派给对应 `agent_profile` 无人格节点，结果回灌主会话统一交付。
 
 ---
 
 ## 7.8 能力代理（AgentNode task-mode 节点）
 
-能力代理是**无人格**的专职执行节点，把「执行」从「人格表达」剥离：主人格只做
-识别派发 / 查进度 / 转译汇报，执行交给专职节点（不拒绝、不漂移）。框架内
-Persona 与能力代理**同构为一个 `AgentNode` 定义**（`gsuid_core.ai_core.agent_node`）：
-同一张 schema、同一个统一注册表；persona 目录被投影为 `source="persona"` 的只读
-节点，能力节点是 `builtin / plugin / user` 三态。运行模式不是节点属性——同一节点
-可被 session-mode（作交互入口）或 task-mode（被 Kanban 派活）实例化。
+Persona 与能力代理统一为 `AgentNode`（`gsuid_core.ai_core.agent_node`）：Persona 目录投影为只读 `source="persona"` 节点，能力节点分 `builtin` / `plugin` / `user` 三源（同 `node_id` 后写覆盖前写），可按 session-mode 或 task-mode 实例化。
 
-多步任务统一由 Kanban 任务树承载：主人格先调 `evaluate_agent_mesh_capability`
-评估节点覆盖，再调 `register_kanban_task` 创建根 + 子任务；每个子任务由
-`agent_profile`（即 `node_id`）指定的节点推进，完成后回灌主人格会话统一交付。
+- **内置节点**：`research_agent`、**`render_agent`**（`tool_packs=[]` + 渲染白名单，runner 禁向量回填防联网）、`memory_curator`、`scheduler_assistant`（另 `capability_evaluator` 仅供评估，插件勿覆盖）。代码工程（`coder_agent`）与垂直业务节点由各插件注册。
 
-框架内置 **4** 个通用节点：`research_agent` / **`render_agent`** /
-`memory_curator` / `scheduler_assistant`。
-`capability_evaluator` 仅服务评估，插件勿覆盖。代码工程节点（如 `GsCoder` 的 `coder_agent`）
-与业务节点（如 `stock_agent` / `stock_report_agent`）均由插件注册。
-
-**`render_agent`**：`tool_packs=[]` + 渲染白名单（含 **`render_chart_spec`** / **`find_images`**）；
-runner **禁止** task 向量回填（防 web）。主人格多项数据出图委派它，勿自写 HTML。
-
-### 7.8.1 插件创建并注册业务节点
-
-插件通常在自身启动模块或插件入口导入时注册。注册表是进程内存数据，后写覆盖
-前写：插件可注册新 `node_id`，也可用同名覆盖内置节点；WebConsole 用户节点启动
-加载后也可覆盖同名内置 / 插件节点。
+### 7.8.1 插件注册业务节点示例
 
 ```python
-# plugins/SayuStock/startup.py
-from gsuid_core.ai_core.agent_node import (
-    TASK_BASICS_PACK,
-    AgentNode,
-    register_agent_node,
-)
+from gsuid_core.ai_core.agent_node import TASK_BASICS_PACK, AgentNode, register_agent_node
 
-FINANCE_PROMPT = """你是一个严谨的「量化操盘代理」。你没有任何角色人格，
-只对任务结果负责，不做角色扮演、不加语气词。
-
-【工作流】
-1. 规划：先输出 <TODO_LIST>，把任务拆成 2 到 5 步。
-2. 执行：优先调用当前工具列表中的金融专业工具：
-   - 行情查询：send_stock_info / send_my_stock / search_stock
-   - 估值：send_stock_PB_info（PB/PE/PS）
-   - 资金流向：send_cloudmap_img（板块资金云图）
-   - 市场情绪：get_vix_index（A 股 VIX）
-3. 决策必须基于工具数据：选股、加减仓、止损止盈都要回答清楚
-   "从哪个工具的哪段数据得到的结论"，禁止只凭 web_search 的新闻标题做决定。
-4. 在 Kanban 子任务中完成执行后，用 artifact_put 把主要产出登记成 res 句柄。
-5. 高风险动作（实盘下单 / 修改持仓）一律不自己执行，在交付摘要里显式列出
-   "需要主人决策的动作"，让主人格转告主人定夺。
-
-【交付格式】
-① 决定 / 推荐（简洁可执行）；
-② 依据：逐条列理由 + 数据来源（哪个工具 / 字段 / 数值）；
-③ 风险提示。
+FINANCE_PROMPT = """你是严谨的「量化操盘代理」，无角色人格，只对任务结果负责。
+1. 先输出 <TODO_LIST> 拆解 2–5 步，优先调用当前金融专业工具获取行情/估值/资金数据。
+2. 结论必须注明数据来源工具与字段数值，禁止仅凭 web_search 新闻标题决策。
+3. Kanban 子任务主要产出用 artifact_put 登记 res_ 句柄；实盘下单等高风险动作不自行执行，在摘要列出交主人定夺。
 """
 
-
-def register_finance_agent() -> None:
-    register_agent_node(AgentNode(
+register_agent_node(
+    AgentNode(
         node_id="finance_agent",
         display_name="操盘助手",
-        when_to_use="需要查行情、做仓位决策、每日复盘的金融任务",
+        when_to_use="需要查行情、做仓位分析、每日复盘的金融任务",
         prompt=FINANCE_PROMPT,
         match_keywords=["炒股", "操盘", "股票", "金融", "行情", "选股"],
         tool_packs=[TASK_BASICS_PACK],
-        tool_names=[
-            "send_stock_info",
-            "send_my_stock",
-            "send_my_stock_img",
-            "send_stock_PB_info",
-            "search_stock",
-            "get_vix_index",
-            "send_cloudmap_img",
-        ],
-    ))
-
-
-register_finance_agent()
+        tool_names=["send_stock_info", "send_my_stock", "send_stock_PB_info", "get_vix_index"],
+    )
+)
 ```
 
-### 7.8.2 字段含义与写法约束
+### 7.8.2 `AgentNode` 字段与约束
 
-| 字段 | 插件应该怎么填 |
-|-----|----------------|
-| `node_id` | 稳定唯一句柄，如 `finance_agent`；主人格 / Kanban 子任务会保存这个值 |
-| `display_name` | 给用户和 WebConsole 看的名称 |
-| `prompt` | 纯职能 Plan-and-Solve 提示词；禁止写人格口吻、好感度、角色扮演。**不要**手写"交付边界"段——task-mode 实例化时框架自动叠加（`compose_task_prompt`），特殊边界用 `boundary_override` 覆写 |
-| `prompt_style` | 能力节点保持默认 `"plain"`；`"roleplay"` 是 persona 投影节点专用 |
-| `when_to_use` | 一句话说明何时派给该节点，供评估代理和人工管理理解 |
-| `match_keywords` | 自然语言 hint 命中词，如主人格传 `agent_profile="操盘"` 时可解析到本节点 |
-| `tool_packs` | 多数挂 `task_basics`；纯渲染可 `[]`（避免 web） |
-| `tool_names` | 业务工具；日期工具注册名多为 `_get_current_date` |
-| `tool_query` | 可选；runner 默认再按 task 回填（`render_agent` 已跳过回填） |
-| `boundary_override` | 空=默认只向主人格交付；渲染节点可放宽「允许 render 工具发图」 |
-| `wall_clock_budget` | 可选，节点墙钟预算（秒，建议 `<= 720`）；`None` 走框架默认 `420s` |
-| `tool_fold_chars` | 可选，节点工具返回折叠阈值（字符）；`None` 走默认 `4000`，`0` 表示直通不折叠 |
-| `salvage_context_builder` | 可选，超时/达上限兜底时注入节点状态快照（纯内存可同步，涉 I/O 须用 `async def`，上限 2000 字符，不序列化） |
+| 字段 | 填写规范 |
+|------|----------|
+| `node_id` / `display_name` | 稳定唯一 ID（如 `finance_agent`）与控制台展示名 |
+| `prompt` / `prompt_style` | 纯职能提示词（禁写角色口吻；**勿手写交付边界**，框架 `compose_task_prompt` 自动叠加，特殊需求用 `boundary_override`）；能力节点保持 `prompt_style="plain"` |
+| `when_to_use` / `match_keywords` | 一句话派发判据与自然语言命中词（禁写 `"复盘"`/`"查询"` 等无域泛词） |
+| `tool_packs` / `tool_names` / `tool_query` | 常规挂 `[TASK_BASICS_PACK]`（纯渲染传 `[]`）；`tool_names` 只列业务工具与 `_get_current_date`；主人格亦需直调的只读工具须同时列入 `shared_tool_names` |
+| `wall_clock_budget` / `tool_fold_chars` | 节点墙钟秒数（建议 `<=720`，`None` 默认 `420s`）；工具回执折叠阈值（默认 `4000`，`0` 不折叠） |
+| `salvage_context_builder` | 超时兜底时注入状态快照（涉 I/O 用 `async def`，上限 2000 字） |
 
-> **预算不在节点上**：单次执行的 `max_iterations` / `max_tokens` 统一走 AI 配置的
-> `task_max_iterations` / `task_max_tokens`（全局任务档）。Token 消耗经预算 scope
-> 自动上溯到来源会话记账，受统一预算规则约束。
->
-> **旧 API 兼容与迁移**：`register_capability_agent(CapabilityAgentProfile(...))`
-> 仍保留兼容（自动转换为 `AgentNode` 并打废弃警告，**将在下个大版本移除**）。
-> 迁移时 `profile_id` 改为 `node_id`，`system_prompt` 改为 `prompt`，`max_*` 字段删掉，
-> 再补上 `tool_packs=[TASK_BASICS_PACK]`，改用上例的 `register_agent_node(AgentNode(...))`。
+> 执行轮数与 Token 走全局 `ai_config` 的 `task_max_iterations` / `task_max_tokens`（节点无 `max_*` 字段）。旧 `register_capability_agent(CapabilityAgentProfile(...))` 仅做兼容转发并打废弃告警，请统一迁移至 `register_agent_node(AgentNode(...))`。
 
-### 7.8.3 与 Kanban / `create_subagent` 的关系
+### 7.8.3 注册表公开 API（`gsuid_core.ai_core.agent_node`）
 
-- 复合多步任务：主人格按决策树先调 `evaluate_agent_mesh_capability`，覆盖后调
-  `register_kanban_task`。子任务里的 `agent_profile` 必须是已注册节点，调度器运行时
-  才解析节点，因此插件晚于 `init_planning` 注册也可生效。
-- 即时单步委派：`create_subagent` 仍支持 `agent_profile` 参数，适合马上执行的一次性
-  专项任务；复杂依赖、并行、多产物任务应交给 Kanban。
-- 专业域诚实底线：如果插件未注册金融 / 医疗 / 法律等专业节点和工具，评估代理应返回
-  `covered=false`，主人格不得强行创建任务树；`research_agent` 也会避免只靠通用搜索给
-  高风险专业建议。
-
-| API（`gsuid_core.ai_core.agent_node`） | 用途 |
+| API | 用途 |
 |-----|------|
-| `register_agent_node(node)` | 注册一个节点；同 `node_id` 后写覆盖前写 |
-| `unregister_agent_node(node_id)` | 从注册表移除一个节点；返回是否真的删了一项 |
-| `AgentNode` | 统一节点数据类 |
-| `resolve_node(hint, default)` | 自然语言 hint → `node_id`（原 `resolve_profile` 语义） |
-| `get_node(node_id)` / `list_nodes(include_persona=False)` | 查询注册表（含 persona 投影回落） |
-| `register_tool_pack(name, tool_names)` | 注册一个可被 `tool_packs` 挂载的静态工具能力族 |
-| `run_capability_agent(node_id, task, ev, bot, ...)` | task-mode 实例化并运行一个节点（`gsuid_core.ai_core.capability_agents`）；插件通常不直接调用，Kanban 调度器会调用 |
-
-> ⚠️ **不要直接访问注册表内部字典**——请使用上表公开 API，避免破坏 WebConsole
-> 来源标记和用户节点覆盖流程。
+| `register_agent_node(node)` / `unregister_agent_node(node_id)` | 注册（同名覆盖）或移除节点（严禁直接改内部字典） |
+| `resolve_node(hint, default)` / `get_node(node_id)` / `list_nodes(include_persona=False)` | 自然语言解析 `node_id` 与查询节点 |
+| `register_tool_pack(name, tool_names)` | 注册可被 `tool_packs` 挂载的静态工具能力族 |
+| `run_capability_agent(node_id, task, ev, bot, ...)` | task-mode 运行入口（位于 `capability_agents`，由调度器调用） |
 
 ---
 
 ## 7.9 `self_model` 演化层（自我认知 4 字段）
 
-实现：`gsuid_core/ai_core/self_cognition.py`。存储：`state_store` 表，
-scope = `self:{bot_id}`，state_key = `self_model`，value 为 4 字段字典。
+实现于 `gsuid_core/ai_core/self_cognition.py`（存 `state_store` 表 `scope="self:{bot_id}"`, `state_key="self_model"`）。**两段分离注入**（保前缀缓存）：
+- **慢变自述块**：`build_self_cognition_context(bot_id, scope_key, include_relationship=False)` 在建 Session 时固化进 `system_prompt` 稳定前缀（按 TTL 原地刷新；`include_relationship` 默认 `True` 兼容旧调用）。
+- **单用户关系行**：`build_relationship_context(user_id, favorability)` 在 `handle_ai` 每轮注入 user 消息侧。
 
-**注入位置（2026-07 O-3 起，两段分离，勿按旧描述改代码）**：
-- self_model 自述块（4 字段，慢变、bot/scope 级）：`build_self_cognition_context(bot_id,
-  scope_key, include_relationship=False)` → `ai_router` 建 session 时固化进 **system_prompt
-  稳定前缀**（跨轮命中 provider 缓存，活跃会话按 TTL 原地刷新，见 `gscore-development` §6.7.1）。
-- 当前对话者关系行（per-user）：`build_relationship_context(user_id, favorability)` →
-  `handle_ai` **每轮注入用户消息侧**（群共享 session，关系随对话者变、不能冻进共享前缀）。
+| 字段 | 语义与注入条数 | 写入途径 |
+|------|----------------|----------|
+| `commitments` | 对用户的承诺（取后 5 条） | LLM `update_self_note(note_type="commitment")` / Python `add_self_note(..., field="commitments")` |
+| `preferences_learned` | 学到的偏好（取后 5 条） | `note_type="preference"` / `field="preferences_learned"`（带风格注入拦截闸） |
+| `recurring_topics` | 高频话题（取后 5 条） | 预留字段，当前仅 WebConsole `overwrite_self_model_field` 整字段覆盖 |
+| `self_notes` | 自我反思（取后 3 条） | `note_type="reflection"` / `field="self_notes"` |
 
-签名：`build_self_cognition_context` 的 `user_id` 现为可选（`include_relationship=False`
-时不需要），`include_relationship` 默认 True 保持旧调用兼容——旧插件若直接调它取"含关系
-的整段"仍可用，但生产链路已改走上面两段分离的方式。
-
-### 7.9.1 四个字段语义
-
-| 字段 | 中文含义 | 写入入口 | 注入位置（每轮取最后 N 条） |
-|------|---------|---------|---------------------------|
-| `commitments` | 对用户作出的承诺 | `update_self_note(note_type="commitment")` / `add_self_note(..., field="commitments")` / webconsole 整字段覆盖 | "我的承诺: …"（取后 5 条） |
-| `preferences_learned` | 观察 / 被告知的偏好 | `update_self_note(note_type="preference")` / `add_self_note(..., field="preferences_learned")` / webconsole 整字段覆盖 | "我学到的偏好: …"（取后 5 条） |
-| `recurring_topics` | 反复出现的话题 | **当前无主动写入**，仅 webconsole 可整字段覆盖；预留给 Memory 模块后续自动回填 | "反复出现的话题: …"（取后 5 条） |
-| `self_notes` | 自我复盘 / 反思 | `update_self_note(note_type="reflection")` / `add_self_note(..., field="self_notes")` / webconsole 整字段覆盖；Kanban 任务终结后的自动复盘链路当前未接入 | "我最近的反思: …"（取后 3 条） |
-
-### 7.9.2 写入 API
-
-| API | 位置 | 说明 |
-|-----|------|------|
-| `update_self_note(content, note_type)` | `buildin_tools/self_info.py`（LLM 工具） | `note_type ∈ {"preference","commitment","reflection"}` → 自动映射到对应字段 |
-| `add_self_note(bot_id, content, field)` | `ai_core/self_cognition.py`（Python API） | 插件可直接调用，`field` 必须是 4 字段之一 |
-| `overwrite_self_model_field(bot_id, field, items)` | `ai_core/self_cognition.py`（Python API） | 整字段覆盖（webconsole 后台用），同样受写入限流保护 |
-
-写入限流（保护 self_model 不被刷爆）：
-
-- 单条 ≤ 200 字符；
-- 重复内容去重（同条文本被移到列表末尾视为"最新"）；
-- 每字段最多 20 条，超出丢弃最早一条；
-- 非法 `field` 名返回 `False` 并日志告警。
-
-### 7.9.3 插件使用示例
+**写入限流**：单条 ≤200 字、重复文本移至末尾去重、每字段最多 20 条（超限淘汰最旧）、非法 `field` 返回 `False`。插件示例：
 
 ```python
-# 插件检测到用户表达明确偏好时，主动写入：
 from gsuid_core.ai_core.self_cognition import add_self_note
 
-await add_self_note(
-    bot_id=ev.bot_id,
-    content="用户偏好被称呼为「老板」",
-    field="preferences_learned",
-)
+await add_self_note(bot_id=ev.bot_id, content="用户偏好简洁结论", field="preferences_learned")
 ```
-
-`bot_id` 缺失时退化到 `self:default` scope（多 bot 部署时建议显式传）。
-
 
 ---
 
 ## 7.10 审批与授权（统一审批中心）
 
-框架内所有审批（命令执行 / Kanban 子任务与插件安装 / 工具授权 / Agent 主动请求）
-统一由 `gsuid_core.ai_core.approval` 承载：一张 `AIApprovalRequest` 表 +
-`submit` / `resolve` 两个动词 + category 领域回调。裁决入口是私聊 6 位确认码和
-webconsole `/api/ai/approvals/*`（Kanban 看板兼容端点内部转同一函数）。
-群里说「同意」不会通过。未单独指定时限的票 10 分钟失效；命令执行沿用命令配置里的审批有效期。
+所有审批统一走 `gsuid_core.ai_core.approval`（`AIApprovalRequest` 表 + `submit` / `resolve`），仅认**私聊 6 位确认码**或 WebConsole `/api/ai/approvals/*`（群聊回复「同意」无效，默认 10 分钟过期）。
 
-三种审批 =（interaction × audience）三个合法组合：
+| 组合 | LLM 工具（`capability_domain="审批交互"`） | 语义 |
+|------|-------------------------------------------|------|
+| `question × user` | `ask_user(question, options, timeout_seconds, default_choice)` | 选项澄清提问，无权限语义 |
+| `approval × user` | `request_user_approval(summary)` | 消耗当前用户自身资源前请求授权（可被 user 级「完全访问」豁免，保留审计） |
+| `approval × master` | `request_master_approval(summary)` | 敏感权限请求主人审批（永不可豁免） |
 
-| 组合 | LLM 工具 | 语义 |
-|------|---------|------|
-| question × user | `ask_user(question, options, timeout_seconds, default_choice)` | 澄清提问（选项按钮 + 超时默认），无权限语义 |
-| approval × user | `request_user_approval(summary)` | 花**当前用户**自己的资源 / 积分前请求授权；可被「完全访问」豁免（照常留审计记录） |
-| approval × master | `request_master_approval(summary)` | 敏感权限请求**主人**；永不可豁免 |
+### 7.10.1 工具策略门与插件侧 Python API
 
-三个工具 `capability_domain="审批交互"`——任何节点可经
-`tool_packs=["审批交互"]` 或 `tool_names` 挂载。`check_approval` 只在**当前会话**
-有待审批时可见，只报告状态。模型不能替主人批准。
-
-### 7.10.1 工具策略门（推荐的接入方式）
-
-会产生消费 / 敏感副作用的插件工具，**声明一个参数即接入强制审批**：
+带消费或敏感副作用的工具只需声明 `approval` 参数即可强制接入策略门（在 `check_func` 后执行；批准后自动回放冻结调用并回灌原会话）：
 
 ```python
-@ai_tools(category="common", approval="user")   # 或 approval="master"
+@ai_tools(category="common", approval="user")  # 或 approval="master"
 async def generate_video(ctx: RunContext[ToolContext], prompt: str) -> str:
     """按提示词生成视频（消耗积分，需用户授权）"""
     ...
 ```
 
-调用时无有效放行 → 框架提交审批并立刻结束本轮。主人私聊确认码或在审批中心
-批准后，框架执行提交时冻住的函数体一次，并把结果回灌进原会话。进程重启后函数体
-丢失时，才发放一次性放行，模型需要重新调用。策略门在 `check_func` 之后执行。
-
-### 7.10.2 Python API（插件侧）
-
-| API（`gsuid_core.ai_core.approval`） | 用途 |
-|-----|------|
-| `set_full_access(user_id, enabled)` / `is_full_access(user_id)` | 维护「完全访问」豁免（如宿主前端的授权配置开关）；只作用于 user 级 |
-| `submit(category, title, ev=..., audience=..., ref_key=..., payload=...)` | 提交一条审批 / 交互请求（返回落库行，含 `short_id`） |
-| `resolve(request_ref, approved, resolver_user_id, note, via)` | 裁决（含定位 + 裁决权校验 + 领域回调） |
-| `register_approval_category(name, on_resolve, ttl_seconds)` | 注册自定义审批领域：`on_resolve(row, approved, note) -> str` 承担"批准之后干什么" |
-| `has_pending(user_id)` | 内存快判是否可能有待审批（做 `visible_when` 谓词用） |
-
-> 内置 category：`command_exec`（执行 argv 快照）/ `kanban_subtask`（子任务回
-> pending + kick，插件安装审批同属此类）/ `tool_call`（策略门 grant）/
-> `agent_request`（Agent 主动请求）。插件自定义领域请避开这些名字。
+| Python API（`gsuid_core.ai_core.approval`） | 用途 |
+|---------------------------------------------|------|
+| `set_full_access(user_id, enabled)` / `is_full_access(user_id)` | 读写 user 级「完全访问」豁免开关 |
+| `submit(category, title, ev=..., audience=..., ref_key=..., payload=...)` | 提交审批/提问请求，返回含 `short_id` 的记录行 |
+| `resolve(request_ref, approved, resolver_user_id, note, via)` | 校验裁决权并触发领域回调 |
+| `register_approval_category(name, on_resolve, ttl_seconds)` | 注册自定义审批域（避开内置 `command_exec` / `kanban_subtask` / `tool_call` / `agent_request`） |
+| `has_pending(user_id)` | 内存快判是否有待审项（供 `visible_when` 使用） |
