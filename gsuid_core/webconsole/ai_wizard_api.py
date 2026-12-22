@@ -256,7 +256,7 @@ def _check_websearch_config() -> Dict[str, Any]:
             result["configured"] = True
             result["note"] = f"已配置 {usable} 个 TinyFish API Key"
             if usable < filled:
-                result["issues"].append(f"有 {filled - usable} 个 TinyFish API Key 为空或含非法字符，已忽略")
+                result["note"] += f"（另有 {filled - usable} 个为空或含非法字符，已忽略）"
     elif provider == "MCP":
         # MCP 作为 web search 提供方，检查是否有相关工具
         try:

@@ -2067,12 +2067,13 @@ def _check_tinyfish_opt_in_routing_key_pool_and_wizard(monkeypatch: pytest.Monke
     with pytest.raises(TinyFishSearchError):
         asyncio.run(tinyfish_search(query, 2))
     assert not seen
-
-    # 默认 opt-in 隔离：已填 Key 但未选中或加入备用顺序时不入链
+    # 部分坏 Key：向导仍就绪，但在提示里说明已忽略的个数
     monkeypatch.setattr(tinyfish_config.get_config("api_key"), "data", [" tf_good ", "tf_se\ncret"])
     wiz_partial = _check_websearch_config()
-    assert wiz_partial["configured"] is True
-    assert wiz_partial["issues"] == ["有 1 个 TinyFish API Key 为空或含非法字符，已忽略"]
+    assert wiz_partial["configured"] is True and not wiz_partial["issues"]
+    assert wiz_partial["note"] == "已配置 1 个 TinyFish API Key（另有 1 个为空或含非法字符，已忽略）"
+
+    # 默认 opt-in 隔离：已填 Key 但未选中或加入备用顺序时不入链
     monkeypatch.setattr(tinyfish_config.get_config("api_key"), "data", [" tf_good "])
     monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", "AnySearch")
     monkeypatch.setattr(search, "anysearch_search", failing_anysearch)
@@ -2115,6 +2116,8 @@ def _check_tinyfish_opt_in_routing_key_pool_and_wizard(monkeypatch: pytest.Monke
     monkeypatch.setattr(tinyfish_config.get_config("timeout"), "data", 1)
     replies.append(httpx2.Response(200, json=body))
     assert len(asyncio.run(tinyfish_search(query))) == 3
+    replies.append(httpx2.Response(200, json={"results": [{"url": "https://f.example.test/", "date": "Jan 01, 2999"}]}))
+    assert asyncio.run(tinyfish_search(query))[0]["published_date"] == ""
     assert client_opts[-1] == (httpx2.Timeout(5.0), False)
     monkeypatch.setattr(tinyfish_config.get_config("timeout"), "data", 999)
     replies.append(httpx2.Response(200, json={"results": [{"url": f"https://r{i}.example.test/"} for i in range(12)]}))
