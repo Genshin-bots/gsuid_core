@@ -593,6 +593,8 @@ class GsCoreAIAgent(RunOnceMixin):
         model = self.model
         if isinstance(model, Model):
             sys_name = model.system.lower()
+            if sys_name in ("google-cloud", "google-vertex"):
+                return "vertex"
             if sys_name in ("google", "gemini"):
                 return "gemini"
             if sys_name == "anthropic":

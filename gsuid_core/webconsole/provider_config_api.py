@@ -2,34 +2,138 @@
 Provider Config APIs
 
 提供 Provider 配置的 RESTful APIs
-统一管理 OpenAI / Anthropic / Gemini 格式的配置，支持高级/低级任务配置切换
+统一管理 OpenAI / Anthropic / Gemini / Vertex AI 格式的配置，支持高级/低级任务配置切换
 
 配置名称格式: "provider++config_name" (例如 "openai++MiniMAX")
-- provider: "openai" / "anthropic" / "gemini"
+- provider: "openai" / "anthropic" / "gemini" / "vertex"
 - config_name: 配置文件名称
 - 分隔符: "++"
 - 兼容旧格式: 不含 "++" 的名称默认按 "openai" provider 处理
 """
 
-from typing import Any, Dict
+import re
+import asyncio
+from typing import Any, Dict, TypedDict
 
 from fastapi import Depends
+from pydantic import BaseModel
 
-from gsuid_core.utils.secret_mask import unmask_against
+from gsuid_core.i18n import t
+from gsuid_core.logger import logger
+from gsuid_core.utils.path_safety import is_safe_filename
+from gsuid_core.utils.secret_mask import looks_masked, unmask_against
 from gsuid_core.webconsole.app_app import app
-from gsuid_core.webconsole.web_api import require_auth, require_admin, require_admin_header
+from gsuid_core.webconsole.web_api import (
+    SessionRecord,
+    require_auth,
+    require_admin,
+    require_admin_header,
+)
 from gsuid_core.ai_core.configs.models import (
     SUPPORTED_PROVIDERS,
+    PROVIDER_CONFIG_SEPARATOR,
+    list_vertex_models,
     sync_saved_graph_slot,
+    normalize_vertex_base_url,
     parse_provider_config_name,
     format_provider_config_name,
     list_active_provider_config_refs,
 )
 from gsuid_core.ai_core.configs.ai_config import ai_config
 from gsuid_core.utils.plugins_config.models import GsIntConfig, GsStrConfig, GsListStrConfig
+from gsuid_core.ai_core.configs.provider_presets import ProviderPreset, list_provider_presets
 from gsuid_core.ai_core.configs.provider_config_manager import provider_manager
 
 from ._api_tags import PROVIDER_CONFIG
+
+_SENSITIVE_QUERY_RE = re.compile(r"([?&](?:key|api_key|token|access_token)=)[^&\s'\"]+", re.IGNORECASE)
+_SENSITIVE_HEADER_RE = re.compile(
+    r"((?:authorization\s*[:=]\s*bearer\s+)|(?:x-goog-api-key\s*[:=]\s*))[^\s'\",;]+",
+    re.IGNORECASE,
+)
+_PROBE_ERR_MAX_LEN = 300
+
+
+class VertexProbeRequest(BaseModel):
+    auth_mode: str = "api_key"
+    api_key: str | list[str] | None = None
+    project: str = ""
+    location: str = "global"
+    service_account_json: str | None = None
+    base_url: str = ""
+    config_name: str = ""
+
+
+class _PresetsData(TypedDict):
+    presets: list[ProviderPreset]
+
+
+class _PresetsResponse(TypedDict):
+    status: int
+    msg: str
+    data: _PresetsData
+
+
+class _VertexModelsData(TypedDict):
+    models: list[str]
+
+
+class _VertexModelsResponse(TypedDict):
+    status: int
+    msg: str
+    data: _VertexModelsData
+
+
+class _ProviderInfo(TypedDict):
+    id: str
+    name: str
+    description: str
+    config_count: int
+    configs: list[str]
+
+
+class _ProvidersData(TypedDict):
+    providers: list[_ProviderInfo]
+
+
+class _ProvidersResponse(TypedDict):
+    status: int
+    msg: str
+    data: _ProvidersData
+
+
+_PROVIDER_DESCRIPTIONS: tuple[tuple[str, str, str], ...] = (
+    ("openai", "OpenAI 格式", "支持 OpenAI、Azure、第三方兼容 API"),
+    ("anthropic", "Anthropic 格式", "支持 Claude 系列模型"),
+    ("gemini", "Gemini 格式", "支持 Google Gemini 系列模型 (GenAI 原生格式)"),
+    ("vertex", "Vertex AI 格式", "支持 Google Cloud Vertex AI (Express Mode API Key / Service Account)"),
+)
+
+
+def _sanitize_probe_error(err: BaseException) -> str:
+    msg = _SENSITIVE_QUERY_RE.sub(r"\1****", str(err))
+    msg = _SENSITIVE_HEADER_RE.sub(r"\1****", msg).strip()
+    if len(msg) > _PROBE_ERR_MAX_LEN:
+        return msg[:_PROBE_ERR_MAX_LEN] + "..."
+    return msg
+
+
+def _resolve_vertex_probe_config_name(raw_name: str) -> str | None:
+    """剥离可选的 vertex++ 前缀并校验文件名安全；空串返回空串，非法返回 None。"""
+    cleaned = raw_name.strip()
+    if not cleaned:
+        return ""
+    if PROVIDER_CONFIG_SEPARATOR in cleaned:
+        try:
+            provider, cfg_name = parse_provider_config_name(cleaned)
+        except ValueError:
+            return None
+        if provider != "vertex":
+            return None
+        cleaned = cfg_name.strip()
+    if not cleaned or not is_safe_filename(cleaned):
+        return None
+    return cleaned
 
 
 def _string_config_to_dict(config: Any) -> Dict[str, Any]:
@@ -127,8 +231,99 @@ def _build_all_configs_summary() -> Dict[str, Any]:
 # ==================== Provider 管理 ====================
 
 
+@app.get("/api/provider_config/presets", summary="获取厂商与套餐预设列表", tags=PROVIDER_CONFIG)
+async def get_provider_presets(_: SessionRecord = Depends(require_auth)) -> _PresetsResponse:
+    """返回内置厂商 / Coding Plan 声明式预设列表。"""
+    return {
+        "status": 0,
+        "msg": "ok",
+        "data": {"presets": list_provider_presets()},
+    }
+
+
+@app.post("/api/provider_config/vertex/models", summary="探测 Vertex AI 可用模型", tags=PROVIDER_CONFIG)
+async def probe_vertex_models(
+    data: VertexProbeRequest,
+    _: SessionRecord = Depends(require_admin_header),
+) -> _VertexModelsResponse:
+    """经后端 google-genai 代理列举 Vertex AI 基础发布模型（避开浏览器 CORS / OAuth2 限制）。"""
+    config_name = _resolve_vertex_probe_config_name(data.config_name)
+    if config_name is None:
+        return {
+            "status": 1,
+            "msg": f"非法的 Vertex 配置名: {data.config_name}",
+            "data": {"models": []},
+        }
+
+    is_sa_mode = data.auth_mode.strip().lower() == "service_account"
+    raw_api_key: str | list[str] | None = None if is_sa_mode else data.api_key
+    raw_sa_json: str | None = data.service_account_json if is_sa_mode else None
+    allow_file_path = False
+
+    if config_name:
+        manager = provider_manager("vertex")
+        if manager.exists(config_name):
+            existing = manager.get_config(config_name)
+            saved_base_url = str(existing.get_config("base_url").data) if "base_url" in existing.config else ""
+            base_url_matches = normalize_vertex_base_url(data.base_url) == normalize_vertex_base_url(saved_base_url)
+            wants_unmask = (raw_api_key is not None and looks_masked(raw_api_key)) or (
+                raw_sa_json is not None and looks_masked(raw_sa_json)
+            )
+            if wants_unmask and not base_url_matches:
+                return {
+                    "status": 1,
+                    "msg": "修改 base_url 后请重新填写 API 密钥或 Service Account 凭证再探测",
+                    "data": {"models": []},
+                }
+            if base_url_matches and "api_key" in existing.config and raw_api_key is not None:
+                unmasked_key: object = unmask_against(raw_api_key, existing.get_config("api_key").data)
+                if isinstance(unmasked_key, list):
+                    raw_api_key = [str(item) for item in unmasked_key]
+                elif isinstance(unmasked_key, str):
+                    raw_api_key = unmasked_key
+            if base_url_matches and "service_account_json" in existing.config and raw_sa_json is not None:
+                saved_sa: object = existing.get_config("service_account_json").data
+                unmasked_sa: object = unmask_against(raw_sa_json, saved_sa)
+                if isinstance(unmasked_sa, str):
+                    raw_sa_json = unmasked_sa
+                    if isinstance(saved_sa, str) and unmasked_sa == saved_sa:
+                        allow_file_path = True
+
+    api_key_str = ""
+    if isinstance(raw_api_key, list):
+        for item in raw_api_key:
+            s = item.strip()
+            if s:
+                api_key_str = s
+                break
+    elif isinstance(raw_api_key, str):
+        api_key_str = raw_api_key.strip()
+
+    sa_json_str = raw_sa_json if isinstance(raw_sa_json, str) else ""
+
+    try:
+        models = await list_vertex_models(
+            auth_mode=data.auth_mode,
+            api_key=api_key_str,
+            project=data.project,
+            location=data.location,
+            service_account_json=sa_json_str,
+            base_url=data.base_url,
+            allow_file_path=allow_file_path,
+        )
+        return {"status": 0, "msg": "ok", "data": {"models": models}}
+    except asyncio.TimeoutError:
+        return {"status": 1, "msg": t("log.ai.gscore_vertex_probe_timeout"), "data": {"models": []}}
+    except (ValueError, RuntimeError) as e:
+        return {"status": 1, "msg": _sanitize_probe_error(e), "data": {"models": []}}
+    except Exception as e:
+        safe_msg = _sanitize_probe_error(e)
+        logger.warning(t("log.ai.gscore_vertex_probe_failed", error=safe_msg))
+        return {"status": 1, "msg": safe_msg, "data": {"models": []}}
+
+
 @app.get("/api/provider_config/providers", summary="获取 Provider 列表", tags=PROVIDER_CONFIG)
-async def get_provider_list(_: Dict[str, Any] = Depends(require_auth)) -> Dict[str, Any]:
+async def get_provider_list(_: SessionRecord = Depends(require_auth)) -> _ProvidersResponse:
     """
     获取支持的 provider 列表
 
@@ -136,43 +331,22 @@ async def get_provider_list(_: Dict[str, Any] = Depends(require_auth)) -> Dict[s
         status: 0成功
         data: provider 列表及各 provider 下的配置统计
     """
-    openai_configs = provider_manager("openai").list_available()
-    anthropic_configs = provider_manager("anthropic").list_available()
-    gemini_configs = provider_manager("gemini").list_available()
-
-    # 返回 provider++name 格式的配置名称列表
-    openai_full_names = [format_provider_config_name("openai", name) for name in openai_configs]
-    anthropic_full_names = [format_provider_config_name("anthropic", name) for name in anthropic_configs]
-    gemini_full_names = [format_provider_config_name("gemini", name) for name in gemini_configs]
-
+    providers_out: list[_ProviderInfo] = []
+    for provider_id, display_name, description in _PROVIDER_DESCRIPTIONS:
+        names = provider_manager(provider_id).list_available()
+        providers_out.append(
+            {
+                "id": provider_id,
+                "name": display_name,
+                "description": description,
+                "config_count": len(names),
+                "configs": [format_provider_config_name(provider_id, name) for name in names],
+            }
+        )
     return {
         "status": 0,
         "msg": "ok",
-        "data": {
-            "providers": [
-                {
-                    "id": "openai",
-                    "name": "OpenAI 格式",
-                    "description": "支持 OpenAI、Azure、第三方兼容 API",
-                    "config_count": len(openai_configs),
-                    "configs": openai_full_names,
-                },
-                {
-                    "id": "anthropic",
-                    "name": "Anthropic 格式",
-                    "description": "支持 Claude 系列模型",
-                    "config_count": len(anthropic_configs),
-                    "configs": anthropic_full_names,
-                },
-                {
-                    "id": "gemini",
-                    "name": "Gemini 格式",
-                    "description": "支持 Google Gemini 系列模型 (GenAI 原生格式)",
-                    "config_count": len(gemini_configs),
-                    "configs": gemini_full_names,
-                },
-            ],
-        },
+        "data": {"providers": providers_out},
     }
 
 
@@ -409,7 +583,7 @@ async def get_config_options(
     获取指定 provider 的配置可选项
 
     Args:
-        provider: provider 类型 (openai/anthropic/gemini)
+        provider: provider 类型 (openai/anthropic/gemini/vertex)
 
     Returns:
         status: 0成功
@@ -449,7 +623,7 @@ async def get_config_detail(
     获取指定配置的详细信息
 
     Args:
-        provider: provider 类型 (openai/anthropic/gemini)
+        provider: provider 类型 (openai/anthropic/gemini/vertex)
         config_name: 配置文件名（不含 provider 前缀）
 
     Returns:
@@ -506,7 +680,7 @@ async def create_or_update_config(
     创建或更新配置文件
 
     Args:
-        provider: provider 类型 (openai/anthropic/gemini)
+        provider: provider 类型 (openai/anthropic/gemini/vertex)
         config_name: 配置文件名（不含 provider 前缀，不允许包含 '+' 字符）
         data: 配置数据 {"config": {...}}
 
@@ -579,7 +753,7 @@ async def create_default_config(
     创建使用默认配置的新的配置文件
 
     Args:
-        provider: provider 类型 (openai/anthropic/gemini)
+        provider: provider 类型 (openai/anthropic/gemini/vertex)
         config_name: 配置文件名（不允许包含 '+' 字符）
 
     Returns:
@@ -661,7 +835,7 @@ async def delete_config(
     删除配置文件
 
     Args:
-        provider: provider 类型 (openai/anthropic/gemini)
+        provider: provider 类型 (openai/anthropic/gemini/vertex)
         config_name: 配置文件名（不含 provider 前缀）
 
     Returns:

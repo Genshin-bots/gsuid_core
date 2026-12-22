@@ -152,6 +152,8 @@
   "log.agent.video_openai_url_inline": "[GsCoreAIAgent] Video {p0} added to message as OpenAI video_url(base64) ({size:.1f}MB)",
   "log.agent.video_openai_url_oversize": "[GsCoreAIAgent] Video {p0} size ({size:.1f}MB) exceeds inline limit ({limit}MB), falling back to frames or placeholder",
   "log.agent.video_openai_url_passthrough": "[GsCoreAIAgent] Video {p0} added to message as OpenAI video_url passthrough URL: {url}",
+  "log.agent.video_vertex_inline": "[GsCoreAIAgent] Video {p0} added to message as Vertex AI inline binary ({size:.1f}MB)",
+  "log.agent.video_vertex_oversize": "[GsCoreAIAgent] Video {p0} size ({size:.1f}MB) exceeds Vertex AI inline limit ({limit}MB), falling back to frames or placeholder",
   "log.agent.wall_clock_soft_budget": "[GsCoreAIAgent] Wall-clock soft budget exceeded ({p0:.0f}s); injecting convergence hint",
   "log.agent.write_token_usage_log": "[GsCoreAIAgent] Failed to write token usage log: {_le}",
   "log.agent.pydanticai_quota_exhausted": "[PydanticAI] Model plan quota exhausted, not retrying this run: {e}",

@@ -21,6 +21,8 @@ OPENAI_CONFIGS_PATH = get_res_path(AI_CORE_PATH / "openai_config")
 ANTHROPIC_CONFIGS_PATH = get_res_path(AI_CORE_PATH / "anthropic_config")
 # Gemini配置文件目录 - 存放多个Gemini(Google GenAI)兼容格式的配置文件
 GEMINI_CONFIGS_PATH = get_res_path(AI_CORE_PATH / "gemini_config")
+# Vertex AI配置文件目录 - 存放多个Google Cloud Vertex AI格式的配置文件
+VERTEX_CONFIGS_PATH = get_res_path(AI_CORE_PATH / "vertex_config")
 # MCP配置文件目录 - 存放用户自定义的MCP服务器配置
 MCP_CONFIGS_PATH = get_res_path(AI_CORE_PATH / "mcp_configs")
 # 杂项路径

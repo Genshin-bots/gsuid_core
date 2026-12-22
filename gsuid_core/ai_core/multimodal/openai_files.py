@@ -59,7 +59,7 @@ _VIDEO_EXT: dict[str, str] = {
     "3gpp": "3gp",
 }
 
-VideoDeliveryMode = Literal["gemini", "openai_file", "openai_video_url", "frames", "unavailable"]
+VideoDeliveryMode = Literal["gemini", "vertex_inline", "openai_file", "openai_video_url", "frames", "unavailable"]
 OpenAIVideoInputFormat = Literal["file", "video_url"]
 OpenAIVideoHow = Literal["inline", "uploaded", "files_missing"]
 
@@ -155,6 +155,8 @@ def video_delivery_mode(
     """
     if supports_video and provider == "gemini":
         return "gemini"
+    if supports_video and provider == "vertex":
+        return "vertex_inline"
     if supports_video and provider == "openai":
         return "openai_video_url" if openai_format == "video_url" else "openai_file"
     if supports_image:

@@ -443,8 +443,9 @@ def test_inbound_image_link_conversion_and_video_guard(monkeypatch: pytest.Monke
     assert second == [Message(type="image", data=expected)]
     assert calls == ["https://example.invalid/sample.png"]
 
-    for prov in ("openai", "gemini", "anthropic"):
+    for prov in ("openai", "gemini", "anthropic", "vertex"):
         assert video_delivery_mode(supports_video=False, supports_image=False, provider=prov) == "unavailable"
+    assert video_delivery_mode(supports_video=True, supports_image=True, provider="vertex") == "vertex_inline"
 
     sample = BinaryContent(data=b"0" * 16, media_type="video/mp4")
     no_media_ctx = InboundMediaContext(
@@ -467,6 +468,33 @@ def test_inbound_image_link_conversion_and_video_guard(monkeypatch: pytest.Monke
         out = asyncio.run(prepare_video_content([sample], ctx))
         assert len(out) == 1 and isinstance(out[0], str)
         assert "无法读取该视频内容" in out[0]
+
+    vertex_ctx = InboundMediaContext(
+        model=None,
+        provider="vertex",
+        model_support=["text", "video"],
+        task_level="high",
+        task_kind=None,
+        openai_video_settings=("file", 12, "off"),
+    )
+    v_inline = asyncio.run(prepare_video_content([sample], vertex_ctx))
+    assert len(v_inline) == 1 and isinstance(v_inline[0], BinaryContent)
+    assert v_inline[0].data == sample.data
+
+    from gsuid_core.ai_core.multimodal import inbound_prepare as inbound_mod
+
+    monkeypatch.setattr(inbound_mod, "_VERTEX_VIDEO_INLINE_MAX_BYTES", 8)
+    v_over = asyncio.run(prepare_video_content([sample], vertex_ctx))
+    assert len(v_over) == 1 and isinstance(v_over[0], str)
+    assert "无法读取该视频内容" in v_over[0]
+
+    # 多视频共享总内联预算：单个 ≤ 16B，第二个超剩余预算降级
+    monkeypatch.setattr(inbound_mod, "_VERTEX_VIDEO_INLINE_MAX_BYTES", 16)
+    clip_10 = BinaryContent(data=b"1" * 10, media_type="video/mp4")
+    v_multi = asyncio.run(prepare_video_content([clip_10, clip_10], vertex_ctx))
+    assert len(v_multi) == 2
+    assert isinstance(v_multi[0], BinaryContent) and v_multi[0].data == clip_10.data
+    assert isinstance(v_multi[1], str) and "无法读取该视频内容" in v_multi[1]
 
 
 def test_image_normalization_animation_and_model_adaptation() -> None:
@@ -493,6 +521,10 @@ def test_image_normalization_animation_and_model_adaptation() -> None:
     gemini_injected, gemini_err = to_provider_image_content(bmp_b64, provider_or_model="google")
     assert gemini_err is None and gemini_injected is not None and len(gemini_injected) == 1
     assert isinstance(gemini_injected[0], BinaryContent) and gemini_injected[0].media_type == "image/jpeg"
+    for prov_name in ("vertex", "google-cloud"):
+        v_inj, v_err = to_provider_image_content(bmp_b64, provider_or_model=prov_name)
+        assert v_err is None and v_inj is not None and len(v_inj) == 1
+        assert isinstance(v_inj[0], BinaryContent) and v_inj[0].media_type == "image/jpeg"
 
     pil_img = Image.new("RGBA", (16, 16), (255, 0, 0, 128))
     local_rm = ResourceManager()
@@ -753,6 +785,337 @@ def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.Monke
     )
     m_gem25 = models_mod.get_gemini_model_by_name("demo", fast=True)
     assert m_gem25.settings is not None and "thinking" in m_gem25.settings and m_gem25.settings["thinking"] == "low"
+
+    # Vertex AI：Express Mode 构建出 google-cloud 传输与 vertexai=True，并校验官方 URL 归一与安全防线
+    from gsuid_core.utils.secret_mask import mask_mapping, is_secret_key_name
+    from gsuid_core.ai_core.planning.workspace import _PROTECTED_HOST_DIR_NAMES
+
+    assert "vertex_config" in _PROTECTED_HOST_DIR_NAMES
+    assert is_secret_key_name("service_account_json")
+    masked_sa = mask_mapping({"service_account_json": '{"private_key":"secret-pem-body"}'})
+    assert "secret-pem-body" not in str(masked_sa["service_account_json"])
+
+    assert models_mod.parse_provider_config_name("vertex++demo") == ("vertex", "demo")
+    assert models_mod.normalize_vertex_base_url("https://aiplatform.googleapis.com/v1beta1/") == ""
+    assert models_mod.normalize_vertex_base_url("https://proxy.example.invalid/v1/") == "https://proxy.example.invalid"
+    monkeypatch.setattr(
+        models_mod,
+        "get_vertex_config_by_name",
+        lambda _n: models_mod.VertexConfig(
+            auth_mode="api_key",
+            api_key="vx-test-1234",
+            project="",
+            location="global",
+            service_account_json="",
+            base_url="",
+            model_name="gemini-2.5-flash",
+            model_effort=None,
+        ),
+    )
+    m_vtx = models_mod.get_vertex_model_by_name("demo", fast=True)
+    assert m_vtx.system == "google-cloud"
+    assert m_vtx.client.vertexai is True
+    assert m_vtx.settings is not None and "thinking" in m_vtx.settings and m_vtx.settings["thinking"] == "low"
+    with pytest.raises(ValueError):
+        models_mod._load_vertex_credentials("{invalid", "demo")
+    with pytest.raises(ValueError):
+        models_mod._load_vertex_credentials("/nonexistent/vertex-sa.json", "demo")
+
+    # SA 文件路径分支：非法 JSON 包装为 ValueError；探测禁路径；重复加载命中缓存并绑定 cloud-platform scope
+    import tempfile
+
+    from google.oauth2 import service_account as sa_mod
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bad_sa = Path(tmpdir) / "bad_sa.json"
+        bad_sa.write_text("not-json", encoding="utf-8")
+        with pytest.raises(ValueError, match="Service Account JSON"):
+            models_mod._load_vertex_credentials(str(bad_sa), "demo")
+        with pytest.raises(ValueError, match="JSON"):
+            models_mod._load_vertex_credentials(str(bad_sa), "demo", allow_file_path=False)
+
+    cache_calls = 0
+    captured_scopes: list[object] = []
+
+    class _FakeCreds:
+        project_id: str = "demo-proj"
+
+    def _fake_from_info(_info: object, *, scopes: object = None) -> _FakeCreds:
+        nonlocal cache_calls
+        cache_calls += 1
+        captured_scopes.append(scopes)
+        return _FakeCreds()
+
+    monkeypatch.setattr(sa_mod.Credentials, "from_service_account_info", _fake_from_info)
+    models_mod._VERTEX_CREDENTIALS_CACHE.clear()
+    sa_inline = '{"type":"service_account","project_id":"demo-proj"}'
+    c1, p1 = models_mod._load_vertex_credentials(sa_inline, "cache-demo")
+    c2, p2 = models_mod._load_vertex_credentials(sa_inline, "cache-demo")
+    assert c1 is not None and c1 is c2 and p1 == "demo-proj" and p2 == "demo-proj" and cache_calls == 1
+    assert captured_scopes == [models_mod._VERTEX_OAUTH_SCOPES]
+    models_mod._VERTEX_CREDENTIALS_CACHE.clear()
+
+    # 声明式厂商/套餐预设校验：ID 唯一、字段值满足各 provider 模板约束、纯文本默认模型不误标 image
+    from tests._support import make_session_record
+    from gsuid_core.utils.plugins_config.models import GsIntConfig, GsStrConfig, GsListStrConfig
+    from gsuid_core.ai_core.configs.provider_presets import list_provider_presets
+    from gsuid_core.ai_core.configs.provider_config_manager import PROVIDER_MANAGERS
+
+    presets = list_provider_presets()
+    preset_ids = [p["id"] for p in presets]
+    assert len(presets) >= 20 and len(preset_ids) == len(set(preset_ids))
+    by_id = {p["id"]: p for p in presets}
+    for p in presets:
+        assert p["provider"] in models_mod.SUPPORTED_PROVIDERS
+        assert "+" not in p["default_config_name"]
+        assert p["default_model"] in p["recommended_models"]
+        if p["category"] == "coding_plan":
+            assert p["remote_web_search"] == "off"
+        tmpl = PROVIDER_MANAGERS[p["provider"]]._config_template
+        for key in (
+            "model_effort",
+            "usage_stats_mode",
+            "request_method",
+            "remote_web_search",
+            "send_back_thinking",
+            "video_input_format",
+            "auth_mode",
+            "location",
+            "max_tokens",
+        ):
+            if key in tmpl:
+                cfg_item = tmpl[key]
+                opts = cfg_item.options if isinstance(cfg_item, (GsStrConfig, GsListStrConfig, GsIntConfig)) else []
+                if opts:
+                    assert p[key] in opts, f"{p['id']}.{key}={p[key]!r} not in {opts}"
+        if "model_support" in tmpl:
+            ms_item = tmpl["model_support"]
+            ms_opts = ms_item.options if isinstance(ms_item, GsListStrConfig) else []
+            assert all(cap in ms_opts for cap in p["model_support"])
+        assert 1 <= p["max_concurrency"] <= 32
+    assert by_id["siliconflow"]["usage_stats_mode"] == "cumulative"
+    for text_only_id in ("siliconflow", "dashscope_coding_openai", "huawei_maas", "deepseek_openai"):
+        assert by_id[text_only_id]["model_support"] == ["text"]
+
+    # Vertex AI 在线模型探测：多页汇总、前缀剥离、排序与认证参数隔离
+    from pydantic_ai.providers import google_cloud as gc_mod
+
+    from gsuid_core.webconsole.provider_config_api import (
+        VertexProbeRequest,
+        probe_vertex_models,
+        _sanitize_probe_error,
+        _resolve_vertex_probe_config_name,
+    )
+
+    @dataclass(frozen=True)
+    class _StubModelItem:
+        name: str
+
+    class _StubPager:
+        def __init__(self, pages: list[list[_StubModelItem]]) -> None:
+            self._pages: list[list[_StubModelItem]] = pages
+            self._idx: int = 0
+
+        @property
+        def page(self) -> list[_StubModelItem]:
+            return self._pages[self._idx]
+
+        async def next_page(self) -> list[_StubModelItem]:
+            if self._idx + 1 >= len(self._pages):
+                raise IndexError("no more pages")
+            self._idx += 1
+            return self.page
+
+    class _StubAsyncModels:
+        async def list(self, *, config: object = None) -> _StubPager:
+            _ = config
+            return _StubPager(
+                pages=[
+                    [
+                        _StubModelItem(name="publishers/google/models/text-embedding-005"),
+                        _StubModelItem(name="publishers/google/models/gemini-2.5-pro"),
+                    ],
+                    [
+                        _StubModelItem(name="publishers/google/models/gemini-2.5-flash"),
+                        _StubModelItem(name="publishers/google/models/gemini-2.5-flash"),
+                    ],
+                    [
+                        _StubModelItem(name="publishers/google/models/gemini-2.5-flash-lite"),
+                    ],
+                    [
+                        _StubModelItem(name="publishers/google/models/gemini-page4-should-skip"),
+                    ],
+                ]
+            )
+
+    class _StubAio:
+        models: _StubAsyncModels = _StubAsyncModels()
+
+    class _StubClient:
+        aio: _StubAio = _StubAio()
+
+    provider_kwargs_log: list[dict[str, object]] = []
+
+    class _StubGoogleCloudProvider:
+        name: str = "google-cloud"
+
+        def __init__(self, **kwargs: object) -> None:
+            provider_kwargs_log.append(dict(kwargs))
+            self.client: _StubClient = _StubClient()
+
+    monkeypatch.setattr(gc_mod, "GoogleCloudProvider", _StubGoogleCloudProvider)
+    expected_models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "text-embedding-005"]
+    discovered = asyncio.run(models_mod.list_vertex_models(auth_mode="api_key", api_key="vx-probe-1234"))
+    assert discovered == expected_models
+    assert "api_key" in provider_kwargs_log[-1] and "project" not in provider_kwargs_log[-1]
+    assert "location" not in provider_kwargs_log[-1] and "credentials" not in provider_kwargs_log[-1]
+
+    discovered_sa = asyncio.run(
+        models_mod.list_vertex_models(
+            auth_mode="service_account",
+            service_account_json=sa_inline,
+            location="us-central1",
+        )
+    )
+    assert discovered_sa == expected_models
+    assert provider_kwargs_log[-1]["project"] == "demo-proj"
+    assert provider_kwargs_log[-1]["location"] == "us-central1"
+    assert "api_key" not in provider_kwargs_log[-1]
+    models_mod._VERTEX_CREDENTIALS_CACHE.clear()
+
+    # probe_vertex_models 路由安全边界：路径穿越、prefix、敏感头/查询串清洗、base_url 绑定与超时
+    assert _resolve_vertex_probe_config_name("") == ""
+    assert _resolve_vertex_probe_config_name("vertex++DemoCfg") == "DemoCfg"
+    assert _resolve_vertex_probe_config_name("openai++DemoCfg") is None
+    assert _resolve_vertex_probe_config_name("../escape") is None
+    sanitized_err = _sanitize_probe_error(
+        RuntimeError(
+            "GET https://x.invalid?key=AIzaSecret&ok=1 Authorization: Bearer tok-secret x-goog-api-key: gs-sec"
+        )
+    )
+    assert "AIzaSecret" not in sanitized_err and "tok-secret" not in sanitized_err and "gs-sec" not in sanitized_err
+
+    bad_resp = asyncio.run(
+        probe_vertex_models(VertexProbeRequest(config_name="../evil", api_key="vx-1"), _=make_session_record())
+    )
+    assert bad_resp["status"] == 1 and bad_resp["data"]["models"] == []
+
+    @dataclass(frozen=True)
+    class _StubCfgItem:
+        data: object
+
+    class _StubVertexConfig:
+        def __init__(self, values: dict[str, object]) -> None:
+            self.config: dict[str, object] = values
+
+        def get_config(self, key: str) -> _StubCfgItem:
+            return _StubCfgItem(data=self.config[key])
+
+    class _StubVertexManager:
+        def __init__(self, saved: dict[str, object]) -> None:
+            self._saved: _StubVertexConfig = _StubVertexConfig(saved)
+
+        def exists(self, name: str) -> bool:
+            return name == "SavedCfg"
+
+        def get_config(self, _name: str) -> _StubVertexConfig:
+            return self._saved
+
+    import gsuid_core.webconsole.provider_config_api as pca_mod
+
+    saved_mgr = _StubVertexManager(
+        {
+            "base_url": "https://proxy-a.invalid",
+            "api_key": ["vx-saved-key-9999"],
+            "service_account_json": "/var/demo/sa.json",
+        }
+    )
+    monkeypatch.setattr(pca_mod, "provider_manager", lambda _p: saved_mgr)
+    probe_calls: list[dict[str, object]] = []
+
+    async def _fake_list_vertex_models(**kwargs: object) -> list[str]:
+        probe_calls.append(dict(kwargs))
+        return ["gemini-2.5-flash"]
+
+    monkeypatch.setattr(pca_mod, "list_vertex_models", _fake_list_vertex_models)
+    admin_sess = make_session_record()
+
+    # 同 base_url 还原旧 api_key；改 base_url 传掩码拒绝；切换 SA 模式忽略未激活旧 api_key 掩码
+    ok_key = asyncio.run(
+        probe_vertex_models(
+            VertexProbeRequest(
+                config_name="SavedCfg", auth_mode="api_key", api_key=["vx****99"], base_url="https://proxy-a.invalid/v1"
+            ),
+            _=admin_sess,
+        )
+    )
+    assert ok_key["status"] == 0 and probe_calls[-1]["api_key"] == "vx-saved-key-9999"
+
+    blocked_key = asyncio.run(
+        probe_vertex_models(
+            VertexProbeRequest(
+                config_name="SavedCfg", auth_mode="api_key", api_key=["vx****99"], base_url="https://proxy-b.invalid"
+            ),
+            _=admin_sess,
+        )
+    )
+    assert blocked_key["status"] == 1 and len(probe_calls) == 1
+
+    ok_sa_saved = asyncio.run(
+        probe_vertex_models(
+            VertexProbeRequest(
+                config_name="SavedCfg",
+                auth_mode="service_account",
+                api_key=["vx****99"],
+                service_account_json="/v****on",
+                base_url="https://proxy-a.invalid",
+            ),
+            _=admin_sess,
+        )
+    )
+    assert ok_sa_saved["status"] == 0 and probe_calls[-1]["allow_file_path"] is True
+
+    ok_sa_override = asyncio.run(
+        probe_vertex_models(
+            VertexProbeRequest(
+                config_name="SavedCfg",
+                auth_mode="service_account",
+                api_key=["vx****99"],
+                service_account_json=sa_inline,
+                base_url="https://proxy-b.invalid",
+            ),
+            _=admin_sess,
+        )
+    )
+    assert ok_sa_override["status"] == 0 and probe_calls[-1]["allow_file_path"] is False
+
+    async def _timeout_list(**_kwargs: object) -> list[str]:
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(pca_mod, "list_vertex_models", _timeout_list)
+    to_resp = asyncio.run(probe_vertex_models(VertexProbeRequest(auth_mode="api_key", api_key="vx-1"), _=admin_sess))
+    assert to_resp["status"] == 1 and to_resp["data"]["models"] == []
+
+    # get_vertex_model_by_name 的 service_account 分支
+    monkeypatch.setattr(
+        models_mod,
+        "get_vertex_config_by_name",
+        lambda _n: models_mod.VertexConfig(
+            auth_mode="service_account",
+            api_key="",
+            project="",
+            location="us-central1",
+            service_account_json=sa_inline,
+            base_url="",
+            model_name="gemini-2.5-flash",
+            model_effort=None,
+        ),
+    )
+    m_vtx_sa = models_mod.get_vertex_model_by_name("demo-sa")
+    assert m_vtx_sa.system == "google-cloud"
+    assert provider_kwargs_log[-1]["project"] == "demo-proj"
+    assert provider_kwargs_log[-1]["location"] == "us-central1"
+    models_mod._VERTEX_CREDENTIALS_CACHE.clear()
 
 
 def test_openai_auto_usage_stream_zero_placeholder_and_cumulative() -> None:

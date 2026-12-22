@@ -31,7 +31,7 @@ def _check_model_vision_support(provider: str, config_name: str) -> Dict[str, An
     检查模型是否支持视觉/图片理解
 
     Args:
-        provider: 提供商类型 (openai/anthropic/gemini)
+        provider: 提供商类型 (openai/anthropic/gemini/vertex)
         config_name: 配置名称
 
     Returns:

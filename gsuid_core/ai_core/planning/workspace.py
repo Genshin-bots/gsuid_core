@@ -88,6 +88,7 @@ _PROTECTED_HOST_DIR_NAMES: frozenset[str] = frozenset(
         "openai_config",
         "anthropic_config",
         "gemini_config",
+        "vertex_config",
         "mcp_configs",
         "mem_db",
         "qdrant",

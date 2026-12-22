@@ -1,7 +1,7 @@
 """
 Provider 配置管理器模块
 
-统一管理 OpenAI / Anthropic / Gemini 配置模板与多配置文件读取、写入、热切换。
+统一管理 OpenAI / Anthropic / Gemini / Vertex AI 配置模板与多配置文件读取、写入、热切换。
 """
 
 from typing import Literal, TypeGuard
@@ -10,6 +10,7 @@ from gsuid_core.i18n import t
 from gsuid_core.ai_core.resource import (
     GEMINI_CONFIGS_PATH,
     OPENAI_CONFIGS_PATH,
+    VERTEX_CONFIGS_PATH,
     ANTHROPIC_CONFIGS_PATH,
 )
 from gsuid_core.utils.plugins_config.models import (
@@ -21,7 +22,7 @@ from gsuid_core.utils.plugins_config.models import (
 )
 from gsuid_core.utils.plugins_config.gs_config import StringConfig, ConfigSetManager
 
-ProviderType = Literal["openai", "anthropic", "gemini"]
+ProviderType = Literal["openai", "anthropic", "gemini", "vertex"]
 
 OPENAI_CONFIG_TEMPLATE: dict[str, GSC] = {
     "base_url": GsStrConfig(
@@ -437,6 +438,124 @@ GEMINI_CONFIG_TEMPLATE: dict[str, GSC] = {
     ),
 }
 
+VERTEX_CONFIG_TEMPLATE: dict[str, GSC] = {
+    "auth_mode": GsStrConfig(
+        title="认证方式",
+        desc=(
+            "api_key=Vertex AI Express Mode（仅填 API Key，无需 Project/Location）；"
+            "service_account=GCP IAM（填写 Service Account JSON/路径或使用宿主机 ADC）"
+        ),
+        data="api_key",
+        options=["api_key", "service_account"],
+    ),
+    "api_key": GsListStrConfig(
+        title="Vertex AI API密钥",
+        desc="Express Mode 使用的 Vertex AI API 密钥（service_account 模式留空）",
+        data=[],
+        options=[],
+    ),
+    "project": GsStrConfig(
+        title="GCP Project ID",
+        desc=(
+            "service_account 模式使用的项目 ID；留空时若已填服务账号 JSON 则自动提取 "
+            "project_id，否则读取环境变量 GOOGLE_CLOUD_PROJECT / ADC"
+        ),
+        data="",
+        options=[],
+    ),
+    "location": GsStrConfig(
+        title="Vertex AI 区域",
+        desc="service_account 模式使用的区域，默认 global（Gemini 2.5/3.x 推荐 global 或 us-central1）",
+        data="global",
+        options=[
+            "global",
+            "us-central1",
+            "us-east5",
+            "us-west1",
+            "asia-northeast1",
+            "asia-southeast1",
+            "europe-west4",
+            "us",
+            "eu",
+        ],
+    ),
+    "service_account_json": GsStrConfig(
+        title="Service Account JSON / 路径",
+        desc=(
+            "service_account 模式的凭证：可粘贴完整 JSON 内容或填写本地 .json 文件路径；"
+            "留空则回退宿主机 ADC（GOOGLE_APPLICATION_CREDENTIALS）"
+        ),
+        data="",
+        secret=True,
+    ),
+    "base_url": GsStrConfig(
+        title="Vertex AI 自定义URL（可选）",
+        desc="留空走官方默认端点（SDK 按区域自动拼接）；仅反向代理/中转网关需要填写",
+        data="",
+        options=[
+            "https://aiplatform.googleapis.com",
+        ],
+    ),
+    "model_name": GsStrConfig(
+        title="调用模型名称",
+        desc="指定 Vertex AI 的 Gemini 模型名称",
+        data="gemini-2.5-flash",
+        options=[
+            "gemini-3.1-pro",
+            "gemini-3.1-flash",
+            "gemini-3-pro-preview",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+        ],
+    ),
+    "model_support": GsListStrConfig(
+        title="模型支持能力",
+        desc="显式指定模型支持能力，如是否能看图、能处理文件/音频/视频等",
+        data=["text", "image", "video"],
+        options=["text", "image", "audio", "video"],
+    ),
+    "model_effort": GsStrConfig(
+        title="模型性能",
+        desc=(
+            "思考档位。adaptive 不传思考参数。"
+            "enable 打开，disable 关闭；minimal / low / medium / high / xhigh 按该档发送。"
+            "Gemini 3 用 thinking_level，Gemini 2.5 用 thinking_budget。"
+            "模型名未被标成支持思考时，仍按所选档位发送。上游拒绝时，错误原样返回"
+        ),
+        data="enable",
+        options=["adaptive", "enable", "disable", "minimal", "low", "medium", "high", "xhigh"],
+    ),
+    "max_concurrency": GsIntConfig(
+        title="允许并发数",
+        desc=(
+            "该配置允许同时进行的LLM请求数(1~32)。并发占满后，新请求自动切换到"
+            "AI配置中的备用(2nd)配置，实现多 provider 同时工作与负载均衡"
+        ),
+        data=1,
+        max_value=32,
+        options=[1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32],
+    ),
+    "forward_end_user_id": GsStrConfig(
+        title="透传终端用户标识",
+        desc=(
+            "是否启用调用方归属透传（经归属解析器附加自定义请求头，不发送 OpenAI user 字段）: "
+            "off=不启用(默认); hashed=传递加盐摘要; raw=传递原始标识(仅建议对自建网关开启)"
+        ),
+        data="off",
+        options=["off", "hashed", "raw"],
+    ),
+    "end_user_id_salt": GsStrConfig(
+        title="终端用户标识盐值",
+        desc=(
+            "hashed 模式计算摘要用的盐值。留空则为无密钥摘要, "
+            "标识空间小(纯数字账号)时可被枚举反查, 只起混淆作用; 需要抗反查请填一段随机字符串"
+        ),
+        data="",
+        secret=True,
+    ),
+}
+
 PROVIDER_MANAGERS: dict[ProviderType, ConfigSetManager] = {
     "openai": ConfigSetManager(
         base_path=OPENAI_CONFIGS_PATH,
@@ -452,6 +571,11 @@ PROVIDER_MANAGERS: dict[ProviderType, ConfigSetManager] = {
         base_path=GEMINI_CONFIGS_PATH,
         config_template=GEMINI_CONFIG_TEMPLATE,
         name_suffix="Gemini",
+    ),
+    "vertex": ConfigSetManager(
+        base_path=VERTEX_CONFIGS_PATH,
+        config_template=VERTEX_CONFIG_TEMPLATE,
+        name_suffix="Vertex",
     ),
 }
 

@@ -3,13 +3,13 @@
 提供LLM和嵌入的共享适配器，供mem、gs_agent等模块复用。
 
 配置名称格式: "provider++config_name" (例如 "openai++MiniMAX")
-- provider: "openai" / "anthropic" / "gemini"
+- provider: "openai" / "anthropic" / "gemini" / "vertex"
 - config_name: 配置文件名称
 - 分隔符: "++"
 - 兼容旧格式: 不含 "++" 的名称默认按 "openai" provider 处理
 
-Gemini 说明: 走 pydantic_ai 的 GoogleModel(Google GenAI 原生格式), 依赖可选包
-``google-genai``(pydantic-ai-slim 的 ``google`` extra)。缺依赖时仅 gemini 配置
+Gemini / Vertex 说明: 走 pydantic_ai 的 GoogleModel(Google GenAI 原生格式), 依赖可选包
+``google-genai``(pydantic-ai-slim 的 ``google`` extra)。缺依赖时仅 gemini/vertex 配置
 不可用, 不影响 openai/anthropic —— 因此 GoogleModel 采用**延迟导入**。
 
 pydantic-ai 升级: ModelProfile 在 2.0 起改 `TypedDict`, ``from_profile`` 和
@@ -24,6 +24,7 @@ import json
 import math
 import asyncio
 import hashlib
+import threading
 from typing import TYPE_CHECKING, Union, Literal, Protocol
 from dataclasses import field, dataclass
 from collections.abc import Callable
@@ -47,9 +48,11 @@ from .provider_config_manager import ProviderType, is_provider_type, provider_ma
 
 if TYPE_CHECKING:
     import httpx
+    from google.auth.credentials import Credentials as GoogleCredentials
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel, OpenAIChatModelSettings
     from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
     from gsuid_core.ai_core.multimodal.openai_files import OpenAIVideoInputFormat
 
@@ -57,7 +60,7 @@ if TYPE_CHECKING:
 PROVIDER_CONFIG_SEPARATOR = "++"
 
 # 受支持的 provider 类型（webconsole API 与配置解析共用一份定义）
-SUPPORTED_PROVIDERS: tuple[str, ...] = ("openai", "anthropic", "gemini")
+SUPPORTED_PROVIDERS: tuple[str, ...] = ("openai", "anthropic", "gemini", "vertex")
 
 # 任一 provider 构建出的模型对象（各 provider 均延迟导入，注解用前向引用）
 AnyModel = Union["OpenAIChatModel", "OpenAIResponsesModel", "AnthropicModel", "GoogleModel"]
@@ -251,7 +254,7 @@ def parse_provider_config_name(full_name: str) -> tuple[str, str]:
 
     Returns:
         (provider, config_name) 元组
-        - provider: "openai" / "anthropic" / "gemini"
+        - provider: "openai" / "anthropic" / "gemini" / "vertex"
         - config_name: 实际配置文件名称
 
     Examples:
@@ -285,7 +288,7 @@ def format_provider_config_name(provider: str, config_name: str) -> str:
     将 provider 和 config_name 格式化为 "provider++config_name" 格式。
 
     Args:
-        provider: "openai" / "anthropic" / "gemini"
+        provider: "openai" / "anthropic" / "gemini" / "vertex"
         config_name: 配置文件名称
 
     Returns:
@@ -774,6 +777,323 @@ def get_gemini_model_by_name(config_name: str, *, fast: bool = False) -> "Google
     )
 
 
+VertexAuthMode = Literal["api_key", "service_account"]
+
+VERTEX_OFFICIAL_BASE_URL = "https://aiplatform.googleapis.com"
+_VERTEX_OAUTH_SCOPES: tuple[str, ...] = ("https://www.googleapis.com/auth/cloud-platform",)
+_VERTEX_MODEL_LIST_MAX_PAGES = 3
+
+_VERTEX_BASE_URL_SUFFIXES: tuple[str, ...] = (
+    "/v1beta1",
+    "/v1beta",
+    "/v1alpha",
+    "/v1",
+)
+
+
+@dataclass(frozen=True)
+class VertexConfig:
+    auth_mode: VertexAuthMode
+    api_key: str
+    project: str
+    location: str
+    service_account_json: str
+    base_url: str
+    model_name: str
+    model_effort: ThinkingLevel | None
+
+
+def normalize_vertex_base_url(base_url: str) -> str:
+    """剥离末尾斜杠与 SDK 自拼版本后缀；官方默认地址归一为空串。"""
+    cleaned = base_url.strip().rstrip("/")
+    low = cleaned.lower()
+    for suffix in _VERTEX_BASE_URL_SUFFIXES:
+        if low.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].rstrip("/")
+            break
+    if cleaned.lower() == VERTEX_OFFICIAL_BASE_URL:
+        return ""
+    return cleaned
+
+
+def _to_vertex_auth_mode(value: str) -> VertexAuthMode:
+    if value.strip().lower() == "service_account":
+        return "service_account"
+    return "api_key"
+
+
+_VERTEX_CREDENTIALS_CACHE: dict[tuple[str, str], tuple["GoogleCredentials", str]] = {}
+_VERTEX_CREDENTIALS_CACHE_MAX = 64
+_VERTEX_CREDENTIALS_LOCK = threading.Lock()
+
+
+def _cache_get_vertex_credentials(cache_key: tuple[str, str]) -> tuple["GoogleCredentials", str] | None:
+    with _VERTEX_CREDENTIALS_LOCK:
+        return _VERTEX_CREDENTIALS_CACHE[cache_key] if cache_key in _VERTEX_CREDENTIALS_CACHE else None
+
+
+def _cache_put_vertex_credentials(cache_key: tuple[str, str], value: tuple["GoogleCredentials", str]) -> None:
+    with _VERTEX_CREDENTIALS_LOCK:
+        if len(_VERTEX_CREDENTIALS_CACHE) >= _VERTEX_CREDENTIALS_CACHE_MAX:
+            _VERTEX_CREDENTIALS_CACHE.clear()
+        _VERTEX_CREDENTIALS_CACHE[cache_key] = value
+
+
+def _load_vertex_credentials(
+    raw: str,
+    config_name: str,
+    *,
+    allow_file_path: bool = True,
+) -> tuple["GoogleCredentials | None", str]:
+    """解析 Service Account JSON 内容或文件路径；留空则返回 None 走 ADC。"""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None, ""
+    from pathlib import Path
+
+    from google.oauth2 import service_account
+
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+    if cleaned.startswith("{"):
+        cache_key = (config_name, f"inline:{digest}")
+        cached = _cache_get_vertex_credentials(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            parsed: object = json.loads(cleaned)
+        except json.JSONDecodeError as e:
+            raise ValueError(t("log.ai.gscore_vertex_sa_json_invalid", config_name=config_name)) from e
+        if not isinstance(parsed, dict):
+            raise ValueError(t("log.ai.gscore_vertex_sa_json_invalid", config_name=config_name))
+        info: dict[str, object] = {}
+        for k, v in parsed.items():
+            if isinstance(k, str):
+                info[k] = v
+        raw_project = info["project_id"] if "project_id" in info else None
+        project_id = raw_project.strip() if isinstance(raw_project, str) else ""
+        try:
+            creds = service_account.Credentials.from_service_account_info(info, scopes=_VERTEX_OAUTH_SCOPES)
+        except ValueError as e:
+            raise ValueError(t("log.ai.gscore_vertex_sa_json_invalid", config_name=config_name)) from e
+        _cache_put_vertex_credentials(cache_key, (creds, project_id))
+        return creds, project_id
+
+    if not allow_file_path:
+        raise ValueError(t("log.ai.gscore_vertex_probe_inline_json_only"))
+    path = Path(cleaned)
+    if not path.is_file():
+        raise ValueError(t("log.ai.gscore_vertex_sa_file_missing", config_name=config_name, path=cleaned))
+    try:
+        st = path.stat()
+        cache_key = (config_name, f"file:{digest}:{st.st_mtime_ns}:{st.st_size}")
+        cached = _cache_get_vertex_credentials(cache_key)
+        if cached is not None:
+            return cached
+        creds = service_account.Credentials.from_service_account_file(str(path), scopes=_VERTEX_OAUTH_SCOPES)
+    except (json.JSONDecodeError, ValueError, OSError) as e:
+        raise ValueError(t("log.ai.gscore_vertex_sa_json_invalid", config_name=config_name)) from e
+    project_id = creds.project_id if isinstance(creds.project_id, str) else ""
+    _cache_put_vertex_credentials(cache_key, (creds, project_id))
+    return creds, project_id
+
+
+def _build_vertex_provider(
+    *,
+    auth_mode: VertexAuthMode,
+    api_key: str,
+    project: str,
+    location: str,
+    credentials: "GoogleCredentials | None",
+    base_url: str,
+    pool_name: str,
+) -> "GoogleCloudProvider":
+    """统一构造 GoogleCloudProvider（复用 httpx2 防代理泄漏连接池）。"""
+    try:
+        from pydantic_ai.providers.google_cloud import GoogleCloudProvider
+    except ImportError as e:
+        raise RuntimeError(t("log.ai.gscore_gemini_google_genai_pip", e=e)) from e
+
+    normalized = normalize_vertex_base_url(base_url)
+    http_client = _shared_model_httpx2_client("vertex", pool_name)
+    if auth_mode == "api_key":
+        # 勿传 project/location/credentials，否则 GoogleCloudProvider 会丢弃 api_key
+        return GoogleCloudProvider(
+            api_key=api_key,
+            base_url=normalized or None,
+            http_client=http_client,
+        )
+    return GoogleCloudProvider(
+        credentials=credentials,
+        project=project or None,
+        location=location or "global",
+        base_url=normalized or None,
+        http_client=http_client,
+    )
+
+
+def get_vertex_config_by_name(config_name: str) -> VertexConfig:
+    vconfig = provider_manager("vertex").get_config(config_name)
+    auth_mode = _to_vertex_auth_mode(str(vconfig.get_config("auth_mode").data))
+    api_keys = vconfig.get_config("api_key").data
+    api_key = ""
+    if isinstance(api_keys, list):
+        for item in api_keys:
+            s = str(item).strip()
+            if s:
+                api_key = s
+                break
+    project = str(vconfig.get_config("project").data).strip()
+    location = str(vconfig.get_config("location").data).strip() or "global"
+    service_account_json = str(vconfig.get_config("service_account_json").data)
+    base_url = str(vconfig.get_config("base_url").data).strip()
+    model_name = str(vconfig.get_config("model_name").data).strip()
+    model_effort = to_thinking_level(str(vconfig.get_config("model_effort").data))
+    if auth_mode == "api_key" and not api_key:
+        raise ValueError(t("log.ai.gscore_vertex_config_name_api", config_name=config_name))
+    logger.info(
+        t(
+            "log.ai.gscore_vertex_config_loaded",
+            model_name=model_name,
+            auth_mode=auth_mode,
+            location=location,
+            project=project or "-",
+            key_tail=api_key[-4:] if len(api_key) > 4 else ("***" if api_key else "-"),
+        )
+    )
+    return VertexConfig(
+        auth_mode=auth_mode,
+        api_key=api_key,
+        project=project,
+        location=location,
+        service_account_json=service_account_json,
+        base_url=base_url,
+        model_name=model_name,
+        model_effort=model_effort,
+    )
+
+
+def get_vertex_model_by_name(config_name: str, *, fast: bool = False) -> "GoogleModel":
+    """根据配置名获取 Google Cloud Vertex AI 模型（返回 GoogleModel）。"""
+    try:
+        from pydantic_ai.models.google import GoogleModel
+    except ImportError as e:
+        raise RuntimeError(t("log.ai.gscore_gemini_google_genai_pip", e=e)) from e
+
+    from pydantic_ai.profiles.google import google_model_profile
+
+    cfg = get_vertex_config_by_name(config_name)
+    settings_effort: ThinkingLevel | None = (
+        _resolve_fast_effort(
+            cfg.model_effort,
+            thinking_enabled_by_default=_profile_thinks_by_default(google_model_profile(cfg.model_name)),
+        )
+        if fast
+        else cfg.model_effort
+    )
+    credentials: GoogleCredentials | None = None
+    effective_project = cfg.project
+    if cfg.auth_mode == "service_account":
+        credentials, json_project = _load_vertex_credentials(cfg.service_account_json, config_name)
+        effective_project = cfg.project or json_project
+    provider = _build_vertex_provider(
+        auth_mode=cfg.auth_mode,
+        api_key=cfg.api_key,
+        project=effective_project,
+        location=cfg.location,
+        credentials=credentials,
+        base_url=cfg.base_url,
+        pool_name=config_name,
+    )
+    return GoogleModel(
+        model_name=cfg.model_name,
+        provider=provider,
+        profile=user_thinking_profile(cfg.model_effort),
+        settings=_with_thinking(ModelSettings(), settings_effort),
+    )
+
+
+async def list_vertex_models(
+    *,
+    auth_mode: str,
+    api_key: str = "",
+    project: str = "",
+    location: str = "global",
+    service_account_json: str = "",
+    base_url: str = "",
+    allow_file_path: bool = False,
+    timeout: float = 15.0,
+) -> list[str]:
+    """经 google-genai 后端探测 Vertex AI 可用基础发布模型（publishers/google/models）。"""
+    try:
+        from google.genai.types import ListModelsConfig
+    except ImportError as e:
+        raise RuntimeError(t("log.ai.gscore_gemini_google_genai_pip", e=e)) from e
+
+    mode = _to_vertex_auth_mode(auth_mode)
+    cleaned_key = api_key.strip()
+    credentials: GoogleCredentials | None = None
+    effective_project = project.strip()
+    if mode == "api_key":
+        if not cleaned_key:
+            raise ValueError(t("log.ai.gscore_vertex_config_name_api", config_name="__probe__"))
+    else:
+        from gsuid_core.pool import to_thread
+
+        credentials, json_project = await to_thread(_load_vertex_credentials)(
+            service_account_json,
+            "__probe__",
+            allow_file_path=allow_file_path,
+        )
+        effective_project = effective_project or json_project
+
+    provider = _build_vertex_provider(
+        auth_mode=mode,
+        api_key=cleaned_key,
+        project=effective_project,
+        location=location.strip() or "global",
+        credentials=credentials,
+        base_url=base_url,
+        pool_name="__probe__",
+    )
+
+    async def _collect_raw_names() -> list[str]:
+        pager = await provider.client.aio.models.list(config=ListModelsConfig(query_base=True, page_size=100))
+        names: list[str] = []
+        for page_idx in range(_VERTEX_MODEL_LIST_MAX_PAGES):
+            for item in pager.page:
+                raw_name = item.name
+                if isinstance(raw_name, str) and raw_name:
+                    names.append(raw_name)
+            if page_idx + 1 >= _VERTEX_MODEL_LIST_MAX_PAGES:
+                break
+            try:
+                await pager.next_page()
+            except IndexError:
+                break
+        return names
+
+    raw_names = await asyncio.wait_for(_collect_raw_names(), timeout=timeout)
+    seen: set[str] = set()
+    gemini_models: list[str] = []
+    other_models: list[str] = []
+    for raw_name in raw_names:
+        cleaned = raw_name
+        for prefix in ("publishers/google/models/", "models/"):
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix) :]
+                break
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        if cleaned.lower().startswith("gemini"):
+            gemini_models.append(cleaned)
+        else:
+            other_models.append(cleaned)
+    gemini_models.sort()
+    other_models.sort()
+    return [*gemini_models, *other_models]
+
+
 def get_high_level_config_name() -> str:
     """获取高级任务配置文件名（provider++name 格式）"""
     return ai_config.get_config("high_level_provider_config_name").data
@@ -1127,7 +1447,7 @@ def get_max_concurrency_for_config(full_name: str) -> int:
 
 
 def _get_provider_string_config(provider: str, config_name: str) -> StringConfig:
-    """按 provider 取对应配置文件的 StringConfig（三 provider 唯一分派点）"""
+    """按 provider 取对应配置文件的 StringConfig（各 provider 唯一分派点）"""
     return provider_manager(provider).get_config(config_name)
 
 
@@ -1139,6 +1459,7 @@ _MODEL_BUILDERS: dict[ProviderType, _ModelBuilder] = {
     "openai": get_openai_model_by_name,
     "anthropic": get_anthropic_chat_model_by_name,
     "gemini": get_gemini_model_by_name,
+    "vertex": get_vertex_model_by_name,
 }
 
 
@@ -1170,7 +1491,7 @@ def get_model_config_for_task(task_level: TaskLevel, task_kind: str | None = Non
 
 
 def get_provider_for_task(task_level: TaskLevel, task_kind: str | None = None) -> str:
-    """获取指定任务级别当前激活配置的 provider 类型（"openai"/"anthropic"/"gemini"）。
+    """获取指定任务级别当前激活配置的 provider 类型（"openai"/"anthropic"/"gemini"/"vertex"）。
 
     未设置配置时返回空串——调用方（如多模态分支）应视为"非 gemini"处理。
     """

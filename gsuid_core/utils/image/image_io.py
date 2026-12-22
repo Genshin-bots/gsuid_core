@@ -401,16 +401,21 @@ def slice_large_image_for_vision(
     return None
 
 
+_BINARY_IMAGE_PROVIDERS: frozenset[str] = frozenset(
+    {"gemini", "google", "vertex", "google-cloud", "google-vertex", "anthropic"}
+)
+
+
 def provider_prefers_binary_image(provider_or_model: str | Model | None) -> bool:
     """Google/Anthropic 拒收 data: 协议 ImageUrl（触发 SSRF 拦截），必须走 BinaryContent。"""
     if isinstance(provider_or_model, str):
-        return provider_or_model.strip().lower() in ("gemini", "google", "anthropic")
+        return provider_or_model.strip().lower() in _BINARY_IMAGE_PROVIDERS
     if provider_or_model is None:
         return False
     from pydantic_ai.models import Model as _Model
 
     if isinstance(provider_or_model, _Model):
-        return provider_or_model.system.lower() in ("google", "gemini", "anthropic")
+        return provider_or_model.system.lower() in _BINARY_IMAGE_PROVIDERS
     return False
 
 

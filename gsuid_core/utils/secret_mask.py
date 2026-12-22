@@ -19,6 +19,7 @@ _SECRET_EXACT = frozenset(
         "client_secret",
         "refresh_token",
         "authorization",
+        "service_account_json",
     }
 )
 _SECRET_SUFFIXES = ("_key", "_secret", "_token", "_password", "_passwd", "_salt")

@@ -24,10 +24,10 @@ data/                                ← 运行时数据目录（启动时自动
 │   ├── jina_config.json             ←    Jina 搜索+抓取 Key（搜索可选；抓取默认主用）
 │   ├── exa_config.json              ←    Exa 搜索 Key
 │   ├── web_fetch_config.json        ←    本机 web_fetch（proxy / UA / 超时）
-│   ├── openai_config.json           ←    OpenAI 兼容模型 profile 列表
-│   ├── anthropic_config.json
-│   ├── gemini_config.json
-│   ├── provider_configs/            ←    各 provider 的 profile（每个 profile 一个文件）
+│   ├── openai_config/               ←    OpenAI 兼容模型 profile（每个 profile 一个 JSON）
+│   ├── anthropic_config/
+│   ├── gemini_config/
+│   ├── vertex_config/               ←    Google Cloud Vertex AI 模型 profile（含 SA 凭证，沙箱隔离）
 │   ├── embedding_config/             ←    嵌入 provider 配置
 │   ├── rerank_config/
 │   ├── qdrant_config.json

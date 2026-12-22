@@ -47,7 +47,7 @@ FORWARD_MODES: Tuple[str, ...] = (FORWARD_OFF, FORWARD_HASHED, FORWARD_RAW)
 #: 支持请求体 ``user`` 字段的 provider（OpenAI 协议标准字段）
 ATTRIBUTION_PROVIDER = "openai"
 #: 允许触发归属解析与 ``extra_headers`` 透传的 provider 集合
-ATTRIBUTION_PROVIDERS: Tuple[str, ...] = ("openai", "gemini", "anthropic")
+ATTRIBUTION_PROVIDERS: Tuple[str, ...] = ("openai", "gemini", "anthropic", "vertex")
 
 #: 摘要标识保留长度（32 hex = 128 bit，碰撞概率可忽略且日志里不至于太长）
 _HASH_HEX_LEN = 32

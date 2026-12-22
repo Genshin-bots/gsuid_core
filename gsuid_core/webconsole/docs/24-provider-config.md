@@ -1,6 +1,6 @@
 # 24. Provider Config API - /api/provider_config
 
-Provider Config API 用于统一管理 OpenAI 和 Anthropic 格式的 AI 模型配置，支持高级/低级任务配置切换。
+Provider Config API 用于统一管理 OpenAI、Anthropic、Gemini 与 Google Cloud Vertex AI 格式的 AI 模型配置，支持高级/低级任务配置切换。
 
 > **架构说明**：框架不再使用 "current provider" 的概念。每个任务级别（high/low）可以独立选择配置，provider 类型由配置名自动判断。
 
@@ -8,7 +8,7 @@ Provider Config API 用于统一管理 OpenAI 和 Anthropic 格式的 AI 模型�
 
 配置名称采用 `"provider++config_name"` 格式（例如 `"openai++MiniMAX"`）：
 
-- **provider**: `"openai"` / `"anthropic"` / `"gemini"`
+- **provider**: `"openai"` / `"anthropic"` / `"gemini"` / `"vertex"`
 - **config_name**: 配置文件名称（不含扩展名）
 - **分隔符**: `"++"`
 - **兼容旧格式**: 不含 `"++"` 的名称默认按 `"openai"` provider 处理
@@ -270,7 +270,7 @@ Authorization: Bearer <token>
 **路径参数**：
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| provider | string | provider 类型（openai/anthropic/gemini） |
+| provider | string | provider 类型（openai/anthropic/gemini/vertex） |
 | config_name | string | 配置文件名（不含扩展名） |
 
 **响应**：
@@ -322,7 +322,7 @@ Authorization: Bearer <token>
 **路径参数**：
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| provider | string | provider 类型（openai/anthropic/gemini） |
+| provider | string | provider 类型（openai/anthropic/gemini/vertex） |
 | config_name | string | 配置文件名（不含扩展名） |
 
 **请求体**：
@@ -373,7 +373,7 @@ Authorization: Bearer <token>
 **路径参数**：
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| provider | string | provider 类型（openai/anthropic/gemini） |
+| provider | string | provider 类型（openai/anthropic/gemini/vertex） |
 | config_name | string | 配置文件名（不含扩展名） |
 
 **响应**：
@@ -407,7 +407,7 @@ Authorization: Bearer <token>
 **路径参数**：
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| provider | string | provider 类型（openai/anthropic/gemini） |
+| provider | string | provider 类型（openai/anthropic/gemini/vertex） |
 | config_name | string | 源配置文件名（不含扩展名） |
 
 **请求体**：
@@ -446,7 +446,7 @@ Authorization: Bearer <token>
 **路径参数**：
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| provider | string | provider 类型（openai/anthropic/gemini） |
+| provider | string | provider 类型（openai/anthropic/gemini/vertex） |
 | config_name | string | 配置文件名（不含扩展名） |
 
 **响应**：
@@ -479,7 +479,7 @@ Authorization: Bearer <token>
 **路径参数**：
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| provider | string | provider 类型（openai/anthropic/gemini） |
+| provider | string | provider 类型（openai/anthropic/gemini/vertex） |
 
 **响应**：
 ```json
@@ -604,11 +604,15 @@ def resolver(req: AttributionRequest) -> Optional[CallAttribution]:
 Provider 代表 AI 服务提供方的格式类型：
 - **openai**：OpenAI 兼容格式，支持 OpenAI API、Azure、第三方兼容 API
 - **anthropic**：Anthropic 格式，支持 Claude 系列模型
+- **gemini**：Google AI Studio（Generative Language API）原生格式
+- **vertex**：Google Cloud Vertex AI 原生格式（支持 Express Mode API Key、Service Account JSON/文件与宿主机 ADC）
 
 ### 配置文件目录
 
 - `openai_config/*.json` - OpenAI 兼容格式的配置文件
 - `anthropic_config/*.json` - Anthropic 格式的配置文件
+- `gemini_config/*.json` - Gemini 原生格式的配置文件
+- `vertex_config/*.json` - Google Cloud Vertex AI 格式的配置文件
 
 ### 任务级别
 
@@ -680,6 +684,44 @@ Provider 代表 AI 服务提供方的格式类型：
     "video_url_passthrough": "off"
 }
 ```
+
+---
+
+## 24.11 获取厂商与套餐预设列表
+
+```
+GET /api/provider_config/presets
+```
+
+需要已登录鉴权（`Authorization: Bearer <token>`）。返回声明式厂商、云平台与 Coding Plan / Token Plan 预设模板列表，供前端新建配置时自动填入端点、推荐模型、`model_support` 及网关适配项（如硅基流动 `usage_stats_mode="cumulative"`、Coding Plan 关闭 `remote_web_search`）。落盘后与手填配置完全同构，运行时无额外耦合。
+
+---
+
+## 24.12 探测 Vertex AI 可用模型
+
+```
+POST /api/provider_config/vertex/models
+```
+
+需要管理员权限且仅接受请求头鉴权（`require_admin_header`）。经后端 `google-genai` 代理列举 Vertex AI 基础发布模型（`publishers/google/models`，最多翻页 3 页，Gemini 模型置前排序），避开浏览器 CORS 与 OAuth2 签名限制。
+
+**请求体**：
+```json
+{
+    "auth_mode": "api_key",
+    "api_key": "AQ.xxx",
+    "project": "",
+    "location": "global",
+    "service_account_json": "",
+    "base_url": "",
+    "config_name": ""
+}
+```
+
+- `auth_mode`：`api_key`（Express Mode）或 `service_account`（Service Account / ADC）。
+- `config_name`：可选，编辑已有配置时传入（支持 `Name` 或 `vertex++Name`）用于还原前端打码字段；仅当归一化后的 `base_url` 与已保存配置一致时才允许还原旧凭证（改动 `base_url` 须重填凭证），且仅当 `service_account_json` 与服务端已保存值一致时才允许按本地文件路径读取，禁止探测任意未保存的服务器路径。
+- `service_account_json`：在 `service_account` 模式下留空或省略（`null`）均回退宿主机 ADC。
+- `base_url`：留空或填写官方默认地址 `https://aiplatform.googleapis.com` 均走 SDK 按区域自动路由；仅反向代理需要自定义。
 
 ---
 

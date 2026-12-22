@@ -308,6 +308,7 @@ async def serve():
 
         if ai_config.get_config("enable").data:
             from gsuid_core.ai_core.register import _TOOL_REGISTRY, get_all_tools
+            from gsuid_core.ai_core.configs.models import SUPPORTED_PROVIDERS
             from gsuid_core.ai_core.persona.resource import list_available_personas
             from gsuid_core.ai_core.configs.provider_config_manager import (
                 list_available_provider_configs,
@@ -316,9 +317,7 @@ async def serve():
             ai_tool_count = len(get_all_tools())
             trigger_ai_tool_count = len(_TOOL_REGISTRY["by_trigger"]) if "by_trigger" in _TOOL_REGISTRY else 0
             persona_count = len(list_available_personas())
-            openai_config_count = len(list_available_provider_configs("openai"))
-            anthropic_config_count = len(list_available_provider_configs("anthropic"))
-            config_count = openai_config_count + anthropic_config_count
+            config_count = sum(len(list_available_provider_configs(p)) for p in SUPPORTED_PROVIDERS)
 
             logger.success(
                 t(

@@ -152,6 +152,8 @@
   "log.agent.video_openai_url_inline": "[GsCoreAIAgent] 動画{p0} は OpenAI video_url(base64) としてメッセージに追加されました（{size:.1f}MB）",
   "log.agent.video_openai_url_oversize": "[GsCoreAIAgent] 動画{p0} のサイズ（{size:.1f}MB）がインライン上限（{limit}MB）を超過したため、フレーム抽出またはプレースホルダーにフォールバックします",
   "log.agent.video_openai_url_passthrough": "[GsCoreAIAgent] 動画{p0} は OpenAI video_url パススルー URL としてメッセージに追加されました: {url}",
+  "log.agent.video_vertex_inline": "[GsCoreAIAgent] 動画{p0} は Vertex AI インラインバイナリとしてメッセージに追加されました（{size:.1f}MB）",
+  "log.agent.video_vertex_oversize": "[GsCoreAIAgent] 動画{p0} のサイズ（{size:.1f}MB）が Vertex AI インライン上限（{limit}MB）を超過したため、フレーム抽出またはプレースホルダーにフォールバックします",
   "log.agent.wall_clock_soft_budget": "[GsCoreAIAgent] 壁時計のソフト予算を超過しました（{p0:.0f} 秒）。収束ヒントを注入します",
   "log.agent.write_token_usage_log": "[GsCoreAIAgent] トークン使用量ログの書き込みに失敗しました: {_le}",
   "log.agent.pydanticai_quota_exhausted": "[PydanticAI] モデルの利用上限に達しました。再試行せず終了します: {e}",
