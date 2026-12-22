@@ -8,7 +8,7 @@ import shutil
 import asyncio
 import weakref
 import threading
-from typing import Protocol, Sequence, TypedDict
+from typing import Protocol, Sequence, TypedDict, runtime_checkable
 from pathlib import Path
 from datetime import datetime, timezone
 from collections.abc import Callable, Awaitable
@@ -143,6 +143,7 @@ class CacheEntryInfo(TypedDict):
 class CollectionVectorInfo(TypedDict):
     name: str
     category: str
+    size_bytes: int
     points_count: int
     sql_row_count: int | None
     vectors: dict[str, int]
@@ -763,6 +764,30 @@ def _build_cache_entry(
     }
 
 
+@runtime_checkable
+class _TelemetrySizeClient(Protocol):
+    async def get_collections_telemetry_sizes(self) -> dict[str, int]: ...
+
+
+async def _fetch_qdrant_collection_sizes(client: object, names: Sequence[str]) -> dict[str, int]:
+    """获取各 Qdrant 集合占用字节数：远程读 /telemetry，本地统计集合目录。"""
+    from gsuid_core.ai_core.rag.qdrant_provider import LOCAL_QDRANT_DB_PATH
+    from gsuid_core.ai_core.rag.collection_migration import _LocalCollectionMapClient
+
+    if isinstance(client, _LocalCollectionMapClient) and client.local_collection_map() is not None:
+        sizes: dict[str, int] = {}
+        for col_name in names:
+            col_dir = LOCAL_QDRANT_DB_PATH / "collection" / col_name
+            sizes[col_name] = await asyncio.to_thread(_dir_size_bytes, col_dir) if col_dir.is_dir() else 0
+        return sizes
+    if isinstance(client, _TelemetrySizeClient):
+        try:
+            return await client.get_collections_telemetry_sizes()
+        except _QDRANT_CLEANUP_ERRORS as e:
+            logger.debug(t("log.rag.deprecated_collection_cleanup_fail", collection_name="*", e=e))
+    return {}
+
+
 async def _inspect_qdrant_collections(
     state: EmbeddingStateData,
     active_fp: str,
@@ -783,6 +808,7 @@ async def _inspect_qdrant_collections(
         logger.debug(t("log.rag.deprecated_collection_cleanup_fail", collection_name="*", e=e))
         return col_infos, orphan_entries
 
+    col_sizes = await _fetch_qdrant_collection_sizes(client, names)
     active_set = set(ACTIVE_QDRANT_COLLECTIONS)
     deprecated_set = set(DEPRECATED_QDRANT_COLLECTIONS)
     recorded_map = state["collections"]
@@ -797,6 +823,7 @@ async def _inspect_qdrant_collections(
             category = "unknown_collection"
 
         points_count = await count_collection_points(col_name)
+        size_bytes = col_sizes[col_name] if col_name in col_sizes else 0
         vectors: dict[str, int] = {}
         sparse_enabled = False
         try:
@@ -845,6 +872,7 @@ async def _inspect_qdrant_collections(
             {
                 "name": col_name,
                 "category": category,
+                "size_bytes": size_bytes,
                 "points_count": points_count,
                 "sql_row_count": sql_rows,
                 "vectors": vectors,
@@ -871,7 +899,7 @@ async def _inspect_qdrant_collections(
                     category=category,
                     name=col_name,
                     path=f"qdrant://{col_name}",
-                    size_bytes=0,
+                    size_bytes=size_bytes,
                     active=False,
                     deletable=True,
                     reason=reason,

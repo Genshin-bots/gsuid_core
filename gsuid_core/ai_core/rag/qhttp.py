@@ -433,6 +433,49 @@ class HttpQdrant:
                     names.append(CollectionDescription(name=item["name"]))
         return CollectionsResponse(collections=names)
 
+    async def get_collections_telemetry_sizes(self) -> dict[str, int]:
+        """从 /telemetry 汇总每个集合的向量与 payload 字节占用。"""
+        result = await self._request("GET", "/telemetry", params={"details_level": "4"})
+        sizes: dict[str, int] = {}
+        if not isinstance(result, dict) or "collections" not in result:
+            return sizes
+        cols_wrap = result["collections"]
+        if not isinstance(cols_wrap, dict) or "collections" not in cols_wrap:
+            return sizes
+        cols_list = cols_wrap["collections"]
+        if not isinstance(cols_list, list):
+            return sizes
+        for col in cols_list:
+            if not isinstance(col, dict) or "id" not in col or not isinstance(col["id"], str):
+                continue
+            shards = col["shards"] if "shards" in col else None
+            if not isinstance(shards, list):
+                continue
+            total = 0
+            for shard in shards:
+                if not isinstance(shard, dict) or "local" not in shard:
+                    continue
+                local_info = shard["local"]
+                if not isinstance(local_info, dict) or "segments" not in local_info:
+                    continue
+                segments = local_info["segments"]
+                if not isinstance(segments, list):
+                    continue
+                for seg in segments:
+                    if not isinstance(seg, dict) or "info" not in seg:
+                        continue
+                    info = seg["info"]
+                    if not isinstance(info, dict):
+                        continue
+                    vec_bytes = info["vectors_size_bytes"] if "vectors_size_bytes" in info else 0
+                    pay_bytes = info["payloads_size_bytes"] if "payloads_size_bytes" in info else 0
+                    if isinstance(vec_bytes, (int, float)):
+                        total += int(vec_bytes)
+                    if isinstance(pay_bytes, (int, float)):
+                        total += int(pay_bytes)
+            sizes[col["id"]] = total
+        return sizes
+
     async def get_collection(self, collection_name: str) -> CollectionInfo:
         result = await self._request("GET", f"/collections/{collection_name}")
         return _parse_collection(result)

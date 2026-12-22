@@ -978,6 +978,9 @@ def test_static_safetensors_cache_and_local_provider(tmp_path: Path, monkeypatch
         async def delete_collection(self, collection_name: str) -> None:
             self.cols.pop(collection_name, None)
 
+        async def get_collections_telemetry_sizes(self) -> dict[str, int]:
+            return {"knowledge": 4096, "system_prompts": 1024, "legacy_custom": 2048}
+
     iq = _InspectQdrant()
     with monkeypatch.context() as mp:
         mp.setattr(rag_base, "MODELS_CACHE", inspect_root)
@@ -1009,6 +1012,7 @@ def test_static_safetensors_cache_and_local_provider(tmp_path: Path, monkeypatch
         col_map = {c["name"]: c for c in report["collections"]}
         assert col_map["legacy_custom"]["recorded_model"] == "qdrant/bge-small-zh-v1.5"
         assert col_map["legacy_custom"]["dimension_mismatch"] is True
+        assert col_map["knowledge"]["size_bytes"] == 4096
         assert col_map["system_prompts"]["category"] == "deprecated_collection"
 
         # 活跃模型即使 force=True 也不允许删除
