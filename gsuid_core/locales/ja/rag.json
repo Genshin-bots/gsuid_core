@@ -208,5 +208,16 @@
   "log.rag.tools_write_tool_writing": "[Tools] {p0} 個のツールを書き込み中...",
   "log.rag.zip_name_download_extraction": "[RAG] {zip_name}.zip ダウンロード完了: {p0}、解凍を開始...",
   "log.rag.zip_name_download_progress": "[RAG] {zip_name}.zip ダウンロード進捗: {p0} / {p1} ({progress:.1f}%)",
-  "log.rag.zip_name_downloaded": "[RAG] {zip_name}.zip ダウンロード済み: {p0}"
+  "log.rag.zip_name_downloaded": "[RAG] {zip_name}.zip ダウンロード済み: {p0}",
+  "log.rag.embedding_state_read_fail": "[RAG] 埋込モデル指紋状態の読み込みに失敗、空状態にフォールバック: {e}",
+  "log.rag.embedding_state_write_fail": "[RAG] 埋込モデル指紋状態の書き込みに失敗: {e}",
+  "log.rag.embedding_cache_pruned": "[RAG] 旧モデルキャッシュ {name} を削除しました（解放 {size}）",
+  "log.rag.embedding_cache_prune_fail": "[RAG] 旧モデルキャッシュ {name} の削除に失敗: {e}",
+  "log.rag.deprecated_collection_deleted": "[Qdrant] 廃止済みレガシーコレクションを削除しました: {collection_name}",
+  "log.rag.deprecated_collection_cleanup_fail": "[Qdrant] 廃止済みコレクション {collection_name} の削除に失敗: {e}",
+  "log.rag.local_qdrant_dir_pruned": "[Qdrant] 停止中ローカル Qdrant ディレクトリ {path} を削除しました（解放 {size}）",
+  "log.rag.collection_embedding_model_changed": "[RAG] 埋込モデルの切替（同次元）を検出したためコレクションを再構築します: {collection_name}",
+  "log.rag.storage_entry_deleted": "[RAG] ストレージ項目 {target} を手動削除しました（解放 {size}）",
+  "log.rag.collection_cleared": "[Qdrant] コレクション {collection_name} を空にしました（削除 {count} 件）",
+  "log.rag.collection_clear_fail": "[Qdrant] コレクション {collection_name} のクリアに失敗しました: {e}"
 }

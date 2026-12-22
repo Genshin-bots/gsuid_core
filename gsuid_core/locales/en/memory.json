@@ -189,5 +189,10 @@
   "log.memory.alias_cleanup_fail": "[Memory] Group alias and fake entity cleanup failed (original DB intact): {e}",
   "log.memory.grounding_migration_start": "[Memory] Entity grounding migration started: to_enrich={enrich}, to_compress={compress}",
   "log.memory.grounding_migration_done": "[Memory] Entity grounding migration completed: enriched={enriched}, compressed={compressed}, edges_reembedded={edges}",
-  "log.memory.grounding_migration_fail": "[Memory] Entity grounding migration paused (checkpoint saved for resume): {e}"
+  "log.memory.grounding_migration_fail": "[Memory] Entity grounding migration paused (checkpoint saved for resume): {e}",
+  "log.memory.sql_count_fail": "[Memory] Failed to count SQL source rows for collection {name}: {e}",
+  "log.memory.vector_backfill_start": "[Memory] Starting background SQL-to-Qdrant vector backfill for collection: {name}",
+  "log.memory.vector_backfill_progress": "[Memory] Collection {name} vector backfill progress: {done} items written",
+  "log.memory.vector_backfill_done": "[Memory] Collection {name} vector backfill completed: {done} items written ({elapsed:.2f}s)",
+  "log.memory.vector_backfill_fail": "[Memory] Collection {name} vector backfill error (checkpoint kept for resume): {e}"
 }

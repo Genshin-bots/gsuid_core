@@ -313,7 +313,8 @@ async def init_ai_core():
     logger.debug(t("log.ai.ai_core_heavy_dependency_import", p0=time.time() - import_start))
 
     # 按依赖顺序依次初始化，单步失败仅降级不阻断，保证初始化完成后 ready 事件置位。
-    init_failed = False
+    vector_init_fns = frozenset({_init_rag, _init_planning, _init_memory, _init_meme})
+    failed_step_fns: set[object] = set()
     try:
         for name, step in _INIT_STEPS:
             step_start = time.time()
@@ -334,10 +335,15 @@ async def init_ai_core():
                 await step_task
                 logger.info(t("log.ai.core_init_done_name_took", name=name, p0=time.time() - step_start))
             except Exception as e:
-                init_failed = True
+                failed_step_fns.add(step)
                 logger.exception(t("log.ai.ai_core_name_fail_init_failed", name=name, e=e))
 
-        if init_failed:
+        if vector_init_fns.isdisjoint(failed_step_fns):
+            from gsuid_core.ai_core.rag.embedding_migration import record_active_embedding_fingerprint
+
+            record_active_embedding_fingerprint()
+
+        if failed_step_fns:
             logger.warning(
                 t(
                     "log.ai.core_init_fail_session_ai",
@@ -440,7 +446,13 @@ async def stop_journal_scheduler_on_shutdown() -> None:
 
 @on_core_shutdown
 async def drain_artifact_index_tasks_on_shutdown() -> None:
-    """关闭前收敛在途产物索引任务；须在 priority=100 的 Qdrant close 之前跑完。"""
+    """关闭前收敛在途产物索引与混合集合回填任务；须在 priority=100 的 Qdrant close 之前跑完。"""
+    try:
+        from gsuid_core.ai_core.planning.tool_output_store import stop_hybrid_collection_tasks
+
+        await stop_hybrid_collection_tasks()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(t("log.ai.artifact_index_drain_fail", e=e))
     try:
         from gsuid_core.ai_core.planning.workspace import drain_pending_index_tasks
 

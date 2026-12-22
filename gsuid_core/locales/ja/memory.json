@@ -189,5 +189,10 @@
   "log.memory.alias_cleanup_fail": "[Memory] グループ別名・偽エンティティ整理に失敗（元DBは保持）: {e}",
   "log.memory.grounding_migration_start": "[Memory] エンティティ意味接地移行を開始: タグ補完対象 {enrich}、長文要約圧縮対象 {compress}",
   "log.memory.grounding_migration_done": "[Memory] エンティティ意味接地移行を完了: 補完 {enriched}、圧縮 {compressed}、エッジ再埋込 {edges}",
-  "log.memory.grounding_migration_fail": "[Memory] エンティティ意味接地移行を一時停止（再開ポイントを保存済み）: {e}"
+  "log.memory.grounding_migration_fail": "[Memory] エンティティ意味接地移行を一時停止（再開ポイントを保存済み）: {e}",
+  "log.memory.sql_count_fail": "[Memory] コレクション {name} の SQL 件数取得に失敗: {e}",
+  "log.memory.vector_backfill_start": "[Memory] コレクション {name} の SQL ベース再埋込をバックグラウンド開始",
+  "log.memory.vector_backfill_progress": "[Memory] コレクション {name} のベクトル再埋込進捗: {done} 件完了",
+  "log.memory.vector_backfill_done": "[Memory] コレクション {name} のベクトル再埋込が完了: {done} 件（{elapsed:.2f}s）",
+  "log.memory.vector_backfill_fail": "[Memory] コレクション {name} のベクトル再埋込でエラー（次回起動時に再開）: {e}"
 }

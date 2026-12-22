@@ -208,5 +208,16 @@
   "log.rag.tools_write_tool_writing": "[Tools] Writing {p0} tools...",
   "log.rag.zip_name_download_extraction": "[RAG] {zip_name}.zip download complete: {p0}, starting extraction...",
   "log.rag.zip_name_download_progress": "[RAG] {zip_name}.zip download progress: {p0} / {p1} ({progress:.1f}%)",
-  "log.rag.zip_name_downloaded": "[RAG] {zip_name}.zip downloaded: {p0}"
+  "log.rag.zip_name_downloaded": "[RAG] {zip_name}.zip downloaded: {p0}",
+  "log.rag.embedding_state_read_fail": "[RAG] Failed to read embedding fingerprint state, falling back to empty state: {e}",
+  "log.rag.embedding_state_write_fail": "[RAG] Failed to write embedding fingerprint state: {e}",
+  "log.rag.embedding_cache_pruned": "[RAG] Pruned stale model cache {name} (freed {size})",
+  "log.rag.embedding_cache_prune_fail": "[RAG] Failed to prune stale model cache {name}: {e}",
+  "log.rag.deprecated_collection_deleted": "[Qdrant] Deleted deprecated legacy collection: {collection_name}",
+  "log.rag.deprecated_collection_cleanup_fail": "[Qdrant] Failed to delete deprecated collection {collection_name}: {e}",
+  "log.rag.local_qdrant_dir_pruned": "[Qdrant] Pruned inactive local Qdrant directory {path} (freed {size})",
+  "log.rag.collection_embedding_model_changed": "[RAG] Embedding model changed (same dimension); rebuilding collection: {collection_name}",
+  "log.rag.storage_entry_deleted": "[RAG] Manually deleted storage entry {target} (freed {size})",
+  "log.rag.collection_cleared": "[Qdrant] Cleared collection {collection_name} (removed {count} points)",
+  "log.rag.collection_clear_fail": "[Qdrant] Failed to clear collection {collection_name}: {e}"
 }

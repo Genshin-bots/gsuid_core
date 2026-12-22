@@ -73,16 +73,25 @@ async def init_image_collection():
     need_recreate = not collection_exists
 
     if collection_exists:
-        if await collection_vector_mismatched(IMAGE_COLLECTION_NAME, dimension):
+        from gsuid_core.ai_core.rag.embedding_migration import is_collection_embedding_stale
+
+        dim_mismatch = await collection_vector_mismatched(IMAGE_COLLECTION_NAME, dimension)
+        model_changed = is_collection_embedding_stale(IMAGE_COLLECTION_NAME)
+        if dim_mismatch or model_changed:
             payload_backup = await scroll_all_payloads(IMAGE_COLLECTION_NAME)
             backup_path = await save_payload_backup(IMAGE_COLLECTION_NAME, payload_backup)
-            logger.warning(
-                i18n_t(
-                    "log.rag.imagerag_collection_image_name_load",
-                    IMAGE_COLLECTION_NAME=IMAGE_COLLECTION_NAME,
-                    p0=len(payload_backup),
+            if dim_mismatch:
+                logger.warning(
+                    i18n_t(
+                        "log.rag.imagerag_collection_image_name_load",
+                        IMAGE_COLLECTION_NAME=IMAGE_COLLECTION_NAME,
+                        p0=len(payload_backup),
+                    )
                 )
-            )
+            else:
+                logger.warning(
+                    i18n_t("log.rag.collection_embedding_model_changed", collection_name=IMAGE_COLLECTION_NAME)
+                )
             need_recreate = True
         elif latest_backup_path is not None:
             backup_payloads = load_payload_backup(latest_backup_path, IMAGE_COLLECTION_NAME)
@@ -148,6 +157,9 @@ async def init_image_collection():
         collection_name=IMAGE_COLLECTION_NAME,
         keyword_fields=["source", "plugin"],
     )
+    from gsuid_core.ai_core.rag.embedding_migration import mark_collection_embedding_synced
+
+    mark_collection_embedding_synced(IMAGE_COLLECTION_NAME)
 
 
 def _payload_str(payload: object, key: str, fallback: str = "") -> str:

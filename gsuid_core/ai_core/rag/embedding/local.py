@@ -183,6 +183,7 @@ class LocalEmbeddingProvider(EmbeddingProvider):
     def __init__(self, model_name: str, cache_dir: str, threads: int | None = None, *, mmap: bool | None = None):
         spec = resolve_fastembed_model_spec(model_name)
         self._model_name = model_name
+        self._model_identifier = f"local:{spec.hf_repo.strip().lower()}"
         self._batch_size = _resolve_batch_size()
         self._is_static = spec.is_static
         self._dense_score_scale = spec.dense_score_scale
@@ -238,6 +239,14 @@ class LocalEmbeddingProvider(EmbeddingProvider):
     @property
     def dense_score_scale(self) -> float:
         return self._dense_score_scale
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    @property
+    def model_identifier(self) -> str:
+        return self._model_identifier
 
     def embed_sync(self, texts: list[str]) -> list[list[float]]:
         # 显式限制 batch_size 控制驻留内存峰值（2C2G 关键）；fastembed 内部按此分批。

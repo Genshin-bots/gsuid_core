@@ -2,10 +2,11 @@
 
 import json
 import inspect
-from typing import Any, Optional, Protocol, runtime_checkable
+import sqlite3
+from typing import Any, Mapping, Optional, Protocol, runtime_checkable
 from pathlib import Path
 from datetime import datetime, timezone
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
@@ -16,6 +17,36 @@ from gsuid_core.ai_core.rag.qmodels import VectorParams, VectorParamsDiff, Paylo
 @runtime_checkable
 class _ClosableCollection(Protocol):
     def close(self) -> None: ...
+
+
+@runtime_checkable
+class _LocalCollectionMapClient(Protocol):
+    def local_collection_map(self) -> Mapping[str, object] | None: ...
+
+
+_LOCAL_CLOSE_ERRORS = (OSError, sqlite3.Error, RuntimeError)
+
+
+def close_local_collection_handle(qdrant_client: object, collection_name: str) -> None:
+    """若客户端为本地嵌入式 Qdrant，先显式关闭目标集合 sqlite 句柄防 Windows 文件锁。"""
+    if not isinstance(qdrant_client, _LocalCollectionMapClient):
+        return
+    collections = qdrant_client.local_collection_map()
+    if collections is None or collection_name not in collections:
+        return
+    existing_collection = collections[collection_name]
+    if not isinstance(existing_collection, _ClosableCollection):
+        return
+    try:
+        existing_collection.close()
+    except _LOCAL_CLOSE_ERRORS as e:
+        logger.warning(
+            t(
+                "log.rag.qdrant_close_collection_name_fail",
+                collection_name=collection_name,
+                e=e,
+            )
+        )
 
 
 MIGRATION_BACKUP_DIR = AI_CORE_PATH / "migration_backups"
@@ -276,20 +307,8 @@ async def force_recreate_collection(
     is_local_client = collections is not None
 
     if is_local_client:
-        # 关闭目标 Collection 的 sqlite 句柄，确保随后 delete_collection 内部的 rmtree 能
-        # 真正删除旧维度存储（尤其是 Windows 文件锁场景），避免新集合复用旧 storage.sqlite。
-        existing_collection = collections[collection_name] if collection_name in collections else None
-        if isinstance(existing_collection, _ClosableCollection):
-            try:
-                existing_collection.close()
-            except Exception as e:
-                logger.warning(
-                    t(
-                        "log.rag.qdrant_close_collection_name_fail",
-                        collection_name=collection_name,
-                        e=e,
-                    )
-                )
+        # 删除前先关闭目标集合 sqlite 句柄，确保 Windows 上 rmtree 真正清掉旧目录。
+        close_local_collection_handle(client, collection_name)
         if await client.collection_exists(collection_name):
             await client.delete_collection(collection_name=collection_name)
         await client.create_collection(**kwargs)

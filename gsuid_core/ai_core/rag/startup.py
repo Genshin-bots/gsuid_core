@@ -35,6 +35,17 @@ async def init_all():
     # 1.5 启动阶段严格解析真实嵌入维度，避免未知维度时创建错误的 Qdrant Collection
     await ensure_embedding_dimension()
 
+    # 1.8 新模型与 Qdrant 均已就绪后，自动清理非当前模型的旧缓存与历史废弃集合
+    from .embedding_migration import (
+        cleanup_stale_rerank_caches,
+        cleanup_stale_embedding_caches,
+        cleanup_deprecated_qdrant_collections,
+    )
+
+    await cleanup_stale_embedding_caches()
+    await cleanup_stale_rerank_caches()
+    await cleanup_deprecated_qdrant_collections()
+
     # 2. 初始化工具、知识和图片集合。三个 init 均幂等；启动高负载窗口下 Qdrant
     # 偶发短暂不响应（ReadTimeout）会把 RAG 步骤判死，故对瞬时故障有限次重试。
     async def _init_with_retry(

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import re
 import asyncio
+import weakref
 from typing import List, Mapping, Optional, Sequence
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass
 
 from sqlmodel import Field, SQLModel, UniqueConstraint, col, select
-from sqlalchemy import Text, Column, or_, func
+from sqlalchemy import Text, Column, or_, and_, func, not_
 from sqlalchemy.sql import ColumnElement
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -652,6 +653,377 @@ def artifact_sparse_config() -> dict[str, SparseVectorParams]:
     return _sparse_vectors_config(ARTIFACT_SPARSE)
 
 
+_HYBRID_COLLECTION_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+_HYBRID_BACKFILL_TASK_NAMES: tuple[str, str] = (
+    f"backfill_{TOOL_OUTPUT_COLLECTION}",
+    f"backfill_{ARTIFACT_COLLECTION}",
+)
+
+
+def _hybrid_collection_lock(collection_name: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    if loop not in _HYBRID_COLLECTION_LOCKS:
+        _HYBRID_COLLECTION_LOCKS[loop] = {}
+    locks = _HYBRID_COLLECTION_LOCKS[loop]
+    if collection_name not in locks:
+        locks[collection_name] = asyncio.Lock()
+    return locks[collection_name]
+
+
+def _is_text_like_mime(mime: str) -> bool:
+    """判断 MIME 是否可安全按 UTF-8 文本读取正文摘要。"""
+    m = (mime or "").strip().lower()
+    if not m or m.startswith("text/"):
+        return True
+    return any(tok in m for tok in ("json", "xml", "yaml", "csv", "markdown"))
+
+
+async def stop_hybrid_collection_tasks() -> None:
+    """关机前取消在途的 artifacts/tool_outputs 向量回填任务。"""
+    from gsuid_core.ai_core.rag.embedding_migration import stop_vector_backfills
+
+    await stop_vector_backfills(_HYBRID_BACKFILL_TASK_NAMES)
+
+
+async def _count_active_hybrid_sql_rows(*, is_artifact: bool) -> int:
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from gsuid_core.utils.database.base_models import async_maker
+
+    if async_maker is None:
+        return 0
+    now = datetime.now()
+    try:
+        async with async_maker() as session:
+            if is_artifact:
+                from gsuid_core.ai_core.planning.models import AIAgentTask, AIAgentArtifact
+
+                text_path_cond = and_(
+                    col(AIAgentArtifact.payload_path) != "",
+                    not_(
+                        or_(
+                            col(AIAgentArtifact.mime).like("image/%"),
+                            col(AIAgentArtifact.mime).like("audio/%"),
+                            col(AIAgentArtifact.mime).like("video/%"),
+                            col(AIAgentArtifact.mime) == "application/octet-stream",
+                            col(AIAgentArtifact.mime) == "application/pdf",
+                        )
+                    ),
+                )
+                stmt = (
+                    select(func.count())
+                    .select_from(AIAgentArtifact)
+                    .join(AIAgentTask, col(AIAgentArtifact.root_task_id) == col(AIAgentTask.id))
+                    .where(
+                        col(AIAgentArtifact.artifact_kind) != "draft",
+                        col(AIAgentTask.owner_user_id) != "",
+                        or_(
+                            col(AIAgentArtifact.summary) != "",
+                            col(AIAgentArtifact.payload_inline) != "",
+                            text_path_cond,
+                        ),
+                        or_(col(AIAgentArtifact.expires_at).is_(None), col(AIAgentArtifact.expires_at) >= now),
+                    )
+                )
+            else:
+                stmt = (
+                    select(func.count())
+                    .select_from(AIToolOutputRecord)
+                    .where(
+                        or_(
+                            col(AIToolOutputRecord.payload_inline) != "",
+                            col(AIToolOutputRecord.payload_path) != "",
+                            col(AIToolOutputRecord.summary) != "",
+                        ),
+                        or_(col(AIToolOutputRecord.expires_at).is_(None), col(AIToolOutputRecord.expires_at) >= now),
+                    )
+                )
+            return int((await session.execute(stmt)).scalar() or 0)
+    except SQLAlchemyError:
+        return 0
+
+
+async def _embed_and_upsert_hybrid_points(
+    *,
+    collection_name: str,
+    dense_name: str,
+    sparse_name: str,
+    items: Sequence[tuple[str, str, dict[str, object]]],
+    log_tag: str,
+) -> tuple[int, bool]:
+    """批量算 dense+sparse 并带 413 退避写入；返回 ``(写入数, 是否全部成功)``。"""
+    from gsuid_core.ai_core.rag.base import (
+        client,
+        embedding_model,
+        embed_texts_with_backoff,
+        upsert_points_with_backoff,
+    )
+    from gsuid_core.ai_core.rag.sparse import sparse_embed_batch_async
+
+    if client is None or embedding_model is None or not items:
+        return 0, True
+
+    async def _embed_fn(batch: Sequence[str]) -> list[list[float]]:
+        return list(await embedding_model.aembed(list(batch)))
+
+    async def _upsert_fn(batch: Sequence[PointStruct]) -> None:
+        await client.upsert(collection_name=collection_name, points=list(batch), wait=True)
+
+    texts = [item[1] for item in items]
+    dense_vecs = await embed_texts_with_backoff(texts, _embed_fn, log_tag=log_tag)
+    sparse_vecs = await sparse_embed_batch_async(texts)
+    points: list[PointStruct] = []
+    complete = True
+    for idx, (pid, _text, payload) in enumerate(items):
+        dv = dense_vecs[idx]
+        if dv is None:
+            complete = False
+            continue
+        vector: dict[str, Vector] = {dense_name: list(dv)}
+        sv = sparse_vecs[idx] if idx < len(sparse_vecs) else None
+        if sv is not None:
+            vector[sparse_name] = sv
+        points.append(PointStruct(id=pid, vector=vector, payload=payload))
+    if not points:
+        return 0, complete
+    written = await upsert_points_with_backoff(points, _upsert_fn, log_tag=log_tag)
+    if written < len(points):
+        complete = False
+    return written, complete
+
+
+async def backfill_artifact_vectors_from_sql(*, batch_size: int = 128) -> tuple[int, bool]:
+    """按 SQL 未过期非草稿 AIAgentArtifact 断点续跑回填；返回 ``(写入数, 是否完整跑完)``。"""
+    from gsuid_core.i18n import t
+    from gsuid_core.logger import logger
+    from gsuid_core.ai_core.rag.base import client, get_point_id, embedding_model
+    from gsuid_core.ai_core.planning.models import AIAgentTask, AIAgentArtifact
+    from gsuid_core.utils.database.base_models import async_maker
+
+    if client is None or embedding_model is None or async_maker is None:
+        return 0, False
+
+    now = datetime.now()
+    last_id = ""
+    indexed = 0
+    complete = True
+
+    while True:
+        async with async_maker() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(AIAgentArtifact)
+                        .where(
+                            col(AIAgentArtifact.id) > last_id,
+                            col(AIAgentArtifact.artifact_kind) != "draft",
+                            or_(col(AIAgentArtifact.expires_at).is_(None), col(AIAgentArtifact.expires_at) >= now),
+                        )
+                        .order_by(col(AIAgentArtifact.id).asc())
+                        .limit(batch_size)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not rows:
+                break
+            last_id = rows[-1].id
+            root_ids = list({r.root_task_id for r in rows if r.root_task_id})
+            task_map: dict[str, AIAgentTask] = {}
+            if root_ids:
+                t_rows = (
+                    (await session.execute(select(AIAgentTask).where(col(AIAgentTask.id).in_(root_ids))))
+                    .scalars()
+                    .all()
+                )
+                task_map = {task.id: task for task in t_rows}
+
+        point_ids = [get_point_id(r.id) for r in rows]
+        existing_pts = await client.retrieve(
+            collection_name=ARTIFACT_COLLECTION,
+            ids=point_ids,
+            with_payload=False,
+            with_vectors=False,
+        )
+        existing_ids = {str(pt.id) for pt in existing_pts}
+
+        pending_meta: list[tuple[str, str, dict[str, object]]] = []
+        for art in rows:
+            pid = get_point_id(art.id)
+            if pid in existing_ids:
+                continue
+            task = task_map[art.root_task_id] if art.root_task_id in task_map else None
+            owner = task.owner_user_id if task is not None else ""
+            if not owner:
+                continue
+            body = (art.summary or "").strip()
+            extra = (art.payload_inline or "").strip()
+            if not extra and art.payload_path and _is_text_like_mime(art.mime):
+                disk_text, _err = await asyncio.to_thread(
+                    load_payload_text,
+                    payload_inline=None,
+                    payload_path=art.payload_path,
+                )
+                extra = disk_text.strip()
+            if extra and extra != body:
+                body = f"{body}\n{extra[:800]}".strip()
+            if not body:
+                continue
+            scope = (task.group_id or task.scope_key) if task is not None else ""
+            date_str = art.created_at.strftime("%Y-%m-%d")
+            payload: dict[str, object] = {
+                "id": art.id,
+                "summary": (art.summary or "")[:512],
+                "owner_user_id": owner,
+                "scope_key": scope,
+                "date_str": date_str,
+                "profile": art.from_profile or "",
+            }
+            pending_meta.append((pid, body, payload))
+
+        if pending_meta:
+            written, ok = await _embed_and_upsert_hybrid_points(
+                collection_name=ARTIFACT_COLLECTION,
+                dense_name=ARTIFACT_DENSE,
+                sparse_name=ARTIFACT_SPARSE,
+                items=pending_meta,
+                log_tag="ArtifactsBackfill",
+            )
+            indexed += written
+            complete = complete and ok
+        await asyncio.sleep(0)
+
+    if indexed > 0:
+        logger.info(t("log.ai.hybrid_collection_backfill_done", collection=ARTIFACT_COLLECTION, count=indexed))
+    return indexed, complete
+
+
+async def backfill_tool_output_vectors_from_sql(*, batch_size: int = 64) -> tuple[int, bool]:
+    """按 SQL 未过期 AIToolOutputRecord 逐块断点续跑回填；返回 ``(写入数, 是否完整跑完)``。"""
+    from gsuid_core.i18n import t
+    from gsuid_core.logger import logger
+    from gsuid_core.ai_core.rag.base import client, get_point_id, embedding_model
+    from gsuid_core.ai_core.rag.chunking import split_text
+    from gsuid_core.utils.database.base_models import async_maker
+
+    if client is None or embedding_model is None or async_maker is None:
+        return 0, False
+
+    now = datetime.now()
+    last_id = ""
+    indexed = 0
+    complete = True
+
+    while True:
+        async with async_maker() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(AIToolOutputRecord)
+                        .where(
+                            col(AIToolOutputRecord.id) > last_id,
+                            or_(
+                                col(AIToolOutputRecord.expires_at).is_(None), col(AIToolOutputRecord.expires_at) >= now
+                            ),
+                        )
+                        .order_by(col(AIToolOutputRecord.id).asc())
+                        .limit(batch_size)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        if not rows:
+            break
+        last_id = rows[-1].id
+
+        candidate_items: list[tuple[str, str, dict[str, object]]] = []
+        for rec in rows:
+            raw_text, _err = await asyncio.to_thread(
+                load_payload_text,
+                payload_inline=rec.payload_inline,
+                payload_path=rec.payload_path,
+            )
+            content = raw_text.strip() if raw_text else (rec.summary or "").strip()
+            if not content:
+                continue
+            chunks = [c for c in split_text(content, max_chars=400, overlap=60) if c.strip()]
+            if not chunks:
+                continue
+            base_payload: dict[str, object] = {
+                "id": rec.id,
+                "scope_key": rec.scope_key,
+                "owner_user_id": rec.owner_user_id,
+                "tool_name": rec.tool_name or rec.profile,
+                "date_str": rec.date_str,
+                "summary": (rec.summary or extract_info_summary(content, max_len=512))[:512],
+                "title": extract_persist_title(content),
+            }
+            for idx, txt in enumerate(chunks):
+                pid = get_point_id(f"{rec.id}_{idx}")
+                candidate_items.append((pid, txt, {**base_payload, "chunk_idx": idx, "text": txt[:2000]}))
+
+        if candidate_items:
+            # 逐块核对已写入点位，避免多块记录中途取消后因仅查 _0 漏补尾部块。
+            existing_ids: set[str] = set()
+            all_ids = [item[0] for item in candidate_items]
+            for start in range(0, len(all_ids), 512):
+                pts = await client.retrieve(
+                    collection_name=TOOL_OUTPUT_COLLECTION,
+                    ids=all_ids[start : start + 512],
+                    with_payload=False,
+                    with_vectors=False,
+                )
+                existing_ids.update(str(pt.id) for pt in pts)
+
+            chunk_items = [item for item in candidate_items if item[0] not in existing_ids]
+            if chunk_items:
+                written, ok = await _embed_and_upsert_hybrid_points(
+                    collection_name=TOOL_OUTPUT_COLLECTION,
+                    dense_name=TOOL_OUTPUT_DENSE,
+                    sparse_name=TOOL_OUTPUT_SPARSE,
+                    items=chunk_items,
+                    log_tag="ToolOutputsBackfill",
+                )
+                indexed += written
+                complete = complete and ok
+        await asyncio.sleep(0)
+
+    if indexed > 0:
+        logger.info(t("log.ai.hybrid_collection_backfill_done", collection=TOOL_OUTPUT_COLLECTION, count=indexed))
+    return indexed, complete
+
+
+async def _run_hybrid_backfill(collection_name: str, *, is_artifact: bool) -> None:
+    from gsuid_core.i18n import t
+    from gsuid_core.logger import logger
+    from gsuid_core.ai_core.rag.embedding_migration import clear_collection_pending_backfill
+
+    try:
+        if is_artifact:
+            _count, completed = await backfill_artifact_vectors_from_sql()
+        else:
+            _count, completed = await backfill_tool_output_vectors_from_sql()
+        if completed:
+            clear_collection_pending_backfill(collection_name)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.warning(t("log.ai.tool_output_index_ensure_fail", e=e))
+
+
+def _spawn_hybrid_backfill_task(collection_name: str, *, is_artifact: bool) -> asyncio.Task[None]:
+    from gsuid_core.ai_core.rag.embedding_migration import enqueue_vector_backfill
+
+    async def _runner() -> None:
+        await _run_hybrid_backfill(collection_name, is_artifact=is_artifact)
+
+    return enqueue_vector_backfill(f"backfill_{collection_name}", _runner)
+
+
 async def _ensure_hybrid_collection(
     *,
     collection_name: str,
@@ -659,47 +1031,91 @@ async def _ensure_hybrid_collection(
     sparse_name: str,
     keyword_fields: Sequence[str],
     is_artifact: bool,
+    backfill: bool = True,
+    spawn_background: bool = False,
 ) -> None:
     from gsuid_core.i18n import t
     from gsuid_core.logger import logger
     from gsuid_core.ai_core.rag.base import client, get_dimension, get_strict_dimension
+    from gsuid_core.ai_core.rag.embedding_migration import (
+        is_collection_embedding_stale,
+        is_collection_pending_backfill,
+        mark_collection_embedding_synced,
+    )
     from gsuid_core.ai_core.rag.collection_migration import (
         ensure_payload_indexes,
+        count_collection_points,
         force_recreate_collection,
         collection_vector_mismatched,
     )
 
     if client is None:
         return
+    need_backfill = False
+    lock = _hybrid_collection_lock(collection_name)
     try:
-        dim = get_strict_dimension() or get_dimension()
-        exists = await client.collection_exists(collection_name)
-        vectors = _dense_vectors_config(dense_name, dim)
-        sparse = _sparse_vectors_config(sparse_name)
-        if exists and await collection_vector_mismatched(collection_name, dim, dense_name):
-            if is_artifact:
-                logger.warning(t("log.ai.artifact_index_dimension_mismatch_rebuild", p0=dim))
+        async with lock:
+            dim = get_strict_dimension() or get_dimension()
+            exists = await client.collection_exists(collection_name)
+            vectors = _dense_vectors_config(dense_name, dim)
+            sparse = _sparse_vectors_config(sparse_name)
+            recreated = False
+            if exists:
+                dim_mismatch = await collection_vector_mismatched(collection_name, dim, dense_name)
+                model_changed = is_collection_embedding_stale(collection_name)
+                if dim_mismatch or model_changed:
+                    if dim_mismatch:
+                        if is_artifact:
+                            logger.warning(t("log.ai.artifact_index_dimension_mismatch_rebuild", p0=dim))
+                        else:
+                            logger.warning(t("log.ai.tool_output_index_dimension_mismatch_rebuild", p0=dim))
+                    else:
+                        logger.warning(t("log.rag.collection_embedding_model_changed", collection_name=collection_name))
+                    await force_recreate_collection(
+                        collection_name=collection_name,
+                        vectors_config=vectors,
+                        sparse_vectors_config=sparse,
+                        on_disk_payload=True,
+                    )
+                    recreated = True
             else:
-                logger.warning(t("log.ai.tool_output_index_dimension_mismatch_rebuild", p0=dim))
-            await force_recreate_collection(
+                await client.create_collection(
+                    collection_name=collection_name,
+                    vectors_config=vectors,
+                    sparse_vectors_config=sparse,
+                    on_disk_payload=True,
+                )
+                recreated = True
+            await ensure_payload_indexes(
                 collection_name=collection_name,
-                vectors_config=vectors,
-                sparse_vectors_config=sparse,
-                on_disk_payload=True,
+                keyword_fields=list(keyword_fields),
             )
-        elif not exists:
-            await client.create_collection(
-                collection_name=collection_name,
-                vectors_config=vectors,
-                sparse_vectors_config=sparse,
-                on_disk_payload=True,
+
+            if not backfill:
+                if recreated:
+                    has_sql = await _count_active_hybrid_sql_rows(is_artifact=is_artifact) > 0
+                    mark_collection_embedding_synced(collection_name, pending_backfill=has_sql)
+                return
+
+            has_sql = await _count_active_hybrid_sql_rows(is_artifact=is_artifact) > 0
+
+            need_backfill = (
+                (recreated and has_sql)
+                or is_collection_pending_backfill(collection_name)
+                or (has_sql and await count_collection_points(collection_name) <= 0)
             )
-        await ensure_payload_indexes(
-            collection_name=collection_name,
-            keyword_fields=list(keyword_fields),
-        )
+            mark_collection_embedding_synced(collection_name, pending_backfill=need_backfill)
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         logger.warning(t("log.ai.tool_output_index_ensure_fail", e=e))
+        return
+
+    if need_backfill:
+        if spawn_background:
+            _spawn_hybrid_backfill_task(collection_name, is_artifact=is_artifact)
+        else:
+            await _run_hybrid_backfill(collection_name, is_artifact=is_artifact)
 
 
 async def _search_hybrid_collection(
@@ -743,13 +1159,15 @@ async def _search_hybrid_collection(
     return out
 
 
-async def ensure_tool_output_collection() -> None:
+async def ensure_tool_output_collection(*, backfill: bool = True, spawn_background: bool = False) -> None:
     await _ensure_hybrid_collection(
         collection_name=TOOL_OUTPUT_COLLECTION,
         dense_name=TOOL_OUTPUT_DENSE,
         sparse_name=TOOL_OUTPUT_SPARSE,
         keyword_fields=("scope_key", "tool_name", "owner_user_id", "date_str", "res_handle"),
         is_artifact=False,
+        backfill=backfill,
+        spawn_background=spawn_background,
     )
 
 
@@ -816,13 +1234,15 @@ async def delete_tool_output_index(record_ids: Sequence[str]) -> None:
         logger.debug(t("log.ai.tool_output_index_delete_skip", e=e))
 
 
-async def ensure_artifact_collection() -> None:
+async def ensure_artifact_collection(*, backfill: bool = True, spawn_background: bool = False) -> None:
     await _ensure_hybrid_collection(
         collection_name=ARTIFACT_COLLECTION,
         dense_name=ARTIFACT_DENSE,
         sparse_name=ARTIFACT_SPARSE,
         keyword_fields=("scope_key", "owner_user_id", "date_str", "profile"),
         is_artifact=True,
+        backfill=backfill,
+        spawn_background=spawn_background,
     )
 
 
@@ -847,7 +1267,7 @@ async def index_artifact(
         body = f"{body}\n{extra[:800]}".strip()
     if not body:
         return
-    await ensure_artifact_collection()
+    await ensure_artifact_collection(backfill=False)
     dense_vecs: List[Sequence[float]] = list(await embedding_model.aembed([body]))
     sparse_vecs = await sparse_embed_batch_async([body])
     vector: dict[str, Vector] = {ARTIFACT_DENSE: list(dense_vecs[0])}

@@ -72,6 +72,11 @@ class EmbeddingProvider(ABC):
         return 1.0
 
     @property
+    def model_identifier(self) -> str:
+        """区分向量空间的模型标识（用于同维度换模型检测）。"""
+        return f"{type(self).__module__}.{type(self).__qualname__}"
+
+    @property
     def supported_modalities(self) -> set["EmbeddingModality"]:
         """对外声明本 provider 支持的模态，默认仅文本。
 

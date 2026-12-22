@@ -102,17 +102,15 @@ async def init_planning() -> None:
     except Exception as e:
         logger.exception(t("log.ai.kanban_register_artifact_ttl_fail", e=e))
 
-    # Qdrant 混合索引就绪
+    # Qdrant 混合索引同步对齐并按需后台回填（避免指纹更新竞态，回填纳入关机收敛）
     try:
-        import asyncio as _asyncio
-
         from gsuid_core.ai_core.planning.tool_output_store import (
             ensure_artifact_collection,
             ensure_tool_output_collection,
         )
 
-        _asyncio.create_task(ensure_tool_output_collection())
-        _asyncio.create_task(ensure_artifact_collection())
+        await ensure_tool_output_collection(spawn_background=True)
+        await ensure_artifact_collection(spawn_background=True)
     except Exception as e:
         logger.debug(t("log.ai.kanban_register_artifact_ttl_fail", e=e))
 

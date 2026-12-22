@@ -657,14 +657,19 @@ async def pre_download_models():
         await asyncio.to_thread(_prefetch_local_embedding_model, model_name)
         logger.info(t("log.rag.embedding_pre_download"))
 
-        # 下载Reranker模型（仅本地 rerank 模式需要预下载）
+        # 下载Reranker模型（仅本地 rerank 模式需要预下载，按 fastembed 真实 HF 仓库解析）
         rerank_provider = ai_config.get_config("rerank_provider").data
         if is_enable_rerank() and rerank_provider == "local":
             from huggingface_hub import snapshot_download
 
-            logger.info(t("log.rag.pre_downloading_reranker_hf", RERANKER_HF_REPO=RERANKER_HF_REPO))
-            snapshot_download(
-                repo_id=RERANKER_HF_REPO,
+            from gsuid_core.ai_core.rag.embedding_migration import resolve_rerank_model_hf_repo
+
+            rerank_model = str(rerank_model_config.get_config("rerank_model_name").data or RERANKER_HF_REPO).strip()
+            rerank_repo = resolve_rerank_model_hf_repo(rerank_model)
+            logger.info(t("log.rag.pre_downloading_reranker_hf", RERANKER_HF_REPO=rerank_repo))
+            await asyncio.to_thread(
+                snapshot_download,
+                repo_id=rerank_repo,
                 cache_dir=str(RERANK_MODELS_CACHE),
             )
             logger.info(t("log.rag.reranker_pre_download"))

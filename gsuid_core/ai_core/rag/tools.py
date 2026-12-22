@@ -116,6 +116,7 @@ async def _rerank_tool_candidates(
 async def init_tools_collection():
     """初始化工具向量集合，并在嵌入维度变化时自动重建。"""
     from gsuid_core.ai_core.rag.base import client
+    from gsuid_core.ai_core.rag.embedding_migration import is_collection_embedding_stale
 
     if client is None:
         return
@@ -124,11 +125,20 @@ async def init_tools_collection():
     dimension = get_strict_dimension()
 
     if TOOLS_COLLECTION_NAME in existing:
-        if await collection_vector_mismatched(TOOLS_COLLECTION_NAME, dimension):
+        dim_mismatch = await collection_vector_mismatched(TOOLS_COLLECTION_NAME, dimension)
+        model_changed = is_collection_embedding_stale(TOOLS_COLLECTION_NAME)
+        if dim_mismatch:
             logger.warning(
                 i18n_t(
                     "log.rag.tools_collection_name_dimension",
                     TOOLS_COLLECTION_NAME=TOOLS_COLLECTION_NAME,
+                )
+            )
+        elif model_changed:
+            logger.warning(
+                i18n_t(
+                    "log.rag.collection_embedding_model_changed",
+                    collection_name=TOOLS_COLLECTION_NAME,
                 )
             )
         else:
@@ -252,6 +262,7 @@ async def sync_tools(tools_map: Dict[str, ToolBase]) -> None:
         parent_indexes[tool_name].append(i)
 
     announced: set[str] = set()
+    has_embed_failure = False
     for tool_name, indexes in parent_indexes.items():
         parent_vectors: list[Sequence[float] | None] = [vectors[i] if i < len(vectors) else None for i in indexes]
         old_ids = [point_id for point_id, _stored in existing_tools[tool_name]] if tool_name in existing_tools else []
@@ -262,10 +273,12 @@ async def sync_tools(tools_map: Dict[str, ToolBase]) -> None:
             new_ids=new_ids,
             vectors=parent_vectors,
         ):
+            has_embed_failure = True
             continue
         for i, vector in zip(indexes, parent_vectors):
             point_id, payload, _, _, is_new = pending_items[i]
             if vector is None:
+                has_embed_failure = True
                 continue
             if tool_name not in announced:
                 announced.add(tool_name)
@@ -298,6 +311,10 @@ async def sync_tools(tools_map: Dict[str, ToolBase]) -> None:
     else:
         logger.info(i18n_t("log.rag.tools_local_empty_skipping"))
 
+    if tools_map and not has_embed_failure:
+        from gsuid_core.ai_core.rag.embedding_migration import mark_collection_embedding_synced
+
+        mark_collection_embedding_synced(TOOLS_COLLECTION_NAME)
     logger.info(i18n_t("log.rag.tools_sync_done_tool_complete"))
 
 

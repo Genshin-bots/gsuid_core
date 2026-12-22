@@ -854,21 +854,11 @@ async def reconcile_scope_index_full(scope_key: str, *, vectors_only: bool = Fal
     repaired = 0
     try:
         from gsuid_core.ai_core.rag.base import client
-        from gsuid_core.ai_core.memory.vector.ops import (
-            _QDRANT_WRITE_ERRORS,
-            MEMORY_EDGES_COLLECTION,
-            MEMORY_ENTITIES_COLLECTION,
-            MEMORY_EPISODES_COLLECTION,
-            EdgeLifecycleUpdate,
-            _utc_ts,
-            episode_chunk_point_ids,
-            set_entity_payloads_batch,
-            upsert_edge_vectors_batch,
-            episode_vector_rewrite_ids,
-            upsert_entity_vectors_batch,
-            upsert_episode_vectors_batch,
-            delete_episode_vectors_by_ids,
-            update_edge_lifecycle_payloads,
+        from gsuid_core.ai_core.memory.vector.ops import _QDRANT_WRITE_ERRORS
+        from gsuid_core.ai_core.memory.vector.startup import (
+            backfill_edge_vectors_from_sql,
+            backfill_entity_vectors_from_sql,
+            backfill_episode_vectors_from_sql,
         )
 
         if client is None:
@@ -879,190 +869,18 @@ async def reconcile_scope_index_full(scope_key: str, *, vectors_only: bool = Fal
                 "elapsed_ms": round((_time.perf_counter() - started) * 1000, 2),
             }
 
-        # 1. Episode 全量游标补偿
-        last_id = ""
-        while True:
-            async with async_maker() as session:
-                ep_rows = list(
-                    (
-                        await session.execute(
-                            select(AIMemEpisode)
-                            .where(col(AIMemEpisode.scope_key) == scope_key, col(AIMemEpisode.id) > last_id)
-                            .order_by(col(AIMemEpisode.id).asc())
-                            .limit(batch_size)
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-            if not ep_rows:
-                break
-            last_id = ep_rows[-1].id
-            episode_inputs: list[tuple[str, str]] = []
-            expected_point_ids: list[str] = []
-            for r in ep_rows:
-                point_id = r.qdrant_id or r.id
-                chunk_ids = episode_chunk_point_ids(point_id, r.content)
-                episode_inputs.append((point_id, r.content))
-                expected_point_ids.extend(chunk_ids)
-            points = await client.retrieve(
-                collection_name=MEMORY_EPISODES_COLLECTION,
-                ids=expected_point_ids,
-                with_payload=["chunk_total"],
-                with_vectors=False,
-            )
-            existing_chunk_totals: dict[str, int | None] = {}
-            for point in points:
-                payload = point.payload if isinstance(point.payload, dict) else {}
-                raw_total = payload["chunk_total"] if "chunk_total" in payload else None
-                existing_chunk_totals[str(point.id)] = int(raw_total) if isinstance(raw_total, (int, float)) else None
-            rewrite_ids = episode_vector_rewrite_ids(episode_inputs, existing_chunk_totals)
-            if rewrite_ids:
-                rewrite_id_set = set(rewrite_ids)
-                rewrite_eps = [
-                    {
-                        "episode_id": r.qdrant_id or r.id,
-                        "content": r.content,
-                        "scope_key": r.scope_key,
-                        "valid_at_ts": _utc_ts(r.valid_at) or 0.0,
-                        "speaker_ids": r.speaker_ids,
-                        "session_id": r.session_id,
-                        "thread_id": r.thread_id,
-                        "turn_index": r.turn_index,
-                    }
-                    for r in ep_rows
-                    if (r.qdrant_id or r.id) in rewrite_id_set
-                ]
-                await delete_episode_vectors_by_ids(rewrite_ids)
-                await upsert_episode_vectors_batch(rewrite_eps)
-                repaired += len(rewrite_eps)
-
-        # 2. Entity 全量游标补偿（补缺 + 修复 aliases / entity_kind / avatar_url 等 payload 漂移）
-        last_id = ""
-        while True:
-            async with async_maker() as session:
-                ent_rows = list(
-                    (
-                        await session.execute(
-                            select(AIMemEntity)
-                            .where(col(AIMemEntity.scope_key) == scope_key, col(AIMemEntity.id) > last_id)
-                            .order_by(col(AIMemEntity.id).asc())
-                            .limit(batch_size)
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-            if not ent_rows:
-                break
-            last_id = ent_rows[-1].id
-            points = await client.retrieve(
-                collection_name=MEMORY_ENTITIES_COLLECTION,
-                ids=[e.qdrant_id or e.id for e in ent_rows],
-                with_payload=True,
-                with_vectors=False,
-            )
-            existing_ent_payloads: dict[str, dict[str, object]] = {
-                str(p.id): (p.payload if isinstance(p.payload, dict) else {}) for p in points
-            }
-            from gsuid_core.ai_core.memory.vector.ops import normalize_entity_vector_summary
-
-            missing_ents: list[dict[str, object]] = []
-            drifted_ent_patches: list[tuple[str, dict[str, object]]] = []
-            for e in ent_rows:
-                qid = e.qdrant_id or e.id
-                # 与 upsert_entity_vectors_batch 保持同一摘要截断口径，防超帽存量实体对账永动漂移。
-                expected_pl: dict[str, object] = {
-                    "name": e.name,
-                    "summary": normalize_entity_vector_summary(e.summary, is_speaker=e.is_speaker),
-                    "scope_key": e.scope_key,
-                    "is_speaker": e.is_speaker,
-                    "user_id": e.user_id,
-                    "tag": [str(x) for x in e.tag if isinstance(x, str)],
-                    "aliases": e.get_aliases(),
-                    "entity_kind": e.entity_kind,
-                    "avatar_url": e.avatar_url,
-                }
-                if qid not in existing_ent_payloads:
-                    missing_ents.append({"entity_id": qid, **expected_pl, "created_at_ts": _utc_ts(e.created_at)})
-                else:
-                    cur_pl = existing_ent_payloads[qid]
-                    if any(k not in cur_pl or cur_pl[k] != v for k, v in expected_pl.items()):
-                        drifted_ent_patches.append((qid, expected_pl))
-            if missing_ents:
-                await upsert_entity_vectors_batch(missing_ents)
-                repaired += len(missing_ents)
-            if drifted_ent_patches:
-                repaired += await set_entity_payloads_batch(drifted_ent_patches)
-
-        # 3. Edge 全量游标补偿
-        last_id = ""
-        while True:
-            async with async_maker() as session:
-                edge_rows = list(
-                    (
-                        await session.execute(
-                            select(AIMemEdge)
-                            .where(col(AIMemEdge.scope_key) == scope_key, col(AIMemEdge.id) > last_id)
-                            .order_by(col(AIMemEdge.id).asc())
-                            .limit(batch_size)
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-            if not edge_rows:
-                break
-            last_id = edge_rows[-1].id
-            points = await client.retrieve(
-                collection_name=MEMORY_EDGES_COLLECTION,
-                ids=[e.qdrant_id or e.id for e in edge_rows],
-                with_payload=True,
-                with_vectors=False,
-            )
-            existing_meta: dict[str, tuple[str, float | None]] = {}
-            for pt in points:
-                pl = pt.payload if isinstance(pt.payload, dict) else {}
-                st_raw = pl["resolution_state"] if "resolution_state" in pl else ""
-                inv_raw = pl["invalid_at_ts"] if "invalid_at_ts" in pl else None
-                inv_val = float(inv_raw) if isinstance(inv_raw, (int, float)) else None
-                existing_meta[str(pt.id)] = (str(st_raw) if isinstance(st_raw, str) else "", inv_val)
-            missing_edge_rows: list[AIMemEdge] = []
-            drifted_updates: list[EdgeLifecycleUpdate] = []
-            for e in edge_rows:
-                qid = e.qdrant_id or e.id
-                exp_inv = (
-                    (
-                        e.invalid_at if e.invalid_at.tzinfo is not None else e.invalid_at.replace(tzinfo=timezone.utc)
-                    ).timestamp()
-                    if e.invalid_at
-                    else None
-                )
-                if qid not in existing_meta:
-                    missing_edge_rows.append(e)
-                else:
-                    cur_state, cur_inv = existing_meta[qid]
-                    inv_drifted = (cur_inv is None) != (exp_inv is None) or (
-                        cur_inv is not None and exp_inv is not None and abs(cur_inv - exp_inv) > 1.0
-                    )
-                    if cur_state != e.resolution_state or inv_drifted:
-                        drifted_updates.append(
-                            {
-                                "edge_id": qid,
-                                "invalid_at_ts": exp_inv,
-                                "resolution_state": e.resolution_state,
-                            }
-                        )
-            if missing_edge_rows:
-                from gsuid_core.ai_core.memory.vector.ops import build_enriched_edge_payloads_for_rows
-
-                async with async_maker() as enrich_session:
-                    missing_edges = await build_enriched_edge_payloads_for_rows(enrich_session, missing_edge_rows)
-                await upsert_edge_vectors_batch(missing_edges)
-                repaired += len(missing_edges)
-            if drifted_updates:
-                await update_edge_lifecycle_payloads(drifted_updates)
-                repaired += len(drifted_updates)
+        ep_repaired, _ = await backfill_episode_vectors_from_sql(batch_size=batch_size, scope_key=scope_key)
+        ent_repaired, _ = await backfill_entity_vectors_from_sql(
+            batch_size=batch_size,
+            scope_key=scope_key,
+            repair_payload_drift=True,
+        )
+        edge_repaired, _ = await backfill_edge_vectors_from_sql(
+            batch_size=batch_size,
+            scope_key=scope_key,
+            repair_payload_drift=True,
+        )
+        repaired = ep_repaired + ent_repaired + edge_repaired
     except _QDRANT_WRITE_ERRORS as exc:
         logger.warning(t("log.webconsole.memory_reconcile_vectors_fail", e=exc))
 

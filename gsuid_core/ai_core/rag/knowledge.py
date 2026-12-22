@@ -243,8 +243,14 @@ async def _init_knowledge_collection_impl():
     need_recreate = not collection_exists
 
     if collection_exists:
-        # 传 vector_name="dense" 覆盖嵌入模型维度变化与旧库无名单向量向双向量的结构迁移。
-        if await collection_vector_mismatched(KNOWLEDGE_COLLECTION_NAME, dimension, vector_name=KNOWLEDGE_DENSE_VECTOR):
+        from gsuid_core.ai_core.rag.embedding_migration import is_collection_embedding_stale
+
+        # 覆盖维度变化、无名→命名向量结构变化与同维度模型切换。
+        dim_mismatch = await collection_vector_mismatched(
+            KNOWLEDGE_COLLECTION_NAME, dimension, vector_name=KNOWLEDGE_DENSE_VECTOR
+        )
+        model_changed = is_collection_embedding_stale(KNOWLEDGE_COLLECTION_NAME)
+        if dim_mismatch or model_changed:
             payload_backup = await scroll_all_payloads(KNOWLEDGE_COLLECTION_NAME)
             # 上次迁移中断时实时 scroll 可能少于历史备份，优先恢复更完整的历史备份。
             if latest_backup_path is not None:
@@ -262,13 +268,18 @@ async def _init_knowledge_collection_impl():
                     backup_path = latest_backup_path
             if backup_path is None:
                 backup_path = await save_payload_backup(KNOWLEDGE_COLLECTION_NAME, payload_backup)
-            logger.warning(
-                i18n_t(
-                    "log.rag.kb_collection_knowledge_name_load",
-                    KNOWLEDGE_COLLECTION_NAME=KNOWLEDGE_COLLECTION_NAME,
-                    p0=len(payload_backup),
+            if dim_mismatch:
+                logger.warning(
+                    i18n_t(
+                        "log.rag.kb_collection_knowledge_name_load",
+                        KNOWLEDGE_COLLECTION_NAME=KNOWLEDGE_COLLECTION_NAME,
+                        p0=len(payload_backup),
+                    )
                 )
-            )
+            else:
+                logger.warning(
+                    i18n_t("log.rag.collection_embedding_model_changed", collection_name=KNOWLEDGE_COLLECTION_NAME)
+                )
             need_recreate = True
         elif latest_backup_path is not None:
             backup_payloads = load_payload_backup(latest_backup_path, KNOWLEDGE_COLLECTION_NAME)
@@ -328,6 +339,9 @@ async def _init_knowledge_collection_impl():
         collection_name=KNOWLEDGE_COLLECTION_NAME,
         keyword_fields=["source", "plugin", "id", "doc_id", "category"],
     )
+    from gsuid_core.ai_core.rag.embedding_migration import mark_collection_embedding_synced
+
+    mark_collection_embedding_synced(KNOWLEDGE_COLLECTION_NAME)
 
 
 def _payload_tag_list(payload: object) -> list[str]:

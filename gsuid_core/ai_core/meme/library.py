@@ -859,6 +859,10 @@ def _meme_sparse_config() -> dict[str, SparseVectorParams]:
 async def _ensure_meme_collection() -> None:
     """确保 ai_meme 存在。新建、被掏空或维度变化时，按 SQL 记录重建向量。"""
     from gsuid_core.ai_core.rag.base import client, get_strict_dimension
+    from gsuid_core.ai_core.rag.embedding_migration import (
+        is_collection_embedding_stale,
+        mark_collection_embedding_synced,
+    )
     from gsuid_core.ai_core.rag.collection_migration import force_recreate_collection, collection_vector_mismatched
 
     if client is None:
@@ -870,15 +874,26 @@ async def _ensure_meme_collection() -> None:
     should_reindex = MEME_COLLECTION_NAME not in existing
 
     if MEME_COLLECTION_NAME in existing:
-        # 传 vector_name="dense" 同时覆盖两种迁移触发：① 维度变化（换嵌入模型）；
-        # ② 结构变化（旧库的单一**无名** dense → 命名 "dense" + sparse）。重嵌后即为命名+稀疏结构。
-        if await collection_vector_mismatched(MEME_COLLECTION_NAME, dimension, vector_name=MEME_DENSE_VECTOR):
-            logger.warning(
-                t(
-                    "log.meme.collection_name_dense",
-                    MEME_COLLECTION_NAME=MEME_COLLECTION_NAME,
+        # 覆盖维度变化、无名→命名向量结构变化与同维度模型切换。
+        dim_mismatch = await collection_vector_mismatched(
+            MEME_COLLECTION_NAME, dimension, vector_name=MEME_DENSE_VECTOR
+        )
+        model_changed = is_collection_embedding_stale(MEME_COLLECTION_NAME)
+        if dim_mismatch or model_changed:
+            if dim_mismatch:
+                logger.warning(
+                    t(
+                        "log.meme.collection_name_dense",
+                        MEME_COLLECTION_NAME=MEME_COLLECTION_NAME,
+                    )
                 )
-            )
+            else:
+                logger.warning(
+                    t(
+                        "log.rag.collection_embedding_model_changed",
+                        collection_name=MEME_COLLECTION_NAME,
+                    )
+                )
             should_reindex = True
         else:
             if await _meme_collection_needs_recovery():
@@ -901,6 +916,7 @@ async def _ensure_meme_collection() -> None:
                         # 索引已存在或后端不支持，幂等场景下属预期
                         logger.debug(t("log.meme.payload_field_name", field_name=field_name, e=e))
                 await _backfill_missing_meme_vectors()
+                mark_collection_embedding_synced(MEME_COLLECTION_NAME)
                 return
 
     if MEME_COLLECTION_NAME not in existing or should_reindex:
@@ -930,6 +946,7 @@ async def _ensure_meme_collection() -> None:
 
     if should_reindex:
         await _reindex_meme_collection_from_db()
+    mark_collection_embedding_synced(MEME_COLLECTION_NAME)
 
 
 async def _eligible_meme_records() -> list[AiMemeRecord]:

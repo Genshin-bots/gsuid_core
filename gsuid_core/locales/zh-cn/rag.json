@@ -208,5 +208,16 @@
   "log.rag.tools_write_tool_writing": "[Tools] 写入 {p0} 个工具...",
   "log.rag.zip_name_download_extraction": "[RAG] {zip_name}.zip 下载完成: {p0}，开始解压...",
   "log.rag.zip_name_download_progress": "[RAG] {zip_name}.zip 下载进度: {p0} / {p1} ({progress:.1f}%)",
-  "log.rag.zip_name_downloaded": "[RAG] {zip_name}.zip 已下载: {p0}"
+  "log.rag.zip_name_downloaded": "[RAG] {zip_name}.zip 已下载: {p0}",
+  "log.rag.embedding_state_read_fail": "[RAG] 读取嵌入模型指纹状态失败，回退空状态: {e}",
+  "log.rag.embedding_state_write_fail": "[RAG] 写入嵌入模型指纹状态失败: {e}",
+  "log.rag.embedding_cache_pruned": "[RAG] 已清理旧模型缓存 {name}（释放 {size}）",
+  "log.rag.embedding_cache_prune_fail": "[RAG] 清理旧模型缓存 {name} 失败: {e}",
+  "log.rag.deprecated_collection_deleted": "[Qdrant] 已清理历史废弃集合: {collection_name}",
+  "log.rag.deprecated_collection_cleanup_fail": "[Qdrant] 清理历史废弃集合 {collection_name} 失败: {e}",
+  "log.rag.local_qdrant_dir_pruned": "[Qdrant] 已清理停用的本地向量库目录 {path}（释放 {size}）",
+  "log.rag.collection_embedding_model_changed": "[RAG] 检测到嵌入模型切换（同维度），正在重建集合: {collection_name}",
+  "log.rag.storage_entry_deleted": "[RAG] 已手动删除存储项 {target}（释放 {size}）",
+  "log.rag.collection_cleared": "[Qdrant] 已清空集合 {collection_name}（清除 {count} 条向量）",
+  "log.rag.collection_clear_fail": "[Qdrant] 清空集合 {collection_name} 失败: {e}"
 }

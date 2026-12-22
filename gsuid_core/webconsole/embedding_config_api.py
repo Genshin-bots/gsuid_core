@@ -8,10 +8,16 @@ Embedding Config APIs
 from typing import Any, Dict
 
 from fastapi import Depends
+from pydantic import BaseModel
 
 from gsuid_core.utils.secret_mask import unmask_against
 from gsuid_core.webconsole.app_app import app
-from gsuid_core.webconsole.web_api import require_auth, require_admin, require_admin_header
+from gsuid_core.webconsole.web_api import (
+    SessionRecord,
+    require_auth,
+    require_admin,
+    require_admin_header,
+)
 from gsuid_core.ai_core.configs.ai_config import (
     ai_config,
     local_embedding_config,
@@ -23,8 +29,49 @@ from gsuid_core.ai_core.rag.embedding_registry import (
     list_embedding_providers,
 )
 from gsuid_core.utils.plugins_config.gs_config import StringConfig
+from gsuid_core.ai_core.rag.embedding_migration import (
+    CleanupResult,
+    BackfillTriggerResult,
+    ClearCollectionResult,
+    EmbeddingStorageReport,
+    inspect_embedding_storage,
+    clear_qdrant_collection_points,
+    delete_embedding_storage_entry,
+    trigger_manual_vector_backfill,
+    delete_qdrant_collection_manual,
+    manual_cleanup_embedding_storage,
+    snapshot_active_embedding_before_config_change,
+)
 
 from ._api_tags import EMBEDDING_CONFIG
+
+
+class _EmbeddingStorageCleanupRequest(BaseModel):
+    clean_stale_models: bool = True
+    clean_deprecated_collections: bool = True
+    clean_disabled_rerank: bool = False
+    clean_unused_local_qdrant: bool = False
+    clean_orphan_locks: bool = True
+    clean_unknown_collections: bool = False
+
+
+class _StorageEntryDeleteRequest(BaseModel):
+    entry_id: str
+    force: bool = False
+
+
+class _CollectionDeleteRequest(BaseModel):
+    collection_name: str
+    force: bool = False
+
+
+class _CollectionClearRequest(BaseModel):
+    collection_name: str
+    mark_pending_backfill: bool = False
+
+
+class _StorageBackfillRequest(BaseModel):
+    collections: list[str] = []
 
 
 def _string_config_to_dict(config: Any) -> Dict[str, Any]:
@@ -63,6 +110,7 @@ def _build_extra_providers() -> Dict[str, Any]:
 
 def _save_embedding_fields(config: StringConfig, data: Dict[str, Any], saved_msg: str) -> Dict[str, Any]:
     """逐键写入。类型被拒绝的键留在失败列表里，接口不再报成功。"""
+    snapshot_active_embedding_before_config_change()
     failed: list[str] = []
     for key, value in data.items():
         if key not in config.config:
@@ -119,6 +167,7 @@ async def set_embedding_provider(data: Dict[str, Any], _: Dict[str, Any] = Depen
             "data": None,
         }
 
+    snapshot_active_embedding_before_config_change()
     ai_config.set_config("embedding_provider", provider)
 
     # 重置嵌入提供方单例，下次使用时会重新初始化
@@ -239,3 +288,83 @@ async def get_embedding_config_summary(_: Dict[str, Any] = Depends(require_admin
             "extra_providers": extra,
         },
     }
+
+
+@app.get("/api/embedding_config/storage", summary="查看嵌入缓存与孤儿存储状态", tags=EMBEDDING_CONFIG)
+async def get_embedding_storage_status(
+    _: SessionRecord = Depends(require_admin_header),
+) -> dict[str, int | str | EmbeddingStorageReport]:
+    report = await inspect_embedding_storage()
+    return {"status": 0, "msg": "ok", "data": report}
+
+
+@app.post("/api/embedding_config/storage/cleanup", summary="清理旧模型缓存与废弃向量集合", tags=EMBEDDING_CONFIG)
+async def cleanup_embedding_storage(
+    req: _EmbeddingStorageCleanupRequest,
+    _: SessionRecord = Depends(require_admin),
+) -> dict[str, int | str | CleanupResult]:
+    result = await manual_cleanup_embedding_storage(
+        clean_stale_models=req.clean_stale_models,
+        clean_deprecated_collections=req.clean_deprecated_collections,
+        clean_disabled_rerank=req.clean_disabled_rerank,
+        clean_unused_local_qdrant=req.clean_unused_local_qdrant,
+        clean_orphan_locks=req.clean_orphan_locks,
+        clean_unknown_collections=req.clean_unknown_collections,
+    )
+    return {"status": 0, "msg": "ok", "data": result}
+
+
+@app.post("/api/embedding_config/storage/entry/delete", summary="删除单个嵌入存储/孤儿缓存条目", tags=EMBEDDING_CONFIG)
+async def delete_single_embedding_storage_entry(
+    req: _StorageEntryDeleteRequest,
+    _: SessionRecord = Depends(require_admin),
+) -> dict[str, int | str | CleanupResult]:
+    result = await delete_embedding_storage_entry(req.entry_id, force=req.force)
+    has_err = bool(result["errors"]) and not result["removed_paths"] and not result["removed_collections"]
+    return {
+        "status": 1 if has_err else 0,
+        "msg": result["errors"][0] if has_err else "ok",
+        "data": result,
+    }
+
+
+@app.post("/api/embedding_config/storage/collection/delete", summary="删除指定 Qdrant 向量集合", tags=EMBEDDING_CONFIG)
+async def delete_embedding_qdrant_collection(
+    req: _CollectionDeleteRequest,
+    _: SessionRecord = Depends(require_admin),
+) -> dict[str, int | str | CleanupResult]:
+    result = await delete_qdrant_collection_manual(req.collection_name, force=req.force)
+    has_err = bool(result["errors"]) and not result["removed_collections"]
+    return {
+        "status": 1 if has_err else 0,
+        "msg": result["errors"][0] if has_err else "ok",
+        "data": result,
+    }
+
+
+@app.post(
+    "/api/embedding_config/storage/collection/clear", summary="清空指定 Qdrant 集合内全部向量点", tags=EMBEDDING_CONFIG
+)
+async def clear_embedding_qdrant_collection(
+    req: _CollectionClearRequest,
+    _: SessionRecord = Depends(require_admin),
+) -> dict[str, int | str | ClearCollectionResult]:
+    result = await clear_qdrant_collection_points(
+        req.collection_name,
+        mark_pending_backfill=req.mark_pending_backfill,
+    )
+    ok = not result["error"]
+    return {
+        "status": 0 if ok else 1,
+        "msg": "ok" if ok else result["error"],
+        "data": result,
+    }
+
+
+@app.post("/api/embedding_config/storage/backfill", summary="手动触发 SQL→Qdrant 向量回填", tags=EMBEDDING_CONFIG)
+async def trigger_embedding_storage_backfill(
+    req: _StorageBackfillRequest,
+    _: SessionRecord = Depends(require_admin),
+) -> dict[str, int | str | BackfillTriggerResult]:
+    result = await trigger_manual_vector_backfill(req.collections or None)
+    return {"status": 0, "msg": "ok", "data": result}

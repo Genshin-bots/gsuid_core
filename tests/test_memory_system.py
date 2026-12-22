@@ -1736,12 +1736,36 @@ def test_preference_self_watermark_pushed_to_sql(tmp_path: Path, monkeypatch: py
     asyncio.run(_run_pref_sql())
 
 
-def test_qdrant_transport_error_and_parallel_task_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """并发召回提前失败须回收孤儿任务；IngestionWorker 须接住 QdrantTransportError。"""
+def test_qdrant_transport_error_and_parallel_task_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """并发召回提前失败回收孤儿任务、IngestionWorker 接住传输异常、模型切换 SQL→Qdrant 全量回填。"""
+    import gsuid_core.ai_core.rag.base as rag_base
     import gsuid_core.ai_core.memory.ingestion.worker as worker_mod
+    import gsuid_core.ai_core.rag.embedding_migration as emb_mig
     import gsuid_core.ai_core.memory.retrieval.dual_route as dual_mod
     import gsuid_core.ai_core.memory.retrieval.thread_recall as thread_mod
     from gsuid_core.ai_core.rag.qhttp import QdrantTransportError
+    from gsuid_core.ai_core.rag.qmodels import (
+        CountResult,
+        PointStruct,
+        ScoredPoint,
+        VectorParams,
+        CollectionInfo,
+        CollectionConfig,
+        CollectionParams,
+        CollectionsResponse,
+        CollectionDescription,
+    )
+    from gsuid_core.ai_core.planning.models import AIAgentTask, AIAgentArtifact
+    from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider as _BaseEmb
+    from gsuid_core.ai_core.memory.vector.startup import ensure_memory_collections
+    from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemEntity, AIMemEpisode
+    from gsuid_core.ai_core.planning.tool_output_store import (
+        ARTIFACT_COLLECTION,
+        TOOL_OUTPUT_COLLECTION,
+        AIToolOutputRecord,
+        ensure_artifact_collection,
+        ensure_tool_output_collection,
+    )
 
     async def _scenario() -> None:
         loop_errors: list[dict[str, object]] = []
@@ -1822,5 +1846,323 @@ def test_qdrant_transport_error_and_parallel_task_cleanup(monkeypatch: pytest.Mo
         assert (
             stats_calls == [(1, False)] and "group:group_1" not in w._flushing and not w._bg_tasks and not loop_errors
         )
+
+        # 维度变更、空库恢复与同维度换模型：Memory / Artifacts / ToolOutputs 必须按 SQL 全量回填
+        class _SwitchEmb(_BaseEmb):
+            def __init__(self, ident: str, dim: int) -> None:
+                self._ident = ident
+                self._dim = dim
+
+            @property
+            def dimension(self) -> int:
+                return self._dim
+
+            @property
+            def model_identifier(self) -> str:
+                return self._ident
+
+            def embed_sync(self, texts: list[str]) -> list[list[float]]:
+                return [[0.25] * self._dim for _ in texts]
+
+        class _MemQdrant:
+            def __init__(self) -> None:
+                self.vectors_cfg: dict[str, dict[str, VectorParams]] = {}
+                self.points: dict[str, dict[str, PointStruct]] = {}
+                self.recreated: list[str] = []
+
+            def local_collection_map(self) -> None:
+                return None
+
+            async def get_collections(self) -> CollectionsResponse:
+                return CollectionsResponse(collections=[CollectionDescription(name=n) for n in self.vectors_cfg])
+
+            async def collection_exists(self, collection_name: str) -> bool:
+                return collection_name in self.vectors_cfg
+
+            async def get_collection(self, collection_name: str) -> CollectionInfo:
+                return CollectionInfo(
+                    config=CollectionConfig(
+                        params=CollectionParams(
+                            vectors=self.vectors_cfg[collection_name],
+                            sparse_vectors=None,
+                            on_disk_payload=True,
+                        )
+                    ),
+                    payload_schema={},
+                )
+
+            async def create_collection(
+                self,
+                collection_name: str,
+                vectors_config: dict[str, VectorParams],
+                sparse_vectors_config: object = None,
+                on_disk_payload: bool = True,
+            ) -> bool:
+                self.vectors_cfg[collection_name] = dict(vectors_config)
+                self.points[collection_name] = {}
+                return True
+
+            async def recreate_collection(
+                self,
+                collection_name: str,
+                vectors_config: dict[str, VectorParams],
+                sparse_vectors_config: object = None,
+                on_disk_payload: bool = True,
+            ) -> bool:
+                self.recreated.append(collection_name)
+                return await self.create_collection(
+                    collection_name, vectors_config, sparse_vectors_config, on_disk_payload
+                )
+
+            async def delete_collection(self, collection_name: str) -> bool:
+                self.vectors_cfg.pop(collection_name, None)
+                self.points.pop(collection_name, None)
+                return True
+
+            async def create_payload_index(self, **_kw: object) -> bool:
+                return True
+
+            async def delete_payload_index(self, **_kw: object) -> bool:
+                return True
+
+            async def count(self, collection_name: str, exact: bool = True) -> CountResult:
+                return CountResult(count=len(self.points[collection_name]) if collection_name in self.points else 0)
+
+            async def retrieve(
+                self,
+                collection_name: str,
+                ids: list[str],
+                with_payload: object = True,
+                with_vectors: bool = False,
+            ) -> list[ScoredPoint]:
+                store = self.points[collection_name] if collection_name in self.points else {}
+                out: list[ScoredPoint] = []
+                for pid in ids:
+                    key = str(pid)
+                    if key in store:
+                        pt = store[key]
+                        out.append(ScoredPoint(id=pt.id, version=0, score=1.0, payload=pt.payload))
+                return out
+
+            async def upsert(self, collection_name: str, points: list[PointStruct], wait: bool = True) -> bool:
+                store = self.points.setdefault(collection_name, {})
+                for pt in points:
+                    store[str(pt.id)] = pt
+                return True
+
+            async def delete(self, collection_name: str, points_selector: object) -> bool:
+                return True
+
+        async with isolated_sqlite_db(tmp_path, monkeypatch) as (_engine, maker):
+            async with maker() as session:
+                ep = AIMemEpisode(
+                    id="11111111-1111-1111-1111-111111111111",
+                    scope_key="group:group_1",
+                    content="测试用户A分享了一个测试项目提问",
+                    valid_at=now,
+                    qdrant_id="11111111-1111-1111-1111-111111111111",
+                )
+                ent = AIMemEntity(
+                    id="22222222-2222-2222-2222-222222222222",
+                    scope_key="group:group_1",
+                    name="测试用户A",
+                    summary="喜欢讨论测试项目",
+                    is_speaker=True,
+                    user_id="100000001",
+                    qdrant_id="22222222-2222-2222-2222-222222222222",
+                )
+                edge = AIMemEdge(
+                    id="33333333-3333-3333-3333-333333333333",
+                    scope_key="group:group_1",
+                    source_entity_id=ent.id,
+                    target_entity_id=ent.id,
+                    edge_kind="attribute",
+                    fact="测试用户A关注测试项目进展",
+                    valid_at=now,
+                    qdrant_id="33333333-3333-3333-3333-333333333333",
+                )
+                root_task = AIAgentTask(
+                    id="task_root_1",
+                    root_task_id="task_root_1",
+                    goal="测试根任务",
+                    owner_user_id="100000001",
+                    scope_key="group:group_1",
+                    group_id="group_1",
+                )
+                art_disk_file = tmp_path / "artifact_disk.txt"
+                art_disk_file.write_text("落盘大文本测试产物详细正文内容", encoding="utf-8")
+                art = AIAgentArtifact(
+                    id="art_1",
+                    root_task_id="task_root_1",
+                    task_id="task_root_1",
+                    from_profile="research_agent",
+                    summary="测试调研产物摘要",
+                    payload_inline="详细测试调研正文内容",
+                )
+                art_disk = AIAgentArtifact(
+                    id="art_disk",
+                    root_task_id="task_root_1",
+                    task_id="task_root_1",
+                    from_profile="research_agent",
+                    mime="text/plain",
+                    summary="落盘测试产物摘要",
+                    payload_path=str(art_disk_file),
+                )
+                art_draft = AIAgentArtifact(
+                    id="art_draft",
+                    root_task_id="task_root_1",
+                    task_id="task_root_1",
+                    from_profile="render_agent",
+                    artifact_kind="draft",
+                    summary="应跳过的草稿产物",
+                    payload_inline="草稿正文",
+                )
+                long_tool_text = ("测试工具落盘长文本段落内容。" * 45).strip()
+                tout = AIToolOutputRecord(
+                    id="out_1",
+                    root_task_id="task_root_1",
+                    task_id="task_root_1",
+                    session_id="sess_1",
+                    owner_user_id="100000001",
+                    scope_key="group:group_1",
+                    tool_name="demo_tool",
+                    summary="测试工具落盘摘要",
+                    date_str="2026-12-22",
+                    content_hash="hash_1",
+                    payload_inline=long_tool_text,
+                )
+                session.add_all([ep, ent, edge, root_task, art, art_disk, art_draft, tout])
+                await session.commit()
+
+            fake_q = _MemQdrant()
+            # 预设旧 512 维集合（模拟从 BGE 切到 blink 256 维）
+            old_vp = VectorParams(size=512, distance="Cosine", on_disk=True)
+            fake_q.vectors_cfg["memory_episodes"] = {"dense": old_vp}
+            fake_q.vectors_cfg["memory_entities"] = {"name_dense": old_vp, "summary_dense": old_vp}
+            fake_q.vectors_cfg["memory_edges"] = {"dense": old_vp}
+            fake_q.vectors_cfg[ARTIFACT_COLLECTION] = {"dense": old_vp}
+            fake_q.vectors_cfg[TOOL_OUTPUT_COLLECTION] = {"dense": old_vp}
+
+            emb_a = _SwitchEmb("local:model-a", 256)
+            monkeypatch.setattr(emb_mig, "EMBEDDING_STATE_FILE", tmp_path / "emb_state.json")
+            monkeypatch.setattr(rag_base, "client", fake_q)
+            monkeypatch.setattr(rag_base, "embedding_provider", emb_a)
+            monkeypatch.setattr(rag_base, "embedding_model", rag_base._EmbeddingModelWrapper(emb_a))
+
+            backfilled = await ensure_memory_collections(spawn_background=False)
+            assert set(backfilled) == {"memory_episodes", "memory_entities", "memory_edges"}
+            assert all(len(fake_q.points[c]) == 1 for c in backfilled)
+            assert fake_q.vectors_cfg["memory_episodes"]["dense"].size == 256
+            assert emb_mig.load_embedding_state()["pending_backfill"] == []
+
+            # 空库恢复：维度与指纹都匹配但 Qdrant 被掏空，必须不删集合直接按 SQL 补回
+            fake_q.recreated.clear()
+            for c in ("memory_episodes", "memory_entities", "memory_edges"):
+                fake_q.points[c].clear()
+            recovered = await ensure_memory_collections(spawn_background=False)
+            assert set(recovered) == {"memory_episodes", "memory_entities", "memory_edges"}
+            assert fake_q.recreated == []
+            assert all(len(fake_q.points[c]) == 1 for c in recovered)
+
+            # 同维度切换模型（256d model-a → 256d model-b）：必须重建并重嵌全部集合
+            emb_b = _SwitchEmb("local:model-b", 256)
+            monkeypatch.setattr(rag_base, "embedding_provider", emb_b)
+            monkeypatch.setattr(rag_base, "embedding_model", rag_base._EmbeddingModelWrapper(emb_b))
+            switched = await ensure_memory_collections(spawn_background=False)
+            assert set(switched) == {"memory_episodes", "memory_entities", "memory_edges"}
+            assert set(fake_q.recreated) == {"memory_episodes", "memory_entities", "memory_edges"}
+            assert all(len(fake_q.points[c]) == 1 for c in switched)
+
+            # artifacts & tool_outputs 维度迁移后自动回填未过期非草稿记录（含落盘文本与多块续跑）
+            await ensure_artifact_collection()
+            await ensure_tool_output_collection()
+            assert len(fake_q.points[ARTIFACT_COLLECTION]) == 2
+            assert len(fake_q.points[TOOL_OUTPUT_COLLECTION]) >= 2
+
+            # 模拟 tool_outputs 仅写入首块 _0 后中断，续跑须补齐缺失尾部块
+            head_pid = rag_base.get_point_id("out_1_0")
+            tail_pid = rag_base.get_point_id("out_1_1")
+            tool_pts = fake_q.points[TOOL_OUTPUT_COLLECTION]
+            assert head_pid in tool_pts and tail_pid in tool_pts
+            del tool_pts[tail_pid]
+            from gsuid_core.ai_core.planning.tool_output_store import backfill_tool_output_vectors_from_sql
+
+            repaired_chunks, completed = await backfill_tool_output_vectors_from_sql()
+            assert completed is True and repaired_chunks >= 1 and tail_pid in fake_q.points[TOOL_OUTPUT_COLLECTION]
+
+            # 后台回填队列必须串行执行，避免多集合并发嵌入冲高资源峰值
+            active_now = 0
+            max_active = 0
+
+            async def _serial_job() -> None:
+                nonlocal active_now, max_active
+                active_now += 1
+                max_active = max(max_active, active_now)
+                await asyncio.sleep(0.01)
+                active_now -= 1
+
+            t1 = emb_mig.enqueue_vector_backfill("test_serial_a", _serial_job)
+            t2 = emb_mig.enqueue_vector_backfill("test_serial_b", _serial_job)
+            await asyncio.gather(t1, t2)
+            assert max_active == 1
+
+            # Episode 回填 retrieve 必须按分片上限切片
+            import gsuid_core.ai_core.memory.vector.startup as mem_vec_startup
+
+            seen_batch_sizes: list[int] = []
+            orig_retrieve = fake_q.retrieve
+
+            async def _recording_retrieve(
+                collection_name: str,
+                ids: list[str],
+                with_payload: object = True,
+                with_vectors: bool = False,
+            ) -> list[ScoredPoint]:
+                seen_batch_sizes.append(len(ids))
+                return await orig_retrieve(collection_name, ids, with_payload=with_payload, with_vectors=with_vectors)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(fake_q, "retrieve", _recording_retrieve)
+                mp.setattr(mem_vec_startup, "_RETRIEVE_CHUNK_SIZE", 1)
+                # 通过补写多段长 Episode 确认 retrieve 被拆成单条分片调用
+                async with maker() as s2:
+                    s2.add(
+                        AIMemEpisode(
+                            id="44444444-4444-4444-4444-444444444444",
+                            scope_key="group:group_1",
+                            content="测试分片长对话内容。" * 80,
+                            valid_at=now,
+                            qdrant_id="44444444-4444-4444-4444-444444444444",
+                        )
+                    )
+                    await s2.commit()
+                await mem_vec_startup.backfill_episode_vectors_from_sql()
+            assert seen_batch_sizes and max(seen_batch_sizes) == 1
+
+            # 模拟旧版本重建后仅剩少量新写入点（points > 0 但 < sql * 0.5）：启动必须自动补回填
+            async with maker() as s3:
+                for idx in range(25):
+                    s3.add(
+                        AIMemEntity(
+                            id=f"55555555-5555-5555-5555-{idx:012d}",
+                            scope_key="group:group_1",
+                            name=f"测试实体_{idx}",
+                            summary=f"测试实体摘要_{idx}",
+                            qdrant_id=f"55555555-5555-5555-5555-{idx:012d}",
+                        )
+                    )
+                await s3.commit()
+            seed_id = "55555555-5555-5555-5555-000000000000"
+            fake_q.points["memory_entities"] = {
+                seed_id: PointStruct(
+                    id=seed_id,
+                    vector={"name_dense": [0.1] * 256, "summary_dense": [0.1] * 256},
+                    payload={},
+                )
+            }
+            emb_mig.mark_collection_embedding_synced("memory_entities", pending_backfill=False)
+            backfilled_cols = await ensure_memory_collections(spawn_background=False)
+            assert "memory_entities" in backfilled_cols
+            assert len(fake_q.points["memory_entities"]) >= 25
 
     asyncio.run(_scenario())

@@ -2,6 +2,7 @@
 
 import base64
 from typing import Final, Union
+from urllib.parse import urlsplit
 
 import httpx2
 
@@ -94,6 +95,25 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
     @property
     def max_input_tokens(self) -> int:
         return self._max_input_tokens
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    @property
+    def model_identifier(self) -> str:
+        parts = urlsplit(self._base_url.strip())
+        if parts.scheme and parts.hostname:
+            port = f":{parts.port}" if parts.port is not None else ""
+            path = parts.path.rstrip("/").lower()
+            normalized_base = f"{parts.scheme.lower()}://{parts.hostname.lower()}{port}{path}"
+        else:
+            normalized_base = self._base_url.split("?", 1)[0].split("#", 1)[0].rstrip("/").lower()
+        return f"openai:{normalized_base}:{self._model_name.strip().lower()}"
 
     @property
     def supported_modalities(self) -> set["EmbeddingModality"]:

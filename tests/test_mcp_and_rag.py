@@ -697,6 +697,7 @@ def test_static_safetensors_cache_and_local_provider(tmp_path: Path, monkeypatch
     try:
         assert provider.dimension == 256
         assert provider.max_input_tokens == 512
+        assert provider.model_identifier == "local:minishlab/potion-multilingual-128m"
         vecs = provider.embed_sync(["hello world", "[UNK]"])
         assert len(vecs) == 2 and len(vecs[0]) == 256
         assert abs(sum(x * x for x in vecs[0]) - 1.0) < 1e-4
@@ -705,6 +706,335 @@ def test_static_safetensors_cache_and_local_provider(tmp_path: Path, monkeypatch
         provider.close()
         del provider
         gc.collect()
+
+    # 同维度换模型指纹追踪、旧缓存清理与历史废弃集合清理
+    import gsuid_core.ai_core.rag.embedding_migration as emb_mig
+    from gsuid_core.ai_core.rag.qmodels import CollectionsResponse, CollectionDescription
+    from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider as _BaseEmb
+
+    class _StubEmb(_BaseEmb):
+        def __init__(self, ident: str, dim: int) -> None:
+            self._ident = ident
+            self._dim = dim
+
+        @property
+        def dimension(self) -> int:
+            return self._dim
+
+        @property
+        def model_identifier(self) -> str:
+            return self._ident
+
+        def embed_sync(self, texts: list[str]) -> list[list[float]]:
+            return [[0.5] * self._dim for _ in texts]
+
+    state_file = tmp_path / "embedding_model_state.json"
+    monkeypatch.setattr(emb_mig, "EMBEDDING_STATE_FILE", state_file)
+    monkeypatch.setattr(rag_base, "embedding_provider", _StubEmb("local:model-a", 256))
+    # 首次升级无状态文件时不误判为过期；快照并切到同维度模型 B 后必须判过期
+    assert emb_mig.is_collection_embedding_stale("knowledge") is False
+    assert emb_mig.snapshot_active_embedding_before_config_change() == "local:model-a:256"
+    emb_mig.mark_collection_embedding_synced("knowledge")
+    monkeypatch.setattr(rag_base, "embedding_provider", _StubEmb("local:model-b", 256))
+    assert emb_mig.is_collection_embedding_stale("knowledge") is True
+    assert emb_mig.is_collection_embedding_stale("image") is True
+    emb_mig.mark_collection_embedding_synced("knowledge")
+    assert emb_mig.is_collection_embedding_stale("knowledge") is False
+
+    # 清理 models_cache 仅保留当前活跃本地模型，删除旧模型与历史 bm25；切远程后清空本地模型目录
+    stale_bge = cache_root / "models--Qdrant--bge-small-zh-v1.5"
+    stale_bm25 = cache_root / "models--Qdrant--bm25"
+    locks_dir = cache_root / ".locks"
+    stale_bge.mkdir(parents=True)
+    (stale_bge / "model.onnx").write_bytes(b"1234")
+    stale_bm25.mkdir(parents=True)
+    (stale_bm25 / "vocab.txt").write_text("x", encoding="utf-8")
+    (locks_dir / "models--Qdrant--bge-small-zh-v1.5").mkdir(parents=True)
+    (cache_root / "CACHEDIR.TAG").write_text("tag", encoding="utf-8")
+
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "fastembed", None)
+        mp.setitem(sys.modules, "onnxruntime", None)
+        active_local = LocalEmbeddingProvider(model_name=model_name, cache_dir=str(cache_root))
+    try:
+        pruned = asyncio.run(emb_mig.cleanup_stale_embedding_caches(active_local))
+        assert pruned["freed_bytes"] >= 5 and not pruned["errors"]
+        assert repo_dir.is_dir() and (cache_root / "CACHEDIR.TAG").is_file()
+        assert not stale_bge.exists() and not stale_bm25.exists()
+        assert not (locks_dir / "models--Qdrant--bge-small-zh-v1.5").exists()
+    finally:
+        active_local.close()
+        del active_local
+        gc.collect()
+
+    # 启动自动清理切非本地时不静默删本地缓存；控制台手动清理才按开关回收
+    from gsuid_core.ai_core.configs.ai_config import ai_config, rerank_model_config
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ai_config.get_config("embedding_provider"), "data", "openai")
+        auto_remote = asyncio.run(emb_mig.cleanup_stale_embedding_caches(_StubEmb("openai:https://api:emb", 256)))
+        assert repo_dir.is_dir() and auto_remote["freed_bytes"] == 0
+        pruned_remote = asyncio.run(
+            emb_mig.cleanup_stale_embedding_caches(
+                _StubEmb("openai:https://api:emb", 256),
+                clean_all_when_non_local=True,
+            )
+        )
+        assert not repo_dir.exists() and (cache_root / "CACHEDIR.TAG").is_file() and pruned_remote["freed_bytes"] > 0
+
+    # Rerank 缓存清理须按 fastembed 真实 HF 仓库名保留 bge-reranker-v2-m3，不误删活跃目录；
+    # 关闭 Rerank 时默认仍保留当前配置模型并清理其他未配置旧模型。
+    rerank_root = tmp_path / "rerank_models_cache"
+    active_rerank = rerank_root / "models--onnx-community--bge-reranker-v2-m3-ONNX"
+    stale_rerank = rerank_root / "models--BAAI--bge-reranker-base"
+    extra_stale_rerank = rerank_root / "models--Xenova--ms-marco-MiniLM-L-6-v2"
+    active_rerank.mkdir(parents=True)
+    (active_rerank / "model.onnx").write_bytes(b"active")
+    stale_rerank.mkdir(parents=True)
+    (stale_rerank / "model.onnx").write_bytes(b"stale")
+    extra_stale_rerank.mkdir(parents=True)
+    (extra_stale_rerank / "model.onnx").write_bytes(b"extra")
+    with monkeypatch.context() as mp:
+        mp.setattr(rag_base, "RERANK_MODELS_CACHE", rerank_root)
+        mp.setattr(ai_config.get_config("enable_rerank"), "data", False)
+        mp.setattr(ai_config.get_config("rerank_provider"), "data", "local")
+        mp.setattr(rerank_model_config.get_config("rerank_model_name"), "data", "BAAI/bge-reranker-v2-m3")
+        rr_disabled = asyncio.run(emb_mig.cleanup_stale_rerank_caches(include_disabled=False))
+        assert (
+            active_rerank.is_dir()
+            and not stale_rerank.exists()
+            and not extra_stale_rerank.exists()
+            and rr_disabled["freed_bytes"] >= 10
+        )
+        mp.setattr(ai_config.get_config("enable_rerank"), "data", True)
+        stale_rerank.mkdir(parents=True)
+        (stale_rerank / "model.onnx").write_bytes(b"stale")
+        rr_res = asyncio.run(emb_mig.cleanup_stale_rerank_caches())
+        assert active_rerank.is_dir() and not stale_rerank.exists() and rr_res["freed_bytes"] >= 5
+
+    # 未重启完成远程迁移前，禁止删除 local_qdrant_db
+    import gsuid_core.ai_core.rag.qdrant_provider as qprov
+
+    fake_local_qdb = tmp_path / "local_qdrant_db"
+    fake_local_qdb.mkdir()
+    (fake_local_qdb / "meta.json").write_text("{}", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(qprov, "LOCAL_QDRANT_DB_PATH", fake_local_qdb)
+        mp.setattr(qprov, "get_qdrant_provider", lambda: qprov.PROVIDER_REMOTE)
+        mp.setattr(qprov, "_get_effective_provider", lambda _p: qprov.PROVIDER_REMOTE)
+        mp.setattr(qprov, "get_last_provider", lambda: qprov.PROVIDER_LOCAL)
+        mp.setattr(rag_base, "client", None)
+        guard_res = asyncio.run(
+            emb_mig.manual_cleanup_embedding_storage(
+                clean_stale_models=False,
+                clean_deprecated_collections=False,
+                clean_unused_local_qdrant=True,
+            )
+        )
+        assert fake_local_qdb.is_dir() and guard_res["errors"]
+
+    class _BrokenCloseCol:
+        def close(self) -> None:
+            import sqlite3
+
+            raise sqlite3.OperationalError("simulated lock")
+
+    class _FakeCleanupClient:
+        def __init__(self) -> None:
+            self.cols = ["knowledge", "memory_threads", "system_prompts", "memory_episodes"]
+            self.deleted: list[str] = []
+
+        def local_collection_map(self) -> dict[str, object]:
+            return {"memory_threads": _BrokenCloseCol()}
+
+        async def get_collections(self) -> CollectionsResponse:
+            return CollectionsResponse(collections=[CollectionDescription(name=n) for n in self.cols])
+
+        async def delete_collection(self, collection_name: str) -> bool:
+            self.deleted.append(collection_name)
+            self.cols = [c for c in self.cols if c != collection_name]
+            return True
+
+    fake_q = _FakeCleanupClient()
+    dep_res = asyncio.run(emb_mig.cleanup_deprecated_qdrant_collections(fake_q))
+    assert set(dep_res["removed_collections"]) == {"memory_threads", "system_prompts"}
+    assert fake_q.cols == ["knowledge", "memory_episodes"]
+
+    # OpenAI 指纹剥离 userinfo/query/fragment，防止凭证参数落盘或轮换误触发重嵌
+    from gsuid_core.ai_core.rag.embedding.openai import OpenAIEmbeddingProvider
+
+    oai_emb = OpenAIEmbeddingProvider(
+        base_url="https://demo:tok@api.example/v1/?api-key=dummy#frag",
+        api_key="dummy-key",
+        model_name="Demo-Embed",
+        dimension=256,
+    )
+    assert oai_emb.model_identifier == "openai:https://api.example/v1:demo-embed"
+
+    # sync_tools 在当次嵌入含 None 失败时不得将 bot_tools 标记为已对齐
+    from pydantic_ai.tools import Tool as _PATool
+
+    import gsuid_core.ai_core.rag.tools as rag_tools
+    from gsuid_core.ai_core.rag.tools import ToolBase, sync_tools
+
+    class _SyncToolsClient:
+        async def scroll(self, **_kw: object) -> tuple[list[object], None]:
+            return [], None
+
+        async def upsert(self, **_kw: object) -> bool:
+            return True
+
+        async def delete(self, **_kw: object) -> bool:
+            return True
+
+    async def _fail_embed(*_args: object, **_kw: object) -> list[list[float] | None]:
+        return [None]
+
+    async def _ok_embed(*_args: object, **_kw: object) -> list[list[float] | None]:
+        return [[0.1] * 256]
+
+    async def _demo_fn() -> str:
+        return "ok"
+
+    demo_tool = ToolBase(
+        name="demo_tool",
+        description="演示工具",
+        plugin="core",
+        tool=_PATool(_demo_fn, takes_ctx=False),
+        covers=["演示"],
+    )
+    monkeypatch.setattr(emb_mig, "EMBEDDING_STATE_FILE", tmp_path / "tools_state.json")
+    monkeypatch.setattr(rag_base, "client", _SyncToolsClient())
+    monkeypatch.setattr(rag_base, "embedding_provider", _StubEmb("local:model-b", 256))
+    monkeypatch.setattr(rag_base, "embedding_model", rag_base._EmbeddingModelWrapper(_StubEmb("local:model-b", 256)))
+    with monkeypatch.context() as mp:
+        mp.setattr(rag_tools, "embed_texts_with_backoff", _fail_embed)
+        asyncio.run(sync_tools({"demo_tool": demo_tool}))
+        assert rag_base.TOOLS_COLLECTION_NAME not in emb_mig.load_embedding_state()["collections"]
+        mp.setattr(rag_tools, "embed_texts_with_backoff", _ok_embed)
+        asyncio.run(sync_tools({"demo_tool": demo_tool}))
+        assert emb_mig.load_embedding_state()["collections"][rag_base.TOOLS_COLLECTION_NAME] == "local:model-b:256"
+
+    # 存储盘点展示集合模型/维度/孤儿锁，并支持按 id 单项删、清空与保护活跃项
+    from gsuid_core.ai_core.rag.qmodels import (
+        CountResult,
+        VectorParams,
+        CollectionInfo,
+        CollectionConfig,
+        CollectionParams,
+    )
+
+    inspect_root = tmp_path / "inspect_models"
+    active_cache = inspect_root / "models--minishlab--blink-multilingual-64M-int8"
+    old_cache = inspect_root / "models--Qdrant--bge-small-zh-v1.5"
+    orphan_lock = inspect_root / ".locks" / "models--Qdrant--ghost"
+    active_cache.mkdir(parents=True)
+    (active_cache / "model.safetensors").write_bytes(b"123")
+    old_cache.mkdir(parents=True)
+    (old_cache / "model.onnx").write_bytes(b"45678")
+    orphan_lock.mkdir(parents=True)
+
+    class _InspectQdrant:
+        def __init__(self) -> None:
+            self.cols: dict[str, dict[str, object]] = {
+                "knowledge": {"dim": 256, "points": 10},
+                "system_prompts": {"dim": 512, "points": 4},
+                "legacy_custom": {"dim": 512, "points": 7},
+            }
+
+        def local_collection_map(self) -> None:
+            return None
+
+        async def get_collections(self) -> CollectionsResponse:
+            return CollectionsResponse(collections=[CollectionDescription(name=n) for n in self.cols])
+
+        async def collection_exists(self, collection_name: str) -> bool:
+            return collection_name in self.cols
+
+        async def get_collection(self, collection_name: str) -> CollectionInfo:
+            dim = self.cols[collection_name]["dim"]
+            assert isinstance(dim, int)
+            return CollectionInfo(
+                config=CollectionConfig(
+                    params=CollectionParams(
+                        vectors={"dense": VectorParams(size=dim)},
+                        sparse_vectors=None,
+                        on_disk_payload=True,
+                    )
+                ),
+                payload_schema={},
+            )
+
+        async def count(self, collection_name: str, exact: bool = True) -> CountResult:
+            del exact
+            pts = self.cols[collection_name]["points"]
+            assert isinstance(pts, int)
+            return CountResult(count=pts)
+
+        async def delete(self, collection_name: str, points_selector: object, wait: bool = True) -> None:
+            del points_selector, wait
+            self.cols[collection_name]["points"] = 0
+
+        async def delete_collection(self, collection_name: str) -> None:
+            self.cols.pop(collection_name, None)
+
+    iq = _InspectQdrant()
+    with monkeypatch.context() as mp:
+        mp.setattr(rag_base, "MODELS_CACHE", inspect_root)
+        mp.setattr(rag_base, "RERANK_MODELS_CACHE", tmp_path / "empty_rerank")
+        mp.setattr(rag_base, "client", iq)
+        mp.setattr(emb_mig, "EMBEDDING_STATE_FILE", tmp_path / "inspect_state.json")
+        mp.setattr(ai_config.get_config("embedding_provider"), "data", "local")
+        mp.setattr(
+            rag_base,
+            "embedding_provider",
+            _StubEmb("local:minishlab/blink-multilingual-64m-int8", 256),
+        )
+        emb_mig.mark_collection_embedding_synced("knowledge")
+        emb_mig.mark_collection_embedding_synced("legacy_custom", "local:qdrant/bge-small-zh-v1.5:512")
+
+        from gsuid_core.ai_core.configs.ai_config import local_embedding_config
+
+        mp.setattr(
+            local_embedding_config.get_config("embedding_model_name"),
+            "data",
+            "minishlab/blink-multilingual-64M-int8",
+        )
+        report = asyncio.run(emb_mig.inspect_embedding_storage())
+        assert report["active_model"] == "minishlab/blink-multilingual-64m-int8"
+        assert report["active_dimension"] == 256
+        entry_ids = {e["id"] for e in report["entries"]}
+        assert "orphan_lock:models:models--Qdrant--ghost" in entry_ids
+        assert "unknown_collection:legacy_custom" in entry_ids
+        col_map = {c["name"]: c for c in report["collections"]}
+        assert col_map["legacy_custom"]["recorded_model"] == "qdrant/bge-small-zh-v1.5"
+        assert col_map["legacy_custom"]["dimension_mismatch"] is True
+        assert col_map["system_prompts"]["category"] == "deprecated_collection"
+
+        # 活跃模型即使 force=True 也不允许删除
+        blocked = asyncio.run(
+            emb_mig.delete_embedding_storage_entry(
+                "embedding_cache:models--minishlab--blink-multilingual-64M-int8",
+                force=True,
+            )
+        )
+        assert blocked["errors"] and active_cache.is_dir()
+
+        # 按 id 删除单个旧模型与孤儿锁
+        del_old = asyncio.run(
+            emb_mig.delete_embedding_storage_entry("embedding_cache:models--Qdrant--bge-small-zh-v1.5")
+        )
+        assert del_old["freed_bytes"] == 5 and not old_cache.exists()
+        del_lock = asyncio.run(emb_mig.delete_embedding_storage_entry("orphan_lock:models:models--Qdrant--ghost"))
+        assert not del_lock["errors"] and not orphan_lock.exists()
+
+        # 活跃集合默认禁删；清空保留结构；未知集合可直接删
+        refuse_active = asyncio.run(emb_mig.delete_qdrant_collection_manual("knowledge"))
+        assert refuse_active["errors"] and "knowledge" in iq.cols
+        cleared = asyncio.run(emb_mig.clear_qdrant_collection_points("knowledge"))
+        assert cleared["cleared"] is True and cleared["points_before"] == 10 and cleared["points_after"] == 0
+        del_unknown = asyncio.run(emb_mig.delete_qdrant_collection_manual("legacy_custom"))
+        assert del_unknown["removed_collections"] == ["legacy_custom"] and "legacy_custom" not in iq.cols
 
 
 def test_qdrant_circuit_breaker_and_search_tools_bm25_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -180,6 +180,12 @@ async def shutdown_memory_system():
     priority=20 保证在数据库引擎 dispose 之前完成取消/flush。
     """
     try:
+        from gsuid_core.ai_core.memory.vector.startup import stop_memory_vector_backfill
+
+        await stop_memory_vector_backfill()
+    except Exception as e:
+        logger.warning(t("log.memory.vector_backfill_fail", name="*", e=e))
+    try:
         from gsuid_core.ai_core.migrations.memory_entity_grounding_v1 import stop_grounding_migration
 
         await stop_grounding_migration()
