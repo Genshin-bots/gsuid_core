@@ -292,9 +292,12 @@ def read_chat_history_text(
     needle = query.strip()
     clock = at.strip()
     if not needle and not clock:
+        tail_cap = min(_result_cap(limit), 20)
+        picked = records[-tail_cap:]
+        body = render_window(picked, session_id=target.session_id, bot_id=str(target.bot_id or ""))
         return (
-            f"{label} · 最近12小时 {len(records)} 条。用 query 搜原文，或 at=HH:MM 看前后一段时间。"
-            "超过12小时的历史请用 get_period_overview、search_cognition 或 search_turns。"
+            f"{label} · 最近12小时共 {len(records)} 条，以下为最新 {len(picked)} 条"
+            f"（搜特定内容传 query 或 at=HH:MM；超12小时用 get_period_overview / search_turns）\n{body}"
         )
     moment = time.time() if now is None else now
     center: float | None = None
@@ -349,7 +352,7 @@ async def read_chat_history(
     session_id 留空是当前会话。``list`` 只列会话和条数。
     ``group:群号`` / ``private:用户ID`` 指定会话。群聊仅查本群，私聊仅查本人私聊及各群与本人相关片段。
     query 按原文搜；at 用 HH:MM 或 YYYY-MM-DD HH:MM，看该时刻前后 radius_minutes 分钟。
-    两者都空时只告诉条数。返回发言文本，不含图片内容。
+    两者都空时返回最新若干条发言。返回发言文本，不含图片内容。
 
     Args:
         ctx: 工具执行上下文

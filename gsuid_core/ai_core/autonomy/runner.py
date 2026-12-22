@@ -1,5 +1,6 @@
 """阶段二：一次无状态的行动。会话不复用，工具表在进模型前收口。"""
 
+import json
 import time
 import uuid
 import asyncio
@@ -151,6 +152,56 @@ class AutonomyReport:
         self.sent_count = sent_count
 
 
+def _group_id_from_session_id(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if s.startswith("group:"):
+        return s[6:].strip()
+    if ":group:" in s:
+        return s.rsplit(":group:", 1)[1].strip()
+    return ""
+
+
+def parse_step_args_json(raw_args: str) -> dict[str, object] | None:
+    """解析 LLM 工具调用参数 JSON 对象（可能被截断，属 §1.1 不可信输入例外）。"""
+    text = raw_args.strip()
+    if not text:
+        return None
+    try:
+        parsed: object = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def extract_step_group_ids(tool_name: str, raw_args: str) -> tuple[str, ...]:
+    """从工具参数 JSON 中提取真实涉及的群号（对齐 read_chat_history/send_message_by_ai 签名）。"""
+    if tool_name not in ("read_chat_history", "send_message_by_ai"):
+        return ()
+    parsed = parse_step_args_json(raw_args)
+    if parsed is None:
+        return ()
+    found: list[str] = []
+    if tool_name == "read_chat_history":
+        gid = _group_id_from_session_id(parsed["session_id"] if "session_id" in parsed else None)
+        if gid:
+            found.append(gid)
+        return tuple(found)
+    raw_gid = parsed["group_id"] if "group_id" in parsed else None
+    if isinstance(raw_gid, str) and raw_gid.strip():
+        found.append(raw_gid.strip())
+        return tuple(found)
+    raw_ttype = parsed["target_type"] if "target_type" in parsed else None
+    ttype = raw_ttype.strip().lower() if isinstance(raw_ttype, str) else "group"
+    raw_uid = parsed["user_id"] if "user_id" in parsed else None
+    has_uid = isinstance(raw_uid, str) and bool(raw_uid.strip())
+    raw_tid = parsed["target_id"] if "target_id" in parsed else None
+    if ttype != "user" and not has_uid and isinstance(raw_tid, str) and raw_tid.strip():
+        found.append(raw_tid.strip())
+    return tuple(found)
+
+
 class TraceCollector:
     """把 ``tool`` 和随后的 ``tool_result`` 配成一步。"""
 
@@ -161,10 +212,12 @@ class TraceCollector:
     def observe(self, kind: str, text: str) -> None:
         if kind == "tool":
             name, _, args = text.partition("|")
+            tool_name = name.strip()
             step = AutonomyStepTrace(
                 step_index=len(self.steps),
-                tool_name=name.strip(),
+                tool_name=tool_name,
                 args_summary=args[:500],
+                target_group_ids=extract_step_group_ids(tool_name, args),
             )
             self.steps.append(step)
             bucket = list(self._waiting[name]) if name in self._waiting else []
@@ -196,7 +249,7 @@ async def run_autonomy_agent(
     def _on_trace(kind: TraceKind, text: str) -> None:
         collector.observe(kind, text)
 
-    # 思考轮走任务档 task_max_iterations（create_by=Autonomy）。
+    # 自主行动思考轮上限 8 轮 / 180s，避免无意义空转。
     session_id = f"autonomy:{digest.persona_name}:{uuid.uuid4()}"
     agent = GsCoreAIAgent(
         system_prompt=system_prompt,
@@ -207,6 +260,7 @@ async def run_autonomy_agent(
         task_level="high",
         session_id=session_id,
         dynamic_tools=True,
+        max_iterations=8,
         wall_clock_budget=180,
         on_trace=_on_trace,
     )

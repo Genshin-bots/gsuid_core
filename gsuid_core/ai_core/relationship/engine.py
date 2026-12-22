@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
-from gsuid_core.ai_core.relationship.view import RelationshipView, view_from_score
+from gsuid_core.ai_core.relationship.view import RelationshipView, view_from_score, master_title_for
 from gsuid_core.ai_core.relationship.zones import Zone, zone_of, is_at_least
 from gsuid_core.ai_core.persona_reset.guard import is_persona_frozen
 from gsuid_core.ai_core.relationship.signals import (
@@ -219,7 +219,8 @@ async def settle_turn(
     # 未打分用户若本轮无分值变化且无负向信号，不落库空 0 分，保持 unscored（打过照面的群友）
     if existing is None and delta == 0 and not signals.has_negative:
         logger.debug(t("log.ai.relationship_settle_noop", user=user_id, reason=reason))
-        view = view_from_score(None, is_master)
+        title = master_title_for(persona_name, is_master)
+        view = view_from_score(None, is_master, master_title=title)
         return SettleOutcome(0, reason, 0, 0, view, signals, wrote=False)
 
     new_score = _clamp(score_before + delta)
@@ -263,6 +264,7 @@ async def settle_turn(
         is_master,
         vibe=(existing.interaction_vibe or "") if existing is not None else "",
         callbacks=tuple(existing.shared_callbacks_list) if existing is not None else (),
+        master_title=master_title_for(persona_name, is_master),
     )
     return SettleOutcome(applied, reason, score_before, new_score, view, signals, wrote=True)
 
@@ -270,14 +272,16 @@ async def settle_turn(
 async def _read_view(user_id: str, bot_id: str, persona_name: str, is_master: bool) -> RelationshipView:
     from gsuid_core.ai_core.database.models import UserFavorability
 
+    title = master_title_for(persona_name, is_master)
     record = await UserFavorability.get_user_favorability(user_id, bot_id, persona_name)
     if record is None:
-        return view_from_score(None, is_master)
+        return view_from_score(None, is_master, master_title=title)
     return view_from_score(
         record.favorability,
         is_master,
         vibe=record.interaction_vibe or "",
         callbacks=tuple(record.shared_callbacks_list),
+        master_title=title,
     )
 
 
@@ -330,6 +334,7 @@ async def apply_admin_set(
             is_master_target,
             vibe=record.interaction_vibe or "",
             callbacks=tuple(record.shared_callbacks_list),
+            master_title=master_title_for(persona_name, is_master_target),
         ),
         None,
         wrote=True,

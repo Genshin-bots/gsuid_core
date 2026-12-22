@@ -161,39 +161,52 @@ def usage_limit_return_payload(
     return _MAX_ITER_VISIBLE
 
 
-# 假完成闸——**结构判据**：动作完成声明 + 本轮零工具调用。声明的识别只用
-# 闭类完成动词 + 第一人称施动锚点（语言学范畴，非业务域词表）
+# 假完成闸——**结构判据**：受益人施动完成声明，或句首/第一人称完成声明+可工具化对象名词。
+_FAKE_DONE_ACK_LEAD = r"(?:(?:好[的啦呀]?|嗯+|行[啦呀]?|ok|OK)[，,、\s]+)?"
 _FAKE_DONE_RE = re.compile(
-    r"已经?(帮你|给你|为您?)?[^，。！？,不没难]{0,6}?(设置|设好|改|修改|取消|删除|删掉|暂停|调整|安排)"
-    r"|(帮你|给你|为你)[^，。！？]{0,6}(设|改|删|取消|暂停|安排|定|订)好了"
+    r"(?:已经?(?:帮你|给你|为您?))[^，。！？,不没难查搜看]{0,6}?(设置|设好|改|修改|取消|删除|删掉|暂停|调整|安排)"
+    r"|(帮你|给你|为你)[^，。！？查搜看]{0,6}(设|改|删|取消|暂停|安排|定|订)(?:好了|成|到|为|掉|了)"
     r"|^[^，。！？]{0,4}[，,]?\s*(改成|改到|改为|换成|定在)[^。！？]{0,16}(提醒|叫你|喊你|通知)"
 )
-# "搞定/弄好"是生活化动词（角色闲聊"我搞定了午饭"合法）——该支须同句出现可工具化名词才算
+# 无受益人锚点（如"已取消"/"我改好了"/"搞定了"）须同句含可工具化对象词，防误杀新闻分句与闲聊。
 _FAKE_DONE_TASK_NOUN_RE = re.compile(rf"{SCHED_TASK_NOUN_BASE}|任务|预约|计划|通知")
-_FAKE_DONE_CASUAL_RE = re.compile(r"(我|已经?|帮你|给你)[^，。！？]{0,4}(搞定|办好|弄好|安排上)了")
+_FAKE_DONE_SELF_MUTATE_RE = re.compile(
+    rf"^{_FAKE_DONE_ACK_LEAD}(?:我\s*)?已经?[^，。！？,不没难查搜看]{{0,6}}?(设置|设好|改|修改|取消|删除|删掉|暂停|调整|安排)"
+    r"|我\s*已经?[^，。！？,不没难查搜看]{0,6}?(设置|设好|改|修改|取消|删除|删掉|暂停|调整|安排)"
+)
+_FAKE_DONE_CASUAL_RE = re.compile(r"(我|已经?|帮你|给你)[^，。！？]{0,4}(搞定|办好|弄好|安排上)[^，。！？]{0,6}了")
 # 疑问/揣测句排除：向用户提问（"你安排好了吗"）或不确定表述不是完成声明
 _FAKE_DONE_QUESTION_RE = re.compile(
     r"[吗嘛么呢？?]|没有?$|不知道|不清楚|不确定|要不要|帮你查|我?查查|应该|大概|可能|好像"
 )
-# 第三人称转述排除：声明前紧邻 他/她/你/群主… = 转述别人（或用户自己）做完的事，不是自称执行
+# 第三人称/转述排除：闭类代词、既有角色词或引述动词（不含垂直行业名词）。
 _FAKE_DONE_THIRD_SUBJ_RE = re.compile(
-    r"(他|她|它|人家|你|大家|群主|管理员|老板|客服|官方|系统)\s*(说|讲|表示|好像|应该)?\s*$"
+    r"(?:(?:他们|她们|他|她|它|人家|对方|你|大家|群主|管理员|老板|客服|官方|系统)"
+    r"(?:\s*(?:刚才|刚刚|之前|早就|昨天|说|讲|表示|好像|应该)){0,2}|(?:说|讲|表示|称|回应|回复|通知))\s*$"
 )
+
+
+def _sent_claims_fake_done(sent: str) -> bool:
+    if not sent or _FAKE_DONE_QUESTION_RE.search(sent):
+        return False
+    m = _FAKE_DONE_RE.search(sent)
+    if m is None and _FAKE_DONE_TASK_NOUN_RE.search(sent):
+        m = _FAKE_DONE_SELF_MUTATE_RE.search(sent) or _FAKE_DONE_CASUAL_RE.search(sent)
+    if m is None or _FAKE_DONE_THIRD_SUBJ_RE.search(sent[: m.start()]):
+        return False
+    return True
 
 
 def _claims_fake_done(text: str) -> bool:
     """按句判定"动作完成声明"：命中声明、且该句无疑问/揣测语气、且非第三人称转述才算。"""
-    for sent in re.split(r"[。！!\n；;]", text):
-        if not sent or _FAKE_DONE_QUESTION_RE.search(sent):
-            continue
-        m = _FAKE_DONE_RE.search(sent)
-        if m is None:
-            c = _FAKE_DONE_CASUAL_RE.search(sent)
-            if c is not None and _FAKE_DONE_TASK_NOUN_RE.search(sent):
-                m = c
-        if m is not None and not _FAKE_DONE_THIRD_SUBJ_RE.search(sent[: m.start()]):
-            return True
-    return False
+    return any(_sent_claims_fake_done(sent) for sent in re.split(r"[。！!\n；;]", text))
+
+
+def is_unbacked_fake_done(st: RunOnceState, text: str) -> bool:
+    """有可用工具、本轮无实际写入或异步委派支撑时，判定是否存在假完成声明。"""
+    if not st.tool_names or st.effectual_mutate or st.pending_async_delivery:
+        return False
+    return _claims_fake_done(text)
 
 
 def _append_user_text(message: Union[str, List["UserContent"]], text: str) -> Union[str, List["UserContent"]]:
@@ -268,6 +281,10 @@ def _ensure_session_anchor_on_first_user(
 
 # 交互式主 Agent 的 create_by 集合（交互脚手架/墙钟软预算适用范围；TEST=本地评测端点）
 _INTERACTIVE_CREATE_BY = ("Chat", "Agent", "TEST", "CapabilityAgent")
+# 工具空转/连败熔断适用范围：覆盖交互主会话与后台长任务执行体，防止死链/坏工具无限重试。
+_CIRCUIT_BREAKER_CREATE_BY = frozenset({*_INTERACTIVE_CREATE_BY, "Autonomy", "ScheduledTask_Exec", "AutoPlanner"})
+# 后台/任务执行体连败熔断时允许按工具名硬拦截（保留落盘与状态工具）。
+_HARD_BLOCK_FAIL_CREATE_BY = frozenset({"CapabilityAgent", "Autonomy", "ScheduledTask_Exec", "AutoPlanner"})
 # 思考轮数收口只给要交交付物的代理。主人格走强制总结，不插这句。
 _ITER_WRAP_CREATE_BY = frozenset({"CapabilityAgent", "AutoPlanner"})
 # 主会话才折叠 JSON；CapabilityAgent 必须看完整工具返回

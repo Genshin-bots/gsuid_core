@@ -91,3 +91,27 @@ async def check_delegation(
                 return f"{base}\n（该终态结果正由主通道通知中，勿重复派发。）"
             return base
     return format_delegation(deleg)
+
+
+@ai_tools(
+    category="common",
+    capability_domain="机器人指令",
+    covers=["查询已安装插件指令", "机器人可用命令与触发词", "功能命令列表查询"],
+    aliases=["有哪些指令", "插件命令列表"],
+)
+async def list_plugin_commands(
+    ctx: RunContext[ToolContext],
+    keyword: str = "",
+) -> str:
+    """列出当前机器人已加载插件中普通成员可用的命令触发器与触发词。
+
+    用户询问某个功能用什么指令触发、或机器人有哪些可用插件命令时调用，无需联网搜索。
+
+    Args:
+        ctx: 工具运行上下文。
+        keyword: 可选过滤关键词（支持空格/逗号分隔多词任一命中，如 "天气 定时"）；留空列出前 40 条。
+    """
+    del ctx
+    from gsuid_core.ai_core.autonomy.tools import format_commands, scan_plugin_commands
+
+    return format_commands(scan_plugin_commands(), keyword)

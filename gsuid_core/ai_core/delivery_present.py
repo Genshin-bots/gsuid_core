@@ -1,11 +1,10 @@
-"""出站呈现层制品交付与渲染（泄漏句柄补发、结构块分离、Markdown/render_agent 出图）。"""
+"""出站呈现层制品交付与渲染（泄漏句柄补发、结构块分离、超长文本本地 Markdown 兜底出图）。"""
 
 from __future__ import annotations
 
 import re
 import json
 import asyncio
-import contextvars
 from typing import (
     List,
     Tuple,
@@ -24,8 +23,7 @@ from gsuid_core.models import Event
 from gsuid_core.segment import Message, MessageSegment
 from gsuid_core.ai_core.control.lines import (
     CODE_SPAN_RE,
-    MD_NUM_MARKER,
-    MD_BULLET_MARKER,
+    CODE_FENCE_RE,
     SCHEDULED_TASK_FOOTER_PREFIX,
 )
 from gsuid_core.ai_core.protocol_text import (
@@ -206,54 +204,36 @@ def _strip_persona_markdown(text: str) -> str:
     return text
 
 
-_MD_HEADER_RE = re.compile(r"(?m)^\s{0,3}#{1,6}\s+\S")
-_MD_HR_RE = re.compile(r"(?m)^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$")
-_MD_TABLE_ROW_RE = re.compile(r"\|.*\|.*\|")
-_MD_BOLD_HEADER_RE = re.compile(r"(?m)^\s{0,3}\*\*[^*\n]{1,40}\*\*[：:]?\s*$")
-_MD_NUM_LIST_RE = re.compile(rf"(?m)^\s{{0,3}}{MD_NUM_MARKER}\s+\S")
-_MD_BULLET_RE = re.compile(rf"(?m)^\s{{0,3}}{MD_BULLET_MARKER}\s+\S")
-
-
-def _has_markdown_table(text: str) -> bool:
-    """是否含 markdown 表格（刻意不含代码块，保留代码文本可复制性）。"""
-    if _MD_TABLE_ROW_RE.search(text) is None:
-        return False
-    return ("---" in text) or (text.count("|") >= 4)
-
-
-_MARKDOWN_IMAGE_MIN_CHARS: int = 400
+_MARKDOWN_IMAGE_DEFAULT_CEILING: int = 800
 _MARKDOWN_IMAGE_MAX_WIDTH: int = 760
 
 
+def _code_fence_ratio(text: str) -> float:
+    if not text:
+        return 0.0
+    code_chars = sum(len(m.group(0)) for m in CODE_FENCE_RE.finditer(text))
+    return code_chars / len(text)
+
+
 def _should_render_markdown_image(text: str) -> bool:
-    """判断一段 AI 输出是否为结构化长 markdown 文档，值得整篇渲染成图下发。"""
+    """高硬上限兜底：未达上限交由文本气泡/Agent自主出图；超上限走本地确定性转图。"""
     from gsuid_core.ai_core.configs.ai_config import ai_config
 
     if not ai_config.get_config("render_long_markdown_as_image").data:
         return False
 
-    if len(text) < _MARKDOWN_IMAGE_MIN_CHARS:
+    raw_cap = ai_config.get_config("markdown_image_hard_ceiling").data
+    hard_ceiling = (
+        max(400, int(raw_cap))
+        if isinstance(raw_cap, int) and not isinstance(raw_cap, bool)
+        else _MARKDOWN_IMAGE_DEFAULT_CEILING
+    )
+    if len(text) < hard_ceiling:
         return False
-
-    blocks = [b for b in re.split(r"\n\s*\n", text) if b.strip()]
-    if len(blocks) < 3:
+    # 含大段可复制代码且未超两倍上限时保留纯文本。
+    if len(text) < hard_ceiling * 2 and _code_fence_ratio(text) > 0.6:
         return False
-
-    if _has_markdown_table(text):
-        return True
-
-    header_count = len(_MD_HEADER_RE.findall(text))
-    if header_count >= 2:
-        return True
-    if header_count >= 1 and _MD_HR_RE.search(text) is not None:
-        return True
-    if len(_MD_BOLD_HEADER_RE.findall(text)) >= 2:
-        return True
-    if len(_MD_NUM_LIST_RE.findall(text)) >= 2:
-        return True
-    if len(_MD_BULLET_RE.findall(text)) >= 3:
-        return True
-    return False
+    return True
 
 
 _REPORT_BLOCK_RE = re.compile(
@@ -471,73 +451,11 @@ def _extract_legacy_report_blocks(text: str) -> Tuple[str, List[Tuple[str, str]]
     return remaining.strip(), reports
 
 
-_extract_report_blocks = _extract_legacy_report_blocks
-
-
 def _split_speech_and_artifacts(text: str) -> Tuple[str, List[Tuple[str, str]]]:
     """发送/入史共用的两通道分离：内容形态结构化块 + 遗留 XML report 兼容。"""
     speech, xml_blocks = _extract_legacy_report_blocks(text)
     speech, embedded = _extract_embedded_structured_blocks(speech)
     return speech, embedded + xml_blocks
-
-
-_PRESENT_RENDER_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar("present_render_depth", default=0)
-
-
-def _present_render_task(md: str) -> str:
-    return (
-        "把下面这份已经写好的正文排成一张手机竖屏信息卡。\n"
-        "事实只许来自正文：禁止改数字、专名、剂量、结论和警示句，禁止补写正文里没有的内容。\n"
-        "禁止调用 render_markdown_to_image。只用 gs-page 写一份 HTML，只调用一次 render_html_to_image。\n"
-        "出图后的返回值必须带上图片 res_ 句柄，摘要最多一句。\n\n"
-        f"正文：\n{md}"
-    )
-
-
-def _persona_allows_render_agent(ev: Event | None) -> bool:
-    if ev is None:
-        return False
-    from gsuid_core.ai_core.persona.settings import persona_name_from_event
-    from gsuid_core.ai_core.agent_node.registry import persona_allows_capability_agent
-
-    return persona_allows_capability_agent(persona_name_from_event(ev), "render_agent")
-
-
-async def _send_registered_image(
-    handle: str,
-    bot: Bot,
-    ev: Event,
-    extra_metadata: Optional[Mapping[str, object]],
-) -> bool:
-    """把本轮 render_agent 刚登记的图片发出去。临时任务没有发起人记录，不走跨用户归属校验。"""
-    from gsuid_core.ai_core.outbound import (
-        release_image_delivery,
-        note_run_image_delivered,
-        try_claim_image_delivery,
-    )
-    from gsuid_core.ai_core.planning.models import AIAgentArtifact
-    from gsuid_core.ai_core.planning.tool_output_store import is_raster_image_mime
-
-    art = await AIAgentArtifact.get_by_id(handle)
-    if art is None or not art.payload_path or not is_raster_image_mime(art.mime or ""):
-        return False
-    image_data = await asyncio.to_thread(_read_image_artifact_bytes, art.payload_path)
-    if image_data is None:
-        return False
-    sid = str(ev.session_id) if ev.session_id else ""
-    claim = await try_claim_image_delivery(ev, handle, session_id=sid)
-    if claim.refuse is not None:
-        return True
-    try:
-        await bot.send(MessageSegment.image(image_data), extra_metadata=extra_metadata)
-    except Exception as send_err:
-        logger.warning(i18n_t("log.ai.send_chat_result_render_agent_fail", e=send_err))
-        if claim.occupied:
-            await release_image_delivery(ev, handle)
-        return False
-    note_run_image_delivered(handle)
-    logger.info(i18n_t("log.ai.send_chat_result_render_agent_image", p0=len(image_data)))
-    return True
 
 
 def _with_visual_digest(md: str, extra_metadata: Optional[Mapping[str, object]]) -> dict[str, object]:
@@ -550,69 +468,13 @@ def _with_visual_digest(md: str, extra_metadata: Optional[Mapping[str, object]])
     return meta
 
 
-async def _try_present_via_render_agent(
-    md: str,
-    bot: Bot,
-    ev: Event | None,
-    extra_metadata: Optional[Mapping[str, object]] = None,
-) -> bool:
-    """长正文先交给 render_agent。成功发出图片返回 True。"""
-    if ev is None or _PRESENT_RENDER_DEPTH.get() > 0 or not _persona_allows_render_agent(ev):
-        return False
-    import time
-    import hashlib
-
-    from gsuid_core.ai_core.mcp.pii import mask_pii
-    from gsuid_core.ai_core.capability_agents.runner import (
-        CAPABILITY_AGENT_ERROR_PREFIX,
-        run_capability_agent,
-    )
-
-    if ev.group_id:
-        md = mask_pii(md)
-    token = _PRESENT_RENDER_DEPTH.set(_PRESENT_RENDER_DEPTH.get() + 1)
-    raw = ""
-    try:
-        suffix = hashlib.md5(f"{time.time_ns()}:{len(md)}".encode()).hexdigest()[:10]
-        raw = await run_capability_agent(
-            profile_id="render_agent",
-            task=_present_render_task(md),
-            ev=ev,
-            bot=bot,
-            session_id_suffix=f"present_{suffix}",
-        )
-    except Exception as e:
-        logger.warning(i18n_t("log.ai.send_chat_result_render_agent_fail", e=e))
-        raw = ""
-    finally:
-        _PRESENT_RENDER_DEPTH.reset(token)
-    if not raw:
-        return False
-    if raw.startswith(CAPABILITY_AGENT_ERROR_PREFIX):
-        logger.warning(i18n_t("log.ai.send_chat_result_render_agent_fail", e=raw[:180]))
-        return False
-    sent = False
-    seen: list[str] = []
-    send_meta = _with_visual_digest(md, extra_metadata)
-    for match in _RESOURCE_HANDLE_RE.finditer(raw):
-        handle = match.group(0).strip("`")
-        if not handle.startswith("res_") or handle in seen:
-            continue
-        seen.append(handle)
-        if await _send_registered_image(handle, bot, ev, send_meta):
-            sent = True
-    if not sent:
-        logger.info(i18n_t("log.ai.send_chat_result_render_agent_miss"))
-    return sent
-
-
 async def _send_report_images(
     reports: List[Tuple[str, str]],
     bot: Bot,
     extra_metadata: Optional[Mapping[str, object]] = None,
     ev: Event | None = None,
 ) -> None:
-    """制品通道出图：结构化块 / 遗留 report body → 信息卡，失败再退 markdown 图。"""
+    """制品通道出图：结构化块 / 遗留 report body → 确定性本地 markdown 图。"""
     from gsuid_core.ai_core.mcp.pii import mask_pii
     from gsuid_core.utils.html_render import render_md_to_bytes
 
@@ -622,8 +484,6 @@ async def _send_report_images(
         md = f"# {title}\n\n{body}" if title else body
         if is_group:
             md = mask_pii(md)
-        if await _try_present_via_render_agent(md, bot, ev, extra_metadata):
-            continue
         md = f"{md}{_report_footer()}"
         try:
             image_bytes = await render_md_to_bytes(

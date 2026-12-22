@@ -337,6 +337,7 @@ class GsCoreAIAgent(RunOnceMixin):
         self._last_attempt_delegated_render: bool = False
         self._last_attempt_image_sent: bool = False
         self._last_attempt_pending_async: bool = False
+        self._last_attempt_effectual_mutate: bool = False
         self._last_attempt_has_status_tool: bool = False
         self._last_attempt_tool_outcomes: tuple[frozenset[str], frozenset[str]] = (frozenset(), frozenset())
         self._last_attempt_thinking: str = ""
@@ -1563,15 +1564,20 @@ class GsCoreAIAgent(RunOnceMixin):
             )
         )
         _route_priority = priority_for_create_by(self.create_by, is_subagent=self.is_subagent)
+        _force_route_next = ""
         for _attempt in range(2):
             if _attempt > 0:
                 await self.refresh_model_if_changed()
-            routed_name = provider_router.pick_route(
-                self.task_level,
-                session_id=self.session_id,
-                task_kind=self.task_kind,
-                priority=_route_priority,
-            )
+            if _force_route_next:
+                routed_name = _force_route_next
+                _force_route_next = ""
+            else:
+                routed_name = provider_router.pick_route(
+                    self.task_level,
+                    session_id=self.session_id,
+                    task_kind=self.task_kind,
+                    priority=_route_priority,
+                )
             logger.debug(
                 i18n_t(
                     "log.agent.attempt_routed_config_name",
@@ -1602,6 +1608,7 @@ class GsCoreAIAgent(RunOnceMixin):
                 result = await _do_run()
                 _is_error_str = isinstance(result, str) and result.startswith(ERROR_RESULT_PREFIX)
                 _is_provider_failure = _is_error_str and looks_like_provider_failure(result)
+                _is_content_refusal = _is_error_str and ERROR_CONTENT_REJECTED in result
                 logger.debug(
                     i18n_t(
                         "log.agent.run_str_fail_provider",
@@ -1611,6 +1618,29 @@ class GsCoreAIAgent(RunOnceMixin):
                         attempt=_attempt,
                     )
                 )
+                _has_side_effects = bool(
+                    self._run_sent_texts
+                    or self._last_attempt_image_sent
+                    or self._last_attempt_pending_async
+                    or self._last_attempt_effectual_mutate
+                )
+                if (
+                    _attempt == 0
+                    and _is_content_refusal
+                    and not _has_side_effects
+                    and _secondary_cfg
+                    and _secondary_cfg != (routed_name or self.model_config_name)
+                ):
+                    # 内容策略拒审不标记主源故障，仅在尚无对外副作用时单次降级尝试备用源。
+                    _force_route_next = _secondary_cfg
+                    logger.warning(
+                        i18n_t(
+                            "log.agent.content_refusal_fallback_retry",
+                            secondary=_secondary_cfg,
+                            r=result[:200],
+                        )
+                    )
+                    continue
                 if _attempt == 0 and _is_provider_failure:
                     provider_router.mark_failure(routed_name or self.model_config_name)
                     logger.warning(
@@ -1620,7 +1650,8 @@ class GsCoreAIAgent(RunOnceMixin):
                         )
                     )
                     continue
-                provider_router.mark_success(routed_name or self.model_config_name)
+                if not _is_provider_failure and not _is_content_refusal:
+                    provider_router.mark_success(routed_name or self.model_config_name)
                 logger.info(i18n_t("log.agent.lock_ok"))
                 return result
             except Exception as e:

@@ -363,6 +363,82 @@ def test_settle_policy_ring_skips_rewrite_after_direct_send() -> None:
     assert direct_st.silence_reason == "already_sent_by_tool"
     assert host.scrubbed == [{"我刚才已经发了"}]
 
+    # 假完成闸门：第一人称/受益人无支撑声明必拦，第三人称客观叙述与已成功修改轮不误杀
+    from gsuid_core.ai_core.agent_run.support import _claims_fake_done, is_unbacked_fake_done
+    from gsuid_core.ai_core.control.policy_ring import _SETTLE_PRE_RING, _SettlePreState
+
+    assert _claims_fake_done("已经帮你设好明天早八点的提醒啦")
+    assert _claims_fake_done("我已经取消了明天8点的提醒")
+    assert _claims_fake_done("已取消刚才的定时任务")
+    assert _claims_fake_done("好的，已取消刚才的定时任务")
+    assert _claims_fake_done("给你改成晚上九点提醒了")
+    assert _claims_fake_done("我已经搞定这个任务了")
+    assert not _claims_fake_done("某车企已做设计改进，并完成备案。")
+    assert not _claims_fake_done("这次召回涉及两万台车。已调整了刹车踏板支架设计。")
+    assert not _claims_fake_done("查过了。已经取消了。")
+    assert not _claims_fake_done("我已经改掉熬夜习惯啦。")
+    assert not _claims_fake_done("我已经安排好周末去爬山了。")
+    assert not _claims_fake_done("工信部通报称某厂已调整刹车支架方案。")
+    assert not _claims_fake_done("报道称，已删除旧条款并发布说明。")
+    assert not _claims_fake_done("厂家回应，已调整参数。")
+    assert not _claims_fake_done("对方昨天说已经帮你改好了。")
+    assert not _claims_fake_done("平台已改版并发布新版公告。")
+    assert not _claims_fake_done("你刚才已经设置好明天8点的提醒了。")
+    assert not _claims_fake_done("已经帮你查好行程安排了")
+    assert _claims_fake_done("我已经帮你改了明天的提醒时间")
+    st_find = make_run_state(user_message="取消明天8点提醒")
+    st_find.tool_names = ["find_tools", "cancel_scheduled_task"]
+    st_find.tool_call_list = ["find_tools"]
+    assert is_unbacked_fake_done(st_find, "已经帮你取消好明天8点的提醒啦")
+    st_list = make_run_state(user_message="取消明天8点提醒")
+    st_list.tool_names = ["list_scheduled_tasks", "cancel_scheduled_task"]
+    st_list.tool_call_list = ["list_scheduled_tasks"]
+    assert is_unbacked_fake_done(st_list, "已经帮你取消好明天8点的提醒了")
+    assert is_unbacked_fake_done(st_list, "已经帮你取消明天的预约了")
+    assert is_unbacked_fake_done(st_list, "改成明天九点提醒了")
+    st_search = make_run_state(user_message="查一下这几天天气安排")
+    st_search.tool_names = ["web_search_tool"]
+    st_search.tool_call_list = ["web_search_tool"]
+    assert not is_unbacked_fake_done(st_search, "已经帮你查好这几天的天气安排了")
+    assert is_unbacked_fake_done(st_search, "我已经帮你把提醒改到九点了")
+    fake_rule = next(r for r in _SETTLE_PRE_RING if r.name == "fake_done")
+    assert not fake_rule.match(
+        _SettlePreState(
+            host=host,
+            st=st_search,
+            result_msg="某车企已做设计改进。",
+            match_msg="某车企已做设计改进。",
+            resend_fab_blocked=_noop_resend,
+        )
+    )
+    # 先前步骤触发 fab_blocked 但后续已完成修改或异步委派时，不再重复判假完成
+    st_mut = make_run_state(user_message="取消提醒", return_mode="return")
+    st_mut.tool_names = ["cancel_scheduled_task"]
+    st_mut.fab_blocked = ["已经帮你取消了"]
+    st_mut.effectual_mutate = True
+    assert not fake_rule.match(
+        _SettlePreState(
+            host=host,
+            st=st_mut,
+            result_msg="已取消明天8点提醒。",
+            match_msg="已取消明天8点提醒。",
+            resend_fab_blocked=_noop_resend,
+        )
+    )
+    st_async = make_run_state(user_message="整理周报", return_mode="return")
+    st_async.tool_names = ["create_subagent"]
+    st_async.fab_blocked = ["已经帮你安排好了"]
+    st_async.pending_async_delivery = True
+    assert not fake_rule.match(
+        _SettlePreState(
+            host=host,
+            st=st_async,
+            result_msg="已安排后台整理。",
+            match_msg="已安排后台整理。",
+            resend_fab_blocked=_noop_resend,
+        )
+    )
+
 
 def test_numeric_recitation_and_initial_dispute_contracts() -> None:
     """P2 出站窄门：常规口语/带数字播报/转手资金描述零误杀，直接转账声明与硬底线必拦。"""
@@ -605,8 +681,130 @@ def test_agent_run_guards_state_machine(tmp_path: Path, monkeypatch: pytest.Monk
         assert "flaky_kb" in tctx.blocked_tool_names
         assert "artifact_put" not in tctx.blocked_tool_names
         assert TOOLS_EXECUTION_GATED_KEY not in tctx.extra
+
+        # ScheduledTask_Exec 与 Autonomy 连败同样触发按工具硬熔断，且永不封杀 state_set
+        sched_st = make_run_state("定时巡检死链")
+        sched_ctx = ToolContext(ev=None, bot=None)
+        sched_st.context = sched_ctx
+        sched_req = ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name="web_fetch_tool", content="❌ fetch timeout", tool_call_id=f"sf{i}", outcome="failed"
+                )
+                for i in range(4)
+            ]
+            + [
+                ToolReturnPart(
+                    tool_name="state_set", content="❌ transient db", tool_call_id=f"ss{i}", outcome="failed"
+                )
+                for i in range(4)
+            ]
+        )
+        sched_summary = asyncio.run(
+            ToolCircuitBreaker.process_tool_returns(
+                sched_st,
+                sched_req,
+                create_by="ScheduledTask_Exec",
+                session_id="test_phase1_breaker",
+                persona_name=None,
+                session_logger=slogger,
+                emit_trace=lambda _k, _v: None,
+            )
+        )
+        ToolCircuitBreaker.inject_post_return_nudges(
+            sched_st,
+            sched_req,
+            sched_summary,
+            create_by="ScheduledTask_Exec",
+            session_id="test_phase1_breaker",
+            capability_node_id="",
+        )
+        assert "web_fetch_tool" in sched_ctx.blocked_tool_names
+        assert "state_set" not in sched_ctx.blocked_tool_names
     finally:
         slogger.close()
+
+    # 上游内容拒审降级：无副作用时单次换备用源；有副作用不重试；备用源仍拒审不误标成功
+    from gsuid_core.ai_core import gs_agent as gs_agent_mod
+    from gsuid_core.ai_core.agent_errors import ERROR_RESULT_PREFIX, ERROR_CONTENT_REJECTED
+
+    class _StubModel:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+    class _StubRouter:
+        def __init__(self) -> None:
+            self.marked_success: list[str] = []
+            self.marked_failure: list[str] = []
+
+        def pick_route(self, *_a: object, **_kw: object) -> str:
+            return "primary_cfg"
+
+        def mark_success(self, name: str) -> None:
+            self.marked_success.append(name)
+
+        def mark_failure(self, name: str) -> None:
+            self.marked_failure.append(name)
+
+    class _RefusalStubAgent(gs_agent_mod.GsCoreAIAgent):
+        def __init__(self, *, mutate_on_first: bool = False, always_refuse: bool = False) -> None:
+            self.task_level = "high"
+            self.task_kind = "chat"
+            self.create_by = "Chat"
+            self.is_subagent = False
+            self.session_id = "test_refusal_sess"
+            self.model_config_name = "primary_cfg"
+            self._active_config_name = "primary_cfg"
+            self.model = None
+            self._run_lock = asyncio.Lock()
+            self._run_sent_texts = set()
+            self._last_attempt_image_sent = False
+            self._last_attempt_pending_async = False
+            self._last_attempt_effectual_mutate = False
+            self.routes: list[str] = []
+            self._mutate_on_first = mutate_on_first
+            self._always_refuse = always_refuse
+
+        async def refresh_model_if_changed(self) -> bool:
+            return False
+
+        async def _execute_run(self, *_a: object, **_kw: object) -> str:
+            self.routes.append(self._active_config_name or "")
+            if self._mutate_on_first:
+                self._last_attempt_effectual_mutate = True
+                return f"{ERROR_RESULT_PREFIX}{ERROR_CONTENT_REJECTED}"
+            if self._always_refuse or len(self.routes) == 1:
+                return f"{ERROR_RESULT_PREFIX}{ERROR_CONTENT_REJECTED}"
+            return "正常回复"
+
+    async def _exercise_refusal_fallback() -> None:
+        stub_router = _StubRouter()
+        with monkeypatch.context() as mp_fb:
+            mp_fb.setattr(gs_agent_mod, "provider_router", stub_router)
+            mp_fb.setattr(gs_agent_mod, "get_config_name_for_task", lambda *_a: "primary_cfg")
+            mp_fb.setattr(gs_agent_mod, "get_2nd_config_name_for_task", lambda *_a: "secondary_cfg")
+            mp_fb.setattr(gs_agent_mod, "get_model_by_full_name", lambda name, **_kw: _StubModel(name))
+
+            # 1) 无副作用拒审：单次降级到 secondary_cfg 并成功
+            ag1 = _RefusalStubAgent()
+            assert await ag1.run("测试") == "正常回复"
+            assert ag1.routes == ["primary_cfg", "secondary_cfg"]
+            assert stub_router.marked_success == ["secondary_cfg"] and not stub_router.marked_failure
+
+            # 2) 已有对外副作用：不重跑备用源，且不误标成功
+            stub_router.marked_success.clear()
+            ag2 = _RefusalStubAgent(mutate_on_first=True)
+            res2 = await ag2.run("测试")
+            assert isinstance(res2, str) and ERROR_CONTENT_REJECTED in res2
+            assert ag2.routes == ["primary_cfg"] and not stub_router.marked_success
+
+            # 3) 备用源仍拒审：不误标 secondary_cfg 成功
+            ag3 = _RefusalStubAgent(always_refuse=True)
+            res3 = await ag3.run("测试")
+            assert isinstance(res3, str) and ERROR_CONTENT_REJECTED in res3
+            assert ag3.routes == ["primary_cfg", "secondary_cfg"] and not stub_router.marked_success
+
+    asyncio.run(_exercise_refusal_fallback())
 
 
 def test_internal_handle_leak_gate_and_long_text_image_recovery(

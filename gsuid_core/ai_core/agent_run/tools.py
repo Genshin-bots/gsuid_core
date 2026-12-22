@@ -184,7 +184,8 @@ async def recall_turn_seeds(
             lock.plugin,
             scan or route_text,
             scope,
-            hard=lock.explicit,
+            hard=False,
+            deep_recall=lock.explicit,
             user_pm=user_pm,
         )
     return TurnSeedRecall(found=found, seeds=seeds, lock=lock, scan_text=scan)

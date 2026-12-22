@@ -369,12 +369,15 @@ AI_CONFIG: Dict[str, GSC] = {
         "长文本呈现",
     ),
     "render_long_markdown_as_image": GsBoolConfig(
-        "长markdown整篇出图(呈现层兜底)",
-        "仅作**兜底**：主路径应委派 render_agent 出设计图。"
-        "开启后, 仍漏网的结构化长 markdown 先交给 render_agent 出图；"
-        "未启用出图或没交出图片时，才用 render_md_to_bytes。"
-        "默认关闭，避免主人格浅分析被渲成丑图。判定刻意保守。",
+        "超长文本强制转图片兜底",
+        "日常出图由 Agent 自主委派 render_agent；仅单轮文本达到硬上限字数时走本地确定性渲染防刷屏。",
         False,
+    ),
+    "markdown_image_hard_ceiling": GsIntConfig(
+        "超长文本强制转图片硬上限字数",
+        "单轮主通道回复达到该字数时触发本地 render_md_to_bytes 兜底转长图（默认 800 字）。",
+        800,
+        options=[600, 800, 1000, 1200, 1600, 2000],
     ),
     "ToolTuning": GsDivider(
         "工具检索装配调参",

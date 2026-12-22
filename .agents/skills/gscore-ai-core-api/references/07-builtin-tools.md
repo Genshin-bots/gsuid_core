@@ -467,6 +467,18 @@ async def list_agents_tool(
 ) -> str
 ```
 
+### `list_plugin_commands` — 查询已加载插件命令列表
+
+```python
+@ai_tools(category="common", capability_domain="机器人指令")
+async def list_plugin_commands(
+    ctx: RunContext[ToolContext],
+    keyword: str = "",             # 可选过滤词（支持空格/逗号多词 OR 匹配）；留空列出前 40 条
+) -> str
+```
+
+与自主行动复用同一套命令扫描与格式化实现，仅返回普通成员可见的插件触发器。
+
 ### `stop_agent_tool` — 停止指定的持久化Agent
 
 ```python
@@ -579,14 +591,20 @@ async def render_chart_spec(
 
 框架内置仅保留时间原语（供能力代理在 `tool_names` 中显式声明）；旧内置沙盒文件、脚本与插件开发工具已移除，改由 `GsCoder` 插件提供。
 
-### `_get_current_date` — 获取当前日期时间
+### `_get_current_date` — 获取当前日期时间与跨时区换算
 
 ```python
 @ai_tools(code_callable=True)
 async def _get_current_date(
-    format: Optional[str] = None,  # 可选日期格式字符串
+    format: Optional[str] = None,        # 可选日期格式字符串
+    timezone: Optional[str] = None,      # 可选目标时区（UTC/PST/PDT/EST/EDT/BJT/CST/JST 或 IANA 名）
+    base_time: Optional[str] = None,     # 可选基准时间（支持 ISO 或末尾带时区缩写如 "2026-12-19 16:00 PST"）
+    offset_hours: float = 0.0,           # 可选小时偏移（±876000 内）
+    from_timezone: Optional[str] = None, # 可选源时区（base_time 无偏移/缩写时生效，默认本机展示时区）
 ) -> str
 ```
+
+注：`CST` 按中国标准时间（UTC+8）解释，美中时区请传 `America/Chicago`。
 
 ---
 

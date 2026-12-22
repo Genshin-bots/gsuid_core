@@ -11,6 +11,8 @@
 from enum import Enum
 from typing import Dict, Tuple, Optional
 
+from gsuid_core.ai_core.persona.settings import DEFAULT_MASTER_TITLE
+
 
 class Zone(str, Enum):
     """六档关系温度，覆盖 FAVOR_FLOOR..FAVOR_CEIL 全区间。"""
@@ -117,7 +119,7 @@ def level_name_of(score: Optional[int]) -> str:
     return zone_level_name(zone_of(score))
 
 
-def render_relationship_line(score: Optional[int], is_master: bool) -> str:
+def render_relationship_line(score: Optional[int], is_master: bool, *, master_title: str = DEFAULT_MASTER_TITLE) -> str:
     """关系行的唯一渲染点。
 
     主人身份是**权限正交**的：单独一句写权限，zone 仍按真实分数走，不再伪造 95 分。
@@ -128,5 +130,5 @@ def render_relationship_line(score: Optional[int], is_master: bool) -> str:
     else:
         base = zone_line(zone_of(score))
     if is_master:
-        return f"当前对话者是我的主人（最高权限）。关系温度：{base}。"
+        return f"当前对话者是我的{master_title}（最高权限）。关系温度：{base}。"
     return f"当前对话者：{base}。"

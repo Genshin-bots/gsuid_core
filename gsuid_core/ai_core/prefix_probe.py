@@ -18,11 +18,17 @@ from pydantic_ai.messages import (
     ModelResponse,
     ToolReturnPart,
     UserPromptPart,
+    SystemPromptPart,
+    ModelSettingsDeltaPart,
 )
 
 from gsuid_core.ai_core.control.lines import (
+    MSG_SECTION_MARK,
     SYSTEM_ECHO_PREFIXES,
     CONTROL_ENVELOPE_PREFIX,
+    DYNAMIC_USER_CONTEXT_MARKERS,
+    LEAN_USER_CORE_SKIP_PREFIXES,
+    LEAN_USER_BLOCK_START_PREFIXES,
 )
 
 PrefixBreakReason = Literal[
@@ -72,10 +78,17 @@ def tools_diff(prev: Sequence[str], curr: Sequence[str]) -> dict[str, list[str]]
 
 
 def _part_payload(part: object) -> str:
+    if isinstance(part, ModelSettingsDeltaPart):
+        return ""
+    if isinstance(part, SystemPromptPart):
+        return f"sys:{part.content}"
     if isinstance(part, UserPromptPart):
         content = part.content
         if isinstance(content, str):
             return f"user:{content}"
+        if isinstance(content, Sequence):
+            rendered = "\n".join(item if isinstance(item, str) else f"<{type(item).__name__}>" for item in content)
+            return f"user:{rendered}"
         return f"user:{str(content)[:200]}"
     if type(part) is ToolReturnPart:
         body = part.content if isinstance(part.content, str) else str(part.content)
@@ -85,15 +98,19 @@ def _part_payload(part: object) -> str:
     return f"{type(part).__name__}:{str(part)[:200]}"
 
 
+def _join_part_payloads(parts: Sequence[object]) -> str:
+    return "|".join(seg for seg in (_part_payload(p) for p in parts) if seg)
+
+
 def hash_history_messages(messages: Sequence[ModelMessage], limit: int = 32) -> List[str]:
     """头 N 条消息的稳定 hash 链（只看内容，不看对象 id）。"""
     out: List[str] = []
     for msg in messages[:limit]:
         if isinstance(msg, ModelRequest):
-            blob = "|".join(_part_payload(p) for p in msg.parts)
+            blob = _join_part_payloads(msg.parts)
             kind = "req"
         elif isinstance(msg, ModelResponse):
-            blob = "|".join(_part_payload(p) for p in msg.parts)
+            blob = _join_part_payloads(msg.parts)
             kind = "resp"
         else:
             blob = str(msg)[:400]
@@ -102,19 +119,59 @@ def hash_history_messages(messages: Sequence[ModelMessage], limit: int = 32) -> 
     return out
 
 
+def _strip_identical_leading_non_user(prev_payload: str, curr_payload: str) -> tuple[str, str]:
+    """剥掉两侧完全一致的前置非 user 片段（如 pos=0 的 SystemPromptPart）。"""
+    if prev_payload.startswith("user:") and curr_payload.startswith("user:"):
+        return prev_payload, curr_payload
+    prev_idx = prev_payload.find("|user:")
+    curr_idx = curr_payload.find("|user:")
+    if prev_idx > 0 and prev_idx == curr_idx and prev_payload[:prev_idx] == curr_payload[:curr_idx]:
+        return prev_payload[prev_idx + 1 :], curr_payload[curr_idx + 1 :]
+    return prev_payload, curr_payload
+
+
+def _non_dynamic_core_lines(text: str) -> list[str]:
+    """剥掉已知动态块与框线行，保留实际用户消息行（含 [群消息 #N]）以防掩盖真实改动。"""
+    kept: list[str] = []
+    in_dynamic_block = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            in_dynamic_block = False
+            continue
+        if line.startswith(LEAN_USER_BLOCK_START_PREFIXES):
+            in_dynamic_block = True
+            continue
+        if line.startswith(MSG_SECTION_MARK):
+            in_dynamic_block = False
+            continue
+        if in_dynamic_block:
+            continue
+        if line.startswith(LEAN_USER_CORE_SKIP_PREFIXES):
+            continue
+        kept.append(line)
+    return kept
+
+
 def _looks_like_lean_vs_full(prev_payload: str, curr_payload: str) -> bool:
-    """上一轮 full user（含动态块）被换成 lean 时，两边都是 user: 前缀且一边明显更短。"""
-    if not prev_payload.startswith("user:") or not curr_payload.startswith("user:"):
+    """上一轮 full user（含动态块/时间尾行）被精简为 lean 时返回 True。"""
+    p_raw, c_raw = _strip_identical_leading_non_user(prev_payload, curr_payload)
+    if not p_raw.startswith("user:") or not c_raw.startswith("user:"):
         return False
-    a, b = prev_payload[5:], curr_payload[5:]
-    if a == b:
+    prev_u, curr_u = p_raw[5:], c_raw[5:]
+    if prev_u == curr_u or len(curr_u) >= len(prev_u):
         return False
-    shorter, longer = (a, b) if len(a) < len(b) else (b, a)
-    if len(longer) < 80:
+    if "|tool_return:" in prev_u or "|tool_return:" in curr_u:
         return False
-    return len(shorter) * 2 < len(longer) and (
-        "[历史对话]" in longer or "[长期记忆" in longer or "【当前群聊语境】" in longer
-    )
+    if prev_u.startswith(curr_u):
+        tail = prev_u[len(curr_u) :]
+        if any(m in tail for m in DYNAMIC_USER_CONTEXT_MARKERS):
+            return True
+    if not any(m in prev_u for m in DYNAMIC_USER_CONTEXT_MARKERS):
+        return False
+    curr_core = _non_dynamic_core_lines(curr_u)
+    prev_core = _non_dynamic_core_lines(prev_u)
+    return bool(curr_core) and curr_core == prev_core
 
 
 _EPHEMERAL_NUDGE_SEGMENTS: tuple[str, ...] = tuple(
@@ -186,9 +243,9 @@ def history_payloads(messages: Sequence[ModelMessage], limit: int = 32) -> List[
     out: List[str] = []
     for msg in messages[:limit]:
         if isinstance(msg, ModelRequest):
-            out.append("|".join(_part_payload(p) for p in msg.parts))
+            out.append(_join_part_payloads(msg.parts))
         elif isinstance(msg, ModelResponse):
-            out.append("|".join(_part_payload(p) for p in msg.parts))
+            out.append(_join_part_payloads(msg.parts))
         else:
             out.append(str(msg)[:400])
     return out

@@ -21,7 +21,6 @@ _FRAGMENT_MAX = 10
 
 _NOISE_RE = re.compile(r"\[[^\]]*\]|【[^】]*】|<[^>]*>|@\S+")
 _HAN_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
-_HAN_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _CLAUSE_SPLIT_RE = re.compile(r"[，。！？!?；;：:…、,~～\s]+")
 _OPENING_LEAD_RE = re.compile(r"^([\u4e00-\u9fff]{1,2})(?:[…~～，,！!]+|\.{2,})")
 # 现代汉语高频虚词/代词/轻动词闭类表（不含任何角色口癖或业务词，AGENTS §1.9）
@@ -49,11 +48,6 @@ def _han_bigrams(text: str) -> set[str]:
     return grams
 
 
-def _han_content_unigrams(text: str) -> set[str]:
-    cleaned = _NOISE_RE.sub(" ", text)
-    return {ch for ch in _HAN_CHAR_RE.findall(cleaned) if ch not in _STOP_CHARS}
-
-
 def _fragment_around(clause: str, gram: str) -> str:
     if len(clause) <= _FRAGMENT_MAX:
         return clause
@@ -71,18 +65,12 @@ def _repeated_fragments(lines: Sequence[str], heard: Sequence[str]) -> list[str]
     if len(lines) < _MIN_PERSONA_LINES:
         return []
     counts: Counter[str] = Counter()
-    uni_counts: Counter[str] = Counter()
     for line in lines:
         counts.update(_han_bigrams(line))
-        uni_counts.update(_han_content_unigrams(line))
     heard_grams: set[str] = set()
-    heard_unis: set[str] = set()
     for text in heard:
         heard_grams |= _han_bigrams(text)
-        heard_unis |= _han_content_unigrams(text)
-    hot_bigrams = [g for g, n in counts.most_common() if n >= _MIN_REPEATS and g not in heard_grams]
-    hot_unis = [ch for ch, n in uni_counts.most_common() if n >= _MIN_REPEATS and ch not in heard_unis]
-    hot = hot_bigrams + hot_unis
+    hot = [g for g, n in counts.most_common() if n >= _MIN_REPEATS and g not in heard_grams]
     clauses = [c for line in reversed(lines) for c in _CLAUSE_SPLIT_RE.split(line) if c]
     picked: list[str] = []
     for gram in hot:

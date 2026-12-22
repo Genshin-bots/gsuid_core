@@ -53,6 +53,13 @@ class SkillNotFoundError(Exception):
     pass
 
 
+@pytest.fixture(autouse=True)
+def _isolate_web_search_provider_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    from gsuid_core.ai_core.web_search import search
+
+    monkeypatch.setattr(search, "_PROVIDER_FAILS", {})
+
+
 def _make_kanban_task(
     tid: str,
     *,
@@ -159,7 +166,7 @@ def _reset_delivery_rt(rid: str) -> None:
     ke._rt.delivered_roots.pop(rid, None)
 
 
-def test_tool_keywords_ranking_and_orchestration_prompt() -> None:
+def test_tool_keywords_ranking_and_orchestration_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     out = covers_from_trigger_keywords(("矩阵", "终焉矩阵", "矩阵叠兵", "jz", "sy"), ["已有覆盖"])
     assert out[0] == "已有覆盖" and "矩阵叠兵" in out and "终焉矩阵" in out
     assert "jz" not in out and "sy" not in out and "矩阵" not in out
@@ -231,6 +238,123 @@ def test_tool_keywords_ranking_and_orchestration_prompt() -> None:
     internal_tools = set(resolve_pack_tool_names([INTERNAL_DATA_PACK]))
     assert {"get_period_overview", "lookup_person_memory", "search_turns", "read_session"} <= internal_tools
 
+    # 别名软提权不硬丢跨能力域工具；深召回补齐目标插件且专用代理仅加权不丢弃
+    from pydantic_ai.tools import Tool
+
+    import gsuid_core.ai_core.rag.tools as rag_tools_mod
+    from gsuid_core.ai_core.persona.prompts import TOOL_ORCHESTRATION_CONSTRAINTS
+    from gsuid_core.ai_core.agent_node.models import AgentNode
+    from gsuid_core.ai_core.buildin_tools.dynamic_tool_discovery import _node_plugin_boost
+
+    async def _stub_alpha() -> str:
+        return "alpha"
+
+    async def _stub_beta() -> str:
+        return "beta"
+
+    t_alpha = Tool(_stub_alpha, name="alpha_panel")
+    t_beta = Tool(_stub_beta, name="beta_service")
+    plugin_map = {"alpha_panel": "PluginAlpha", "beta_service": "PluginBeta"}
+    thresholds: list[float | None] = []
+
+    async def _fake_search_tools(
+        *,
+        query: str,
+        limit: int = 10,
+        threshold: float | None = None,
+        exclude_names: set[str] | None = None,
+        scope: object = None,
+        user_pm: int | None = None,
+    ) -> list[Tool[object]]:
+        _ = (query, limit, scope, user_pm)
+        thresholds.append(threshold)
+        excluded = exclude_names or set()
+        return [t for t in (t_alpha, t_beta) if t.name not in excluded]
+
+    monkeypatch.setattr(rag_tools_mod, "_tool_plugin", lambda name: plugin_map[name] if name in plugin_map else "")
+    monkeypatch.setattr(rag_tools_mod, "search_tools", _fake_search_tools)
+
+    soft_kept = asyncio.run(
+        rag_tools_mod.align_seeds_to_context_plugin([t_beta], "PluginAlpha", "跨能力需求", hard=False, deep_recall=True)
+    )
+    assert [t.name for t in soft_kept] == ["beta_service", "alpha_panel"]
+    assert thresholds == [0.0]
+
+    hard_kept = asyncio.run(
+        rag_tools_mod.align_seeds_to_context_plugin([t_beta], "PluginAlpha", "显式硬收敛", hard=True)
+    )
+    assert [t.name for t in hard_kept] == ["alpha_panel"]
+
+    fake_nodes = {
+        "alpha_agent": AgentNode(node_id="alpha_agent", display_name="Alpha", prompt="alpha", plugin="PluginAlpha"),
+        "beta_agent": AgentNode(node_id="beta_agent", display_name="Beta", prompt="beta", plugin="PluginBeta"),
+    }
+    monkeypatch.setattr(
+        "gsuid_core.ai_core.agent_node.get_node",
+        lambda nid: fake_nodes[nid] if nid in fake_nodes else None,
+    )
+    assert _node_plugin_boost("alpha_agent", "PluginAlpha") == 500.0
+    assert _node_plugin_boost("beta_agent", "PluginAlpha") == 0.0
+    # 跨插件专用代理不得阻止候选插件折叠工具补位：走真实 find_tools 边界验证
+    from gsuid_core.ai_core import register as reg_mod
+    from gsuid_core.ai_core.entity_index import ALIAS_PLUGIN_EXTRA_KEY, ALIAS_PLUGIN_EXPLICIT_EXTRA_KEY
+    from gsuid_core.ai_core.buildin_tools import dynamic_tool_discovery as dtd_mod
+
+    tb_alpha_fold = reg_mod.ToolBase(
+        name="alpha_panel",
+        tool=t_alpha,
+        description="查询 Alpha 面板",
+        covers=["Alpha 面板"],
+        category="common",
+        plugin="PluginAlpha",
+        hide_from_main=True,
+    )
+
+    async def _fake_search_by_domain(*_a: object, **_kw: object) -> list[Tool[object]]:
+        return [t_alpha]
+
+    with monkeypatch.context() as mp_ft:
+        mp_ft.setattr(dtd_mod, "search_tools_by_domain", _fake_search_by_domain)
+        mp_ft.setattr(reg_mod, "find_tool_base", lambda name: tb_alpha_fold if name == "alpha_panel" else None)
+        mp_ft.setattr(
+            "gsuid_core.ai_core.agent_node.registry.owning_nodes_of_tools",
+            lambda _names: {},
+        )
+        mp_ft.setattr(dtd_mod, "nodes_with_keyword_hit", lambda _need: ["beta_agent"])
+        mp_ft.setattr(dtd_mod, "agent_is_dedicated", lambda nid: nid == "beta_agent")
+        mp_ft.setattr(dtd_mod, "_node_on_topic", lambda _need, _nid: True)
+        mp_ft.setattr(dtd_mod, "_pick_locked_tools", lambda fnames, _plg, _rt: list(fnames))
+        mp_ft.setattr(dtd_mod, "_matched_capability_node_ids", lambda _need: asyncio.sleep(0, result=[]))
+        ft_ctx = make_run_ctx(
+            extra={ALIAS_PLUGIN_EXTRA_KEY: "PluginAlpha", ALIAS_PLUGIN_EXPLICIT_EXTRA_KEY: True},
+        )
+        ft_msg = asyncio.run(dtd_mod.find_tools(ft_ctx, need="跨能力需求"))
+        assert "alpha_panel" in ft_msg and "alpha_panel" in ft_ctx.deps.alias_callable_tools
+    assert "委派子代理只传用户原始目标" in TOOL_ORCHESTRATION_CONSTRAINTS
+    assert "歧义时先简短问清" in TOOL_ORCHESTRATION_CONSTRAINTS
+
+    # find_tools 累计去重与熔断提示分流（区分「连续无新工具」与「次数触顶」）
+    from gsuid_core.ai_core.control.lines import FIND_TOOLS_CALL_CAP_NOTE, FIND_TOOLS_EXHAUSTED_NOTE
+    from gsuid_core.ai_core.buildin_tools.dynamic_tool_discovery import (
+        _find_tools_exhausted,
+        _find_tools_stop_note,
+        _record_find_tools_round,
+    )
+
+    ft_extra: dict[str, object] = {}
+    assert _record_find_tools_round(ft_extra, ["tool_a"]) == (False, False)
+    assert _record_find_tools_round(ft_extra, ["tool_b"]) == (False, False)
+    # 交替复现已看过的 tool_a 仍计为无新工具，再空查一次触发 stale 熔断
+    assert _record_find_tools_round(ft_extra, ["tool_a"]) == (True, False)
+    assert _record_find_tools_round(ft_extra, []) == (True, True)
+    assert _find_tools_exhausted(ft_extra) is True
+    assert _find_tools_stop_note(ft_extra) == FIND_TOOLS_EXHAUSTED_NOTE
+
+    ft_cap: dict[str, object] = {}
+    for i in range(5):
+        _record_find_tools_round(ft_cap, [f"tool_{i}"])
+    assert _find_tools_stop_note(ft_cap) == FIND_TOOLS_CALL_CAP_NOTE
+
 
 def test_tool_error_formatting_and_arg_canonicalization() -> None:
     msg = format_tool_execute_error("read_skill_resource", SkillNotFoundError("Skill 'data-analysis' not found."))
@@ -287,6 +411,30 @@ def test_tool_error_formatting_and_arg_canonicalization() -> None:
         and p_xml_item.args_as_dict()["arguments_json"] == "<item>甲</item><item>乙</item>"
     )
 
+    # 跨时区确定性换算：支持源时区、行内时区缩写与极端偏移保护
+    from gsuid_core.ai_core.buildin_tools.get_time import _get_current_date_impl
+
+    bjt_to_pst = asyncio.run(_get_current_date_impl(base_time="2026-12-19 13:40", from_timezone="BJT", timezone="PST"))
+    pst_to_bjt = asyncio.run(_get_current_date_impl(base_time="2026-12-19 16:00 PST", timezone="BJT"))
+    ampm_to_bjt = asyncio.run(_get_current_date_impl(base_time="2026-12-19 4:00 PM PST", timezone="BJT"))
+    from_tz_bjt = asyncio.run(_get_current_date_impl(base_time="2026-12-19 16:00", from_timezone="PST", timezone="BJT"))
+    overflow_msg = asyncio.run(_get_current_date_impl(base_time="2026-12-19 13:40", offset_hours=1e9))
+    nan_msg = asyncio.run(_get_current_date_impl(base_time="2026-12-19 13:40", offset_hours=float("nan")))
+    dst_shift = asyncio.run(
+        _get_current_date_impl(
+            base_time="2026-03-08 01:30",
+            from_timezone="America/New_York",
+            offset_hours=2.0,
+            timezone="America/New_York",
+        )
+    )
+    assert "2026年12月18日 21:40" in bjt_to_pst
+    assert "2026年12月20日 08:00" in pst_to_bjt and "2026年12月20日 08:00" in from_tz_bjt
+    assert "2026年12月20日 08:00" in ampm_to_bjt
+    assert "超出允许范围" in overflow_msg and "超出允许范围" in nan_msg
+    assert "2026年03月08日 04:30" in dst_shift
+    assert "未知时区" in asyncio.run(_get_current_date_impl(timezone="../etc"))
+
 
 def test_claims_inflight_and_autonomy_tool_assembly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for pos in (
@@ -330,6 +478,17 @@ def test_claims_inflight_and_autonomy_tool_assembly(tmp_path: Path, monkeypatch:
     assert "list_plugin_commands" in by_name and "run_bot_command" in by_name
     assert by_name["send_message_by_ai"].function is autonomy_send
     assert st.context is not None and st.context.extra[AUTONOMY_CALL_TOOL_GUARD_KEY] is True
+
+    # 多词 OR 命令过滤（list_plugin_commands 与 autonomy 共享单一实现）
+    from gsuid_core.ai_core.autonomy.tools import CommandHit, format_commands
+
+    hits = [
+        CommandHit("WeatherPlugin", "天气服务", "command", "天气", 6, 6, None),
+        CommandHit("RemindPlugin", "定时服务", "command", "定时提醒", 6, 6, None),
+        CommandHit("OtherPlugin", "杂项", "command", "摇号", 6, 6, None),
+    ]
+    multi = format_commands(hits, "天气 定时")
+    assert "WeatherPlugin" in multi and "RemindPlugin" in multi and "OtherPlugin" not in multi
 
 
 def test_render_chart_and_html_self_healing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1419,6 +1578,38 @@ def test_keenable_search_and_fetch_auth_and_error_contracts(
         if expect_urls is not None:
             assert [c.url for c in rec_err.calls] == expect_urls
 
+    # web_fetch JSON 校验与配置链顺序尊重（不越权抢先直连 local，失败后按链自然切换）
+    from gsuid_core.ai_core import web_fetch as wf_mod
+
+    assert wf_mod._looks_like_json_body(False, '{"ok": 1}') is True
+    assert wf_mod._looks_like_json_body(False, "[INFO] plain text line [done]") is False
+    seen_providers: list[str] = []
+
+    async def _fake_invoke(provider: str, url: str, timeout: object, max_length: object, max_md: object) -> str:
+        del url, timeout, max_length, max_md
+        seen_providers.append(provider)
+        return '{"status": "ok"}'
+
+    with monkeypatch.context() as mp_wf:
+        mp_wf.setattr(wf_mod, "_webfetch_lb_strategy", lambda: "error_switch")
+        mp_wf.setattr(wf_mod, "_invoke_fetch_provider", _fake_invoke)
+        mp_wf.setattr(wf_mod, "_build_fetch_chain", lambda: ["Jina", "local"])
+        seen_providers.clear()
+        asyncio.run(wf_mod.fetch_webpage_as_markdown("https://example.com/api/items#top"))
+        assert seen_providers == ["Jina"]
+
+        async def _jina_rejects(provider: str, url: str, timeout: object, max_length: object, max_md: object) -> str:
+            del url, timeout, max_length, max_md
+            seen_providers.append(provider)
+            if provider == "Jina":
+                raise ValueError("unsupported json")
+            return '{"status": "ok"}'
+
+        mp_wf.setattr(wf_mod, "_invoke_fetch_provider", _jina_rejects)
+        seen_providers.clear()
+        assert asyncio.run(wf_mod.fetch_webpage_as_markdown("https://example.com/api/items.json")) == '{"status": "ok"}'
+        assert seen_providers == ["Jina", "local"]
+
 
 def test_parallel_web_search_maps_results_and_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
     import httpx
@@ -1531,6 +1722,7 @@ def test_parallel_web_search_maps_results_and_falls_back(monkeypatch: pytest.Mon
         (ClientError("client rejected response"), False),
     ]
     for outcome, disable_first_eg in fallback_cases:
+        monkeypatch.setattr(search, "_PROVIDER_FAILS", {})
         outcomes.append(outcome)
         if disable_first_eg:
             with monkeypatch.context() as group_errors:

@@ -79,6 +79,20 @@ async def reset_eval_side_effects(fixture_speakers: Sequence[str] = ()) -> dict[
         n_scope += len(scopes) if isinstance(scopes, list) else 0
         if "deleted_episodes" in raw:
             n_ep += int(raw["deleted_episodes"])
+    for spk in {str(s).strip() for s in fixture_speakers if str(s).strip()}:
+        # 严守隔离边界：仅清 eval_ 群下及 eval_ 前缀说话人记忆，绝不误删生产 user_global / 生产群记忆。
+        speaker_scopes: list[tuple[str | None, str | None]] = [(None, f"user_in_group:{spk}@eval_")]
+        if spk.startswith("eval_"):
+            speaker_scopes.append((f"user_global:{spk}", None))
+        for skey, spat in speaker_scopes:
+            cleared = await clear_memories_for_scope_async(scope_key=skey, scope_pattern=spat)
+            raw = cleared["data"] if "data" in cleared else None
+            if not isinstance(raw, dict):
+                continue
+            scopes = raw["affected_scope_keys"] if "affected_scope_keys" in raw else []
+            n_scope += len(scopes) if isinstance(scopes, list) else 0
+            if "deleted_episodes" in raw:
+                n_ep += int(raw["deleted_episodes"])
     return {
         "cancelled_schedules": n_sched,
         "cleared_favorability": n_fav,

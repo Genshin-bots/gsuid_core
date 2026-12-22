@@ -260,8 +260,11 @@ from gsuid_core.ai_core.planning.tool_output_tools import (
     list_persisted_outputs,
 )
 
-# 控制面工具 - 查在途委派（非用户可见通道）
-from gsuid_core.ai_core.buildin_tools.control_tools import check_delegation
+# 控制面工具 - 查在途委派与插件指令列表（非用户可见通道）
+from gsuid_core.ai_core.buildin_tools.control_tools import (
+    check_delegation,
+    list_plugin_commands,
+)
 from gsuid_core.ai_core.buildin_tools.memory_period import (
     get_period_overview,
 )
@@ -363,6 +366,7 @@ __all__ = [
     "create_subagent",
     # 控制面工具
     "check_delegation",
+    "list_plugin_commands",
     # 自我信息工具
     "get_self_persona_info",
     "get_self_info",

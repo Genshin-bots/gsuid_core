@@ -45,7 +45,6 @@ from gsuid_core.ai_core.delivery_present import (
     _try_render_markdown_image,
     _split_speech_and_artifacts,
     _should_render_markdown_image,
-    _try_present_via_render_agent,
     _resolve_and_deliver_leaked_handles,
 )
 from gsuid_core.ai_core.control.angle_guard import (
@@ -575,11 +574,12 @@ async def send_chat_result(
                 )
 
     try:
+        # 呈现层只做超硬上限本地确定性转图兜底，不暗中拉起 render_agent；出图由 Agent 自主决定。
         if not _ooc_replaced and _should_render_markdown_image(md_source):
-            if await _try_present_via_render_agent(md_source, bot, ev, extra_metadata):
-                await _send_trailing_artifacts()
-                return True
             if await _try_render_markdown_image(md_source, bot, extra_metadata):
+                _audit_img = _outbound_auditor(ev) if audit_outbound else None
+                if _audit_img is not None:
+                    _audit_img("[hard_ceiling_markdown_image]", 1, 1)
                 await _send_trailing_artifacts()
                 return True
 

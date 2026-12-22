@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.persona.settings import DEFAULT_MASTER_TITLE, get_master_title
 from gsuid_core.ai_core.relationship.zones import Zone, zone_of, zone_voice, render_relationship_line
 
 if TYPE_CHECKING:
@@ -56,14 +57,19 @@ class RelationshipView:
 
 
 def view_from_score(
-    score: Optional[int], is_master: bool, *, vibe: str = "", callbacks: tuple[str, ...] = ()
+    score: Optional[int],
+    is_master: bool,
+    *,
+    vibe: str = "",
+    callbacks: tuple[str, ...] = (),
+    master_title: str = DEFAULT_MASTER_TITLE,
 ) -> RelationshipView:
     """纯函数：分数 + 主人身份 → View。评测夹具直接用它注入，不必写 SQL。"""
     effective = 0 if score is None else score
     return RelationshipView(
         score=effective,
         zone=zone_of(effective),
-        line=render_relationship_line(score, is_master),
+        line=render_relationship_line(score, is_master, master_title=master_title),
         is_master=is_master,
         scored=score is not None,
         vibe=vibe,
@@ -159,6 +165,13 @@ async def collect_priority_speakers(
     return priority
 
 
+def master_title_for(persona_name: str, is_master: bool) -> str:
+    """解析主人称谓；非主人或无人格时退回默认。"""
+    if not is_master or not persona_name:
+        return DEFAULT_MASTER_TITLE
+    return get_master_title(persona_name)
+
+
 async def fetch_relationship(user_id: str, bot_id: str, persona_name: str = "") -> RelationshipView:
     """读关系温度（外部存储，非模型推断）。失败降级为「未打分」View，不抛。
 
@@ -168,6 +181,7 @@ async def fetch_relationship(user_id: str, bot_id: str, persona_name: str = "") 
     from gsuid_core.ai_core.utils import _is_master_user
 
     is_master = _is_master_user(str(user_id))
+    master_title = master_title_for(persona_name, is_master)
     score: Optional[int] = None
     try:
         from gsuid_core.ai_core.database.models import UserFavorability
@@ -180,7 +194,8 @@ async def fetch_relationship(user_id: str, bot_id: str, persona_name: str = "") 
                 is_master,
                 vibe=record.interaction_vibe or "",
                 callbacks=tuple(record.shared_callbacks_list),
+                master_title=master_title,
             )
     except Exception as e:
         logger.debug(t("log.ai.relationship_fetch_degraded", e=e))
-    return view_from_score(score, is_master)
+    return view_from_score(score, is_master, master_title=master_title)

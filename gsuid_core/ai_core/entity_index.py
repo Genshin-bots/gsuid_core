@@ -31,9 +31,9 @@ from gsuid_core.logger import logger
 # CJK surface 至少 2 字、ASCII surface 至少 3 字才允许入索引（见模块 docstring）。
 _MIN_CJK_LEN: int = 2
 _MIN_ASCII_LEN: int = 3
-# 当前句或最近对白指向的唯一插件。是否硬锁看 ALIAS_PLUGIN_EXPLICIT_EXTRA_KEY。
+# 当前句或最近对白命中的唯一候选插件，用于召回加权与深召回补齐（不硬丢别家能力域）。
 ALIAS_PLUGIN_EXTRA_KEY = "alias_context_plugin"
-# 锁的来源：True=当前句点名（丢别家插件）；False=背景猜测（软锁，只补不丢）。
+# 候选来源：True=当前句点名（允许深召回补齐）；False=背景线索（正常阈值补齐）。
 ALIAS_PLUGIN_EXPLICIT_EXTRA_KEY = "alias_context_plugin_explicit"
 # 锁定时的用户原话。深召回用它，不用模型改写后的 need。
 ALIAS_ROUTE_TEXT_KEY = "alias_route_text"
@@ -231,34 +231,60 @@ def find_entities_in_text(text: str, max_hits: int = 8) -> List[EntityRef]:
     return hits
 
 
+def _format_ambiguous_entry(ref: EntityRef) -> str:
+    """将多插件重名候选拼为「surface→PluginA(正式名) / PluginB(正式名)」参考项。"""
+    candidates: List[str] = []
+    for plugin in ref.plugins[:4]:
+        canons = list(
+            dict.fromkeys(
+                canon
+                for owner, canon in ref.bindings
+                if owner == plugin and canon and _normalize_surface(canon) != ref.surface
+            )
+        )
+        if canons:
+            candidates.append(f"{plugin}({'/'.join(canons[:2])})")
+        else:
+            candidates.append(plugin)
+    return f"{ref.surface}→{' / '.join(candidates)}"
+
+
 def format_alias_bindings(text: str, *, limit: int = 6) -> str:
-    """无歧义别名写成 user 侧硬事实。插件名来自注册表，框架不写游戏词。"""
-    parts: List[str] = []
-    seen: set[str] = set()
+    """将本地插件词表命中（单归属参考 + 多插件重名候选）写成 user 侧参考行。"""
+    single_parts: List[str] = []
+    ambiguous_parts: List[str] = []
+    seen_single: set[str] = set()
+    seen_ambiguous: set[str] = set()
     for ref in find_entities_in_text(text, max_hits=limit):
-        if ref.is_ambiguous or not ref.plugins:
+        if not ref.plugins:
+            continue
+        if ref.is_ambiguous:
+            if ref.surface in seen_ambiguous:
+                continue
+            seen_ambiguous.add(ref.surface)
+            ambiguous_parts.append(_format_ambiguous_entry(ref))
             continue
         plugin = ref.plugins[0]
         surface = ref.surface
         canon = ref.canonicals[0] if ref.canonicals else surface
         key = f"{surface}\t{canon}\t{plugin}"
-        if key in seen:
+        if key in seen_single:
             continue
-        seen.add(key)
+        seen_single.add(key)
         if surface != canon:
-            parts.append(f"{surface}→{canon}→{plugin}")
+            single_parts.append(f"{surface}→{canon}→{plugin}")
         else:
-            parts.append(f"{surface}→{plugin}")
-    if not parts:
+            single_parts.append(f"{surface}→{plugin}")
+    if not single_parts and not ambiguous_parts:
         return ""
     from gsuid_core.ai_core.control.lines import alias_binding_line
 
-    return alias_binding_line("；".join(parts))
+    return alias_binding_line("；".join(single_parts), ambiguous="；".join(ambiguous_parts))
 
 
 @dataclass(frozen=True)
 class PluginLock:
-    """插件锁：plugin 非空才生效；explicit=True 表示当前句点名（硬锁）。"""
+    """候选插件线索：plugin 非空生效；explicit=True 表示当前句显式命中（可深召回补齐）。"""
 
     plugin: str
     explicit: bool

@@ -119,7 +119,7 @@ def test_chat_style_contract(tmp_path: Path) -> None:
     from gsuid_core.utils.plugins_config.gs_config import StringConfig
 
     spec = speech_shape_spec()
-    assert resolve_chat_style(None).bubbles == 2
+    assert resolve_chat_style(None).bubbles == 3
 
     def _mk_cfg(name: str, style: int, soft: int | None = None) -> StringConfig:
         soft_val = spec["soft_default"] if soft is None else soft
@@ -135,7 +135,7 @@ def test_chat_style_contract(tmp_path: Path) -> None:
     low_style = _style_from(_mk_cfg("low", spec["chat_style_min"]))
     mid_style = _style_from(_mk_cfg("mid", DEFAULT_CHAT_STYLE))
     high_style = _style_from(_mk_cfg("high", spec["chat_style_max"]))
-    assert low_style.bubbles == 1 and mid_style.bubbles == 2 and high_style.bubbles >= 3
+    assert low_style.bubbles == 1 and mid_style.bubbles == 3 and high_style.bubbles >= 3
 
     explicit_soft = spec["soft_default"] + 17
     override_style = _style_from(_mk_cfg("override", spec["chat_style_min"], soft=explicit_soft))
@@ -252,6 +252,25 @@ def test_send_chat_result_splitting_and_segments(monkeypatch: pytest.MonkeyPatch
         for batch in (cross_sent, pro_sent):
             assert len(batch) == 1 and isinstance(batch[0], list)
             assert all(seg.type != "reply" for seg in batch[0] if isinstance(seg, Message))
+
+    # 800 字硬上限本地转图兜底：低于上限不转图；800~1599 字以代码块为主仍保可复制纯文本
+    from gsuid_core.ai_core.delivery_present import _should_render_markdown_image
+    from gsuid_core.ai_core.configs.ai_config import ai_config
+
+    md_cfg = ai_config.get_config("render_long_markdown_as_image")
+    cap_cfg = ai_config.get_config("markdown_image_hard_ceiling")
+    old_md, old_cap = md_cfg.data, cap_cfg.data
+    md_cfg.data = True
+    cap_cfg.data = 800
+    try:
+        med = "## 标题\n\n" + ("中长科普解释正文测试内容。" * 40)
+        assert 400 <= len(med) < 800 and not _should_render_markdown_image(med)
+        code_doc = "示例：\n\n```python\n" + ("x = 1  # copyable code line\n" * 34) + "```\n\n完。"
+        assert 800 <= len(code_doc) < 1600 and not _should_render_markdown_image(code_doc)
+        wall = "## 一\n\n" + ("超长文档正文段落内容用于验证八百字硬上限兜底。" * 40)
+        assert len(wall) >= 800 and _should_render_markdown_image(wall)
+    finally:
+        md_cfg.data, cap_cfg.data = old_md, old_cap
 
 
 def test_event_link_seq_reply_and_at_self() -> None:

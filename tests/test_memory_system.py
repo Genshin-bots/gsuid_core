@@ -1529,6 +1529,8 @@ def test_read_chat_history_and_record_filtering() -> None:
     hm.add_message(ev_gb, role="user", content="群B闲聊", user_name="B")
     hm.add_message(ev_dm_b, role="user", content="用户B私聊绝密", user_name="B")
     assert "无权读取" in read_chat_history_text(hm, ev_gb, "group:group_a", query="秘密", is_master=True)
+    tail_view = read_chat_history_text(hm, ev_ga, "group:group_a", is_master=False)
+    assert "最新" in tail_view and "项目A秘密" in tail_view and "助手本轮已回应项目A" in tail_view
     assert "项目A秘密" in read_chat_history_text(hm, ev_dm_a, "group:group_a", query="项目A", is_master=False)
     uid_hit = read_chat_history_text(hm, ev_ga, "group:group_a", query="100000001", is_master=False)
     assert "项目A秘密" in uid_hit and "助手本轮已回应项目A" not in uid_hit

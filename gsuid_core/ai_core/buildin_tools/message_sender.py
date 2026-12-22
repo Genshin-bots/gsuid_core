@@ -198,7 +198,9 @@ async def send_message_by_ai(
     image_id: Optional[Union[List[str], str]] = None,
     file_ids: Optional[Union[List[str], str]] = None,
 ) -> str:
-    """发送图文/音视频/文件消息（纯文字直接回复正文，勿重复发已回执媒体，句柄禁臆造）。
+    """发送图文/音视频/文件消息（Chat 纯文字请直接写在最终回复正文里，勿用本工具发纯文字；句柄禁臆造）。
+
+    仅在附带媒体资源ID(img_/card_/chart_/aud_/fil_/res_/URL)、发给不同目标用户，或长任务前短应时调用。
 
     Args:
         ctx: 上下文
@@ -246,7 +248,7 @@ async def send_message_by_ai(
         return (
             f"⚠️ 本轮你已用 send_message_by_ai 主动发过 {PER_TURN_SEND_MESSAGE_LIMIT} 条了。"
             "它**不是常规回复通道**——接下来想对用户说的话，**直接作为你的回复正文输出**即可"
-            "（框架会自动发出，并自动处理换行分条 / 长文转图）。本轮请勿再调用本工具。"
+            "（框架会自动发出并处理换行分条；需长篇分节排卡时请委派对应能力代理）。本轮请勿再调用本工具。"
         )
 
     extra = tool_ctx.extra
@@ -628,8 +630,17 @@ async def send_message_by_ai(
                     _replied_uid = target_id or (str(ev.user_id) if ev is not None and ev.user_id else "")
                     _sent_uids = note_user_replied(tool_ctx.extra, _replied_uid)
                     _distinct_uids = {str(e.user_id) for e in tool_ctx.events_by_seq.values() if e.user_id}
-                    # 单说话人或合批全员均已收到工具直发后，主通道不再复述同一轮。
-                    if ev is not None and ev.user_id and target_id == str(ev.user_id):
+                    # 单说话人或合批全员收到实质正文直发后，主通道抑制复述；纯表情/媒体不算完结答复。
+                    from gsuid_core.ai_core.delivery import extract_pure_meme_query
+
+                    _is_pure_meme = extract_pure_meme_query(text) is not None
+                    if (
+                        not _is_pure_meme
+                        and text.strip()
+                        and ev is not None
+                        and ev.user_id
+                        and target_id == str(ev.user_id)
+                    ):
                         if len(_distinct_uids) <= 1 or _distinct_uids.issubset(_sent_uids):
                             tool_ctx.extra["direct_user_sent"] = True
                     _at_uid = None
@@ -796,6 +807,12 @@ async def send_message_by_ai(
             res_msg += f"（部分图片未发送：{'; '.join(failed_notes)}）"
         if file_failed_notes:
             res_msg += f"（部分文件未发送：{'; '.join(file_failed_notes)}）"
+        has_media = bool(success_img_ids or video_id or audio_id or success_file_names)
+        is_current_target = not user_id or (ev is not None and str(user_id) == str(ev.user_id))
+        if sent and has_media and is_current_target:
+            from gsuid_core.ai_core.control.lines import SEND_TOOL_SETTLE_NOTE
+
+            res_msg += SEND_TOOL_SETTLE_NOTE
         return res_msg
 
     except Exception as e:

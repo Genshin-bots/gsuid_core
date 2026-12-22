@@ -5,7 +5,7 @@
 当AI发现自己缺乏某个能力时，可以调用此工具来发现可用的工具。
 """
 
-from typing import Any, Sequence
+from typing import Sequence
 from dataclasses import replace
 
 from pydantic_ai import RunContext
@@ -16,7 +16,11 @@ from gsuid_core.logger import logger
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 from gsuid_core.ai_core.rag.tools import search_tools_by_domain
-from gsuid_core.ai_core.control.lines import FIND_TOOLS_GAP_NOTE
+from gsuid_core.ai_core.control.lines import (
+    FIND_TOOLS_GAP_NOTE,
+    FIND_TOOLS_CALL_CAP_NOTE,
+    FIND_TOOLS_EXHAUSTED_NOTE,
+)
 from gsuid_core.ai_core.buildin_tools.visibility import (
     mark_find_tools_recalled,
     exit_call_tool_direct_invoke,
@@ -34,6 +38,10 @@ from gsuid_core.ai_core.buildin_tools.find_tools_rank import (
 )
 
 FIND_TOOLS_LOADED_KEY = "find_tools_last_loaded"
+FIND_TOOLS_STALE_STREAK_KEY = "find_tools_stale_streak"
+FIND_TOOLS_CALL_COUNT_KEY = "find_tools_call_count"
+_MAX_FIND_TOOLS_STALE_STREAK = 2
+_MAX_FIND_TOOLS_CALLS_PER_RUN = 5
 
 
 def _registry_identity_names(need: str, rows: Sequence[tuple[str, str]]) -> list[str]:
@@ -117,14 +125,39 @@ def _prepend_tools(
     return out
 
 
-def _record_find_tools_round(extra: dict[str, Any], loaded: list[str]) -> bool:
-    """记下本轮暴露名。返回 True 表示相对上一轮没有新名字。"""
+def _extra_int(extra: dict[str, object], key: str) -> int:
+    raw = extra[key] if key in extra else 0
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else 0
+
+
+def _find_tools_stop_note(extra: dict[str, object]) -> str:
+    """按实际熔断原因返回对应止搜提示，区分「连续无新工具」与「次数触顶」。"""
+    if _extra_int(extra, FIND_TOOLS_STALE_STREAK_KEY) >= _MAX_FIND_TOOLS_STALE_STREAK:
+        return FIND_TOOLS_EXHAUSTED_NOTE
+    if _extra_int(extra, FIND_TOOLS_CALL_COUNT_KEY) >= _MAX_FIND_TOOLS_CALLS_PER_RUN:
+        return FIND_TOOLS_CALL_CAP_NOTE
+    return ""
+
+
+def _find_tools_exhausted(extra: dict[str, object]) -> bool:
+    """本轮 find_tools 连续无新工具或调用次数触顶时熔断，避免缺失能力空转烧 token。"""
+    return bool(_find_tools_stop_note(extra))
+
+
+def _record_find_tools_round(extra: dict[str, object], loaded: list[str]) -> tuple[bool, bool]:
+    """累计本轮已暴露工具并追踪空转连击，返回 (是否无新工具, 是否触达熔断上限)。"""
     from gsuid_core.ai_core.control.outbound_detectors import EXPOSED_TOOLS_EXTRA_KEY
 
-    had_prev = FIND_TOOLS_LOADED_KEY in extra
-    prev_raw = extra[FIND_TOOLS_LOADED_KEY] if had_prev else None
-    prev: set[str] = set(prev_raw) if isinstance(prev_raw, list) else set()
-    extra[FIND_TOOLS_LOADED_KEY] = list(loaded)
+    calls = _extra_int(extra, FIND_TOOLS_CALL_COUNT_KEY) + 1
+    extra[FIND_TOOLS_CALL_COUNT_KEY] = calls
+
+    prev_raw = extra[FIND_TOOLS_LOADED_KEY] if FIND_TOOLS_LOADED_KEY in extra else None
+    prev_list: list[str] = [n for n in prev_raw if isinstance(n, str)] if isinstance(prev_raw, list) else []
+    prev_seen = set(prev_list)
+
+    new_names = [n for n in loaded if n not in prev_seen]
+    extra[FIND_TOOLS_LOADED_KEY] = prev_list + new_names
+
     expose = [n for n in loaded if not n.startswith("agent:")]
     exposed_raw = extra[EXPOSED_TOOLS_EXTRA_KEY] if EXPOSED_TOOLS_EXTRA_KEY in extra else None
     if isinstance(exposed_raw, list):
@@ -133,9 +166,12 @@ def _record_find_tools_round(extra: dict[str, Any], loaded: list[str]) -> bool:
                 exposed_raw.append(n)
     else:
         extra[EXPOSED_TOOLS_EXTRA_KEY] = list(expose)
-    if not had_prev:
-        return False
-    return set(loaded) <= prev
+
+    stale = (not loaded) or (bool(prev_seen) and not new_names)
+    streak = (_extra_int(extra, FIND_TOOLS_STALE_STREAK_KEY) + 1) if stale else 0
+    extra[FIND_TOOLS_STALE_STREAK_KEY] = streak
+    exhausted = _find_tools_exhausted(extra)
+    return stale, exhausted
 
 
 def _node_hit(node_id: str, score: float) -> RankedHit | None:
@@ -148,15 +184,16 @@ def _node_hit(node_id: str, score: float) -> RankedHit | None:
     return RankedHit(name=node.node_id, label=when, score=score)
 
 
-def _node_plugin_ok(node_id: str, plugin: str) -> bool:
-    """锁定插件时，别的插件的代理不进回执。空插件名的通用节点保留。"""
+def _node_plugin_boost(node_id: str, plugin: str) -> float:
+    """别名命中单一插件时仅对同插件专用代理做排序加权，不丢弃跨能力域代理。"""
+    if not plugin:
+        return 0.0
     from gsuid_core.ai_core.agent_node import get_node
 
     node = get_node(node_id)
-    if node is None:
-        return False
-    owner = node.plugin
-    return owner == "" or owner == plugin
+    if node is not None and node.plugin == plugin:
+        return 500.0
+    return 0.0
 
 
 def _pick_locked_tools(fold_names: list[str], plugin: str, route: str) -> list[str]:
@@ -429,6 +466,10 @@ async def find_tools(
         need: 需求简述、工具名或插件名
     """
     try:
+        stop_note = _find_tools_stop_note(ctx.deps.extra)
+        if stop_note:
+            return stop_note
+
         from gsuid_core.ai_core.register import find_tool_base
         from gsuid_core.ai_core.rag.tools import effective_caller_pm, tool_allowed_for_user_pm
         from gsuid_core.ai_core.agent_node.registry import owning_nodes_of_tools
@@ -496,11 +537,11 @@ async def find_tools(
             _raw_plugin = ctx.deps.extra[ALIAS_PLUGIN_EXTRA_KEY]
             if isinstance(_raw_plugin, str):
                 _alias_plugin = _raw_plugin
-        _alias_hard = False
+        _alias_explicit = False
         if ALIAS_PLUGIN_EXPLICIT_EXTRA_KEY in ctx.deps.extra:
             _raw_explicit = ctx.deps.extra[ALIAS_PLUGIN_EXPLICIT_EXTRA_KEY]
             if isinstance(_raw_explicit, bool):
-                _alias_hard = _raw_explicit
+                _alias_explicit = _raw_explicit
         _route = need
         if ALIAS_ROUTE_TEXT_KEY in ctx.deps.extra:
             _raw_route = ctx.deps.extra[ALIAS_ROUTE_TEXT_KEY]
@@ -513,7 +554,8 @@ async def find_tools(
                 _alias_plugin,
                 _route,
                 ctx.deps.tool_scope,
-                hard=_alias_hard,
+                hard=False,
+                deep_recall=_alias_explicit,
                 user_pm=caller_pm,
             )
         if _scope is not None and not _scope.is_open:
@@ -565,10 +607,11 @@ async def find_tools(
             if not tool_def:
                 hidden_names.append(tool.name)
                 continue
+            tool_score = score + (200.0 if _alias_plugin and tb.plugin == _alias_plugin else 0.0)
             hit = RankedHit(
                 name=tool.name,
                 label=tool_brief(covers=covers, description=tb.description),
-                score=score,
+                score=tool_score,
             )
             # 已在通道核但被 visible_when 藏住时，仍要写进回执；通用档会被专用项丢掉。
             if tool.name == "read_video" or tool.name in identity_names:
@@ -602,9 +645,8 @@ async def find_tools(
                 continue
             if not _node_on_topic(need, node_id):
                 continue
-            if _alias_hard and _alias_plugin and not _node_plugin_ok(node_id, _alias_plugin):
-                continue
-            hit = _node_hit(node_id, float(2000 - idx))
+            boost = _node_plugin_boost(node_id, _alias_plugin)
+            hit = _node_hit(node_id, float(2000 - idx) + boost)
             if hit is not None:
                 dedicated_agents.append(hit)
 
@@ -613,13 +655,18 @@ async def find_tools(
                 continue
             if not _node_on_topic(need, node_id):
                 continue
-            if _alias_hard and _alias_plugin and not _node_plugin_ok(node_id, _alias_plugin):
-                continue
-            hit = _node_hit(node_id, float(1500 - idx))
+            boost = _node_plugin_boost(node_id, _alias_plugin)
+            hit = _node_hit(node_id, float(1500 - idx) + boost)
             if hit is not None:
                 dedicated_agents.append(hit)
 
-        if _alias_plugin and fold_names and not dedicated_agents:
+        has_alias_dedicated_agent = bool(_alias_plugin) and any(
+            _node_plugin_boost(h.name, _alias_plugin) > 0.0 for h in dedicated_agents
+        )
+        has_alias_dedicated_tool = bool(_alias_plugin) and any(
+            (tb_d := find_tool_base(h.name)) is not None and tb_d.plugin == _alias_plugin for h in dedicated_tools
+        )
+        if _alias_plugin and fold_names and not has_alias_dedicated_agent and not has_alias_dedicated_tool:
             folded_by_name = {tool.name: tool for tool in family_tools}
             for idx, name in enumerate(_pick_locked_tools(fold_names, _alias_plugin, _route)):
                 tb = find_tool_base(name)
@@ -677,8 +724,10 @@ async def find_tools(
         )
         if plan.is_empty():
             _record_capability_gap(need)
-            stale_empty = _record_find_tools_round(ctx.deps.extra, [])
-            miss = f"⚠️ 本次没有对口的专用能力（{need}）。可换更具体的能力描述重试，或委派通用调研。"
+            stale_empty, exhausted = _record_find_tools_round(ctx.deps.extra, [])
+            if exhausted:
+                return _find_tools_stop_note(ctx.deps.extra)
+            miss = f"⚠️ 本次没有对口的专用能力（{need}）。可换一个确切方向试一次；若仍无命中说明本地未提供，勿反复重搜。"
             if stale_empty:
                 return f"{miss}\n{FIND_TOOLS_GAP_NOTE}"
             return miss
@@ -688,7 +737,7 @@ async def find_tools(
             if lname in _TIMELINE_RECALL_TOOLS:
                 mark_find_tools_recalled(ctx.deps, lname)
         ctx.deps.dynamic_tool_names.update(loaded_names)
-        stale = _record_find_tools_round(ctx.deps.extra, plan.fingerprint())
+        stale, exhausted = _record_find_tools_round(ctx.deps.extra, plan.fingerprint())
         logger.info(
             t(
                 "log.ai.find_tools_dynamically_requirement_load",
@@ -706,6 +755,8 @@ async def find_tools(
             if ltb is not None:
                 schemas[lname] = format_compact_tool_schema(ltb)
         msg = format_find_tools_plan(plan, schemas=schemas)
+        if exhausted:
+            return f"{msg}\n{_find_tools_stop_note(ctx.deps.extra)}"
         if stale:
             return f"{msg}\n{FIND_TOOLS_GAP_NOTE}"
         return msg

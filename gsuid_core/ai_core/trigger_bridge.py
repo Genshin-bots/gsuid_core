@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Tuple, Union, Literal, Optional, Protocol, T
 from pydantic_ai import RunContext
 from pydantic_ai.tools import Tool
 
-from gsuid_core.bot import Bot
+from gsuid_core.bot import Bot, _Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event, Message
@@ -424,8 +424,8 @@ def _register_trigger_as_ai_tool(
         async def _call_with_ctx(run_ctx: RunContext[ToolContext]) -> str:
             real_bot = run_ctx.deps.bot
             ev = run_ctx.deps.ev
-            assert real_bot is not None, "触发器 AI 工具调用时 bot 不能为 None"
-            assert ev is not None, "触发器 AI 工具调用时 ev 不能为 None"
+            if ev is None:
+                return "❌ 触发器 AI 工具调用缺少会话事件上下文"
 
             chosen_command, effective_text, cmd_err = _resolve_command_and_text(command, text)
             if cmd_err:
@@ -465,8 +465,9 @@ def _register_trigger_as_ai_tool(
                     fake_ev.regex_group = ()
                     fake_ev.command = effective_text
 
+            effective_bot: Bot = real_bot if real_bot is not None else Bot(_Bot(fake_ev.bot_id or "Bot"), fake_ev)
             try:
-                out = await run_trigger_via_mockbot(real_bot, fake_ev, func, run_ctx.deps.extra)
+                out = await run_trigger_via_mockbot(effective_bot, fake_ev, func, run_ctx.deps.extra)
             except Exception as e:
                 logger.exception(t("log.ai.trigger_ai_primary_keyword_fail", primary_keyword=chosen_command, e=e))
                 return f"❌ 执行命令 [{chosen_command}] 时发生错误: {e}。请尝试其他方式或检查输入参数。"

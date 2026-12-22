@@ -91,6 +91,7 @@
   "log.agent.persona_declare_dynamic_capability": "[GsCoreAIAgent] persona「{p0}」未声明 dynamic 能力族，按静态 packs+白名单装配 {p1} 个工具",
   "log.agent.prefix_tools_removed": "[GsCoreAIAgent] 本轮工具名前缀 removed={names}",
   "log.agent.process_video": "[GsCoreAIAgent] 视频{p0} 处理失败: {e}",
+  "log.agent.content_refusal_fallback_retry": "[GsCoreAIAgent] 上游内容审核拒答，尝试单次降级至备用源 {secondary}: {r}",
   "log.agent.provider_level_inner_retries": "[GsCoreAIAgent] provider 级故障(内层重试耗尽)，换路重试: {r}",
   "log.agent.provider_level_switching_route": "[GsCoreAIAgent] provider 级故障，换路重试: {e}",
   "log.agent.provider_routing_task_level": "[GsCoreAIAgent] provider 路由: task_level={task_level}, primary={primary}, secondary={secondary}",

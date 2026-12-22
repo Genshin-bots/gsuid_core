@@ -112,8 +112,7 @@ MIN_INTERVAL_SECONDS = 300        # 循环最小间隔 5 分钟
 
 ### 执行器与重启恢复
 
-`execute_scheduled_task(task_id)`：读 DB → 建 Event → `get_ai_session(ev)` 加载 persona →
-`session.run()` 执行 → 按类型更新状态（循环则 +`current_executions`、重算 `next_run_time`、
+`execute_scheduled_task(task_id)`：读 DB → 建 Event → 派中性子代理 `ScheduledTask_Exec`（`max_iterations=16`、`wall_clock_budget=180s`，接入 `ToolCircuitBreaker` 连错按工具名硬熔断并保留 `state_*` 通道）执行 → 按类型更新状态（循环则 +`current_executions`、重算 `next_run_time`、
 重注册）→ 记 `record_trigger("scheduled")` → 推送结果（出站正文不附带内部 `task_id` 尾注，
 `task_id` 留存在 `extra_metadata`（`source_label` / `trigger_reason`）与主会话同步历史；
 群内 `once` 任务若正文中没有可解析的 `<@数字ID>`，前置称呼闸门与推送均自动以
@@ -248,9 +247,9 @@ APScheduler 任务 `ai_autonomy_tick`，每 5 分钟最多挑一个到期人格�
 预算允许、距上一行审计已过 `autonomy_interval_minutes`（15–720，默认 45）再乘 0.8–1.2。
 表是空的时，首次延迟 10–20 分钟。这些门没过不写审计行。底片是空的则写一行休息，不打模型。
 
-一轮四段：观察底片（好感达到 `autonomy_care_min_zone` 的用户，当前活跃 bot 域有发言或好感记录的主人始终留下；底片预算 3600 字，活跃弧与冷却话题排在群近况之前防截断；话题疲劳按子串或非虚词二字片段归并防换词绕过）
-→ 一次性 Agent（`create_by="Autonomy"`，工具表关闭，思考轮数用 `task_max_iterations`；调用 `read_chat_history` 读本轮 `allowed_groups` 时走群全量视角，不走私聊隐私过滤，底片外群仍拒读）
-→ 只认成功工具的事实 → 交付。没做成事、或动力是休息，只记审计。
+一轮四段：观察底片（好感达到 `autonomy_care_min_zone` 的用户，当前活跃 bot 域有发言或好感记录的主人始终留下；末条发言已为 Bot 自身的静默群自动跳过防独白；底片预算 3600 字，活跃弧与冷却话题排在群近况之前防截断；话题疲劳按子串或非虚词二字片段归并防换词绕过）
+→ 一次性 Agent（`create_by="Autonomy"`，白名单禁用 `create_subagent`，思考轮数上限 8 轮 / 180s 并接入 `ToolCircuitBreaker` 连错熔断；调用 `read_chat_history` 读本轮 `allowed_groups` 时走群全量视角，空查询默认返回近期尾窗，底片外群仍拒读）
+→ 只认成功工具的事实 → 交付与手账落盘（只要命中单群 pin 或单群步骤结构化参数，笔记回写 `group:{gid}` 且手账写入对应群分片，严禁落入全局 `self.md`；`journal/manager.py` 与 `cognition/facade.py` 在读与检两端均二次拦截 `self.md` 中指向他群的条目）。没做成事、或动力是休息，只记审计。
 
 交付三条：亲近或主人且对方没在说话，立刻把摘要发出去；熟人、配额满或对方正忙，挂到下次开口
 （4 小时，和定时任务的 300 秒合并槽分开）；自我探索只挂槽，不立刻发。模型点名的群或用户不在

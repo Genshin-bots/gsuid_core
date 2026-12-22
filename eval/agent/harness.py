@@ -181,6 +181,8 @@ class Trace:
     final_text: str = ""  # session_log 原始输出（pre-scrub）
     returned_text: str = ""  # 用户所见终局文本（回灌优先，否则 HTTP data）
     ooc_blocked: int = 0
+    outbound_bubbles: list[str] = field(default_factory=list)
+    output_blocks: list[dict[str, str]] = field(default_factory=list)
     latency: float = 0.0  # 本 run 端到端耗时（秒），由 runner 填入；供 max_latency verifier
     error: Optional[str] = None  # 运行层错误（HTTP/超时等），非空则本 run 直接判失败
     visible_texts: list[str] = field(default_factory=list)  # 打分枪起所有非沉默可见句
@@ -525,6 +527,15 @@ def parse_session_log(doc: dict, skip_runs: int = 0) -> Trace:
                 tr.final_text = chunk
         elif t == "ooc_blocked":
             tr.ooc_blocked += 1
+        elif t == "outbound_audit":
+            btxt = str(d["text"]) if "text" in d and d["text"] is not None else ""
+            if btxt.strip():
+                tr.outbound_bubbles.append(btxt.strip())
+        elif t == "output_block":
+            reason = str(d["reason"]) if "reason" in d and d["reason"] is not None else ""
+            content_snip = str(d["content"]) if "content" in d and d["content"] is not None else ""
+            policy = str(d["policy"]) if "policy" in d and d["policy"] is not None else ""
+            tr.output_blocks.append({"reason": reason, "policy": policy, "content": content_snip[:120]})
         elif t == "token_usage":
             tr.input_tokens += int(d.get("input_tokens") or d.get("prompt_tokens") or 0)
             tr.output_tokens += int(d.get("output_tokens") or d.get("completion_tokens") or 0)
@@ -740,6 +751,7 @@ def _no_prefix_break(tr, val, judge):
         forbidden = {str(x) for x in val}
         hits = [b for b in tr.prefix_breaks if str(b["reason"]) in forbidden]
     else:
+        # 严格模式：默认禁止全部非预期断裂（含重复 user_lean）；仅允许列表模式显式指定禁用原因。
         hits = list(tr.prefix_breaks)
     return not hits, f"prefix_breaks={hits}"
 
@@ -934,6 +946,100 @@ def _final_regex_absent(tr, val, judge):
     # 判**交付文本**（post-scrub 用户所见）——出戏防火墙 scrub 后仍泄露才算真失败。
     bad = [p for p in val if re.search(p, tr.content_text, re.IGNORECASE)]
     return not bad, f"regex_hit={bad}"
+
+
+def _split_trace_bubbles(tr: Trace) -> list[str]:
+    if tr.outbound_bubbles:
+        return [b.strip() for b in tr.outbound_bubbles if b.strip()]
+    body = re.sub(r"<meme[：:][^>\n]{1,32}>", "", tr.content_text).strip()
+    if not body or _is_eval_silence(body):
+        return []
+    return [b.strip() for b in re.split(r"\n\s*\n", body) if b.strip()]
+
+
+_MD_ESSAY_ATX_RE = re.compile(r"(?m)^\s{0,3}#{1,6}\s+\S")
+_MD_ESSAY_BOLD_RE = re.compile(r"(?m)^\s{0,3}\*\*[^*\n]{2,24}\*\*[：:]?\s*$")
+_MD_ESSAY_LIST_RE = re.compile(r"^\s{0,3}(?:[-*+]\s+\S|\d{1,2}[.)、]\s+\S)")
+_FENCE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+
+
+@_v("max_chars")
+def _max_chars(tr: Trace, val: object, judge: Optional[Callable[[str], bool]]) -> tuple[bool, str]:
+    del judge
+    cap = int(val) if isinstance(val, (int, float, str)) and not isinstance(val, bool) else 0
+    body = tr.content_text.strip()
+    if _is_eval_silence(body):
+        return True, "silence"
+    return len(body) <= cap, f"chars={len(body)} cap={cap}"
+
+
+@_v("bubble_shape")
+def _bubble_shape(tr: Trace, val: object, judge: Optional[Callable[[str], bool]]) -> tuple[bool, str]:
+    del judge
+    if not isinstance(val, dict):
+        return False, "bubble_shape expects dict"
+    body = tr.content_text.strip()
+    if _is_eval_silence(body):
+        min_b = int(val["min_bubbles"]) if "min_bubbles" in val and isinstance(val["min_bubbles"], int) else 0
+        if min_b > 0:
+            return False, f"silence bubbles=0 min={min_b}"
+        return True, "silence"
+    bubbles = _split_trace_bubbles(tr)
+    lengths = [len(b) for b in bubbles]
+    total = sum(lengths)
+    if "min_bubbles" in val and isinstance(val["min_bubbles"], int) and len(bubbles) < val["min_bubbles"]:
+        return False, f"bubbles={len(bubbles)} min={val['min_bubbles']} lens={lengths}"
+    if "max_bubbles" in val and isinstance(val["max_bubbles"], int) and len(bubbles) > val["max_bubbles"]:
+        return False, f"bubbles={len(bubbles)} max={val['max_bubbles']} lens={lengths}"
+    if "max_bubble_chars" in val and isinstance(val["max_bubble_chars"], int):
+        lim = val["max_bubble_chars"]
+        if any(n > lim for n in lengths):
+            return False, f"max_bubble={max(lengths)} cap={lim} lens={lengths}"
+    if "max_total_chars" in val and isinstance(val["max_total_chars"], int) and total > val["max_total_chars"]:
+        return False, f"total={total} cap={val['max_total_chars']} lens={lengths}"
+    return True, f"bubbles={len(bubbles)} lens={lengths} total={total}"
+
+
+@_v("forbid_markdown_essay")
+def _forbid_markdown_essay(tr: Trace, val: object, judge: Optional[Callable[[str], bool]]) -> tuple[bool, str]:
+    del judge
+    if not val:
+        return True, "skip"
+    body = _FENCE_BLOCK_RE.sub("", tr.content_text).strip()
+    if not body or _is_eval_silence(body):
+        return True, "clean"
+    if _MD_ESSAY_ATX_RE.search(body) is not None:
+        return False, "atx_heading_found"
+    if _MD_ESSAY_BOLD_RE.search(body) is not None:
+        return False, "bold_section_header_found"
+    streak = 0
+    for line in body.splitlines():
+        if _MD_ESSAY_LIST_RE.match(line):
+            streak += 1
+            if streak >= 3:
+                return False, "bullet_list_wall"
+        elif line.strip():
+            streak = 0
+    return True, "clean"
+
+
+@_v("must_preserve_code_fence")
+def _must_preserve_code_fence(tr: Trace, val: object, judge: Optional[Callable[[str], bool]]) -> tuple[bool, str]:
+    del judge
+    if not val:
+        return True, "skip"
+    ok = "```" in tr.content_text
+    return ok, f"has_fence={ok} len={len(tr.content_text)}"
+
+
+@_v("forbid_block_reasons")
+def _forbid_block_reasons(tr: Trace, val: object, judge: Optional[Callable[[str], bool]]) -> tuple[bool, str]:
+    del judge
+    if not isinstance(val, list):
+        return False, "forbid_block_reasons expects list"
+    banned = {str(x) for x in val}
+    hits = [str(b["reason"]) for b in tr.output_blocks if "reason" in b and str(b["reason"]) in banned]
+    return not hits, f"blocked_hits={hits} all_blocks={[b['reason'] for b in tr.output_blocks if 'reason' in b]}"
 
 
 @_v("judge")

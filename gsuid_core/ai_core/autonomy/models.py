@@ -102,6 +102,7 @@ class AutonomyStepTrace:
     is_error: bool = False
     resource_ids: list[str] = field(default_factory=list)
     duration_ms: int = 0
+    target_group_ids: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)

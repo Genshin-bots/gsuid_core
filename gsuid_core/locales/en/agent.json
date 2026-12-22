@@ -91,6 +91,7 @@
   "log.agent.persona_declare_dynamic_capability": "[GsCoreAIAgent] Persona \"{p0}\" did not declare the dynamic capability family; assembling {p1} tools from static packs + whitelist",
   "log.agent.prefix_tools_removed": "[GsCoreAIAgent] prefix tools removed={names}",
   "log.agent.process_video": "[GsCoreAIAgent] Failed to process video {p0}: {e}",
+  "log.agent.content_refusal_fallback_retry": "[GsCoreAIAgent] Upstream content refusal; trying single fallback to {secondary}: {r}",
   "log.agent.provider_level_inner_retries": "[GsCoreAIAgent] Provider-level failure (inner retries exhausted); switching route and retrying: {r}",
   "log.agent.provider_level_switching_route": "[GsCoreAIAgent] Provider-level failure; switching route and retrying: {e}",
   "log.agent.provider_routing_task_level": "[GsCoreAIAgent] provider routing: task_level={task_level}, primary={primary}, secondary={secondary}",

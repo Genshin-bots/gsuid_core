@@ -491,6 +491,8 @@ async def _fetch_via_local(
             sock_read=timeout_sec,
         )
         current_url = url
+        is_json_body = False
+        html_content = ""
         # 直连模式在建连解析器内校验 IP 消除 DNS 重绑定 TOCTOU；显式或环境代理可能位于本机域名
         connector = aiohttp.TCPConnector(resolver=PublicOnlyResolver()) if not _uses_proxy(proxy, trust_env) else None
         try:
@@ -519,7 +521,8 @@ async def _fetch_via_local(
                             )
 
                         content_type = response.content_type or ""
-                        if "text" not in content_type and "html" not in content_type:
+                        is_json_body = "json" in content_type.lower()
+                        if "text" not in content_type and "html" not in content_type and not is_json_body:
                             raise ValueError(
                                 t(
                                     "不支持的内容类型: {content_type}，仅支持 HTML/文本页面",
@@ -566,7 +569,10 @@ async def _fetch_via_local(
         logger.error(t("log.ai.webfetch_network_request_url_fail", url=url, e=e))
         raise ValueError(t("网络请求失败: {e}", e=e)) from e
 
-    result = _html_to_markdown(html_content, url)
+    if _looks_like_json_body(is_json_body, html_content):
+        result = html_content.strip()
+    else:
+        result = _html_to_markdown(html_content, url)
     if not result:
         raise ValueError(t("抓取结果为空，切换下一源"))
 
@@ -584,6 +590,20 @@ async def _fetch_via_local(
 
     logger.info(t("log.ai.webfetch_local_ok", url=url, p0=len(result)))
     return result
+
+
+def _looks_like_json_body(is_json_ct: bool, body: str) -> bool:
+    """仅 Content-Type 声明 JSON 或正文通过 json.loads 校验时跳过 HTML 转 Markdown。"""
+    if is_json_ct:
+        return True
+    s = body.strip()
+    if not ((s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]"))):
+        return False
+    try:
+        json.loads(s)
+    except ValueError:
+        return False
+    return True
 
 
 async def _invoke_fetch_provider(

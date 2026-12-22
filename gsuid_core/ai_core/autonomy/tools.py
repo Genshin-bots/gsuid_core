@@ -35,7 +35,6 @@ AUTONOMY_TOOL_ALLOWLIST = frozenset(
     {
         "find_tools",
         "call_tool",
-        "create_subagent",
         "read_handle",
         "web_search_tool",
         "web_fetch_tool",
@@ -136,11 +135,12 @@ def select_command(text: str, hits: Sequence[CommandHit]) -> CommandChoice:
 
 
 def format_commands(hits: Sequence[CommandHit], keyword: str = "") -> str:
-    needle = keyword.strip()
+    needle = keyword.strip().casefold()
+    terms = [t for t in re.split(r"[\s,|，、]+", needle) if t]
     lines: list[str] = []
     for hit in hits:
-        blob = f"{hit.plugin_name} {hit.sv_name} {hit.keyword}"
-        if needle and needle not in blob:
+        blob = f"{hit.plugin_name} {hit.sv_name} {hit.keyword}".casefold()
+        if terms and not any(term in blob for term in terms):
             continue
         lines.append(f"{hit.plugin_name} / {hit.sv_name} / {hit.trigger_type} / {hit.keyword}")
         if len(lines) >= 40:
@@ -300,19 +300,6 @@ def safe_filename(title: str) -> str:
             kept.append(char)
     stem = "".join(kept) or "note"
     return f"{stem}.txt"
-
-
-async def list_plugin_commands(ctx: RunContext[ToolContext], keyword: str = "") -> str:
-    """按插件列出普通成员能看见的触发器。
-
-    返回插件名、功能名、触发类型和触发词。regex / message 只供查看，不会被代为执行。
-
-    Args:
-        ctx: 工具上下文。自主行动不使用其中的用户权限。
-        keyword: 可选过滤词。留空则列出前 40 条。
-    """
-    del ctx
-    return format_commands(scan_plugin_commands(), keyword)
 
 
 async def run_bot_command(
@@ -876,8 +863,9 @@ async def send_message_by_ai(
 
 
 def build_autonomy_tools() -> list[Tool[ToolContext]]:
-    """已注册的搜索 / 读图工具，加上本文件的四个命令。缺一个就跳过。"""
+    """已注册的搜索 / 读图工具，加上本文件的自主行动工具。缺一个就跳过。"""
     from gsuid_core.ai_core.register import find_tool_base
+    from gsuid_core.ai_core.buildin_tools.control_tools import list_plugin_commands
 
     mounted: list[Tool[ToolContext]] = [
         Tool(list_plugin_commands),

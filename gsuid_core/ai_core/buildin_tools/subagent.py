@@ -150,7 +150,7 @@ async def create_subagent(
 
     Args:
         ctx: 上下文
-        task: 任务要求（出图附事实包或 res_，非渲染节点勿要求出图）
+        task: 任务要求（忠实传用户原始目标与已核实事实/句柄，禁臆造细节；出图附事实包或 res_，非渲染节点勿要求出图）
         agent_profile: 能力代理 node_id（必填，禁自造）
         source_seq: 合批轮必填：触发消息序号
     """

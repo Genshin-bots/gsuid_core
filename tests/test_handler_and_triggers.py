@@ -351,6 +351,27 @@ def test_trigger_index_rebuild_and_owner(sample_sv: SV) -> None:
         owner = second.owner_of(trigger)
         assert owner is not None and owner.name == sample_sv.name
 
+    # 无真实 Bot 的子代理上下文调用 to_ai 触发器不得抛 AssertionError
+    from gsuid_core.bot import Bot
+    from tests._support import make_run_ctx
+    from gsuid_core.ai_core.register import find_tool_base, unregister_tool
+    from gsuid_core.ai_core.trigger_bridge import _register_trigger_as_ai_tool
+
+    async def _probe_headless_trigger(bot: Bot, ev_inner: Event) -> None:
+        await bot.send(f"ok:{ev_inner.text}")
+
+    _probe_headless_trigger.__name__ = "_probe_headless_trigger_r2"
+    _sv = SV("_test_headless_r2", pm=6)
+    _register_trigger_as_ai_tool(_probe_headless_trigger, "无头测试", "无头触发器测试", _sv, "command")
+    try:
+        tb = find_tool_base("_probe_headless_trigger_r2")
+        assert tb is not None
+        rctx = make_run_ctx(ev=ev, bot=None, allow_user_outbound=False)
+        res_headless = asyncio.run(tb.tool.function(rctx, text="ping"))
+        assert "ok:ping" in res_headless
+    finally:
+        unregister_tool("_probe_headless_trigger_r2")
+
 
 def test_inbox_scheduler_settle_and_one_time_settlement(monkeypatch: pytest.MonkeyPatch) -> None:
     """收件箱调度：并批、不复活、read_seq 推进、TTL、错误重试与静默窗。"""

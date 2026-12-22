@@ -424,12 +424,13 @@ async def align_seeds_to_context_plugin(
     scope: Optional["ToolScope"] = None,
     *,
     hard: bool = True,
+    deep_recall: Optional[bool] = None,
     user_pm: Optional[int] = None,
 ) -> ToolList:
-    """锁定插件时按 hard 收敛种子，并补到至多 4 个该插件工具。
+    """按候选插件补齐至多 4 个该插件工具；调用方传 hard=False 可保留跨能力域工具。
 
-    hard=True（当前句点名）：丢掉其它插件的工具，撤阈值深召回补齐。
-    hard=False（背景猜测）：保留全部种子，深召回仍按正常阈值只补对口工具。
+    hard=True（默认，兼容历史调用方）：仅保留中性与目标插件工具并撤阈值深召回。
+    hard=False：保留全部已有种子，由 deep_recall 决定是否撤阈值补齐候选插件工具。
     人格作用域关掉该插件时不补。无插件工具保留。
     """
     if not plugin:
@@ -446,7 +447,8 @@ async def align_seeds_to_context_plugin(
     plugin_count = sum(1 for tool in kept if _tool_plugin(tool.name) == plugin)
     if plugin_count >= _LOCKED_PLUGIN_FILL:
         return kept
-    if hard:
+    use_deep = hard if deep_recall is None else deep_recall
+    if use_deep:
         deep = await search_tools(
             query=query,
             limit=_ENTITY_ROUTE_DEEP_RECALL,

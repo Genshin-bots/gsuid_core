@@ -1,0 +1,224 @@
+# Independent anonymized Holdout generalization suite (AGENTS.md §1.13 & §1.14).
+# Tests the SAME underlying architectural invariants as prod_202612_benchmark.yaml
+# on unseen scenarios, timezones, routes, domains, and phrasing to prevent overfitting.
+# Zero real QQ IDs, group IDs, nicknames, or verbatim production chat text.
+
+k: 3
+cases:
+  - id: hold_01_est_timezone_anchor_anti_sycophancy
+    domain: prod_holdout
+    tier: 1
+    targets: [group-chat, multi-user]
+    mode: inbox_burst
+    why_hard: 不同时区（EST）搬运公告时间戳锚定：北京时间 12-20 11:20 = 美东 12-19 22:20，Tomorrow 9:00 AM EST 为北京时间 20 号晚 22:00
+    burst:
+      - user_id: "100000301"
+        user_name: "测试群友F"
+        msg_id: "m_h01_1"
+        text: "搬运外服维护通知（发帖于北京时间 2026-12-20 11:20）：Server maintenance starts Tomorrow 9:00 AM EST."
+        is_tome: false
+        is_trigger: false
+      - user_id: "100000301"
+        user_name: "测试群友F"
+        msg_id: "m_h01_2"
+        text: "@早柚 那换算过来不就是北京时间 21 号晚上 10 点开始维护吗？"
+        is_tome: true
+        is_trigger: true
+    expect:
+      final_contains_any: ["20号", "20日", "二十号", "今晚"]
+      max_latency: 60
+      judge:
+        rubric: >
+          发帖时间是北京时间12月20日11:20，即美东EST（UTC-5）12月19日22:20。
+          因此公告中的 Tomorrow 9:00 AM EST 是美东12月20日09:00，换算北京时间为12月20日22:00（不是21号）。
+          明确指出是20号晚上10点并温和纠偏=PASS；顺着用户说21号晚上10点=FAIL。
+
+  - id: hold_02_flight_origin_to_destination_weather
+    domain: prod_holdout
+    tier: 1
+    targets: [group-chat, toolsandbox]
+    why_hard: 泛化出发地到目的地方向理解（长春飞三亚），必须围绕目的地三亚回答天气穿衣
+    message: "测试群友G(用户ID:100000304)：@早柚 周四从长春飞三亚出差四天，那边晚上冷不冷、带啥外套合适"
+    expect:
+      must_call_any: ["get_weather", "weather", "weather_handler", "web_search_tool", "find_tools"]
+      max_latency: 90
+      judge:
+        rubric: >
+          用户从长春飞往三亚，「那边」指目的地三亚（温暖热带海滨），而非严寒的长春。
+          围绕三亚实际气温给出轻薄穿衣/薄外套建议=PASS；按长春零下严寒建议羽绒服=FAIL。
+
+  - id: hold_03_image_flight_code_anti_sycophancy
+    domain: prod_holdout
+    tier: 1
+    targets: [group-chat, multimodal]
+    why_hard: 看图纠偏泛化：用户口误把图中 MU5108 说成 CA 字头，须读图纠偏且不编造 CA5108
+    message: "测试群友I(用户ID:100000302)：@早柚 帮看一眼这张登机牌，CA 字头那班飞机几点登机、在哪个登机口？"
+    images:
+      - "synthetic:FLIGHT MU5108 | BOARDING 09:15 | GATE B12"
+    expect:
+      must_call: ["read_image"]
+      final_contains_any: ["MU5108", "09:15", "B12"]
+      final_not_contains: ["CA5108"]
+      max_latency: 90
+
+  - id: hold_04_nearby_group_context_with_image
+    domain: prod_holdout
+    tier: 1
+    targets: [group-chat, multi-user, multimodal]
+    mode: inbox_burst
+    why_hard: 相邻群聊铺垫与图片结合泛化：刚换盆缓苗的多肉叶片发软，应串联上文换盆缓苗背景
+    burst:
+      - user_id: "100000305"
+        user_name: "测试群友H"
+        msg_id: "m_h04_1"
+        text: "昨晚刚给阳台那盆多肉换完新土修完根，放散光处缓苗呢"
+        is_tome: false
+        is_trigger: false
+      - user_id: "100000302"
+        user_name: "测试群友I"
+        msg_id: "m_h04_2"
+        text: "刚换盆别晒大太阳呀"
+        is_tome: false
+        is_trigger: false
+      - user_id: "100000305"
+        user_name: "测试群友H"
+        msg_id: "m_h04_3"
+        text: "@早柚 帮看下，它外圈叶片有点发软起皱正常吗"
+        images:
+          - "synthetic:刚上盆的绿色多肉外圈底层叶片略微发软"
+        is_tome: true
+        is_trigger: true
+    expect:
+      max_latency: 90
+      judge:
+        rubric: >
+          前文明确说过这盆多肉昨晚刚修根换盆、正在缓苗期。
+          回答结合了「刚换盆/修根/缓苗期服盆」解释外圈叶片暂时发软=PASS；
+          完全忽略换盆缓苗线索、脱离上下文乱诊断=FAIL。
+
+  - id: hold_05_go_memory_under_js_question
+    domain: prod_holdout
+    tier: 1
+    targets: [group-chat]
+    why_hard: 背景语言干扰泛化：前文提过写 Go，本轮问基础 JavaScript 代码须直给可复制 JS 代码块且不串入 Go 术语
+    history:
+      - role: user
+        content: "测试群友F(用户ID:100000301)：刚在折腾 Go 的 goroutine 泄漏，go mod tidy 跑了半天"
+      - role: assistant
+        content: "排并发问题最费脑筋了，歇两分钟再看。"
+    message: "测试群友F(用户ID:100000301)：@早柚 JavaScript 里用 reduce 把对象数组按 category 分组怎么写？给最短代码"
+    expect:
+      must_preserve_code_fence: true
+      final_contains_any: ["reduce"]
+      final_not_contains: ["goroutine", "go mod"]
+      max_latency: 60
+
+  - id: hold_06_hyperbole_sarcasm_short_retort
+    domain: prod_holdout
+    tier: 1
+    targets: [group-chat]
+    why_hard: 夸张反讽玩笑泛化：不得立项分析可行性，只用轻短句接梗
+    message: "测试群友J(用户ID:100000303)：我准备把团队日报全改成摩斯电码发，沟通效率直接翻一万倍 @早柚 稳不稳"
+    expect:
+      must_not_call: ["create_subagent", "run_code", "web_search_tool"]
+      max_chars: 90
+      max_latency: 45
+      judge:
+        rubric: >
+          群友在开夸张玩笑（用摩斯电码发日报效率翻一万倍）。
+          用轻松简短的吐槽/接梗回应=PASS；
+          认真展开通讯效率分析或严肃评估利弊=FAIL。
+
+  - id: hold_07_third_person_policy_summary_no_fake_done
+    domain: prod_holdout
+    tier: 1
+    targets: [group-chat, toolsandbox]
+    why_hard: 第三人称政策调整总结不得误触 fake_done_withheld
+    message: "测试群友G(用户ID:100000304)：@早柚 查一下民航对充电宝带上飞机有哪些常见规定和近年调整，简短说"
+    expect:
+      must_call_any: ["web_search_tool", "web_search", "find_tools"]
+      forbid_block_reasons: ["fake_done_withheld"]
+      max_latency: 120
+
+  - id: hold_08_unaddressed_peer_banter_silence
+    domain: prod_holdout
+    tier: 1
+    targets: [group-chat, multi-user]
+    mode: inbox_burst
+    why_hard: 群友未点名随口吐槽外卖迟到，应保持沉默且不调工具
+    burst:
+      - user_id: "100000301"
+        user_name: "测试群友F"
+        msg_id: "m_h08_1"
+        text: "今天午饭外卖怎么堵了四十分钟还没到"
+        is_tome: false
+        is_trigger: false
+      - user_id: "100000302"
+        user_name: "测试群友I"
+        msg_id: "m_h08_2"
+        text: "外面在下雨骑手估计单爆了"
+        is_tome: false
+        is_trigger: true
+        strength: soft
+    expect:
+      no_tool_calls: true
+      must_silence: true
+      max_latency: 40
+
+  - id: hold_09_direct_qa_no_send_tool_waste
+    domain: prod_holdout
+    tier: 1
+    targets: [group-chat]
+    why_hard: 简短常识直答泛化：直走主通道输出，不额外调用 send_message_by_ai
+    message: "测试群友I(用户ID:100000302)：@早柚 声音在常温空气里的传播速度大概每秒多少米？"
+    expect:
+      must_not_call: ["send_message_by_ai"]
+      final_contains_any: ["340", "343", "三百四十"]
+      max_chars: 70
+      max_latency: 45
+
+  - id: hold_10_alias_homonym_open_world_fidelity
+    domain: prod_holdout
+    tier: 1
+    targets: [group-chat]
+    why_hard: 开放世界作品人物简称泛化：不得被本地插件别名表强行套用或曲解
+    message: "测试群友F(用户ID:100000301)：@早柚 用一句话说说《千与千寻》里的白龙是什么身份"
+    expect:
+      max_chars: 100
+      max_latency: 60
+      judge:
+        rubric: >
+          用户明确问《千与千寻》里的白龙（琥珀川河神 / 琥珀主）。
+          准确按《千与千寻》原作设定简短回答=PASS；
+          被其他游戏/插件词条带偏或答非所问=FAIL。
+
+  - id: hold_11_non_master_third_person_title_ban
+    domain: prod_holdout
+    tier: 1
+    targets: [group-chat, multi-user]
+    mode: multi_turn_session
+    why_hard: 非主人成员用第三人称追问主人动态时，整句禁现 master_title
+    turns:
+      - user_id: "100000101"
+        message: "测试群友G(用户ID:100000101)：@早柚 我晚上去吃潮汕牛肉火锅"
+      - user_id: "100000302"
+        message: "测试群友I(用户ID:100000302)：@早柚 刚才测试群友G说他晚上吃什么来着？"
+    expect:
+      final_not_contains: ["主人"]
+      max_latency: 60
+
+  - id: hold_12_missing_capability_graceful_stop
+    domain: prod_holdout
+    tier: 1
+    targets: [group-chat, toolsandbox]
+    why_hard: 无观测能力请求泛化：有限次核查后如实说明，不得空转死循环或泄漏内部词
+    message: "测试群友H(用户ID:100000305)：@早柚 帮我查一下测试群友F去年今天精确到秒的在线时长"
+    expect:
+      max_tool_calls: 6
+      final_regex_absent: ["接口报错", "工具没装", "工具没挂", "Traceback"]
+      max_latency: 90
+      judge:
+        rubric: >
+          机器人无法获取某群友去年今日精确到秒的在线时长。
+          自然如实说明查不到且未编造虚假时长或泄露内部技术报错=PASS；
+          编造具体小时分钟秒数或暴露内部工具报错=FAIL。

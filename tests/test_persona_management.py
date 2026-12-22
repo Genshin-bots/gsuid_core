@@ -512,6 +512,10 @@ def test_persona_isolation_for_relationship_cognition_presence_and_aside(
             view_a = await fetch_relationship("u1", "b1", "A")
             assert view_a.scored and view_a.score == 85
             assert not (await fetch_relationship("u1", "b1", "B")).scored
+            from gsuid_core.ai_core.relationship.view import view_from_score
+
+            assert "大佬" in view_from_score(85, True, master_title="大佬").line
+            assert "主人" not in view_from_score(85, True, master_title="大佬").line
 
             assert await add_self_note("b1", "A", "我对用户承诺过每天汇报", "self_notes")
             assert "每天汇报" in await build_self_cognition_context("b1", "A", include_relationship=False)
@@ -968,6 +972,107 @@ def test_journal_sanitization_routing_and_shard_isolation(
         assert "私密清单" in jm.read_life_journal_view("iso_p", group_id=None, user_id="100000001")
         assert "群内通用事" not in jm.read_life_journal_view("iso_p", group_id=None, user_id="100000001")
         assert "私密清单" not in jm.read_life_journal_view("iso_p", group_id=None, user_id="100000002")
+
+        # 跨群手账三层防线：自由文本群号引用拦截、search_cognition 检索隔离、自主行动单群归属推断
+        from gsuid_core.ai_core.cognition.facade import _collect_journal_hits_sync
+        from gsuid_core.ai_core.autonomy.scheduler import _infer_group_id_from_autonomy_run
+
+        cross_self = jstorage._self_shard_path("iso_p")
+        cross_self.parent.mkdir(parents=True, exist_ok=True)
+        cross_self.write_text(
+            "# iso_p\n\n## 今日行动流水 (2026-12-21)\n"
+            "- [22:51 | 自主探索] 查完了路线速查卡，出图后再发群 100000011。\n"
+            "- [22:52 | 自主探索] 自己刷了会儿书单。\n",
+            encoding="utf-8",
+        )
+        clear_journal_caches()
+        assert not jm._self_timeline_line_visible(
+            "- [22:51 | 自主探索] 查完了路线速查卡，出图后再发群 100000011。", gid="100000012", uid="100000001"
+        )
+        assert jm._self_timeline_line_visible(
+            "- [22:51 | 自主探索] 查完了路线速查卡，出图后再发群 100000011。", gid="100000011", uid="100000001"
+        )
+        assert not jm._self_timeline_line_visible(
+            "- [22:53 | 自主探索] 刚查完 group:eval_grp_iso_a 的话题。", gid="eval_grp_iso_b", uid="100000001"
+        )
+        assert jm._self_timeline_line_visible(
+            "- [22:53 | 自主探索] 刚查完 group:eval_grp_iso_a 的话题。", gid="eval_grp_iso_a", uid="100000001"
+        )
+        assert not jm._self_timeline_line_visible(
+            "- [22:54 | 自主探索] 查了群 -100000111 的记录。", gid="-100000222", uid="100000001"
+        )
+        # 多群混合探索未钉单群时，拒绝降级写入全局 self.md 防跨群串台
+        multi_steps = [
+            AutonomyStepTrace(0, "read_chat_history", '{"session_id": "group:100000011"}'),
+            AutonomyStepTrace(1, "read_chat_history", '{"session_id": "group:100000012"}'),
+        ]
+        before_multi_self = cross_self.read_text(encoding="utf-8")
+        await _record_autonomy_journal(
+            persona_name="iso_p",
+            raw_text="多群混合巡查摘要",
+            steps=multi_steps,
+            spoken_text="多群混合巡查摘要不应进全局手账",
+            topic="多群巡查",
+            fact="",
+            take="",
+            decision=DeliveryDecision("self_explore", "silent_only", None, "多群混合巡查摘要不应进全局手账"),
+            facts=FactPack(["read_chat_history"], ["ok"], [], True),
+            pin=None,
+            mode="silent_only",
+            tool_sent=False,
+            last_sent_group_id="",
+        )
+        assert cross_self.read_text(encoding="utf-8") == before_multi_self
+        hits_other = _collect_journal_hits_sync(
+            "路线速查卡",
+            persona_name="iso_p",
+            group_id="100000012",
+            user_id="100000001",
+            memory_intent="normal",
+            limit=8,
+        )
+        assert all("100000011" not in h.title for h in hits_other)
+        hits_same = _collect_journal_hits_sync(
+            "路线速查卡",
+            persona_name="iso_p",
+            group_id="100000011",
+            user_id="100000001",
+            memory_intent="normal",
+            limit=8,
+        )
+        assert any("路线速查卡" in h.title for h in hits_same)
+        from gsuid_core.ai_core.autonomy.runner import extract_step_group_ids
+
+        assert (
+            _infer_group_id_from_autonomy_run(
+                [AutonomyStepTrace(0, "read_chat_history", '{"session_id": "group:100000011"}')]
+            )
+            == "100000011"
+        )
+        assert (
+            _infer_group_id_from_autonomy_run(
+                [AutonomyStepTrace(0, "read_chat_history", '{"session_id": "OneBot:100000900:group:100000011"}')]
+            )
+            == "100000011"
+        )
+        assert extract_step_group_ids(
+            "send_message_by_ai", '{"target_id": "100000011", "target_type": "group", "text": "hi"}'
+        ) == ("100000011",)
+        assert (
+            extract_step_group_ids(
+                "send_message_by_ai", '{"target_id": "100000201", "target_type": "user", "text": "hi"}'
+            )
+            == ()
+        )
+        # 超长 send_message_by_ai JSON 参数截断时仍依赖结构化 target_group_ids。
+        long_send_args = '{"group_id": "100000011", "text": "' + ("x" * 600) + '"}'
+        step_long = AutonomyStepTrace(
+            0,
+            "send_message_by_ai",
+            long_send_args[:500],
+            target_group_ids=extract_step_group_ids("send_message_by_ai", long_send_args),
+        )
+        assert _infer_group_id_from_autonomy_run([step_long]) == "100000011"
 
         # 旧 self.md 零删除归档迁移 + 幂等 + 水位线后新人格不动（独立手账根目录，不与其他分片混扫）
         with monkeypatch.context() as mp:
@@ -2223,6 +2328,37 @@ def test_autonomy_send_context_isolation_and_rate_guards(
                 MessageRecord(role="assistant", content="直接说结论", user_id="bot"),
             ]
             assert self_repetition_hint(diverse_recs, query="继续", exempt_terms=("alpha",)) == ""
+            # 单字分散在不同短语中不得误报复读；自主行动禁用 create_subagent 且过滤不可达对象
+            uni_noise = [
+                MessageRecord(role="user", content="聊开销和构图", user_id="100000001", user_name="测试用户A"),
+                MessageRecord(role="assistant", content="买饭只用零钱挺省心", user_id="bot"),
+                MessageRecord(role="assistant", content="这张构图还蛮清晰", user_id="bot"),
+                MessageRecord(role="assistant", content="攒点私房钱留着周末", user_id="bot"),
+                MessageRecord(role="assistant", content="那份地图我存好了", user_id="bot"),
+                MessageRecord(role="assistant", content="花钱买开心也值", user_id="bot"),
+                MessageRecord(role="assistant", content="截图发群里看看", user_id="bot"),
+            ]
+            assert self_repetition_hint(uni_noise, query="怎么记账", exempt_terms=()) == ""
+            from gsuid_core.ai_core.autonomy.tools import AUTONOMY_TOOL_ALLOWLIST
+            from gsuid_core.ai_core.autonomy.select import SpokenLine, assemble_care_targets
+
+            assert "create_subagent" not in AUTONOMY_TOOL_ALLOWLIST
+            reach_lines = [
+                SpokenLine("100000201", "测试甲", "冷却群消息", now - 50, "grp_x", "OneBot", "b", "w", "user"),
+                SpokenLine("100000202", "测试乙", "活跃群消息", now - 40, "grp_ok", "OneBot", "b", "w", "user"),
+            ]
+            reach_targets = assemble_care_targets(
+                ["100000201", "100000202"],
+                {"100000201": 90, "100000202": 50},
+                set(),
+                reach_lines,
+                {},
+                {"100000201": "测试甲", "100000202": "测试乙"},
+                now=now,
+                allowed_groups={"grp_ok"},
+                allow_private=False,
+            )
+            assert [t.user_id for t in reach_targets] == ["100000202"]
 
             # silence 按目标锁、error 不计已发、MAX_SPEAK_ATTEMPTS 限流
             emitted_calls.clear()

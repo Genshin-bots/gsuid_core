@@ -38,11 +38,13 @@ from gsuid_core.ai_core.agent_run.support import (
     _THRASH_FUSE_NUDGE,
     _INTERACTIVE_CREATE_BY,
     _MAIN_PERSONA_CREATE_BY,
+    _CIRCUIT_BREAKER_CREATE_BY,
+    _HARD_BLOCK_FAIL_CREATE_BY,
     TraceKind,
     thrash_limit_for,
-    _claims_fake_done,
     canonical_tool_call,
     record_output_block,
+    is_unbacked_fake_done,
     record_run_tool_output,
     _tool_return_looks_failed,
     tool_return_is_hard_error,
@@ -78,7 +80,7 @@ from gsuid_core.ai_core.capability_agents.delegation_contracts import (
 _BACKGROUND_INFLIGHT_KEY = "background_inflight"
 
 _MAX_TOOL_CALLS_PER_RESPONSE = 30
-# 能力代理交付/落盘通道永不被单工具失败熔断封杀，避免收集完数据却无法 artifact_put。
+# 能力代理/定时任务交付与状态通道永不被连败熔断封杀，避免收集完数据却无法落盘或写基线。
 _CAPABILITY_DELIVERY_TOOLS: frozenset[str] = frozenset(
     {
         "artifact_put",
@@ -90,6 +92,9 @@ _CAPABILITY_DELIVERY_TOOLS: frozenset[str] = frozenset(
         "record_append",
         "record_update",
         "record_summary",
+        "state_get",
+        "state_set",
+        "state_list",
     }
 )
 
@@ -299,8 +304,7 @@ class DeliveryGuard:
             if gr.decision is GateDecision.ALLOW and gr.send_text:
                 text = gr.send_text
 
-            fab_gate_on = not st.fake_done_retry and not st.effectual_mutate and bool(st.tool_names)
-            if fab_gate_on and _claims_fake_done(text):
+            if not st.fake_done_retry and is_unbacked_fake_done(st, text):
                 logger.warning(i18n_t("log.agent.fakedone_zero_claim_pending_ok", p0=repr(text[:40])))
                 st.last_block_reason = "fake_done_withheld"
                 record_output_block(st, session_logger, "fake_done_withheld", text)
@@ -393,7 +397,7 @@ class ToolCircuitBreaker:
             not st.thrash_fused
             and st.same_tool_name
             and st.same_tool_streak > thrash_limit
-            and create_by in _INTERACTIVE_CREATE_BY
+            and create_by in _CIRCUIT_BREAKER_CREATE_BY
         ):
             request.parts = [*request.parts, UserPromptPart(content=_THRASH_FUSE_NUDGE)]
             st.thrash_fused = True
@@ -432,7 +436,7 @@ class ToolCircuitBreaker:
                 kept.append(part)
             response.parts = kept
 
-        if st.thrash_fused and st.same_tool_name and create_by in _INTERACTIVE_CREATE_BY:
+        if st.thrash_fused and st.same_tool_name and create_by in _CIRCUIT_BREAKER_CREATE_BY:
             fused_call = st.same_tool_name
             stripped = [
                 part
@@ -469,6 +473,7 @@ class ToolCircuitBreaker:
         cap_node = get_node(capability_node_id) if capability_node_id else None
         node_fold_limit = cap_node.tool_fold_chars if cap_node is not None else None
         has_tool_return = False
+        saw_non_send_return = False
         tripped_fail_tool = ""
         tripped_fail_streak = 0
         tripped_tools: list[str] = []
@@ -483,6 +488,8 @@ class ToolCircuitBreaker:
                 if part.tool_call_id and part.tool_call_id in st.effective_tool_names
                 else (part.tool_name or "")
             )
+            if eff_name and eff_name != "send_message_by_ai":
+                saw_non_send_return = True
             if _is_background_tool_pending(part.content):
                 st.pending_async_delivery = True
                 _require_context(st).extra[_BACKGROUND_INFLIGHT_KEY] = True
@@ -617,7 +624,7 @@ class ToolCircuitBreaker:
                         if persona_allows_capability_agent(persona_name, "render_agent"):
                             fold_suffix = (
                                 "\n（结构数据已折叠。综合分析请 create_subagent；"
-                                "多项数据 create_subagent(render_agent) 出图，勿台词复述。"
+                                "长结构化内容或多维数据 create_subagent(render_agent) 出图，勿台词复述。"
                                 "聊天通道禁止念节点名。）"
                             )
                         part.content = _summarize_structured_data(part.content) + fold_suffix
@@ -655,6 +662,10 @@ class ToolCircuitBreaker:
             if _tool_return_is_effectual_write(eff_name, ret_body, failed=_tool_return_looks_failed(part)):
                 st.effectual_mutate = True
 
+        # 同批并行或后续轮次执行了业务工具，解除过渡直发标记以免吞掉终局答复。
+        if saw_non_send_return and "direct_user_sent" in st.run_extra:
+            st.run_extra["direct_user_sent"] = False
+
         return ToolReturnSummary(
             has_tool_return=has_tool_return,
             tripped_fail_tool=tripped_fail_tool,
@@ -673,8 +684,8 @@ class ToolCircuitBreaker:
         capability_node_id: str,
     ) -> None:
         """在 ToolReturn 处理完毕后按熔断/异步委派/后置契约/PTC 顺序注入当轮 user 侧提示。"""
-        cap_exhausted = create_by == "CapabilityAgent" and st.total_tool_failures >= 8
-        if (summary.tripped_fail_streak >= 4 or cap_exhausted) and create_by in _INTERACTIVE_CREATE_BY:
+        task_exhausted = create_by in _HARD_BLOCK_FAIL_CREATE_BY and st.total_tool_failures >= 8
+        if (summary.tripped_fail_streak >= 4 or task_exhausted) and create_by in _CIRCUIT_BREAKER_CREATE_BY:
             if not st.fail_fuse_nudged:
                 request.parts = [*request.parts, UserPromptPart(content=TOOL_FAIL_FUSE_NUDGE)]
                 st.fail_fuse_nudged = True
@@ -685,13 +696,13 @@ class ToolCircuitBreaker:
                         streak=summary.tripped_fail_streak or st.total_tool_failures,
                     )
                 )
-            if create_by == "CapabilityAgent":
-                # 仅按故障工具名精确熔断，绝不误用交互聊天的全盘门禁封杀 artifact_put 等交付通道
+            if create_by in _HARD_BLOCK_FAIL_CREATE_BY:
+                # 仅按故障工具名精确熔断，绝不误封 artifact_put / state_set 等落盘与状态通道。
                 blocked = _require_context(st).blocked_tool_names
                 for tname in summary.tripped_tools:
                     if tname and tname not in _CAPABILITY_DELIVERY_TOOLS:
                         blocked.add(tname)
-                if cap_exhausted:
+                if task_exhausted:
                     active_failing = [
                         tname
                         for tname in st.failed_tools

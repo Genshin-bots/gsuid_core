@@ -392,6 +392,7 @@ def _collect_journal_hits_sync(
     """按严格群/私聊隔离读取当前手账分片与月度 JSONL 归档。"""
     import json
 
+    from gsuid_core.ai_core.journal.manager import _self_timeline_line_visible
     from gsuid_core.ai_core.journal.storage import (
         SELF_SHARD_ID,
         _archives_dir,
@@ -443,9 +444,12 @@ def _collect_journal_hits_sync(
                         continue
                 if is_silent_payload(text):
                     continue
-                # 仅对自我分片做全局敏感词防泄；群/用户分片按所属会话范围返回。
-                if sid == SELF_SHARD_ID and _sensitive_fact_hit(text, extra_sensitive):
-                    continue
+                # 自我分片必须同时执行跨群/跨人可见性与全局敏感词防泄；群/用户分片按所属会话返回。
+                if sid == SELF_SHARD_ID:
+                    if not _self_timeline_line_visible(text, gid=group_id or "", uid=user_id):
+                        continue
+                    if _sensitive_fact_hit(text, extra_sensitive):
+                        continue
                 low = text.lower()
                 hits = sum(1 for tok in toks if tok in low)
                 if hits == 0 and not (broad and sec_label in ("长期", "当月", "昨日")):
@@ -487,9 +491,12 @@ def _collect_journal_hits_sync(
                 text = entry.strip()
                 if is_silent_payload(text):
                     continue
-                # 仅对自我分片做全局敏感词防泄；群/用户归档按所属会话范围返回。
-                if rec_shard == SELF_SHARD_ID and _sensitive_fact_hit(text, extra_sensitive):
-                    continue
+                # 自我分片归档同样执行跨群/跨人可见性与全局敏感词防泄。
+                if rec_shard == SELF_SHARD_ID:
+                    if not _self_timeline_line_visible(text, gid=group_id or "", uid=user_id):
+                        continue
+                    if _sensitive_fact_hit(text, extra_sensitive):
+                        continue
                 hits = sum(1 for tok in toks if tok in text.lower())
                 item = (
                     round(0.70 + min(0.20, hits * 0.06) + (0.03 if rec_kind == "monthly_rollup" else 0.0), 4),

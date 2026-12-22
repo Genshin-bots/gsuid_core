@@ -1,5 +1,6 @@
 """每 5 分钟最多跑一个到期人格，并把结果交给交付。"""
 
+import re
 import time
 import random
 import asyncio
@@ -27,6 +28,8 @@ from gsuid_core.ai_core.autonomy.runner import (
     autonomy_is_due,
     should_skip_model,
     run_autonomy_agent,
+    parse_step_args_json,
+    extract_step_group_ids,
 )
 from gsuid_core.ai_core.autonomy.select import render_digest, pins_from_digest
 from gsuid_core.ai_core.database.models import AIAutonomyActivity
@@ -603,12 +606,9 @@ def _empty_facts() -> FactPack:
 
 def _extract_note_handles_from_steps(persona_name: str, steps: list[AutonomyStepTrace]) -> list[str]:
     """提取本轮自主行动成功调用 artifact_put 产出的全部 note: 句柄（去重保序，最新在前）。"""
-    import re as _re
-    import json as _json
-
     from gsuid_core.ai_core.autonomy.tools import safe_filename
 
-    out_handle_re = _re.compile(r"(?:句柄\s*[:：]\s*)(note:[^\s）)]+)")
+    out_handle_re = re.compile(r"(?:句柄\s*[:：]\s*)(note:[^\s）)]+)")
     found: list[str] = []
     for step in reversed(steps):
         if step.tool_name != "artifact_put" or step.is_error or output_is_failed(step.output_text):
@@ -619,14 +619,8 @@ def _extract_note_handles_from_steps(persona_name: str, steps: list[AutonomyStep
             if hid and hid not in found:
                 found.append(hid)
             continue
-        raw_args = step.args_summary.strip()
-        if not raw_args:
-            continue
-        try:
-            parsed_args = _json.loads(raw_args)
-        except _json.JSONDecodeError:
-            continue
-        if isinstance(parsed_args, dict):
+        parsed_args = parse_step_args_json(step.args_summary)
+        if parsed_args is not None:
             title_val = ""
             if "title" in parsed_args and isinstance(parsed_args["title"], str) and parsed_args["title"].strip():
                 title_val = parsed_args["title"].strip()
@@ -641,6 +635,23 @@ def _extract_note_handles_from_steps(persona_name: str, steps: list[AutonomyStep
                     if hid not in found:
                         found.append(hid)
     return found
+
+
+def _step_group_ids_from_autonomy_run(steps: list[AutonomyStepTrace]) -> set[str]:
+    """收集本轮自主行动步骤结构化参数中涉及的全部群号。"""
+    step_gids: set[str] = set()
+    for step in steps:
+        gids = step.target_group_ids or extract_step_group_ids(step.tool_name, step.args_summary)
+        step_gids.update(gids)
+    return step_gids
+
+
+def _infer_group_id_from_autonomy_run(steps: list[AutonomyStepTrace]) -> str:
+    """从本轮步骤结构化参数推断唯一归属群号，避免单群探索落入全局 self.md。"""
+    step_gids = _step_group_ids_from_autonomy_run(steps)
+    if len(step_gids) == 1:
+        return next(iter(step_gids))
+    return ""
 
 
 async def _record_autonomy_journal(
@@ -660,7 +671,7 @@ async def _record_autonomy_journal(
     last_sent_group_id: str,
     last_sent_user_id: str = "",
 ) -> None:
-    """在 parse_footer 之后写入干净的自主探索手账，杜绝 DRIVE: 协议行、429 报错与私聊关怀泄漏。"""
+    """在 parse_footer 之后写入干净的自主探索手账，杜绝 DRIVE: 协议行、429 报错与私聊/跨群泄漏。"""
     from datetime import datetime as _dt
 
     from gsuid_core.ai_core.agent_errors import is_agent_error_text
@@ -676,33 +687,11 @@ async def _record_autonomy_journal(
     gid = ""
     if tool_sent and last_sent_group_id:
         gid = last_sent_group_id
-    elif mode in ("immediate_push", "staged_merge") and pin is not None and pin.group_id:
+    elif pin is not None and pin.group_id:
+        # 无论最终是推送还是静默留存，只要已钉到单群就严格归属该群分片，严禁落入全局 self.md。
         gid = pin.group_id
 
     target_uid = last_sent_user_id or (pin.user_id if pin is not None and pin.user_id else "")
-    note_hids = _extract_note_handles_from_steps(persona_name, steps)
-    note_hid = note_hids[0] if note_hids else ""
-
-    # 无论群聊还是私聊关怀，先把本轮所有笔记回写至准确 scope，绝不滞留在 self:*
-    if note_hids and (gid or target_uid):
-        from gsuid_core.pool import to_thread
-        from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
-        from gsuid_core.ai_core.autonomy.tools import stamp_note_scope_header
-        from gsuid_core.ai_core.cognition.nodes import AICogNode
-        from gsuid_core.ai_core.cognition.types import CogKind
-
-        re_scope = make_scope_key(ScopeType.GROUP, gid) if gid else make_scope_key(ScopeType.USER_GLOBAL, target_uid)
-        for nhid in note_hids:
-            parts = nhid.split(":", 2)
-            if len(parts) == 3 and parts[0] == "note":
-                note_ref = f"autonomy_note:{parts[1]}:{parts[2]}"
-                await to_thread(stamp_note_scope_header)(parts[1], parts[2], re_scope, target_uid)
-                await AICogNode.upsert(
-                    kind=CogKind.SELF_NOTE,
-                    ref=note_ref,
-                    scope_key=re_scope,
-                    owner_user_id=target_uid,
-                )
 
     # 私聊主动关怀强制落盘到 users/{uid}.md；无明确 uid 时拒绝写手账，严禁落入 self.md
     is_private_care = (
@@ -727,6 +716,38 @@ async def _record_autonomy_journal(
         candidates.append(take)
     if decision.summary:
         candidates.append(decision.summary)
+
+    if not gid and not is_private_care:
+        step_gids = _step_group_ids_from_autonomy_run(steps)
+        if len(step_gids) == 1:
+            gid = next(iter(step_gids))
+        elif len(step_gids) > 1:
+            # 本轮混合触达多个群且未钉到单群，拒绝落盘至全局 self.md 防跨群泄露。
+            return
+
+    note_hids = _extract_note_handles_from_steps(persona_name, steps)
+    note_hid = note_hids[0] if note_hids else ""
+
+    # 无论群聊还是私聊关怀，先把本轮所有笔记回写至准确 scope，绝不滞留在 self:*
+    if note_hids and (gid or clean_uid):
+        from gsuid_core.pool import to_thread
+        from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
+        from gsuid_core.ai_core.autonomy.tools import stamp_note_scope_header
+        from gsuid_core.ai_core.cognition.nodes import AICogNode
+        from gsuid_core.ai_core.cognition.types import CogKind
+
+        re_scope = make_scope_key(ScopeType.GROUP, gid) if gid else make_scope_key(ScopeType.USER_GLOBAL, clean_uid)
+        for nhid in note_hids:
+            parts = nhid.split(":", 2)
+            if len(parts) == 3 and parts[0] == "note":
+                note_ref = f"autonomy_note:{parts[1]}:{parts[2]}"
+                await to_thread(stamp_note_scope_header)(parts[1], parts[2], re_scope, clean_uid)
+                await AICogNode.upsert(
+                    kind=CogKind.SELF_NOTE,
+                    ref=note_ref,
+                    scope_key=re_scope,
+                    owner_user_id=clean_uid,
+                )
 
     clean_summary = ""
     for cand in candidates:

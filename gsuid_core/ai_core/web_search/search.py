@@ -13,6 +13,7 @@ Web Search 公共 API 模块
 from __future__ import annotations
 
 import json
+import time
 import itertools
 import threading
 from typing import Any
@@ -53,6 +54,51 @@ _MAX_MCP_RAW_CHARS = 4000
 
 _balance_lock = threading.Lock()
 _balance_counter = itertools.count()
+_PROVIDER_COOLDOWN_LOCK = threading.Lock()
+_PROVIDER_FAILS: dict[str, tuple[int, float]] = {}
+_PROVIDER_FAIL_THRESHOLD = 3
+_PROVIDER_COOLDOWN_SEC = 300.0
+
+
+def _is_provider_cooled(provider: str) -> bool:
+    now = time.monotonic()
+    with _PROVIDER_COOLDOWN_LOCK:
+        entry = _PROVIDER_FAILS[provider] if provider in _PROVIDER_FAILS else None
+        if entry is None:
+            return False
+        fails, until = entry
+        if fails < _PROVIDER_FAIL_THRESHOLD:
+            return False
+        if now >= until:
+            del _PROVIDER_FAILS[provider]
+            return False
+        return True
+
+
+def _note_provider_ok(provider: str) -> None:
+    with _PROVIDER_COOLDOWN_LOCK:
+        if provider in _PROVIDER_FAILS:
+            del _PROVIDER_FAILS[provider]
+
+
+def _note_provider_err(provider: str) -> None:
+    now = time.monotonic()
+    with _PROVIDER_COOLDOWN_LOCK:
+        prev_fails = _PROVIDER_FAILS[provider][0] if provider in _PROVIDER_FAILS else 0
+        new_fails = prev_fails + 1
+        until = now + _PROVIDER_COOLDOWN_SEC if new_fails >= _PROVIDER_FAIL_THRESHOLD else 0.0
+        _PROVIDER_FAILS[provider] = (new_fails, until)
+
+
+def _prioritize_healthy(chain: list[str]) -> list[str]:
+    if len(chain) <= 1:
+        return chain
+    healthy: list[str] = []
+    cooled: list[str] = []
+    for p in chain:
+        (cooled if _is_provider_cooled(p) else healthy).append(p)
+    return healthy + cooled
+
 
 # 默认候选顺序（主用源会插到队首）。AnySearch / Firecrawl 可匿名，未配置 Key 时仍可用。
 _DEFAULT_PROVIDER = "AnySearch"
@@ -350,6 +396,8 @@ async def web_search(
     if strategy == "auto_balance":
         configured = [p for p in chain if _provider_configured(p)]
         chain = _rotate_chain(configured or chain)
+    if strategy != "none":
+        chain = _prioritize_healthy(chain)
 
     errors: list[str] = []
     for idx, provider in enumerate(chain):
@@ -358,6 +406,7 @@ async def web_search(
             if not isinstance(raw, list):
                 raise TypeError(f"{provider} returned non-list: {type(raw).__name__}")
             results = _ensure_non_empty_list(raw)
+            _note_provider_ok(provider)
             if idx > 0:
                 logger.info(
                     t(
@@ -369,6 +418,8 @@ async def web_search(
                 )
             return results
         except _FAILOVER_ERRORS as e:
+            if not isinstance(e, ProviderEmptyResultError):
+                _note_provider_err(provider)
             errors.append(f"{provider}: {e}")
             logger.warning(
                 t(
@@ -404,6 +455,8 @@ async def web_search_with_context(
     if strategy == "auto_balance":
         configured = [p for p in chain if _provider_configured(p)]
         chain = _rotate_chain(configured or chain)
+    if strategy != "none":
+        chain = _prioritize_healthy(chain)
 
     errors: list[str] = []
     for idx, provider in enumerate(chain):
@@ -412,6 +465,7 @@ async def web_search_with_context(
             if not isinstance(raw, dict):
                 raise TypeError(f"{provider} returned non-dict: {type(raw).__name__}")
             result = _ensure_non_empty_context(raw)
+            _note_provider_ok(provider)
             if idx > 0:
                 results_list = result["results"] if isinstance(result["results"], list) else []
                 logger.info(
@@ -424,6 +478,8 @@ async def web_search_with_context(
                 )
             return result
         except _FAILOVER_ERRORS as e:
+            if not isinstance(e, ProviderEmptyResultError):
+                _note_provider_err(provider)
             errors.append(f"{provider}: {e}")
             logger.warning(
                 t(

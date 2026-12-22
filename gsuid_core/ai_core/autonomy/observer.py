@@ -288,7 +288,11 @@ async def _groups(
         in_cooldown = 1 if (last_topic_ts > 0.0 and (clock - last_topic_ts) < GROUP_TOPIC_COOLDOWN_SECONDS) else 0
         return (in_cooldown, count_24h, -line.ts)
 
-    ordered = sorted(latest.values(), key=_group_sort_key)[:GROUP_CAP]
+    # 静默群若最后发言者已是自己，跳过以免无人回应时连续独白。
+    eligible_lines = [
+        line for line in latest.values() if not (line.group_id in latest_ai and latest_ai[line.group_id] >= line.ts)
+    ]
+    ordered = sorted(eligible_lines, key=_group_sort_key)[:GROUP_CAP]
     found: list[GroupObservation] = []
     for line in ordered:
         if line.group_id is None:

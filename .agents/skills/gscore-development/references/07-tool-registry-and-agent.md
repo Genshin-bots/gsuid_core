@@ -179,8 +179,8 @@ def get_registered_tools() -> Dict[str, Dict[str, ToolBase]]: ...  # 按分类
   这是它敢上生产的前提）；
 - 只按**当前消息**做工具路由，不把历史原话拼进检索 query——否则"上轮问长离、这轮设提醒"会被
   上轮实体劫持（跨轮延续由 L3 会话驻留负责）；
-- 最近对白里的别名仍要写成 user 侧硬事实（`format_alias_bindings`）。当前句没有实体、
-  最近对白只有一个插件时，丢掉碰撞进来的其它插件工具，并用该插件深召回补位；
+- 本地词表命中改以中立参考形式注入 user 侧（`format_alias_bindings`）：单插件命中仅作调用对应插件时的归属线索（不覆盖世界开放含义）；多插件重名（如同时登记在两个插件的别名）显式列出各插件候选供模型结合上下文判断或简短追问，不再静默吞掉；
+- `recall_turn_seeds` 与 `find_tools` 调用 `align_seeds_to_context_plugin` 时显式走**软提权**（`hard=False`，函数默认值保留 `True` 以兼容旧调用方）：命中单一插件时通过深召回补齐并对同插件工具/代理做排序加权，**不再硬丢其他能力域的工具或专用代理**，避免实体昵称碰撞阻断跨插件任务；
 - 至少留 1 个种子名额给通用最佳匹配；
 - 命中插件的工具被语义阈值砍光时才撤阈值重捞（插件归属已确定性确认，不必再让一个
   按模型标定的阈值否决它）。
@@ -533,19 +533,9 @@ HTTP SSE 的 `: ping` 不是可见台词。只有图、模型没写字时直接�
 > ⚠️ 这是**兜底网**；根因（`create_subagent` 双份播报 + 回执诱导偷懒）已在 §8 从源头修（回执改成
 > "请你转述给用户"、executor 对交互式派发静默），修好后本网极少触发。
 
-> 🖼️ **长 markdown 整篇出图**（2026-07-15 新增，配置 `render_long_markdown_as_image`，默认关）。
-> 空行拆条本是人格"连发 2-3 条短消息"的能力，但 agent 的长研报 / 报告（多标题 + 表格 +
-> 分隔线）会被拆成**几十条刷屏**，且 IM 不渲染 markdown、满屏字面 `**` / `|` 极难看。
-> `send_chat_result` 在拆条前先判定：命中"结构化长 markdown"且当前人格启用了 `render_agent`
-> 时，把未剥 markdown 的 `md_source` 交给 `render_agent` 出一张信息卡；没启用、或没交出图片，
-> 才用 `render_md_to_bytes`。兜底图样式在 `markdown_dark.css`：近黑底、奶油色标题、金色小节，
-> 列表用横线分隔，不画左侧色条。两路都失败则**优雅降级**回拆条。判定**刻意保守**（`_should_render_markdown_image`）：
-> 须够长（`_MARKDOWN_IMAGE_MIN_CHARS=400`）+ 拆分后 ≥3 段 + 含明确结构信号——**表格 / ≥2 个
-> ATX 标题 / ≥2 个整行粗体小标题（`**一、xxx**`）/ 编号列表 ≥2 项 / 无序列表 ≥3 项 / 水平线且 ≥1 标题**。
-> （agent 研报常用 `**粗体小标题** + 编号建议` 而非 markdown 表格 / `#` 标题，故一并纳入——否则像
-> session ...644256 药明康德那条会被拆成 ~8 段。）**纯口语连发短句、单段短文、代码块**都不命中
-> （代码块要可复制，保留文本行为）。OOC 兜底命中时（`clean_text` 已被替换成短兜底文本）也不出图。
-> 总开关见 `ai_config.render_long_markdown_as_image`（最小字数 400 与最大宽度 760 已内置为常量）。回归锁同下。
+> 🖼️ **超长文本本地转图兜底**（配置 `render_long_markdown_as_image`，默认关；硬上限 `markdown_image_hard_ceiling`，默认 800 字）。
+> 呈现层严禁在出站阶段暗中拉起 `render_agent`（`AGENTS.md §1.14`），日常信息卡由 Agent 在系统提示词能力门控引导（`RENDER_CLAUSE_WHEN_ALLOWED` + `render_agent.when_to_use`）下自主委派 `render_agent` 产出。
+> 开启开关后，仅当单轮回复达到硬上限字数（默认 800 字）且非以代码块为主（800~1599 字间若代码块占比高仍保留可复制纯文本，≥1600 字再强制兜底）时，才直接走本地 `render_md_to_bytes` 转长图防刷屏；渲染失败则降级回空行拆条。OOC 兜底命中时不出图。回归锁见 `tests/test_bot_and_models.py::test_send_chat_result_splitting_and_segments`。
 
 > 🔴 **尖括号协议（2026-08）**。仅 `<SILENCE>` / `<meme:…>` 合法。
 > - **`<br>`**：非法 → gate 打回；sanitize 漏网时落成 `\n`。

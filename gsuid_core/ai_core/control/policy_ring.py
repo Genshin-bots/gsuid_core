@@ -23,6 +23,7 @@ from gsuid_core.ai_core.agent_run.support import (
     _INTERACTIVE_CREATE_BY,
     _MAIN_PERSONA_CREATE_BY,
     _claims_fake_done,
+    is_unbacked_fake_done,
     _claims_inflight_without_backend,
 )
 from gsuid_core.ai_core.control.directive import (
@@ -72,7 +73,16 @@ def _correction(
     )
 
 
-def fake_done_directive(*, tool_pool_size: int) -> Directive:
+def fake_done_directive(*, tool_pool_size: int, had_prior_tools: bool = False) -> Directive:
+    if had_prior_tools:
+        return _correction(
+            "fake_done",
+            "你上一条回复声称已完成任务变更，但本轮仅调用了查询/检索工具，尚未执行实际写入或变更工具。"
+            "现在真正调用对应写入/变更工具执行；若确实做不到，就如实告诉用户「刚才说错了，还没有改」。",
+            must="call_tool",
+            satisfied_by=("effectual_mutated", "async_delegated"),
+            detail=f"可用工具 {tool_pool_size} 个（缺写入工具）",
+        )
     return _correction(
         "fake_done",
         "你上一条回复声称已完成某个操作，但本轮没有任何工具调用记录——该声明没有执行支撑。"
@@ -455,7 +465,7 @@ async def _apply_fake_done(s: _SettlePreState) -> SettleRingOutcome:
     logger.warning(i18n_t("log.agent.fakedone_call_action_appending_ok"))
     corrected = await s.host.try_correction_pass(
         st,
-        (fake_done_directive(tool_pool_size=len(st.tool_names)),),
+        (fake_done_directive(tool_pool_size=len(st.tool_names), had_prior_tools=bool(st.tool_call_list)),),
         suppress_intermediate_text=True,
         return_mode="return",
     )
@@ -517,10 +527,11 @@ _SETTLE_PRE_RING: tuple[_SettlePreRule, ...] = (
         "fake_done",
         lambda ctx: (
             bool(ctx.result_msg)
-            and not ctx.st.effectual_mutate
             and bool(ctx.st.tool_names)
+            and not ctx.st.effectual_mutate
+            and not ctx.st.pending_async_delivery
             and ctx.interactive_ok
-            and (bool(ctx.st.fab_blocked) or _claims_fake_done(ctx.match_msg))
+            and (bool(ctx.st.fab_blocked) or is_unbacked_fake_done(ctx.st, ctx.match_msg))
         ),
         _apply_fake_done,
     ),
@@ -568,7 +579,12 @@ async def run_settle_policy_ring(host: SettleRingHost, inp: SettleRingInput) -> 
             return SettleRingOutcome(result_msg="<SILENCE>", replacement_visible=True)
         return SettleRingOutcome(result_msg=inp.result_msg, replacement_visible=True)
 
-    post_fab_only = bool(st.fab_blocked and st.effectual_mutate and st.bot and st.return_mode in ("always", "by_bot"))
+    post_fab_only = bool(
+        st.fab_blocked
+        and (st.effectual_mutate or st.pending_async_delivery)
+        and st.bot
+        and st.return_mode in ("always", "by_bot")
+    )
     if post_fab_only:
         logger.info(i18n_t("log.agent.fakedone_claim"))
         await inp.resend_fab_blocked()

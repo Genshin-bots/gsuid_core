@@ -285,9 +285,14 @@ def test_dynamic_context_ordering_and_suffix_policy() -> None:
 
 
 def test_alias_filtering_and_session_history_relean() -> None:
-    """别名命中排除当前人格与旁人历史；WebConsole 历史加载、主动补轮与入史剥离保完整。"""
+    """别名参考排除当前人格与旁人历史并透出重名候选；WebConsole 历史加载与入史剥离保完整。"""
     from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
-    from gsuid_core.ai_core.entity_index import clear_entity_index, register_entity_surface
+    from gsuid_core.ai_core.entity_index import (
+        plugins_in_text,
+        clear_entity_index,
+        format_alias_bindings,
+        register_entity_surface,
+    )
     from gsuid_core.ai_core.control.lines import journal_delta_line
     from gsuid_core.ai_core.history_compact import _relean_user_turn
     from gsuid_core.ai_core.context_assembly import assemble_dynamic_context
@@ -297,6 +302,8 @@ def test_alias_filtering_and_session_history_relean() -> None:
     clear_entity_index()
     register_entity_surface("北辰星", "北辰星", "SomePlugin")
     register_entity_surface("长离", "长离", "OtherPlugin")
+    register_entity_surface("风主", "旅行者·风", "PluginAlpha")
+    register_entity_surface("风主", "漂泊者·气动", "PluginBeta")
     try:
 
         def _assemble(query: str, history: str) -> str:
@@ -311,13 +318,30 @@ def test_alias_filtering_and_session_history_relean() -> None:
                 )
             )[0]
 
-        assert "别名表命中" not in _assemble("北辰星早上好", "")
-        assert "别名表命中" not in _assemble(
-            "傻孩子我是怕你被压扁",
-            "[历史对话] 旧→新\n#3 [15:40:01] 路人(用户ID:other_u): 长离今天怎么样\n#4 [15:40:05] 你: 嗯嗯〔已发〕",
-        )
+        for quiet in (
+            _assemble("北辰星早上好", ""),
+            _assemble(
+                "傻孩子我是怕你被压扁",
+                "[历史对话] 旧→新\n#3 [15:40:01] 路人(用户ID:other_u): 长离今天怎么样\n#4 [15:40:05] 你: 嗯嗯〔已发〕",
+            ),
+        ):
+            assert "本地插件词表参考" not in quiet and "重名候选" not in quiet
+
         mixed = _assemble("北辰星，长离用什么武器", "")
-        assert "长离→OtherPlugin" in mixed and "北辰星→" not in mixed
+        assert "本地插件词表参考" in mixed and "长离→OtherPlugin" in mixed and "北辰星→" not in mixed
+        assert "禁止改判" not in mixed and "只认下表" not in mixed
+
+        ambig = _assemble("帮我看看风主怎么配队", "")
+        assert "重名候选" in ambig
+        assert "风主→PluginAlpha(旅行者·风) / PluginBeta(漂泊者·气动)" in ambig
+        assert plugins_in_text("帮我看看风主怎么配队") == []
+
+        alias_line = format_alias_bindings("查长离和风主")
+        assert alias_line.startswith("（系统：")
+        alias_req = ModelRequest(parts=[UserPromptPart(content=f"[用户发言]\n查长离和风主\n{alias_line}")])
+        _relean_user_turn([alias_req], "[用户发言]\n查长离和风主")
+        assert isinstance(alias_req.parts[0], UserPromptPart)
+        assert alias_req.parts[0].content == "[用户发言]\n查长离和风主"
     finally:
         clear_entity_index()
 
@@ -406,6 +430,88 @@ def test_alias_filtering_and_session_history_relean() -> None:
         curr_payloads=history_payloads([tr_mutated]),
     )
     assert r_mut == "tool_return"
+
+    # pos=0 带 SystemPromptPart / ModelSettingsDeltaPart / list 超 200 字符时的 user_lean 与真实改动判定
+    from pydantic_ai.messages import ModelSettingsDeltaPart
+
+    sys_p = SystemPromptPart(content="稳定系统前缀")
+
+    def _p0_break(prev_req: ModelRequest, curr_req: ModelRequest) -> tuple[str, int | None]:
+        s = PrefixSnapshot(
+            history_hashes=hash_history_messages([prev_req]),
+            tools_hash="t1",
+            system_hash="s1",
+            payloads=history_payloads([prev_req]),
+        )
+        reason, pos, _ = classify_prefix_break_with_pos(
+            s,
+            history_hashes=hash_history_messages([curr_req]),
+            tools_hash="t1",
+            system_hash="s1",
+            prev_payloads=s.payloads,
+            curr_payloads=history_payloads([curr_req]),
+        )
+        return reason, pos
+
+    p0_full = ModelRequest(
+        parts=[
+            sys_p,
+            UserPromptPart(
+                content="--- 消息 ---\n测试用户A(用户ID:100000001)：今天几点了\n[当前时间：2026-12-21 10:00]"
+            ),
+        ]
+    )
+    assert _p0_break(
+        p0_full, ModelRequest(parts=[sys_p, UserPromptPart(content="测试用户A(用户ID:100000001)：今天几点了")])
+    ) == (
+        "user_lean",
+        0,
+    )
+    assert _p0_break(
+        p0_full, ModelRequest(parts=[sys_p, UserPromptPart(content="测试用户A(用户ID:100000001)：改写过的内容")])
+    )[0] == ("history_mid")
+
+    prefs_lean_text = (
+        "[群消息 #1–#0] · 追溯\n★#1 [10:00:00] 用户ID:100000001: 测试用户A(用户ID:100000001)：现在几点了\n"
+        "[当前时间：2026-12-22 10:00:00]"
+    )
+    prefs_full_text = (
+        f"{prefs_lean_text}\n\n\n（当前对话者：打过照面的群友。）\n\n【当前说话人要求与习惯】：\n• 测试偏好一"
+    )
+    delta = ModelSettingsDeltaPart(settings={"thinking": "low"}, top_level=True)
+    assert _p0_break(
+        ModelRequest(parts=[sys_p, UserPromptPart(content=prefs_full_text), delta]),
+        ModelRequest(parts=[sys_p, UserPromptPart(content=prefs_lean_text), delta]),
+    ) == ("user_lean", 0)
+
+    long_tail = "（当前对话者：打过照面的群友。）\n" + ("动态背景补充" * 45)
+    list_lean_text = "[群消息 #1]\n测试用户A：今天几点了\n[当前时间：2026-12-22 00:13:42]"
+    list_full = ModelRequest(parts=[sys_p, UserPromptPart(content=[f"{list_lean_text}\n\n{long_tail}"])])
+    assert _p0_break(list_full, ModelRequest(parts=[sys_p, UserPromptPart(content=[list_lean_text])])) == (
+        "user_lean",
+        0,
+    )
+    assert (
+        _p0_break(
+            list_full,
+            ModelRequest(
+                parts=[
+                    sys_p,
+                    UserPromptPart(content=["[群消息 #9]\n测试用户A：今天几点了\n[当前时间：2026-12-22 00:13:42]"]),
+                ]
+            ),
+        )[0]
+        == "history_mid"
+    )
+    assert (
+        _p0_break(
+            ModelRequest(
+                parts=[sys_p, UserPromptPart(content="--- 消息 ---\n消息甲\n消息乙\n[当前时间：2026-12-21 10:00]")]
+            ),
+            ModelRequest(parts=[sys_p, UserPromptPart(content="消息甲")]),
+        )[0]
+        == "history_mid"
+    )
 
 
 def test_thread_view_and_quote_rendering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1180,6 +1286,15 @@ def test_prompt_dedup_self_model_guard_and_proactive_slimming(monkeypatch: pytes
     grp_prompt = asyncio.run(build_session_system_prompt(grp_ev, "早柚"))
     assert INBOX_READING_PROTOCOL not in dm_prompt and INBOX_READING_PROTOCOL in grp_prompt
     assert FRAMEWORK_CORE_CONSTRAINTS not in dm_prompt and "隐私边界" in dm_prompt and "[CQ:at]" in dm_prompt
+    assert "中文台词避免无故夹杂普通英文单词" in dm_prompt
+    assert "多项数据出图" in grp_prompt and "HTML 信息卡" in grp_prompt
+    with monkeypatch.context() as mp_no_render:
+        mp_no_render.setattr(
+            "gsuid_core.ai_core.agent_node.registry.persona_allows_capability_agent",
+            lambda _p, nid: nid != "render_agent",
+        )
+        no_render_prompt = asyncio.run(build_session_system_prompt(grp_ev, "早柚"))
+        assert "多项数据出图" not in no_render_prompt and "排成 HTML 信息卡，避免大段文字刷屏" not in no_render_prompt
 
     # 自定义 system_constraints 时，默认 framework_core 仍必须完整附带
     monkeypatch.setattr(

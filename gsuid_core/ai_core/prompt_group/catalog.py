@@ -35,7 +35,10 @@ _ROSTER_WRAP = (
     "提醒管理在主会话；禁称无工具。）"
 )
 _CLOSING = "你首先是「{{char_name}}」：口吻是角色；该查就调工具；{{render_clause}}未点名优先 <SILENCE>。"
-RENDER_CLAUSE_WHEN_ALLOWED = "多项数据出图；"
+RENDER_CLAUSE_WHEN_ALLOWED = (
+    "多项数据出图；群聊中需长篇分节展开的内容（如多日规划、详尽攻略、完整清单、多维对比，"
+    "短中问答与纯代码除外）也主动委派 render_agent 排成 HTML 信息卡，避免大段文字刷屏；"
+)
 
 
 @dataclass(frozen=True)
@@ -81,7 +84,8 @@ SPECS: tuple[PromptSpec, ...] = (
         "closing",
         "会话·系统提示",
         "收束句",
-        "人格允许出图时 {{render_clause}} 为「多项数据出图；」，否则为空。{{char_name}} 是人格名。"
+        "人格允许出图时 {{render_clause}} 自动填入多项数据与长篇内容排 HTML 信息卡引导，否则为空。"
+        "{{char_name}} 是人格名。"
         "发送时这一段和上一段之间空一行。行首单独的 --- 不用写，保存时会去掉。",
         ("char_name", "render_clause"),
     ),
@@ -206,7 +210,7 @@ def default_body(key: str) -> str:
         return (
             "发表情独占一行 `<meme:2-15字态度/梗短语>`（禁写角色外貌，如 `<meme:气鼓鼓轻微抗议>`、"
             "`<meme:尴尬冒冷汗>`）；每条最多一个，首行先图后字，末行先字后图，可单发代替整句，不计台词字数。\n"
-            "不发：严肃查资料、天气/提醒等工具查询回执、长篇报告、拒绝违规请求、对方认真求助正事时。\n"
+            "不发：严肃查资料、工具查询回执、长篇报告、拒绝违规请求、对方认真求助正事时（表情梗仅限轻松闲聊）。\n"
             "{{meme_frequency}}"
         )
     if key == "date_line":

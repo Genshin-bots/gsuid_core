@@ -410,17 +410,24 @@ def _is_entry_newer_than_since(
 
 def _self_timeline_line_visible(ln: str, *, gid: str, uid: str) -> bool:
     """判定 self.md 中单行流水的隐私可见性：他群行与私聊 (替:uid) 绝不跨群或跨人泄露。"""
+    from gsuid_core.ai_core.control.lines import FREE_TEXT_GROUP_REF_RE
+
     parsed = parse_timeline_line(ln)
-    if parsed is None:
-        return True
-    if parsed.gid:
+    if parsed is not None:
+        if parsed.gid:
+            if gid:
+                return parsed.gid == gid
+            return bool(uid) and parsed.who == uid
+        if parsed.who:
+            if gid:
+                return False
+            return bool(uid) and parsed.who == uid
+    # 兜底拦截自由文本中的他群编号引用（如旧日志残留），防止跨群串台。
+    mentioned_gids = {m.group(1) or m.group(2) for m in FREE_TEXT_GROUP_REF_RE.finditer(ln)}
+    if mentioned_gids:
         if gid:
-            return parsed.gid == gid
-        return bool(uid) and parsed.who == uid
-    if parsed.who:
-        if gid:
-            return False
-        return bool(uid) and parsed.who == uid
+            return mentioned_gids == {gid}
+        return False
     return True
 
 

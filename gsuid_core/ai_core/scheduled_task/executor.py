@@ -460,6 +460,8 @@ async def execute_scheduled_task(task_id: str) -> None:
             session_id=exec_session_id,
             is_subagent=True,
             dynamic_tools=True,
+            max_iterations=16,
+            wall_clock_budget=180.0,
         )
         sub_agent_logger = sub_agent._session_logger
         sub_agent_log_files: list[str] = []

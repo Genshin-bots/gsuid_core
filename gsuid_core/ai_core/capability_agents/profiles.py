@@ -463,7 +463,8 @@ def register_builtin_profiles() -> None:
             display_name="视觉渲染",
             prompt=_RENDER_PROMPT,
             when_to_use=(
-                "把已有事实包、对比表、指标或清单渲成 HTML 信息卡或图表，"
+                "把已有事实包、对比表、指标、清单，或群聊中需长篇分节展开的攻略/规划/总结"
+                "渲成 HTML 信息卡或图表（避免长文刷屏；1-3句简答与可复制代码仍直出文本），"
                 "或对已有 img_ 原图做无重绘精准排版、拼图、水印与加字叠加。"
                 "不接 AI 文生图、重绘、换脸或 Diffusion 风格化生图。"
             ),

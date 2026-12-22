@@ -91,6 +91,7 @@
   "log.agent.persona_declare_dynamic_capability": "[GsCoreAIAgent] persona「{p0}」は dynamic 能力族を宣言していないため、静的 packs + ホワイトリストから {p1} 個のツールを組み立てます",
   "log.agent.prefix_tools_removed": "[GsCoreAIAgent] プレフィックスから削除したツール={names}",
   "log.agent.process_video": "[GsCoreAIAgent] 動画 {p0} の処理に失敗しました: {e}",
+  "log.agent.content_refusal_fallback_retry": "[GsCoreAIAgent] 上流のコンテンツ審査拒否のため予備ルート {secondary} で 1 回のみ再試行します: {r}",
   "log.agent.provider_level_inner_retries": "[GsCoreAIAgent] provider レベルの障害（内部リトライ回数超過）。ルートを切り替えてリトライします: {r}",
   "log.agent.provider_level_switching_route": "[GsCoreAIAgent] provider レベルの障害。ルートを切り替えてリトライします: {e}",
   "log.agent.provider_routing_task_level": "[GsCoreAIAgent] provider ルーティング: task_level={task_level}, primary={primary}, secondary={secondary}",
