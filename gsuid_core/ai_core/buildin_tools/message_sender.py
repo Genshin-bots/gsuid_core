@@ -12,13 +12,16 @@
    两套存储的区分（详见 ``AI_AGENT_ARCHITECTURE.md`` §3.6）。
 3. ``http://`` / ``https://`` / ``base64://``——直接走 ``MessageSegment.image``。
 
-``file_ids`` 支持两种来源：``fil_xxxxxxxx``（插件经 to_ai 发出、RM 原样登记的
-``"名|payload"`` 数据，``RM.peek`` 直取）与 ``res_xxxxxxxx``（Kanban 落盘文件
-artifact，单个 ≤10MB）。
+``file_ids`` 仅用于非图片文件，支持两种来源：``fil_xxxxxxxx``（插件经 to_ai 发出、RM 原样登记的
+``"名|payload"`` 数据，``RM.peek`` 直取）与 ``res_xxxxxxxx``（Kanban 落盘非图片文件
+artifact，单个 ≤10MB）。任何图片（含 PNG/JPG/WebP/GIF/BMP）一律走 ``image_ids``，
+误传到 ``file_ids`` 也会在出站前自动改走图片通道发送。
 """
 
 import os
+import base64
 import asyncio
+import binascii
 from typing import TYPE_CHECKING, Dict, List, Tuple, Union, Optional
 from pathlib import Path
 
@@ -60,6 +63,10 @@ def clear_turn_send_throttle(session_id: str, turn_id: str) -> None:
     _PER_TURN_SEND_MESSAGE_COUNT.pop((str(session_id), str(turn_id)), None)
 
 
+_IMAGE_FILE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+_IMAGE_LIKE_PREFIXES = ("img_", "card_", "chart_", "http://", "https://", "base64://")
+
+
 def _looks_like_image_bytes(data: bytes) -> bool:
     """按文件头魔数判断是否为常见图片字节（mime 缺失时用）。"""
     if not data:
@@ -75,6 +82,28 @@ def _looks_like_image_bytes(data: bytes) -> bool:
     if data[:2] == b"BM":
         return True
     return False
+
+
+def _extract_image_from_file_payload(raw: str) -> Optional[Union[bytes, str]]:
+    """若 fil_ 的 ``文件名|payload`` 实为光栅图片，返回可直接发图的字节或 URL。"""
+    fname, payload = raw.split("|", 1)
+    payload = payload.strip()
+    if not payload:
+        return None
+    suffix = Path(fname.strip()).suffix.lower()
+    if payload.startswith(("http://", "https://")):
+        return payload if suffix in _IMAGE_FILE_SUFFIXES else None
+    if payload.startswith("link://"):
+        url = payload[len("link://") :].strip()
+        return url if (suffix in _IMAGE_FILE_SUFFIXES and url.startswith(("http://", "https://"))) else None
+    b64 = payload[len("base64://") :].strip() if payload.startswith("base64://") else payload
+    if not b64:
+        return None
+    try:
+        decoded = base64.b64decode(b64)
+    except (ValueError, binascii.Error):
+        return None
+    return decoded if _looks_like_image_bytes(decoded) else None
 
 
 def _is_textish_mime(mime: str) -> bool:
@@ -205,12 +234,12 @@ async def send_message_by_ai(
     Args:
         ctx: 上下文
         text: 文本
-        image_ids: 图片句柄(img_/res_/URL)或列表(≤9)
+        image_ids: 图片句柄(所有图片含 PNG/JPG/WebP/GIF 的 img_/res_/URL 一律传此参数，≤9)
         video_id: 视频句柄
         audio_id: 音频句柄(aud_)
         user_id: 目标用户ID
         image_id: 同 image_ids
-        file_ids: 文件句柄(fil_/res_，≤3)
+        file_ids: 仅非图片文件句柄(PDF/CSV/JSON/MD 等 fil_/res_，≤3；图片严禁传此参数，请走 image_ids)
     """
     tool_ctx: ToolContext = ctx.deps
     bot: Optional[Bot] = tool_ctx.bot
@@ -230,7 +259,16 @@ async def send_message_by_ai(
         if img not in target_image_ids:
             target_image_ids.append(img)
 
-    target_file_ids: list[str] = _normalize_image_ids(file_ids)
+    target_file_ids: list[str] = []
+    for fid in _normalize_image_ids(file_ids):
+        if fid.startswith(_IMAGE_LIKE_PREFIXES):
+            if fid not in target_image_ids:
+                target_image_ids.append(fid)
+            continue
+        if fid in target_image_ids:
+            continue
+        if fid not in target_file_ids:
+            target_file_ids.append(fid)
 
     if not text and not target_image_ids and not video_id and not audio_id and not target_file_ids:
         return "发送失败：text、image_ids、video_id、audio_id 和 file_ids 至少提供一个"
@@ -488,7 +526,7 @@ async def send_message_by_ai(
                     failed_notes.append(
                         f"❌ 资源ID: {img_id} 是文本类 Kanban artifact（非光栅图片字节），"
                         f'请委派 create_subagent(agent_profile="render_agent", task=传入该句柄与事实包) 出图，'
-                        f"短文改用 text 参数，原样发文件改用 file_ids 参数。"
+                        f"短文改用 text 参数，非图片文件改用 file_ids 参数。"
                     )
             else:
                 try:
@@ -543,8 +581,27 @@ async def send_message_by_ai(
                 if not isinstance(raw, str) or "|" not in raw:
                     file_failed_notes.append(f"❌ 文件资源ID: {fid} 数据形态不支持发送。")
                     continue
+                img_payload = _extract_image_from_file_payload(raw)
+                if img_payload is not None:
+                    media_parts.append(MessageSegment.image(img_payload))
+                    success_img_ids.append(fid)
+                    continue
                 file_msgs.append((fid, Message(type="file", data=raw), raw.split("|", 1)[0]))
             else:
+                kanban_payload = await _resolve_kanban_artifact(fid)
+                if isinstance(kanban_payload, bytes):
+                    # 凡光栅图片 artifact 一律改走图片通道，避免文件上传失败。
+                    new_rm_id = RM.register(kanban_payload)
+                    logger.info(
+                        t(
+                            "log.ai.buildintools_kanban_artifact_image",
+                            image_id=fid,
+                            new_rm_id=new_rm_id,
+                        )
+                    )
+                    media_parts.append(MessageSegment.image(kanban_payload))
+                    success_img_ids.append(fid)
+                    continue
                 path, reason = await _resolve_file_artifact(fid)
                 if path is None:
                     if fid in occupied_res_ids:

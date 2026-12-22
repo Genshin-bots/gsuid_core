@@ -869,7 +869,7 @@ async def artifact_put(
        路径）。框架**直接登记 workspace 内的原文件路径**（不再复制副本，所有
        中间代码 + 最终产物都在同一个 workspace 文件夹里方便用户查看），并按后缀
        自动推断 mime，主人格之后可以直接 `send_message_by_ai` 把这张图 / 这份文件
-       原样发给主人（图片用 `image_ids="res_xxx"`，文件用 `file_ids="res_xxx"`，
+       原样发给主人（所有图片一律用 `image_ids="res_xxx"`，仅非图片文件用 `file_ids="res_xxx"`，
        单文件 ≤10MB）。文件必须在 workspace 内，越界路径会被拒绝。
        ✅ 正确：`artifact_put(file_path="love_heart.png", summary="渐变彩色爱心")`
        ❌ 错误：`artifact_put(payload='{"file": "x.png", "size": 17842}')` ← 这只是
@@ -950,7 +950,7 @@ async def artifact_put(
 
     binary_hint = ""
     if art.payload_path and art.mime and is_raster_image_mime(art.mime):
-        binary_hint = "（真实图片文件，主人格可 send_message_by_ai 直发）"
+        binary_hint = "（真实图片，主人格用 send_message_by_ai(image_ids=...) 直发，勿传 file_ids）"
     elif art.payload_path:
         binary_hint = "（落盘文件）"
     return f"✅ 已登记 artifact: {art.id}（{art.size_bytes} bytes，mime={art.mime}）{binary_hint}"

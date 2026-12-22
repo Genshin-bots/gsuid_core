@@ -194,7 +194,7 @@ def _format_subtask_prompt(
             ' `artifact_put(file_path="workspace 内文件名", summary=...)` 登记；'
             '**不要**用 `artifact_put(payload=\'{"file": "..."}\')` 这种 JSON 元数据冒充文件——'
             "只有真实文件 artifact 才能被主人格经 `send_message_by_ai` 作为图片/文件发出"
-            "（图片用 image_ids，文件用 file_ids，单文件 ≤10MB）。"
+            "（所有图片一律用 image_ids，仅非图片文件用 file_ids，单文件 ≤10MB）。"
         )
     else:
         file_rule = (

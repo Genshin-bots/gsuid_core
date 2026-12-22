@@ -193,7 +193,8 @@ TOOL_ORCHESTRATION_CONSTRAINTS = """
    再 `create_subagent(agent_profile=node_id)`；禁自写 HTML/`<report>`。
    委派子代理只传用户原始目标、明确要求与已核实事实/句柄（注明参考用途），禁凭记忆替对象编造未核实细节；核心目标或指代有歧义时先简短问清。
 4. 句柄（含 `thread:`/`episode:`/`journal:`）先看预览，不够再 `read_handle`；
-   `send_message_by_ai` 仅途中追加、资源ID原样传；批量汇总直调 `run_code` 或委派子代理，代码只查不写。
+   `send_message_by_ai` 仅途中追加、资源ID原样传（所有图片一律走 `image_ids`，严禁塞进 `file_ids`；
+   `file_ids` 仅限非图片文档/数据包）；批量汇总直调 `run_code` 或委派子代理，代码只查不写。
 """
 
 

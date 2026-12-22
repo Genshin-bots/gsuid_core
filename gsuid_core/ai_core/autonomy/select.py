@@ -219,9 +219,21 @@ def render_digest(digest: ObservationDigest, *, now: float) -> str:
             lines.append(f"- {' '.join(rec.split())[:80]}")
     if digest.active_arc is not None:
         arc = digest.active_arc
-        line = f"你上次在琢磨「{arc['topic_key']}」，已经跟了 {arc['hop_count']}/{digest.arc_max_hops} 轮。"
+        arc_gid = arc["target_group_id"].strip()
+        arc_uid = arc["target_user_id"].strip()
+        if arc_gid:
+            origin_hint = f"（原属群 {arc_gid}）"
+        elif arc_uid:
+            origin_hint = f"（原属用户 {arc_uid}）"
+        elif arc["origin"] == "self_explore":
+            origin_hint = "（原属自我探索，未绑定群聊）"
+        else:
+            origin_hint = ""
+        line = (
+            f"你上次在琢磨「{arc['topic_key']}」{origin_hint}，已经跟了 {arc['hop_count']}/{digest.arc_max_hops} 轮。"
+        )
         if int(arc["hop_count"]) >= digest.arc_max_hops - 1:
-            line += "这一轮要收尾。"
+            line += "这一轮要收尾（可仅用 artifact_put 存笔记收尾，严禁把未核实归属的话题强发给无关群）。"
         lines.append(line)
     if digest.cooled_topics:
         lines.append("这些话题最近琢磨得太多了，这轮别再选：" + "、".join(digest.cooled_topics[:6]))

@@ -16,9 +16,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import gsuid_core.utils.database.base_models as _base_models
 from gsuid_core.utils.database.base_models import (
     BaseIDModel,
-    async_maker,
     with_session,
     with_read_session,
     sqlite_gated_write,
@@ -241,7 +241,9 @@ class DeliveryLedger(BaseIDModel, table=True):
         rid = (res_id or "").strip()
         if not gid or not rid:
             return None
-        async with async_maker() as session:
+        maker = _base_models.async_maker
+        assert maker is not None
+        async with maker() as session:
             stmt = select(cls).where(and_(col(cls.group_id) == gid, col(cls.res_id) == rid))
             existing = (await session.execute(stmt)).scalar_one_or_none()
             if existing is not None:

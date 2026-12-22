@@ -2375,6 +2375,21 @@ def test_autonomy_send_context_isolation_and_rate_guards(
             g_obs2 = _make_group_obs("group_speak_2", now=now, recent_lines=["测试用户B: 另一群话题"])
             guard = _make_guard(now=now, allowed_groups={"group_speak_1": g_obs, "group_speak_2": g_obs2})
             with _bound_send(guard):
+                # 自主发信仅纯文本：text 夹带 res_/img_ 等媒体句柄必须在调发声层前直接拒发
+                handle_res = await auto_tools.send_message_by_ai(
+                    auto_ctx,
+                    text="示意图做好啦 res_a1b2c3d4e5f6",
+                    target_id="group_speak_1",
+                    target_type="group",
+                )
+                assert (
+                    handle_res.startswith("拒绝发送")
+                    and output_is_failed(handle_res)
+                    and guard.sent_count == 0
+                    and guard.speak_attempts == 0
+                    and len(compose_reply) == 3
+                )
+
                 silent_res = await auto_tools.send_message_by_ai(
                     auto_ctx, text="刚才看到群里在聊测试数据 88.8%", target_id="group_speak_1", target_type="group"
                 )
@@ -2451,6 +2466,46 @@ def test_autonomy_send_context_isolation_and_rate_guards(
                 and "模块拆分讨论" not in rendered_digest
                 and "手账线索" not in rendered_digest
             )
+
+            # active_arc 渲染必须保留原属群/自我探索标记，避免跨群张冠李戴
+            grp_arc_digest = _make_digest(group_digests=[g_obs])
+            grp_arc_digest.active_arc = {
+                "arc_id": "arc_1",
+                "topic_key": "路线小抄",
+                "stage": "attempt",
+                "origin": "group_topic",
+                "intent": "",
+                "hop_count": 1,
+                "outcome": "pending",
+                "fact": "",
+                "take": "",
+                "target_group_id": "group_speak_1",
+                "target_user_id": "",
+                "created_at": now - 600,
+                "updated_at": now - 600,
+                "expires_at": 0.0,
+            }
+            grp_arc_digest.arc_max_hops = 2
+            arc_text = render_digest(grp_arc_digest, now=now)
+            assert "原属群 group_speak_1" in arc_text and "严禁把未核实归属的话题强发给无关群" in arc_text
+            self_arc_digest = _make_digest(group_digests=[g_obs])
+            self_arc_digest.active_arc = {
+                "arc_id": "arc_2",
+                "topic_key": "路线小抄",
+                "stage": "attempt",
+                "origin": "self_explore",
+                "intent": "",
+                "hop_count": 1,
+                "outcome": "pending",
+                "fact": "",
+                "take": "",
+                "target_group_id": "",
+                "target_user_id": "",
+                "created_at": now - 600,
+                "updated_at": now - 600,
+                "expires_at": 0.0,
+            }
+            assert "原属自我探索" in render_digest(self_arc_digest, now=now)
 
             ab_guard = _make_guard(
                 now=now,

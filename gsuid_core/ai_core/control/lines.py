@@ -381,7 +381,8 @@ def format_rm_resource_hint(
         )
     return (
         f"[已生成 {count} 个文件，资源ID: {id_list}。"
-        "如需发送给用户，请调用 send_message_by_ai 传入 file_ids；严禁把资源ID写入回复正文。]"
+        "如需发送给用户，请调用 send_message_by_ai 传入 file_ids（仅限非图片文件；图片一律走 image_ids）；"
+        "严禁把资源ID写入回复正文。]"
     )
 
 
@@ -696,6 +697,7 @@ CODE_FENCE_RE: Final[re.Pattern[str]] = re.compile(r"```.*?```", re.DOTALL)
 CODE_SPAN_RE: Final[re.Pattern[str]] = re.compile(r"```.*?```|`[^`\n]+`", re.DOTALL)
 RES_HANDLE_RE: Final[re.Pattern[str]] = re.compile(r"\bres_[0-9a-fA-F]{6,}\b")
 MEDIA_HANDLE_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:img|res|aud|vid)_[0-9a-fA-F]{6,}\b")
+MEDIA_OR_FILE_HANDLE_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:img|res|aud|vid|fil)_[0-9a-fA-F]{6,}\b")
 SCHED_TASK_NOUN_BASE: Final[str] = r"提醒|闹钟|定时(?:任务)?|日程|待办|订阅"
 TOOL_OR_API_TERM: Final[str] = r"(?:工具(?!人)|接口)"
 CAPABILITY_OR_DEV_LEAK_RE: Final[re.Pattern[str]] = re.compile(

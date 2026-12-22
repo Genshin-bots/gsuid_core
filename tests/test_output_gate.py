@@ -955,6 +955,63 @@ def test_internal_handle_leak_gate_and_long_text_image_recovery(
                 )
                 assert draft_art.id not in stripped_leak and "草稿正文" not in stripped_leak
                 assert len(sent_payloads) == 1
+
+                # file_ids 误传图片（img_/PNG res_/PNG fil_）必须全部自动改走图片通道，非图片才走 file
+                import base64 as _b64
+
+                from gsuid_core.bot import Bot, _Bot
+                from tests._support import make_run_ctx
+                from gsuid_core.ai_core.buildin_tools.message_sender import send_message_by_ai
+
+                png_bytes = b"\x89PNG\r\n\x1a\nfake_png_bytes"
+                png_path = ws_dir / "card.png"
+                png_path.write_bytes(png_bytes)
+                json_path = ws_dir / "report.json"
+                json_path.write_text('{"ok": true}', encoding="utf-8")
+                plan_ctx = ws_mod.PlanRunContext(
+                    task_id=root_draft.id,
+                    step_id=None,
+                    root_task_id=root_draft.id,
+                    artifact_workspace=ws_dir,
+                    allowed_write_roots=[ws_dir],
+                )
+                png_art = await ws_mod.put_artifact(
+                    file_path=png_path,
+                    summary="测试卡片",
+                    plan_ctx=plan_ctx,
+                )
+                json_art = await ws_mod.put_artifact(
+                    file_path=json_path,
+                    summary="测试数据",
+                    plan_ctx=plan_ctx,
+                )
+                assert png_art is not None and json_art is not None
+                img_direct = RM.register(png_bytes)
+                fil_png = RM.register_file(f"shot.png|{_b64.b64encode(png_bytes).decode()}")
+                assert fil_png is not None
+
+                sent_msgs: list[Message] = []
+
+                class _CaptureBot(Bot):
+                    async def send(self, message, at_sender: bool = False, **kwargs: object) -> list[str] | None:
+                        del at_sender, kwargs
+                        if isinstance(message, list):
+                            sent_msgs.extend(m for m in message if isinstance(m, Message))
+                        elif isinstance(message, Message):
+                            sent_msgs.append(message)
+                        return None
+
+                route_ctx = make_run_ctx(ev=ev, bot=_CaptureBot(_Bot("ws_route"), ev), allow_user_outbound=True)
+                route_res = await send_message_by_ai(
+                    route_ctx,
+                    file_ids=[img_direct, png_art.id, fil_png, json_art.id],
+                )
+                assert "消息已发送" in route_res
+                img_segs = [m for m in sent_msgs if m.type == "image"]
+                file_segs = [m for m in sent_msgs if m.type == "file"]
+                assert len(img_segs) == 3
+                assert len(file_segs) == 1 and isinstance(file_segs[0].data, str)
+                assert file_segs[0].data.startswith("report.json|")
         finally:
             reset_run_image_delivered()
 
