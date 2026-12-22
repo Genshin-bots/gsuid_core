@@ -1339,9 +1339,10 @@ class Bot:
             try:
                 result = await self.wait_for_key(timeout)
             finally:
-                # 无论正常返回还是超时异常，都清理单轮交互引用
+                # 无论正常返回还是超时异常，都仅清理自己登记的单轮交互引用
                 self.receive_tag = False
-                self.instances.pop(self.session_id, None)
+                if self.session_id in self.instances and self.instances[self.session_id] is self:
+                    self.instances.pop(self.session_id, None)
             return result
 
     def _should_auto_decorate(self, extra_metadata: Optional[Mapping[str, object]]) -> bool:

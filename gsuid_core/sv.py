@@ -48,9 +48,9 @@ def modify_func(func):
             instancess = Bot.get_instances()
             mutiply_instances = Bot.get_mutiply_instances()
             mutiply_map = Bot.get_mutiply_map()
-            if bot.session_id in instancess:
+            if bot.session_id in instancess and instancess[bot.session_id] is bot:
                 instancess.pop(bot.session_id)
-            if bot.session_id in mutiply_instances and bot.mutiply_tag:
+            if bot.session_id in mutiply_instances and bot.mutiply_tag and mutiply_instances[bot.session_id] is bot:
                 mutiply_instances.pop(bot.session_id)
                 mutiply_map.pop(bot.temp_gid)
 
