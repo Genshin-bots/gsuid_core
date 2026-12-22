@@ -107,6 +107,7 @@ AI_CONFIG: Dict[str, GSC] = {
         "指定网络搜索的主用提供方。未配置或主用无 Key 时走 AnySearch 匿名额度。"
         "Parallel 无需 API Key，选用后会将搜索词发送给 Parallel。"
         "SpecStream 需在「框架配置 → GsCore AI SpecStream搜索配置」（specstream_config.json）填写 API Key。"
+        "TinyFish 需在「框架配置 → GsCore AI TinyFish搜索配置」（tinyfish_config.json）填写 API Key。"
         "多源策略非「无」时，失败会按备用顺序切换到其它已配置源",
         "AnySearch",
         options=[
@@ -120,6 +121,7 @@ AI_CONFIG: Dict[str, GSC] = {
             "Keenable",
             "Parallel",
             "SpecStream",
+            "TinyFish",
         ],
     ),
     "websearch_lb_strategy": GsStrConfig(
@@ -132,7 +134,7 @@ AI_CONFIG: Dict[str, GSC] = {
         "网络搜索备用源顺序",
         "错误切换/自动分流时的候选顺序（不含主用源）。留空则自动收集已配置源"
         "（顺序：AnySearch → Firecrawl → DeepSeek → Tavily → Exa → Jina → MCP；"
-        "Keenable、Parallel 和 SpecStream 需手动加入备用顺序或设为主用）",
+        "Keenable、Parallel、SpecStream 和 TinyFish 需手动加入备用顺序或设为主用）",
         [],
         options=[
             "AnySearch",
@@ -145,6 +147,7 @@ AI_CONFIG: Dict[str, GSC] = {
             "Keenable",
             "Parallel",
             "SpecStream",
+            "TinyFish",
         ],
     ),
     "webfetch_provider": GsStrConfig(
@@ -548,6 +551,31 @@ EXA_CONFIG: Dict[str, GSC] = {
         "指定每次搜索的最大返回结果数量",
         10,
         options=[5, 10, 15, 20],
+    ),
+}
+
+TINYFISH_CONFIG: Dict[str, GSC] = {
+    "api_key": GsListStrConfig(
+        "TinyFish API密钥",
+        "指定 TinySearch API 的密钥（X-API-Key），仅读取本配置（不读环境变量）。"
+        "请前往 https://agent.tinyfish.ai/api-keys 创建。支持多 Key 池轮询",
+        [],
+        options=[],
+        secret=True,
+    ),
+    "max_results": GsIntConfig(
+        "最大搜索结果数",
+        "TinySearch 无条数参数，单页结果在本地截断，默认 10，范围 1–10",
+        10,
+        max_value=10,
+        options=[3, 5, 8, 10],
+    ),
+    "timeout": GsIntConfig(
+        "请求超时(秒)",
+        "调用 TinySearch API 的超时时间，默认 30 秒，范围 5–60 秒",
+        30,
+        max_value=60,
+        options=[10, 15, 20, 30, 45, 60],
     ),
 }
 
@@ -1138,6 +1166,12 @@ specstream_config = StringConfig(
     "GsCore AI SpecStream搜索配置",
     get_res_path("ai_core") / "specstream_config.json",
     SPECSTREAM_CONFIG,
+)
+
+tinyfish_config = StringConfig(
+    "GsCore AI TinyFish搜索配置",
+    get_res_path("ai_core") / "tinyfish_config.json",
+    TINYFISH_CONFIG,
 )
 
 keenable_config = StringConfig(
