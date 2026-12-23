@@ -30,6 +30,32 @@ register_help(
 )
 ```
 
+### 挂载子帮助到其他插件菜单
+
+附属插件可将自身帮助分类挂载到父插件的 `get_new_help` 帮助图中，无需改动父插件源码或猴子补丁：
+
+```python
+from gsuid_core.help.utils import register_help, unregister_sub_help
+
+_prefix = get_plugin_available_prefix("SubPlugin")
+register_help(
+    "SubPlugin",
+    f"{_prefix}帮助",
+    Image.open(ICON),
+    parent="ParentPlugin",          # 目标父插件的 plugin_name
+    sub_help={"扩展功能": {...}},    # 与 help.json 同结构的 Dict[str, PluginHelp]
+    prefix=_prefix,                 # 可选；省略时沿用父插件的 plugin_prefix
+)
+
+# 运行时开关关闭时，可调用以下接口摘除并立即失效父插件帮助缓存
+unregister_sub_help("SubPlugin", parent="ParentPlugin")
+```
+
+- 注册与卸载时会自动失效父插件内存与磁盘帮助缓存，且不依赖子父插件的加载顺序。
+- 同名分类保留父插件定义，不会被子插件覆盖；子插件热重载时自动摘除挂载条目。
+- 子插件若与自身同名为 `parent`，会抛出 `ValueError`。
+- 仅 `draw_new_plugin_help.get_new_help` 支持子帮助合并，旧版 `draw_plugin_help.get_help` 不受影响。
+
 ## 8.2 `get_new_help` —— 渲染插件自身的帮助图
 
 帮助数据写在 `help.json`：键是分组名，值含 `desc` 描述和 `data`（每条命令的展示信息）。

@@ -221,7 +221,9 @@ MySQL / PostgreSQL 不套这道预算。收尾宽限内协程若已正常返回�
 
 帮助系统让插件把命令登记成可视化帮助图/状态面板。给框架开发者的要点：
 
-- `register_help(plugin_name, help_data)` / `get_new_help(...)`：登记并生成帮助图。
+- `register_help(name, help, icon=None, *, parent=None, sub_help=None, prefix=None)`：登记全局一览；传入 `parent` 与 `sub_help` 时挂入父插件帮助图并自动失效父缓存。
+- `unregister_sub_help(name, parent=None)` / `clean_plugin_help(plugin_name)`：摘除子帮助挂载并失效受影响缓存，热重载自动清理。
+- `merge_sub_help(plugin_name, plugin_help)`：供 `get_new_help` 在渲染前浅拷贝合并子帮助，同名分类保留父插件定义。
 - `register_status(...)`：登记状态面板项。
 - 详细用法（给插件作者）见 `gscore-plugin-development` 的帮助系统章
   （`references/08-help-system.md`）。
