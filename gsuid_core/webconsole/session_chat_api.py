@@ -903,6 +903,7 @@ async def send_chat_message(
     at: str = Form(""),
     reply: str = Form(""),
     images: List[UploadFile] = File(default=[]),
+    image_srcs: List[str] = Form(default=[]),
     records: List[UploadFile] = File(default=[]),
     videos: List[UploadFile] = File(default=[]),
     files: List[UploadFile] = File(default=[]),
@@ -960,6 +961,19 @@ async def send_chat_message(
             raw = await upload.read()
             if raw:
                 segments.append(MessageSegment.image(raw))
+        # 复读等场景直接传原图地址或 data URL
+        for src in image_srcs:
+            value = src.strip()
+            if value.startswith("link://"):
+                value = value[len("link://") :]
+            if value.startswith(("http://", "https://")):
+                segments.append(MessageSegment.image(value))
+            elif value.startswith("data:image/") and ";base64," in value:
+                b64 = value.split(";base64,", 1)[1]
+                if b64:
+                    segments.append(MessageSegment.image(f"base64://{b64}"))
+            elif value.startswith("base64://"):
+                segments.append(MessageSegment.image(value))
         for upload in records:
             raw = await upload.read()
             if raw:

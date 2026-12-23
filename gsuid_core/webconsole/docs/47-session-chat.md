@@ -167,6 +167,7 @@ POST /api/history/chat/{session_id}/send    (multipart/form-data)
 | `at` | 逗号分隔的用户 id 列表，@ 段排在正文之后 |
 | `reply` | 被引用消息的 `msg_id`，reply 段排在最前 |
 | `images` / `records` / `videos` / `files` | 上传文件。`rich` 模式下四个都会带上（前端按 MIME 自动分段）；普通文本模式下也可附带上传图片 |
+| `image_srcs` | 可重复的图片地址列表，支持 `http(s)`、`data:image/...;base64,`、`base64://`、`link://`。右键复读原消息时直接带图片地址 |
 
 发出去的消息会经 `Bot.send` 自动进历史，随后由 WebSocket 推回前端，不需要本地插入。
 
