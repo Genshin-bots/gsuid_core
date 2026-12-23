@@ -45,6 +45,7 @@ from .tavily_search import (
 )
 from .deepseek_search import deepseek_search, deepseek_search_configured
 from .keenable_search import keenable_search, keenable_search_configured
+from .tinyfish_search import tinyfish_search, tinyfish_search_configured
 from .anysearch_search import anysearch_search, anysearch_search_configured
 from .firecrawl_search import firecrawl_search, firecrawl_search_configured
 from .specstream_search import specstream_search, specstream_search_configured
@@ -176,6 +177,8 @@ def _provider_configured(provider: str) -> bool:
         return True
     if name == "SpecStream":
         return specstream_search_configured()
+    if name == "TinyFish":
+        return tinyfish_search_configured()
     if is_mcp_provider(name) or name.upper() == "MCP":
         return bool(get_mcp_tool_id_optional("websearch_mcp_tool_id"))
     return False
@@ -349,6 +352,10 @@ async def _invoke_provider(
 
     if name == "SpecStream":
         results = await specstream_search(query=query, max_results=max_results)
+        return {"results": results, "answer": None} if with_context else results
+
+    if name == "TinyFish":
+        results = await tinyfish_search(query=query, max_results=max_results)
         return {"results": results, "answer": None} if with_context else results
 
     if is_mcp_provider(name) or name.upper() == "MCP":

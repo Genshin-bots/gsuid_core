@@ -244,6 +244,19 @@ def _check_websearch_config() -> Dict[str, Any]:
         else:
             result["configured"] = True
             result["note"] = f"已配置 {len(valid_keys)} 个 SpecStream API Key"
+    elif provider == "TinyFish":
+        from gsuid_core.ai_core.web_search.tinyfish_search import tinyfish_api_key_state
+
+        filled, usable = tinyfish_api_key_state()
+        if not filled:
+            result["issues"].append("TinyFish API Key 未配置")
+        elif not usable:
+            result["issues"].append("TinyFish API Key 为空或含非法字符")
+        else:
+            result["configured"] = True
+            result["note"] = f"已配置 {usable} 个 TinyFish API Key"
+            if usable < filled:
+                result["note"] += f"（另有 {filled - usable} 个为空或含非法字符，已忽略）"
     elif provider == "MCP":
         # MCP 作为 web search 提供方，检查是否有相关工具
         try:
