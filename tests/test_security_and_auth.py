@@ -668,6 +668,221 @@ def test_web_fetch_ssrf_guard_blocks_private_and_redirect_targets(monkeypatch: p
         asyncio.run(wf._fetch_via_local("https://public-ok.example/start"))
     assert visited_urls == ["https://public-ok.example/start"]
 
+    # ── session_chat_api：分页前过滤、WS 连接消歧与服务端复读防 SSRF / 越权 ──
+    from fastapi.testclient import TestClient
+
+    import gsuid_core.webconsole.session_chat_api as chat_api
+    from gsuid_core.bot import _Bot
+    from gsuid_core.gss import gss
+    from gsuid_core.models import Event, Message
+    from gsuid_core.webconsole.app_app import app
+    from gsuid_core.webconsole.web_api import require_auth
+    from gsuid_core.message_history.cache import CoreMessageCache
+    from gsuid_core.utils.resource_manager import RM
+
+    class _FakeSendBot:
+        def __init__(self, _ws: _Bot, _ev: Event) -> None:
+            pass
+
+        async def send(self, segments: list[Message], *, wait_recall: bool = False) -> list[str]:
+            assert wait_recall is True
+            sent_batches.append(segments)
+            return ["receipt_1"]
+
+    class _FakeCacheRow:
+        def __init__(self, sid: str, row_id: int, segments: list[dict[str, object]]) -> None:
+            self.session_id = sid
+            self.id = row_id
+            self._segments = segments
+
+        def to_chat_message(self) -> dict[str, object]:
+            return {"segments": self._segments}
+
+    sent_batches: list[list[Message]] = []
+    fake_sessions = {
+        "ws_a:onebot:100000001:group:g1": {
+            "WS_BOT_ID": "ws_a",
+            "bot_id": "onebot",
+            "bot_self_id": "100000001",
+            "group_id": "g1",
+            "user_id": "",
+            "history_length": 1,
+            "last_access": 300.0,
+            "created_at": 300.0,
+        },
+        "ws_a:onebot:100000001:private:u1": {
+            "WS_BOT_ID": "ws_a",
+            "bot_id": "onebot",
+            "bot_self_id": "100000001",
+            "group_id": None,
+            "user_id": "u1",
+            "history_length": 1,
+            "last_access": 200.0,
+            "created_at": 200.0,
+        },
+        "ws_b:onebot:100000001:group:g2": {
+            "WS_BOT_ID": "ws_b",
+            "bot_id": "onebot",
+            "bot_self_id": "100000001",
+            "group_id": "g2",
+            "user_id": "",
+            "history_length": 1,
+            "last_access": 100.0,
+            "created_at": 100.0,
+        },
+    }
+    cache_rows = {
+        ("ws_a:onebot:100000001:group:g1", 10): _FakeCacheRow(
+            "ws_a:onebot:100000001:group:g1",
+            10,
+            [
+                {"type": "text", "text": "你好"},
+                {"type": "at", "qq": "100000002"},
+                {"type": "text", "text": "世界"},
+                {"type": "markdown", "content": "**bold**"},
+                {"type": "image", "url": "/api/history/resource/img_repeat_ok"},
+            ],
+        ),
+        ("ws_b:onebot:100000001:group:g2", 99): _FakeCacheRow(
+            "ws_b:onebot:100000001:group:g2",
+            99,
+            [{"type": "text", "text": "secret"}],
+        ),
+        ("ws_a:onebot:100000001:group:g1", 11): _FakeCacheRow(
+            "ws_a:onebot:100000001:group:g1",
+            11,
+            [{"type": "image", "url": "http://127.0.0.1:8765/private.png"}],
+        ),
+        ("ws_a:onebot:100000001:group:g1", 12): _FakeCacheRow(
+            "ws_a:onebot:100000001:group:g1",
+            12,
+            [{"type": "image", "url": "https://public-ok.example/redir.png"}],
+        ),
+        ("ws_a:onebot:100000001:group:g1", 13): _FakeCacheRow(
+            "ws_a:onebot:100000001:group:g1",
+            13,
+            [{"type": "image", "url": "", "error": "图片已过期"}],
+        ),
+    }
+
+    async def _fake_select_by_id(sid: str, row_id: int) -> _FakeCacheRow | None:
+        return cache_rows[(sid, row_id)] if (sid, row_id) in cache_rows else None
+
+    class _FakeManager:
+        def get_all_sessions_info(self) -> dict[str, dict[str, object]]:
+            return fake_sessions
+
+        def get_tail(self, _ev: Event, _n: int) -> list[object]:
+            return []
+
+        def get_history(self, _ev: Event) -> list[object]:
+            return []
+
+        def merge_session(self, _src: Event, _dst: Event) -> None:
+            return None
+
+        def resolve_resource_fallback(self, _rid: str) -> tuple[None, None]:
+            return None, None
+
+    import gsuid_core.bot as bot_mod
+    import gsuid_core.utils.plugins_config.gs_config as gs_cfg_mod
+
+    class _FakeHttpxResp:
+        def __init__(self, status_code: int, headers: dict[str, str], body: bytes = b"") -> None:
+            self.status_code = status_code
+            self.headers = headers
+            self._body = body
+
+        async def __aenter__(self) -> _FakeHttpxResp:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_bytes(self) -> object:
+            yield self._body
+
+    class _FakeHttpxClient:
+        def __init__(self, **_kw: object) -> None:
+            assert "follow_redirects" in _kw and _kw["follow_redirects"] is False
+
+        async def __aenter__(self) -> _FakeHttpxClient:
+            return self
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+        def stream(self, _method: str, _url: str) -> _FakeHttpxResp:
+            return _FakeHttpxResp(302, {"location": "http://127.0.0.1:8765/internal.png"})
+
+    class _FakeSendPicCfg:
+        def get_config(self, _bot_id: str, _default: str) -> object:
+            class _Item:
+                data = "base64"
+
+            return _Item()
+
+    orig_active_bot = dict(gss.active_bot)
+    fake_ws = _Bot("ws_a")
+    fake_ws._supports_recall = False
+    monkeypatch.setattr(chat_api, "get_history_manager", lambda: _FakeManager())
+    monkeypatch.setattr(chat_api, "cache_enabled", lambda: False)
+    monkeypatch.setattr(chat_api, "snapshot", lambda: {"pins": set(), "notes": {}})
+    monkeypatch.setattr(chat_api, "_blacklist_ids", lambda: [])
+    monkeypatch.setattr(chat_api.httpx2, "AsyncClient", _FakeHttpxClient)
+    monkeypatch.setattr(bot_mod, "Bot", _FakeSendBot)
+    monkeypatch.setattr(gs_cfg_mod, "send_pic_config", _FakeSendPicCfg())
+    monkeypatch.setattr(CoreMessageCache, "select_by_id", _fake_select_by_id)
+    monkeypatch.setattr(RM, "peek", lambda rid: b"\x89PNG\r\n\x1a\n" if rid == "img_repeat_ok" else None)
+    gss.active_bot["ws_a"] = fake_ws
+    admin_session = make_session_record("admin")
+    app.dependency_overrides[require_auth] = lambda: admin_session
+    try:
+        client = TestClient(app)
+        page1 = client.get("/api/history/chat/sessions", params={"limit": 1, "bot": "ws_b:100000001"}).json()
+        assert page1["status"] == 0 and page1["data"]["total"] == 1
+        assert [s["session_id"] for s in page1["data"]["sessions"]] == ["ws_b:onebot:100000001:group:g2"]
+        assert page1["data"]["bots"] == [
+            {"value": "ws_a:100000001", "label": "100000001 (ws_a)"},
+            {"value": "ws_b:100000001", "label": "100000001 (ws_b)"},
+        ]
+        by_no = client.get(
+            "/api/history/chat/sessions", params={"limit": 1, "bot": "100000001", "type": "private"}
+        ).json()
+        assert by_no["status"] == 0 and by_no["data"]["total"] == 1
+        assert [s["session_id"] for s in by_no["data"]["sessions"]] == ["ws_a:onebot:100000001:private:u1"]
+        paged = client.get(
+            "/api/history/chat/sessions",
+            params={"limit": 1, "cursor": "0:999.0:ws_a:onebot:100000001:group:g1"},
+        ).json()
+        assert paged["status"] == 0 and paged["data"]["bots"] == []
+        ids_res = client.get(
+            "/api/history/chat/sessions",
+            params={"ids": "ws_b:onebot:100000001:group:g2", "bot": "ws_a:100000001"},
+        ).json()
+        assert ids_res["status"] == 0 and ids_res["data"]["bots"] == [] and len(ids_res["data"]["sessions"]) == 1
+        assert client.get("/api/history/chat/sessions", params={"type": "bad"}).json()["status"] == 1
+
+        sid = "ws_a:onebot:100000001:group:g1"
+        ok_rep = client.post(f"/api/history/chat/{sid}/repeat", json={"key": "c10"}).json()
+        assert ok_rep["status"] == 0 and ok_rep["data"]["segments"] == 3
+        assert [(m.type, str(m.data)[:16]) for m in sent_batches[-1]] == [
+            ("text", "你好 世界"),
+            ("markdown", "**bold**"),
+            ("image", "base64://iVBORw0"),
+        ]
+        assert client.post(f"/api/history/chat/{sid}/repeat", json={"key": "c99"}).json()["status"] == 1
+        assert client.post(f"/api/history/chat/{sid}/repeat", json={"key": "c11"}).json()["status"] == 1
+        assert client.post(f"/api/history/chat/{sid}/repeat", json={"key": "c12"}).json()["status"] == 1
+        assert client.post(f"/api/history/chat/{sid}/repeat", json={"key": "c13"}).json()["status"] == 1
+    finally:
+        gss.active_bot.clear()
+        gss.active_bot.update(orig_active_bot)
+        del app.dependency_overrides[require_auth]
+
 
 def test_workspace_protection_sync_and_plugin_lifecycle(
     tmp_path: Path,

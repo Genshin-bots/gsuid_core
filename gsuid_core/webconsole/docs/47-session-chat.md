@@ -47,11 +47,18 @@
 ## 47.3 会话列表
 
 ```
-GET /api/history/chat/sessions?limit=30&cursor=<上一页的 next_cursor>
+GET /api/history/chat/sessions?limit=30&cursor=<上一页的 next_cursor>&bot=<bot_self_id>&type=group|private
 ```
 
-返回 `{sessions: [...], count, total, has_more, next_cursor}`，每项含 `session_id`、`type`、`title`（群名 / 昵称，取不到退回 id）、
+返回 `{sessions: [...], count, total, has_more, next_cursor, bots}`，每项含 `session_id`、`type`、`title`（群名 / 昵称，取不到退回 id）、
 `avatar`、`message_count`、`last_preview`、`last_time`，以及 `pinned` / `note` / `blacklisted`。
+
+`bot` 支持传 `{WS_BOT_ID}:{bot_self_id}`（精确区分 WS 连接）或仅传 `bot_self_id`（兼容不区分连接），
+`type` 传 `group` / `private`（其他非空值返回错误）。
+过滤在排序与分页之前生效，`total`、`has_more` 与 `next_cursor` 都只针对当前范围，
+所以某个 Bot 或私聊会话不会被其他 Bot 的大量活跃会话挤出第一页。
+`bots` 是过滤前从全部会话聚合出的 Bot 下拉选项（`{value, label}`，同号跨 WS 连接时 `label` 附连接名消歧），
+仅在首页（`cursor` 与 `ids` 均为空）返回；翻页或传 `ids=` 时返回空数组。
 排序规则：置顶优先，其次按最后一条消息时间倒序。开启消息缓存时，仅在数据库中存在的历史会话也会被还原到列表中。
 
 首屏只回一页（`limit` 默认 30，上限 200）：排序与分页先只用会话元数据，
@@ -163,6 +170,18 @@ POST /api/history/chat/{session_id}/send    (multipart/form-data)
 | `images` / `records` / `videos` / `files` | 上传文件。`rich` 模式下四个都会带上（前端按 MIME 自动分段）；普通文本模式下也可附带上传图片 |
 
 发出去的消息会经 `Bot.send` 自动进历史，随后由 WebSocket 推回前端，不需要本地插入。
+
+### 47.5.1 复读原消息
+
+```
+POST /api/history/chat/{session_id}/repeat    (application/json)
+{"key": "c123", "msg_id": "", "timestamp": 0, "role": "user", "content": ""}
+```
+
+由服务端按 `key`（`CoreMessageCache` 主键，校验 `session_id` 归属）或 `msg_id` / `(role, timestamp, content)`（`HistoryManager` 内存记录）定位原消息，重发其中的文字、Markdown 与图片：
+- 站内资源 `/api/history/resource/{rid}` 直接从 `RM` 读取字节重发；
+- `http(s)` 图片在 `base64` 发送模式下逐跳校验公网 DNS 与重定向后拉取字节（上限 20 MB），阻断内网/回环 SSRF，不经过 `sget` 全局缓存；
+- 跳过 `@`、引用、本地路径与过期占位图；无可复读内容时返回 `status: 1`。
 
 ## 47.6 会话偏好
 

@@ -82,6 +82,18 @@ class CoreMessageCache(SQLModel, table=True):
 
     @classmethod
     @with_read_session
+    async def select_by_id(
+        cls,
+        session: AsyncSession,
+        session_id: str,
+        row_id: int,
+    ) -> Optional["CoreMessageCache"]:
+        """按会话号与主键精确取一条缓存消息，防止跨会话读取。"""
+        statement = select(cls).where(col(cls.id) == row_id, col(cls.session_id) == session_id)
+        return (await session.execute(statement)).scalars().first()
+
+    @classmethod
+    @with_read_session
     async def select_recent(
         cls,
         session: AsyncSession,
