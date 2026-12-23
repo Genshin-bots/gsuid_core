@@ -362,6 +362,38 @@ async def fetch_json_get(
     return payload
 
 
+async def fetch_json_post(
+    url: str,
+    *,
+    json_body: dict[str, object],
+    headers: dict[str, str],
+    timeout: float,
+    provider: str,
+    search_error_cls: type[RuntimeError],
+    key_error_cls: type[RuntimeError],
+    request_error_cls: type[RuntimeError],
+    error_keys: tuple[str, ...] = _DEFAULT_ERROR_KEYS,
+    error_sub_keys: tuple[str, ...] = _DEFAULT_ERROR_SUB_KEYS,
+) -> object:
+    """发起禁止重定向的 POST JSON 请求并校验状态码与 JSON 响应体。"""
+    async with httpx2.AsyncClient(timeout=httpx2.Timeout(timeout), follow_redirects=False) as client:
+        resp = await client.post(url, json=json_body, headers=headers)
+        raise_for_http_status(
+            resp,
+            provider=provider,
+            search_error_cls=search_error_cls,
+            key_error_cls=key_error_cls,
+            request_error_cls=request_error_cls,
+            error_keys=error_keys,
+            error_sub_keys=error_sub_keys,
+        )
+        try:
+            payload: object = resp.json()
+        except ValueError as err:
+            raise search_error_cls(f"{provider} invalid JSON HTTP {resp.status_code}") from err
+    return payload
+
+
 async def run_key_pool_loop(
     *,
     api_key_pool: list[str],

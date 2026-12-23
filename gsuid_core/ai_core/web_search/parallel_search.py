@@ -1,4 +1,4 @@
-"""通过 Parallel 的公开 MCP 端点进行网页搜索。"""
+"""通过 Parallel 的公开 MCP 端点进行网页搜索与抓取。"""
 
 import re
 import asyncio
@@ -20,7 +20,7 @@ from gsuid_core.logger import logger
 from gsuid_core.version import __version__
 from gsuid_core.ai_core.mcp.utils import sanitize_mcp_text
 
-from ..web_http import is_source_url
+from ..web_http import is_source_url, truncate_markdown
 from .date_utils import normalize_published_date
 
 _PARALLEL_MCP_URL = "https://mcp.parallel.ai/mcp"
@@ -38,6 +38,25 @@ class _ParallelHit(BaseModel):
 
 class _ParallelResponse(BaseModel):
     results: list[_ParallelHit]
+
+
+class _ParallelExtractHit(BaseModel):
+    url: str
+    title: str | None = None
+    excerpts: list[str] | None = None
+    full_content: str | None = None
+
+
+class _ParallelExtractError(BaseModel):
+    url: str
+    error_type: str
+    http_status_code: int | None = None
+    content: str | None = None
+
+
+class _ParallelExtractResponse(BaseModel):
+    results: list[_ParallelExtractHit]
+    errors: list[_ParallelExtractError] = []
 
 
 class ParallelSearchResult(TypedDict):
@@ -82,7 +101,7 @@ def _iter_leaf_errors(exc: BaseException) -> list[BaseException]:
     return [exc]
 
 
-def _summarize_request_error(exc: BaseException) -> str:
+def _summarize_request_error(exc: BaseException, op: str = "search") -> str:
     parts: list[str] = []
     for leaf in _iter_leaf_errors(exc):
         raw = str(leaf).strip()
@@ -91,22 +110,25 @@ def _summarize_request_error(exc: BaseException) -> str:
         if label not in parts:
             parts.append(label)
     detail = "; ".join(parts)[:240]
-    return f"Parallel MCP search request failed: {detail}" if detail else "Parallel MCP search request failed"
+    prefix = f"Parallel MCP {op} request failed"
+    return f"{prefix}: {detail}" if detail else prefix
 
 
-def _summarize_tool_error(result: CallToolResult) -> str:
+def _summarize_tool_error(result: CallToolResult, tool_name: str = "web_search") -> str:
     texts = [item.text.strip() for item in result.content if isinstance(item, TextContent) and item.text.strip()]
     detail = " ".join(texts)[:200]
     if detail:
-        return f"Parallel MCP web_search returned a tool error: {detail}"
-    return "Parallel MCP web_search returned a tool error"
+        return f"Parallel MCP {tool_name} returned a tool error: {detail}"
+    return f"Parallel MCP {tool_name} returned a tool error"
 
 
-async def parallel_search(query: str, max_results: int | None = None) -> list[ParallelSearchResult]:
-    query = query.strip()
-    if not query or (max_results is not None and max_results <= 0):
-        return []
-
+async def _call_parallel_mcp(
+    tool_name: str,
+    arguments: dict[str, object],
+    *,
+    op: str,
+    error_cls: type[Exception],
+) -> CallToolResult:
     transport = StreamableHttpTransport(
         _PARALLEL_MCP_URL,
         headers={"User-Agent": f"{_CLIENT_NAME}/{__version__}"},
@@ -122,7 +144,7 @@ async def parallel_search(query: str, max_results: int | None = None) -> list[Pa
     try:
         async with asyncio.timeout(_TIMEOUT_SECONDS):
             async with client:
-                result = await client.call_tool_mcp("web_search", {"objective": query, "search_queries": [query]})
+                result = await client.call_tool_mcp(tool_name, arguments)
     except* (
         httpx.HTTPError,
         McpError,
@@ -137,11 +159,25 @@ async def parallel_search(query: str, max_results: int | None = None) -> list[Pa
         ClosedResourceError,
         EndOfStream,
     ) as exc:
-        raise RuntimeError(_summarize_request_error(exc)) from exc
+        raise error_cls(_summarize_request_error(exc, op=op)) from exc
     finally:
         await client.close()
     if result.isError:
-        raise RuntimeError(_summarize_tool_error(result))
+        raise error_cls(_summarize_tool_error(result, tool_name=tool_name))
+    return result
+
+
+async def parallel_search(query: str, max_results: int | None = None) -> list[ParallelSearchResult]:
+    query = query.strip()
+    if not query or (max_results is not None and max_results <= 0):
+        return []
+
+    result = await _call_parallel_mcp(
+        "web_search",
+        {"objective": query, "search_queries": [query]},
+        op="search",
+        error_cls=RuntimeError,
+    )
 
     try:
         response = _ParallelResponse.model_validate(result.structuredContent, strict=True)
@@ -166,3 +202,56 @@ async def parallel_search(query: str, max_results: int | None = None) -> list[Pa
     final = results[:max_results]
     logger.info(t("log.ai.websearch_parallel_search_query", query=query, p0=len(final)))
     return final
+
+
+def _extract_fetch_markdown(response: _ParallelExtractResponse, max_chars: int) -> str:
+    for hit in response.results:
+        raw_full = (hit.full_content or "").strip()
+        if raw_full:
+            body = raw_full
+        else:
+            excerpts = [text.strip() for text in (hit.excerpts or []) if text.strip()]
+            body = "\n\n".join(excerpts)
+        if not body:
+            continue
+        cleaned_body = _BOUNDARY_TAG_RE.sub("", sanitize_mcp_text(body)).strip()
+        if not cleaned_body:
+            continue
+        title = _clean_result_text(hit.title or "", 300).strip()
+        if title and not cleaned_body.startswith("#"):
+            return truncate_markdown(f"# {title}\n\n{cleaned_body}", max_chars)
+        return truncate_markdown(cleaned_body, max_chars)
+    return ""
+
+
+async def parallel_fetch_markdown(url: str, max_chars: int) -> str:
+    """经 Parallel 公开 MCP 端点的 web_fetch 工具抓取网页 Markdown（无需 API Key）。"""
+    logger.info(
+        t(
+            "log.ai.webfetch_start",
+            provider="Parallel",
+            url=url,
+            detail=f"endpoint={_PARALLEL_MCP_URL} auth=anonymous",
+        )
+    )
+    result = await _call_parallel_mcp(
+        "web_fetch",
+        {"urls": [url], "full_content": True},
+        op="fetch",
+        error_cls=ValueError,
+    )
+    try:
+        response = _ParallelExtractResponse.model_validate(result.structuredContent, strict=True)
+    except ValidationError as exc:
+        raise ValueError("Parallel MCP web_fetch returned invalid results") from exc
+
+    content = _extract_fetch_markdown(response, max_chars)
+    if not content:
+        if response.errors:
+            err = response.errors[0]
+            status_part = f" HTTP {err.http_status_code}" if err.http_status_code is not None else ""
+            raise ValueError(t("Parallel 抓取失败: {e}", e=f"{err.error_type}{status_part}"))
+        raise ValueError(t("抓取结果为空，切换下一源"))
+
+    logger.info(t("log.ai.webfetch_parallel_ok", url=url, p0=len(content)))
+    return content

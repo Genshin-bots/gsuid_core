@@ -157,9 +157,22 @@ AI_CONFIG: Dict[str, GSC] = {
         "Exa：经 Exa Contents 读取这个 URL 的正文（用 exa_config 的 Key）；"
         "AnySearch：经 AnySearch Extract 读取正文（用 anysearch_config 的 Key，可匿名）；"
         "Keenable：经 Keenable /v1/fetch 抓取 Markdown（用 keenable_config 的 Key，可无 Key 走公开端点）；"
+        "Parallel：经 Parallel 公开 MCP web_fetch 提取 Markdown（无需 API Key）；"
+        "SpecStream：经 SpecStream /v1/extract 提取正文（用 specstream_config 的 Key）；"
+        "TinyFish：经 TinyFetch api.fetch.tinyfish.ai 渲染并提取 Markdown（用 tinyfish_config 的 Key）；"
         "local：本机直连抓取并转 Markdown。多源策略非「无」时，失败会按备用顺序切换",
         "Jina",
-        options=["Jina", "DeepSeek", "Exa", "AnySearch", "local", "Keenable"],
+        options=[
+            "Jina",
+            "DeepSeek",
+            "Exa",
+            "AnySearch",
+            "local",
+            "Keenable",
+            "Parallel",
+            "SpecStream",
+            "TinyFish",
+        ],
     ),
     "webfetch_lb_strategy": GsStrConfig(
         "网页抓取多源策略",
@@ -171,7 +184,17 @@ AI_CONFIG: Dict[str, GSC] = {
         "网页抓取备用源顺序",
         "错误切换/自动分流时的候选顺序（不含主用）。默认 local",
         ["local"],
-        options=["Jina", "DeepSeek", "Exa", "AnySearch", "local", "Keenable"],
+        options=[
+            "Jina",
+            "DeepSeek",
+            "Exa",
+            "AnySearch",
+            "local",
+            "Keenable",
+            "Parallel",
+            "SpecStream",
+            "TinyFish",
+        ],
     ),
     "render_image_sources": GsListStrConfig(
         "出图配图来源",
@@ -558,9 +581,9 @@ EXA_CONFIG: Dict[str, GSC] = {
 TINYFISH_CONFIG: Dict[str, GSC] = {
     "api_key": GsListStrConfig(
         "TinyFish API密钥",
-        "指定 TinySearch API 的密钥（X-API-Key），仅读取本配置（不读环境变量）。"
+        "指定 TinySearch / TinyFetch API 的密钥（X-API-Key），仅读取本配置（不读环境变量）。"
         "请前往 https://agent.tinyfish.ai/api-keys 创建。支持多 Key 池轮询。"
-        "不传地区与语言，结果默认面向美国 / 英文",
+        "搜索不传地区与语言，结果默认面向美国 / 英文",
         [],
         options=[],
         secret=True,
@@ -574,7 +597,7 @@ TINYFISH_CONFIG: Dict[str, GSC] = {
     ),
     "timeout": GsIntConfig(
         "请求超时(秒)",
-        "调用 TinySearch API 的超时时间，默认 30 秒，范围 5–60 秒",
+        "调用 TinySearch / TinyFetch API 的超时时间，默认 30 秒，范围 5–60 秒",
         30,
         max_value=60,
         options=[10, 15, 20, 30, 45, 60],
@@ -584,7 +607,7 @@ TINYFISH_CONFIG: Dict[str, GSC] = {
 SPECSTREAM_CONFIG: Dict[str, GSC] = {
     "api_key": GsListStrConfig(
         "SpecStream API密钥",
-        "指定 SpecStream Search API 的密钥（Bearer），仅读取本配置（不读环境变量）。"
+        "指定 SpecStream Search / Extract API 的密钥（Bearer），仅读取本配置（不读环境变量）。"
         "请前往 https://specstream.ai/workspace 的 Agents & API 页面创建。支持多 Key 池轮询",
         [],
         options=[],
@@ -599,7 +622,7 @@ SPECSTREAM_CONFIG: Dict[str, GSC] = {
     ),
     "timeout": GsIntConfig(
         "请求超时(秒)",
-        "调用 SpecStream Search API 的超时时间，默认 30 秒，范围 5–60 秒",
+        "调用 SpecStream Search / Extract API 的超时时间，默认 30 秒，范围 5–60 秒",
         30,
         max_value=60,
         options=[10, 15, 20, 30, 45, 60],
