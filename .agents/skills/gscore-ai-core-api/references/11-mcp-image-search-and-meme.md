@@ -264,11 +264,17 @@ answer = await understand_image(
 | 文件 | 用途 |
 |------|------|
 | `search.py` | 顶层调度：主用源 + 多源策略（错误切换 / 自动分流 / 无） |
+| `../web_http.py` | 搜索/抓取共享原语：Key 池 ASCII 校验与轮询（可选 Key 源仅填非法 Key 时拒绝回落匿名）、URL 白名单（禁凭据含空 `:@`）、错误分级与正文截断 |
 | `tavily_search.py` | **Tavily**（需 API Key） |
 | `jina_search.py` | **Jina** `https://s.jina.ai`（备选；**搜索需要 API Key**） |
-| `exa_search.py` | Exa |
+| `exa_search.py` | Exa（需 API Key） |
+| `deepseek_search.py` | DeepSeek 搜索（需 API Key） |
 | `anysearch_search.py` | **AnySearch**（默认主用）`POST https://api.anysearch.com/v1/search`（Key 可选，匿名有每日免费额度） |
-| `firecrawl_search.py` | **Firecrawl** 官方 SDK `AsyncFirecrawl.search`（Key 可选；无 Key 走 keyless 免费档，按 IP 限流） |
+| `firecrawl_search.py` | **Firecrawl** `POST /v2/search`（`httpx2` 直调；Key 可选，无 Key 走 keyless 免费档，按 IP 限流） |
+| `keenable_search.py` | Keenable（可选用，Key 可选；无 Key 走公开端点） |
+| `parallel_search.py` | Parallel（可选用，无需 Key，走公开 MCP 端点） |
+| `specstream_search.py` | SpecStream（可选用，需 API Key） |
+| `tinyfish_search.py` | TinyFish / TinySearch（可选用，需 API Key） |
 | MCP 分支 | `websearch_mcp_tool_id` 指向的 MCP 工具 |
 
 调用方（插件 / 内置 `web_search_tool`）**只应** `from gsuid_core.ai_core.web_search import web_search`，不要直接绑死某一家 SDK。
@@ -345,21 +351,22 @@ for r in results:
 ### 11.3b.1 概述
 
 `web_fetch_tool` → `gsuid_core.ai_core.web_fetch.fetch_webpage_as_markdown`。
-支持 **Jina Reader**（默认）、**DeepSeek**、**Exa Contents**、**AnySearch Extract** 与 **local** 本机直连，并带与搜索同构的多源策略。
+支持 **Jina Reader**（默认）、**DeepSeek**、**Exa Contents**、**AnySearch Extract**、**Keenable Fetch** 与 **local** 本机直连，并带与搜索同构的多源策略。
 
 | 提供方 | 端点 / 方式 | API Key |
 |--------|-------------|---------|
-| **Jina**（默认主用） | `https://r.jina.ai/{url}` | **可选**；匿名有额度，填 Key 更高 |
+| **Jina**（默认主用） | `https://r.jina.ai/{url}` | **可选**；匿名有额度，填 Key 更高（非法非空 Key 拒绝回落匿名） |
 | **DeepSeek** | DeepSeek Fetch API | 必填，`deepseek_config` |
 | **Exa** | `POST https://api.exa.ai/contents` | 必填，与搜索共用 `exa_config`。默认备用不含 Exa |
 | **AnySearch** | `POST https://api.anysearch.com/v1/extract` | **可选**，与搜索共用 `anysearch_config`；无 Key 走匿名每日额度 |
+| **Keenable** | `GET /v1/fetch`（无 Key 走 `/v1/fetch/public`） | **可选**，与搜索共用 `keenable_config` |
 | **local**（默认备用） | aiohttp 直连 + BS4/markdownify | 无；走 `web_fetch_config` 的 proxy/UA/超时 |
 
 ### 11.3b.2 配置
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
-| `webfetch_provider` | **`Jina`** | 主用：`Jina` / `DeepSeek` / `Exa` / `AnySearch` / `local` |
+| `webfetch_provider` | **`Jina`** | 主用：`Jina` / `DeepSeek` / `Exa` / `AnySearch` / `Keenable` / `local` |
 | `webfetch_lb_strategy` | **`error_switch`** | 同搜索：`none` / `error_switch` / `auto_balance` |
 | `webfetch_fallback_order` | **`["local"]`** | 备用顺序；空列表运行时也回落 `["local"]` |
 | `web_fetch_config` | — | local 的 proxy / trust_env / timeout / UA / 体积上限 |

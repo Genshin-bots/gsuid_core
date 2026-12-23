@@ -134,12 +134,12 @@ from gsuid_core.ai_core.image_understand import (
 
 ```python
 from gsuid_core.ai_core.web_search.search import (
-    web_search,              # 统一搜索接口（Tavily 默认 + 多源策略）
+    web_search,              # 统一搜索接口（AnySearch 默认 + 多源策略）
     web_search_with_context, # 带上下文的搜索接口
 )
 
 from gsuid_core.ai_core.web_fetch import (
-    fetch_webpage_as_markdown,  # 统一抓取（Jina 默认；可选 DeepSeek / Exa / local）
+    fetch_webpage_as_markdown,  # 统一抓取（Jina 默认；可选 DeepSeek / Exa / AnySearch / Keenable / local）
 )
 ```
 

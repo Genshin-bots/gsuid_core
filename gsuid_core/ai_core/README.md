@@ -364,11 +364,12 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 | 文件 | 用途 |
 |---|---|
 | `web_search/search.py` | 顶层调度：主用 + 多源策略（`none` / `error_switch` / `auto_balance`）。默认主用 **AnySearch**（可匿名）；异常**或空结果**换源。 |
+| `web_http.py` | 搜索/抓取共享原语：Key 池 ASCII 校验/去重/轮询（可选 Key 源遇非法非空 Key 拒绝回落匿名）、多源策略与轮询、URL 白名单（禁凭据含空 `:@`）、错误分级、禁重定向 GET JSON 与正文截断。 |
 | `web_search/tavily_search.py` | Tavily（需 Key；失败抛错）。 |
 | `web_search/jina_search.py` | Jina 搜索 `s.jina.ai`（需 API Key）。 |
 | `web_search/exa_search.py` | Exa 搜索，结果正文是摘录；同一 Key 池供 `web_fetch` 的 Contents。网络错误换 Key。 |
 | `web_search/anysearch_search.py` | AnySearch `POST /v1/search`（Key 可选，匿名有每日免费额度）；同一 Key 池供 `web_fetch` 的 `/v1/extract` 抓取。 |
-| `web_search/firecrawl_search.py` | Firecrawl 官方 SDK `AsyncFirecrawl.search`（Key 可选，keyless 免费档按 IP 限流）。 |
+| `web_search/firecrawl_search.py` | Firecrawl `POST /v2/search`（`httpx2` 直调；Key 可选，keyless 免费档按 IP 限流）。 |
 | `web_search/keenable_search.py` | Keenable 搜索与抓取（仅读 `keenable_config`，Key 可选；无 Key 走 `/v1/search/public` 与 `/v1/fetch/public`）。 |
 | `web_search/parallel_search.py` | Parallel 搜索（无需 API Key，选用后通过公开 MCP 端点发送搜索词）。 |
 | `web_search/specstream_search.py` | SpecStream `GET /v1/web-search`（仅读 `specstream_config`，需 Key，支持 Key 池）。 |

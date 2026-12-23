@@ -7,7 +7,8 @@ Tavily Web Search 模块
 
 from __future__ import annotations
 
-import random
+from typing import TypeVar
+from collections.abc import Callable, Awaitable
 
 import httpx2
 
@@ -15,58 +16,42 @@ from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.configs.ai_config import tavily_config
 
+from ..web_http import (
+    as_int,
+    key_pool,
+    key_tail,
+    str_field,
+    as_str_dict,
+    float_field,
+    is_source_url,
+    run_key_pool_loop,
+)
+
 _TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 _TAVILY_TIMEOUT_SEC = 30.0
 _IMG_CAP = 6
-
-
-def _get_api_key_pool() -> list[str]:
-    """获取 api_key 池，单串转为单元素列表。"""
-    api_key_data = tavily_config.get_config("api_key").data
-
-    if isinstance(api_key_data, list):
-        return [k for k in api_key_data if isinstance(k, str) and k]
-    if isinstance(api_key_data, str) and api_key_data:
-        return [api_key_data]
-    return []
-
-
-def _select_api_key(api_key_pool: list[str]) -> str | None:
-    if not api_key_pool:
-        return None
-    return random.choice(api_key_pool)
-
-
-def _str_field(item: dict[str, object], key: str) -> str:
-    if key not in item or item[key] is None:
-        return ""
-    return str(item[key])
-
-
-def _float_field(item: dict[str, object], key: str) -> float:
-    if key not in item:
-        return 0.0
-    val = item[key]
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
-    return 0.0
+_T = TypeVar("_T")
 
 
 def _parse_results(response: dict[str, object]) -> list[dict[str, str | float]]:
     results: list[dict[str, str | float]] = []
     raw_items = response["results"] if "results" in response else None
     if isinstance(raw_items, list):
-        for item in raw_items:
-            if not isinstance(item, dict):
+        for raw_item in raw_items:
+            item = as_str_dict(raw_item)
+            if item is None:
                 continue
-            published = _str_field(item, "published_date").strip()
+            published = str_field(item, "published_date").strip()
+            url = str_field(item, "url").strip()
+            if url and not is_source_url(url):
+                continue
             results.append(
                 {
-                    "title": _str_field(item, "title"),
-                    "url": _str_field(item, "url"),
-                    "content": _str_field(item, "content"),
+                    "title": str_field(item, "title"),
+                    "url": url,
+                    "content": str_field(item, "content"),
                     "published_date": published,
-                    "score": _float_field(item, "score"),
+                    "score": float_field(item, "score"),
                 }
             )
 
@@ -83,7 +68,7 @@ def _parse_results(response: dict[str, object]) -> list[dict[str, str | float]]:
             else:
                 continue
             u = raw_url.strip()
-            if not u.startswith(("http://", "https://")):
+            if not is_source_url(u):
                 continue
             results.append(
                 {
@@ -124,14 +109,10 @@ async def _post_tavily_search(
     async with httpx2.AsyncClient(timeout=httpx2.Timeout(_TAVILY_TIMEOUT_SEC)) as client:
         resp = await client.post(_TAVILY_SEARCH_URL, json=payload, headers=headers)
         resp.raise_for_status()
-        data: object = resp.json()
-    if not isinstance(data, dict):
+        mapped = as_str_dict(resp.json())
+    if mapped is None:
         raise ValueError("Tavily 响应非 JSON 对象")
-    out: dict[str, object] = {}
-    for key, val in data.items():
-        if isinstance(key, str):
-            out[key] = val
-    return out
+    return mapped
 
 
 async def _do_tavily_search(
@@ -155,50 +136,50 @@ async def _do_tavily_search_with_context(
     return {"results": results, "answer": answer}
 
 
+async def _run_tavily_pool(call: Callable[[str], Awaitable[_T]]) -> _T:
+    api_key_pool = key_pool(tavily_config)
+    if not api_key_pool:
+        logger.warning(t("log.ai.websearch_tavily_api_key_skip"))
+        raise RuntimeError(t("log.ai.websearch_tavily_api_key_skip"))
+
+    def _on_retry(key: str, _e: Exception, left: int) -> None:
+        if left > 0:
+            logger.warning(t("log.ai.websearch_tavily_api_key_trying", p0=key_tail(key)))
+
+    def _on_all_failed(last_err: Exception | None) -> Exception:
+        logger.error(t("log.ai.websearch_tavily_api_keys"))
+        return RuntimeError(t("log.ai.websearch_tavily_api_keys") + (f": {last_err}" if last_err else ""))
+
+    return await run_key_pool_loop(
+        api_key_pool=api_key_pool,
+        request_fn=call,
+        retry_errors=(httpx2.HTTPError, RuntimeError, OSError, ValueError, TypeError),
+        on_retry=_on_retry,
+        all_failed_factory=_on_all_failed,
+    )
+
+
 async def tavily_search(
     query: str,
     max_results: int | None = None,
 ) -> list[dict[str, str | float]]:
     """使用 Tavily API 进行 web 搜索，支持 api_key 池轮询重试。"""
-    api_key_pool = _get_api_key_pool()
-
-    if not api_key_pool:
-        logger.warning(t("log.ai.websearch_tavily_api_key_skip"))
-        raise RuntimeError(t("log.ai.websearch_tavily_api_key_skip"))
-
     if max_results is None:
-        max_results = int(tavily_config.get_config("max_results").data or "10")
-
+        raw_num = as_int(tavily_config.get_config("max_results").data, 10)
+        max_results = raw_num if raw_num > 0 else 10
     search_depth = str(tavily_config.get_config("search_depth").data or "advanced")
 
-    tried_keys: set[str] = set()
-    last_err: Exception | None = None
+    async def _call(api_key: str) -> list[dict[str, str | float]]:
+        results = await _do_tavily_search(
+            query=query,
+            max_results=max_results,
+            search_depth=search_depth,
+            api_key=api_key,
+        )
+        logger.info(t("log.ai.websearch_tavily_search_query", query=query, p0=len(results)))
+        return results
 
-    while len(tried_keys) < len(api_key_pool):
-        api_key = _select_api_key([k for k in api_key_pool if k not in tried_keys])
-        if not api_key:
-            break
-
-        tried_keys.add(api_key)
-
-        try:
-            results = await _do_tavily_search(
-                query=query,
-                max_results=max_results,
-                search_depth=search_depth,
-                api_key=api_key,
-            )
-
-            logger.info(t("log.ai.websearch_tavily_search_query", query=query, p0=len(results)))
-            return results
-
-        except (httpx2.HTTPError, RuntimeError, OSError, ValueError, TypeError) as e:
-            logger.warning(t("log.ai.websearch_tavily_api_key_trying", p0=api_key[-4:]))
-            last_err = e
-            continue
-
-    logger.error(t("log.ai.websearch_tavily_api_keys"))
-    raise RuntimeError(t("log.ai.websearch_tavily_api_keys") + (f": {last_err}" if last_err else ""))
+    return await _run_tavily_pool(_call)
 
 
 async def tavily_search_with_context(
@@ -206,43 +187,16 @@ async def tavily_search_with_context(
     max_results: int = 5,
 ) -> dict[str, object]:
     """使用 Tavily API 进行带上下文的搜索，返回 results 与 answer。"""
-    api_key_pool = _get_api_key_pool()
 
-    if not api_key_pool:
-        logger.warning(t("log.ai.websearch_tavily_api_key_skip"))
-        raise RuntimeError(t("log.ai.websearch_tavily_api_key_skip"))
+    async def _call(api_key: str) -> dict[str, object]:
+        result = await _do_tavily_search_with_context(
+            query=query,
+            max_results=max_results,
+            api_key=api_key,
+        )
+        raw_res = result["results"] if "results" in result else []
+        res_count = len(raw_res) if isinstance(raw_res, list) else 0
+        logger.info(t("log.ai.websearch_tavily_search_context", query=query, p0=res_count))
+        return result
 
-    tried_keys: set[str] = set()
-    last_err: Exception | None = None
-
-    while len(tried_keys) < len(api_key_pool):
-        api_key = _select_api_key([k for k in api_key_pool if k not in tried_keys])
-        if not api_key:
-            break
-
-        tried_keys.add(api_key)
-
-        try:
-            result = await _do_tavily_search_with_context(
-                query=query,
-                max_results=max_results,
-                api_key=api_key,
-            )
-            raw_res = result["results"] if "results" in result else []
-            res_count = len(raw_res) if isinstance(raw_res, list) else 0
-            logger.info(
-                t(
-                    "log.ai.websearch_tavily_search_context",
-                    query=query,
-                    p0=res_count,
-                )
-            )
-            return result
-
-        except (httpx2.HTTPError, RuntimeError, OSError, ValueError, TypeError) as e:
-            logger.warning(t("log.ai.websearch_tavily_api_key_trying", p0=api_key[-4:]))
-            last_err = e
-            continue
-
-    logger.error(t("log.ai.websearch_tavily_api_keys"))
-    raise RuntimeError(t("log.ai.websearch_tavily_api_keys") + (f": {last_err}" if last_err else ""))
+    return await _run_tavily_pool(_call)

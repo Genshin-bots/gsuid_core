@@ -649,7 +649,7 @@
   "log.ai.websearch_parallel_search_query": "[WebSearch][Parallel] Search: {query}, returned {p0} results",
   "log.ai.websearch_provider_fail": "[WebSearch] Provider {provider} failed (strategy={strategy}): {e}",
   "log.ai.websearch_specstream_api_key_skip": "[WebSearch] SpecStream API key not configured, skipping search",
-  "log.ai.websearch_specstream_api_key_trying": "[WebSearch][SpecStream] api_key ...{p0} failed ({e}), trying next",
+  "log.ai.websearch_specstream_api_key_trying": "[WebSearch][SpecStream] an api_key failed ({e}), trying next",
   "log.ai.websearch_specstream_api_keys": "[WebSearch][SpecStream] All api_keys failed",
   "log.ai.websearch_specstream_search_query": "[WebSearch][SpecStream] Search: {query}, returned {p0} results",
   "log.ai.websearch_tinyfish_api_key_skip": "[WebSearch] TinyFish API key not configured, skipping search",

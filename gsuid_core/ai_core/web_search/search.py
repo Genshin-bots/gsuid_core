@@ -16,7 +16,6 @@ import json
 import time
 import itertools
 import threading
-from typing import Any
 
 import httpx2
 
@@ -34,8 +33,12 @@ from gsuid_core.ai_core.configs.ai_config import (
     exa_config,
     tavily_config,
 )
-from gsuid_core.utils.plugins_config.gs_config import StringConfig
 
+from ..web_http import (
+    key_pool as _key_pool,
+    rotate_chain as _rotate_provider_chain,
+    normalize_lb_strategy as _normalize_lb_strategy,
+)
 from .date_utils import normalize_published_date
 from .exa_search import exa_search
 from .jina_search import jina_search, jina_search_configured
@@ -132,28 +135,7 @@ def _get_provider() -> str:
 
 def _get_lb_strategy() -> str:
     """多源策略：none | error_switch | auto_balance。"""
-    raw = ai_config.get_config("websearch_lb_strategy", "error_switch").data
-    s = str(raw or "error_switch").strip().lower()
-    if s in ("none", "error_switch", "auto_balance"):
-        return s
-    mapping = {
-        "无": "none",
-        "错误切换": "error_switch",
-        "自动分流": "auto_balance",
-        "failover": "error_switch",
-        "round_robin": "auto_balance",
-        "rr": "auto_balance",
-    }
-    return mapping[s] if s in mapping else "error_switch"
-
-
-def _key_pool(config_obj: StringConfig, key: str = "api_key") -> list[str]:
-    raw = config_obj.get_config(key).data
-    if isinstance(raw, list):
-        return [k for k in raw if isinstance(k, str) and k]
-    if isinstance(raw, str) and raw:
-        return [raw]
-    return []
+    return _normalize_lb_strategy(ai_config.get_config("websearch_lb_strategy", "error_switch").data)
 
 
 def _provider_configured(provider: str) -> bool:
@@ -220,11 +202,7 @@ def _build_provider_chain() -> list[str]:
 
 
 def _rotate_chain(chain: list[str]) -> list[str]:
-    if len(chain) <= 1:
-        return chain
-    with _balance_lock:
-        start = next(_balance_counter) % len(chain)
-    return chain[start:] + chain[:start]
+    return _rotate_provider_chain(chain, _balance_lock, _balance_counter)
 
 
 async def _mcp_search(query: str, max_results: int | None = None) -> list[dict]:
@@ -258,21 +236,20 @@ def _parse_mcp_search_result(raw_text: str, max_results: int | None = None) -> l
 
     logger.debug(t("log.ai.websearch_mcp_structured_return", p0=cleaned[:500]))
 
-    results: Any
+    raw_items: object
     if isinstance(data, list):
-        results = data
+        raw_items = data
     elif isinstance(data, dict):
         if "organic" in data:
-            results = data["organic"]
+            raw_items = data["organic"]
         elif "results" in data:
-            results = data["results"]
+            raw_items = data["results"]
         else:
-            results = [data]
+            raw_items = [data]
     else:
-        results = [data]
+        raw_items = [data]
 
-    if not isinstance(results, list):
-        results = [results]
+    results: list[object] = list(raw_items) if isinstance(raw_items, list) else [raw_items]
 
     if max_results is not None and len(results) > max_results:
         results = results[:max_results]

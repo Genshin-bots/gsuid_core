@@ -259,9 +259,10 @@ async def _plugin_candidates(query: str, limit: int) -> list[ImageCandidate]:
 
 
 def _tavily_keys() -> list[str]:
-    from gsuid_core.ai_core.web_search.tavily_search import _get_api_key_pool
+    from gsuid_core.ai_core.web_http import key_pool
+    from gsuid_core.ai_core.configs.ai_config import tavily_config
 
-    return _get_api_key_pool()
+    return key_pool(tavily_config)
 
 
 def _tavily_image_urls(query: str, api_key: str) -> list[ImageCandidate]:
@@ -303,12 +304,6 @@ async def _tavily_candidates(query: str, limit: int) -> list[ImageCandidate]:
     return found[: limit * 3]
 
 
-def _firecrawl_keys() -> list[str]:
-    from gsuid_core.ai_core.web_search.firecrawl_search import _get_api_key_pool
-
-    return _get_api_key_pool()
-
-
 def _firecrawl_image_urls(query: str, api_key: str | None, limit: int) -> list[ImageCandidate]:
     """走 v2 同步客户端。4.49.3 的 Firecrawl()/AsyncFirecrawl() 会先建 v1，没 Key 就抛错。"""
     from firecrawl.v2.types import SearchResultImages
@@ -344,7 +339,10 @@ _firecrawl_image_urls_async = to_thread(_firecrawl_image_urls)
 
 
 async def _firecrawl_candidates(query: str, limit: int) -> list[ImageCandidate]:
-    keys = _firecrawl_keys()
+    from gsuid_core.ai_core.web_http import resolve_optional_keys
+    from gsuid_core.ai_core.configs.ai_config import firecrawl_config
+
+    keys = resolve_optional_keys(firecrawl_config, provider="Firecrawl", error_cls=ValueError)
     found = await _firecrawl_image_urls_async(query, keys[0] if keys else None, limit)
     return found[: limit * 3]
 

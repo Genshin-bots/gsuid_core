@@ -10,7 +10,6 @@ AnySearch Web Search（POST https://api.anysearch.com/v1/search）
 from __future__ import annotations
 
 import json
-import random
 from typing import TypedDict
 
 import aiohttp
@@ -18,6 +17,19 @@ import aiohttp
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.configs.ai_config import anysearch_config
+
+from ..web_http import (
+    as_int,
+    key_tail,
+    clamp_int,
+    first_str,
+    as_str_dict,
+    timeout_sec,
+    is_source_url,
+    run_key_pool_loop,
+    truncate_markdown,
+    resolve_optional_keys,
+)
 
 _SEARCH_URL = "https://api.anysearch.com/v1/search"
 _EXTRACT_URL = "https://api.anysearch.com/v1/extract"
@@ -36,52 +48,12 @@ class _SearchBody(TypedDict, total=False):
     language: str
 
 
-def _get_api_key_pool() -> list[str]:
-    api_key_data = anysearch_config.get_config("api_key").data
-    if isinstance(api_key_data, list):
-        return [k for k in api_key_data if isinstance(k, str) and k]
-    if isinstance(api_key_data, str) and api_key_data:
-        return [api_key_data]
-    return []
-
-
-def _select_api_key(api_key_pool: list[str]) -> str | None:
-    if not api_key_pool:
-        return None
-    return random.choice(api_key_pool)
-
-
-def _as_int(raw: object, default: int) -> int:
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        return default
-    return raw
-
-
-def _timeout_sec() -> int:
-    n = _as_int(anysearch_config.get_config("timeout").data, 30)
-    if n < 5:
-        return 5
-    if n > 120:
-        return 120
-    return n
-
-
-def _clamp_max_results(n: int) -> int:
-    if n < 1:
-        return 1
-    if n > _MAX_RESULTS_CAP:
-        return _MAX_RESULTS_CAP
-    return n
-
-
 def _optional_enum(field: str, allowed: tuple[str, ...]) -> str:
     raw = anysearch_config.get_config(field).data
     if not isinstance(raw, str):
         return ""
     value = raw.strip()
-    if value in allowed:
-        return value
-    return ""
+    return value if value in allowed else ""
 
 
 def _build_search_body(query: str, max_results: int) -> _SearchBody:
@@ -93,13 +65,6 @@ def _build_search_body(query: str, max_results: int) -> _SearchBody:
     if language:
         body["language"] = language
     return body
-
-
-def _first_str(item: dict[str, object], *keys: str) -> str:
-    for key in keys:
-        if key in item and item[key] is not None:
-            return str(item[key])
-    return ""
 
 
 def _normalize_results(data: object, max_results: int) -> list[dict[str, str | float]]:
@@ -119,49 +84,44 @@ def _normalize_results(data: object, max_results: int) -> list[dict[str, str | f
         items = []
 
     out: list[dict[str, str | float]] = []
-    for item in items:
-        if not isinstance(item, dict):
+    for raw_item in items:
+        item = as_str_dict(raw_item)
+        if item is None:
             continue
-        title = _first_str(item, "title")
-        url = _first_str(item, "url")
-        content = _first_str(item, "content", "snippet")
+        title = first_str(item, "title")
+        url = first_str(item, "url", strip=True)
+        content = first_str(item, "content", "snippet")
+        if url and not is_source_url(url):
+            continue
         if not title and not url and not content:
             continue
-        out.append(
-            {
-                "title": title,
-                "url": url,
-                "content": content,
-                "published_date": "",
-                "score": 0.0,
-            }
-        )
+        out.append({"title": title, "url": url, "content": content, "published_date": "", "score": 0.0})
         if len(out) >= max_results:
             break
     return out
 
 
 def _error_message(payload: object, fallback: str) -> str:
-    if not isinstance(payload, dict):
-        return fallback
-    if "message" in payload and payload["message"] is not None:
-        return str(payload["message"])
+    mapped = as_str_dict(payload)
+    if mapped is not None and "message" in mapped and mapped["message"] is not None:
+        return str(mapped["message"])
     return fallback
 
 
-def _request_id(payload: object) -> str:
-    if isinstance(payload, dict) and "request_id" in payload and payload["request_id"] is not None:
-        return str(payload["request_id"])
+def _rid_part(payload: object) -> str:
+    mapped = as_str_dict(payload)
+    if mapped is not None and "request_id" in mapped and mapped["request_id"] is not None:
+        rid = str(mapped["request_id"])
+        return f" request_id={rid}" if rid else ""
     return ""
 
 
 def _payload_code(payload: object) -> int | None:
-    if not isinstance(payload, dict) or "code" not in payload:
+    mapped = as_str_dict(payload)
+    if mapped is None or "code" not in mapped:
         return None
-    raw = payload["code"]
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        return None
-    return raw
+    raw = mapped["code"]
+    return None if isinstance(raw, bool) or not isinstance(raw, int) else raw
 
 
 def _build_headers(api_key: str) -> dict[str, str]:
@@ -184,11 +144,6 @@ async def _read_json_payload(resp: aiohttp.ClientResponse) -> tuple[object, str]
         return {"message": text[:300]}, text
 
 
-def _rid_part(payload: object) -> str:
-    rid = _request_id(payload)
-    return f" request_id={rid}" if rid else ""
-
-
 def _raise_for_status(status: int, payload: object, text: str, op: str) -> None:
     """HTTP 错误与业务 code 统一抛 AnySearchError；op 标记 search / extract。"""
     rid_part = _rid_part(payload)
@@ -207,7 +162,7 @@ def _raise_for_status(status: int, payload: object, text: str, op: str) -> None:
 
 
 async def _do_anysearch_search(query: str, max_results: int, api_key: str) -> list[dict[str, str | float]]:
-    timeout = aiohttp.ClientTimeout(total=_timeout_sec())
+    timeout = aiohttp.ClientTimeout(total=timeout_sec(anysearch_config, high=120))
     body = _build_search_body(query, max_results)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.post(_SEARCH_URL, json=body, headers=_build_headers(api_key)) as resp:
@@ -225,56 +180,47 @@ async def anysearch_search(
 
     Key 池非空时轮询重试；全空则匿名调用。无效 Key 不会改走匿名。
     """
-    if max_results is None:
-        max_results = _as_int(anysearch_config.get_config("max_results").data, 10)
-    max_results = _clamp_max_results(max_results)
+    raw_num = max_results if max_results is not None else as_int(anysearch_config.get_config("max_results").data, 10)
+    num = clamp_int(raw_num, 1, _MAX_RESULTS_CAP)
 
-    api_key_pool = _get_api_key_pool()
-    keys_to_try = api_key_pool if api_key_pool else [""]
-    tried: set[str] = set()
-    last_err: Exception | None = None
+    async def _run(api_key: str) -> list[dict[str, str | float]]:
+        results = await _do_anysearch_search(query, num, api_key)
+        logger.info(t("log.ai.websearch_anysearch_search_query", query=query, p0=len(results)))
+        return results
 
-    while len(tried) < len(keys_to_try):
-        remaining = [k for k in keys_to_try if k not in tried]
-        api_key = _select_api_key(remaining)
-        if api_key is None:
-            break
-        tried.add(api_key)
-        try:
-            results = await _do_anysearch_search(query, max_results, api_key)
-            logger.info(t("log.ai.websearch_anysearch_search_query", query=query, p0=len(results)))
-            return results
-        except (AnySearchError, aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
-            last_err = e
-            tail = api_key[-4:] if api_key else "anon"
-            logger.warning(t("log.ai.websearch_anysearch_api_key_trying", p0=tail))
-            continue
+    def _on_retry(key: str, _e: Exception, left: int) -> None:
+        if left > 0:
+            logger.warning(t("log.ai.websearch_anysearch_api_key_trying", p0=key_tail(key)))
 
     msg = t("log.ai.websearch_anysearch_api_keys")
-    if last_err:
-        raise AnySearchError(f"{msg}: {last_err}") from last_err
-    raise AnySearchError(msg)
+    return await run_key_pool_loop(
+        api_key_pool=resolve_optional_keys(anysearch_config, provider="AnySearch", error_cls=AnySearchError),
+        request_fn=_run,
+        allow_anonymous=True,
+        retry_errors=(AnySearchError, aiohttp.ClientError, TimeoutError, OSError, ValueError),
+        on_retry=_on_retry,
+        all_failed_factory=lambda last: AnySearchError(f"{msg}: {last}" if last else msg),
+    )
 
 
 def _extract_text(payload: object) -> str:
-    if not isinstance(payload, dict) or "data" not in payload:
+    root = as_str_dict(payload)
+    data = as_str_dict(root["data"]) if root is not None and "data" in root else None
+    if data is None:
         return ""
-    data = payload["data"]
-    if not isinstance(data, dict):
+    raw_content = data["content"] if "content" in data else None
+    if not isinstance(raw_content, str):
         return ""
-    content = data["content"] if "content" in data else None
-    if not isinstance(content, str):
-        return ""
-    text = content.strip()
-    title = data["title"] if "title" in data else None
-    if text and isinstance(title, str) and title.strip():
-        return f"# {title.strip()}\n\n{text}"
+    text = raw_content.strip()
+    raw_title = data["title"] if "title" in data else None
+    if text and isinstance(raw_title, str) and raw_title.strip():
+        return f"# {raw_title.strip()}\n\n{text}"
     return text
 
 
 async def _do_anysearch_extract(url: str, api_key: str) -> str:
     """单次 /v1/extract；400/422 抛 ValueError 立即失败，HTTP/业务/传输错误上抛供换 Key。"""
-    timeout = aiohttp.ClientTimeout(total=_timeout_sec())
+    timeout = aiohttp.ClientTimeout(total=timeout_sec(anysearch_config, high=120))
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.post(_EXTRACT_URL, json={"url": url}, headers=_build_headers(api_key)) as resp:
             payload, text = await _read_json_payload(resp)
@@ -293,8 +239,7 @@ async def anysearch_fetch_markdown(url: str, max_chars: int) -> str:
     Key 池非空时轮询重试，全空则匿名调用；400/422 说明请求本身有问题，直接失败。
     空正文或全部尝试失败抛 ValueError，供抓取链换源。
     """
-    api_key_pool = _get_api_key_pool()
-    keys_to_try = api_key_pool if api_key_pool else [""]
+    api_key_pool = resolve_optional_keys(anysearch_config, provider="AnySearch", error_cls=ValueError)
     auth_mode = "with_api_key" if api_key_pool else "anonymous"
     logger.info(
         t(
@@ -305,33 +250,29 @@ async def anysearch_fetch_markdown(url: str, max_chars: int) -> str:
         )
     )
 
-    tried: set[str] = set()
-    last_err: Exception | None = None
-    while len(tried) < len(keys_to_try):
-        remaining = [k for k in keys_to_try if k not in tried]
-        api_key = _select_api_key(remaining)
-        if api_key is None:
-            break
-        tried.add(api_key)
-        try:
-            result = await _do_anysearch_extract(url, api_key)
-            if not result:
-                raise ValueError(t("抓取结果为空，切换下一源"))
-            if len(result) > max_chars:
-                result = result[:max_chars] + "\n\n...(内容已截断)"
-            logger.info(t("log.ai.webfetch_anysearch_ok", url=url, p0=len(result)))
-            return result
-        except ValueError:
-            raise
-        except (AnySearchError, aiohttp.ClientError, TimeoutError, OSError) as e:
-            last_err = e
-            tail = api_key[-4:] if api_key else "anon"
-            logger.warning(t("log.ai.webfetch_anysearch_try_fail", p0=tail, url=url, e=e))
-            continue
+    async def _run(api_key: str) -> str:
+        result = await _do_anysearch_extract(url, api_key)
+        if not result:
+            raise ValueError(t("抓取结果为空，切换下一源"))
+        result = truncate_markdown(result, max_chars)
+        logger.info(t("log.ai.webfetch_anysearch_ok", url=url, p0=len(result)))
+        return result
 
-    if last_err:
-        raise ValueError(t("AnySearch 抓取失败: {e}", e=last_err)) from last_err
-    raise ValueError(t("AnySearch 抓取失败: empty response"))
+    def _on_retry(key: str, e: Exception, left: int) -> None:
+        if left > 0:
+            logger.warning(t("log.ai.webfetch_anysearch_try_fail", p0=key_tail(key), url=url, e=e))
+
+    return await run_key_pool_loop(
+        api_key_pool=api_key_pool,
+        request_fn=_run,
+        allow_anonymous=True,
+        passthrough_errors=(ValueError,),
+        retry_errors=(AnySearchError, aiohttp.ClientError, TimeoutError, OSError),
+        on_retry=_on_retry,
+        all_failed_factory=lambda last: ValueError(
+            t("AnySearch 抓取失败: {e}", e=last) if last else t("AnySearch 抓取失败: empty response")
+        ),
+    )
 
 
 def anysearch_search_configured() -> bool:

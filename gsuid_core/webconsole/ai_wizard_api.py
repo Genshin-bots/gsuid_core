@@ -154,109 +154,58 @@ def _check_websearch_config() -> Dict[str, Any]:
         "issues": [],
     }
 
-    if provider == "Tavily":
-        api_keys = tavily_config.get_config("api_key").data
-        if not api_keys or (isinstance(api_keys, list) and len(api_keys) == 0):
-            result["issues"].append("Tavily API Key 未配置")
-        elif isinstance(api_keys, list) and all(not k for k in api_keys):
-            result["issues"].append("Tavily API Key 为空")
+    from gsuid_core.ai_core.web_http import key_pool_status
+    from gsuid_core.ai_core.configs.ai_config import (
+        jina_config,
+        deepseek_config,
+        keenable_config,
+        tinyfish_config,
+        anysearch_config,
+        firecrawl_config,
+        specstream_config,
+    )
+
+    required_key_providers = {
+        "Tavily": (tavily_config, "Tavily API Key 未配置"),
+        "Exa": (exa_config, "Exa API Key 未配置"),
+        "Jina": (jina_config, "Jina API Key 未配置（s.jina.ai 搜索需要 Key）"),
+        "DeepSeek": (deepseek_config, "DeepSeek API Key 未配置"),
+        "SpecStream": (specstream_config, "SpecStream API Key 未配置"),
+        "TinyFish": (tinyfish_config, "TinyFish API Key 未配置"),
+    }
+    optional_key_providers = {
+        "AnySearch": (anysearch_config, "AnySearch 可用匿名额度（未配置 API Key）"),
+        "Firecrawl": (firecrawl_config, "Firecrawl 可用无密钥免费额度（未配置 API Key）"),
+        "Keenable": (keenable_config, "Keenable 可用公开搜索端点（未配置 API Key）"),
+    }
+
+    if provider in required_key_providers:
+        cfg, missing_msg = required_key_providers[provider]
+        status = key_pool_status(cfg)
+        usable = len(status.pool)
+        if not status.filled:
+            result["issues"].append(missing_msg)
+        elif not usable:
+            result["issues"].append(f"{provider} API Key 为空或含非法字符")
         else:
             result["configured"] = True
-            result["note"] = f"已配置 {len([k for k in api_keys if k])} 个 Tavily API Key"
-    elif provider == "Exa":
-        api_keys = exa_config.get_config("api_key").data
-        if not api_keys or (isinstance(api_keys, list) and len(api_keys) == 0):
-            result["issues"].append("Exa API Key 未配置")
-        elif isinstance(api_keys, list) and all(not k for k in api_keys):
-            result["issues"].append("Exa API Key 为空")
+            result["note"] = f"已配置 {usable} 个 {provider} API Key"
+            if usable < status.filled:
+                result["note"] += f"（另有 {status.filled - usable} 个为空或含非法字符，已忽略）"
+    elif provider in optional_key_providers:
+        cfg, anon_note = optional_key_providers[provider]
+        status = key_pool_status(cfg)
+        usable = len(status.pool)
+        if not usable and status.invalid_non_blank > 0:
+            result["issues"].append(f"{provider} API Key 含非法字符（不会回落匿名）")
         else:
             result["configured"] = True
-            result["note"] = f"已配置 {len([k for k in api_keys if k])} 个 Exa API Key"
-    elif provider == "Jina":
-        from gsuid_core.ai_core.configs.ai_config import jina_config
-
-        api_keys = jina_config.get_config("api_key").data
-        if not api_keys or (isinstance(api_keys, list) and len(api_keys) == 0):
-            result["issues"].append("Jina API Key 未配置（s.jina.ai 搜索需要 Key）")
-        elif isinstance(api_keys, list) and all(not k for k in api_keys):
-            result["issues"].append("Jina API Key 为空")
-        else:
-            result["configured"] = True
-            result["note"] = f"已配置 {len([k for k in api_keys if k])} 个 Jina API Key"
-    elif provider == "AnySearch":
-        from gsuid_core.ai_core.configs.ai_config import anysearch_config
-
-        api_keys = anysearch_config.get_config("api_key").data
-        keyed = 0
-        if isinstance(api_keys, list):
-            keyed = len([k for k in api_keys if k])
-        elif isinstance(api_keys, str) and api_keys:
-            keyed = 1
-        result["configured"] = True
-        if keyed:
-            result["note"] = f"已配置 {keyed} 个 AnySearch API Key"
-        else:
-            result["note"] = "AnySearch 可用匿名额度（未配置 API Key）"
-    elif provider == "Firecrawl":
-        from gsuid_core.ai_core.configs.ai_config import firecrawl_config
-
-        api_keys = firecrawl_config.get_config("api_key").data
-        keyed = 0
-        if isinstance(api_keys, list):
-            keyed = len([k for k in api_keys if k])
-        elif isinstance(api_keys, str) and api_keys:
-            keyed = 1
-        result["configured"] = True
-        if keyed:
-            result["note"] = f"已配置 {keyed} 个 Firecrawl API Key"
-        else:
-            result["note"] = "Firecrawl 可用无密钥免费额度（未配置 API Key）"
-    elif provider == "Keenable":
-        from gsuid_core.ai_core.configs.ai_config import keenable_config
-
-        api_keys = keenable_config.get_config("api_key").data
-        keyed = 0
-        if isinstance(api_keys, list):
-            keyed = len([k for k in api_keys if isinstance(k, str) and k.strip()])
-        elif isinstance(api_keys, str) and api_keys.strip():
-            keyed = 1
-        result["configured"] = True
-        if keyed:
-            result["note"] = f"已配置 {keyed} 个 Keenable API Key"
-        else:
-            result["note"] = "Keenable 可用公开搜索端点（未配置 API Key）"
+            result["note"] = f"已配置 {usable} 个 {provider} API Key" if usable else anon_note
+            if usable > 0 and usable < status.filled:
+                result["note"] += f"（另有 {status.filled - usable} 个为空或含非法字符，已忽略）"
     elif provider == "Parallel":
         result["configured"] = True
         result["note"] = "Parallel 通过公开 MCP 端点搜索，无需 API Key"
-    elif provider == "SpecStream":
-        from gsuid_core.ai_core.configs.ai_config import specstream_config
-
-        api_keys = specstream_config.get_config("api_key").data
-        valid_keys = (
-            list(dict.fromkeys(k.strip() for k in api_keys if isinstance(k, str) and k.strip()))
-            if isinstance(api_keys, list)
-            else ([api_keys.strip()] if isinstance(api_keys, str) and api_keys.strip() else [])
-        )
-        if not api_keys or (isinstance(api_keys, list) and len(api_keys) == 0):
-            result["issues"].append("SpecStream API Key 未配置")
-        elif not valid_keys:
-            result["issues"].append("SpecStream API Key 为空")
-        else:
-            result["configured"] = True
-            result["note"] = f"已配置 {len(valid_keys)} 个 SpecStream API Key"
-    elif provider == "TinyFish":
-        from gsuid_core.ai_core.web_search.tinyfish_search import tinyfish_api_key_state
-
-        filled, usable = tinyfish_api_key_state()
-        if not filled:
-            result["issues"].append("TinyFish API Key 未配置")
-        elif not usable:
-            result["issues"].append("TinyFish API Key 为空或含非法字符")
-        else:
-            result["configured"] = True
-            result["note"] = f"已配置 {usable} 个 TinyFish API Key"
-            if usable < filled:
-                result["note"] += f"（另有 {filled - usable} 个为空或含非法字符，已忽略）"
     elif provider == "MCP":
         # MCP 作为 web search 提供方，检查是否有相关工具
         try:

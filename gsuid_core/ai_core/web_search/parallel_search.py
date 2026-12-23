@@ -3,7 +3,6 @@
 import re
 import asyncio
 from typing import TypedDict
-from urllib.parse import urlsplit
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import httpx
@@ -21,6 +20,7 @@ from gsuid_core.logger import logger
 from gsuid_core.version import __version__
 from gsuid_core.ai_core.mcp.utils import sanitize_mcp_text
 
+from ..web_http import is_source_url
 from .date_utils import normalize_published_date
 
 _PARALLEL_MCP_URL = "https://mcp.parallel.ai/mcp"
@@ -52,17 +52,6 @@ def _clean_result_text(text: str, max_chars: int) -> str:
     # 剥离搜索与指令边界标签，保留正文里正常的比较符与泛型符号。
     cleaned = _BOUNDARY_TAG_RE.sub("", sanitize_mcp_text(text))
     return sanitize_mcp_text(cleaned, max_chars=max_chars)
-
-
-def _is_source_url(url: str) -> bool:
-    if not url.lower().startswith(("https://", "http://")) or any(
-        char.isspace() or not char.isprintable() or char in "<>" for char in url
-    ):
-        return False
-    try:
-        return bool(urlsplit(url).hostname)
-    except ValueError:
-        return False
 
 
 def _create_anonymous_http_client(
@@ -162,7 +151,7 @@ async def parallel_search(query: str, max_results: int | None = None) -> list[Pa
     results: list[ParallelSearchResult] = []
     for hit in response.results:
         url = hit.url.strip()
-        if not _is_source_url(url):
+        if not is_source_url(url):
             continue
         excerpts = [text for text in (hit.excerpts or []) if text]
         results.append(
