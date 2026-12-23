@@ -881,7 +881,11 @@ async def reconcile_scope_index_full(scope_key: str, *, vectors_only: bool = Fal
                 "elapsed_ms": round((_time.perf_counter() - started) * 1000, 2),
             }
 
-        ep_repaired, _ = await backfill_episode_vectors_from_sql(batch_size=batch_size, scope_key=scope_key)
+        ep_repaired, _ = await backfill_episode_vectors_from_sql(
+            batch_size=batch_size,
+            scope_key=scope_key,
+            check_multi_chunk_role=True,
+        )
         ent_repaired, _ = await backfill_entity_vectors_from_sql(
             batch_size=batch_size,
             scope_key=scope_key,

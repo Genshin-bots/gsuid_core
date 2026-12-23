@@ -1040,7 +1040,10 @@ def test_memory_chinese_bm25_sparse_recall(tmp_path: Path, monkeypatch: pytest.M
                 [0.0, 1.0, 0.0, 0.0] if ("?" in t or "？" in t or len(t) <= 6) else [1.0, 0.0, 0.0, 0.0] for t in texts
             ]
 
+    from gsuid_core.ai_core.rag import embedding_migration as emb_mig
+
     qclient = LocalQdrant(tmp_path / "mem_qdrant")
+    monkeypatch.setattr(emb_mig, "EMBEDDING_STATE_FILE", tmp_path / "bm25_emb_state.json")
     monkeypatch.setattr(rag_base, "client", qclient)
     monkeypatch.setattr(rag_base, "embedding_provider", _OrthogonalDenseProvider())
     monkeypatch.setattr(rag_base, "is_enable_ai", lambda: True)

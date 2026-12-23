@@ -291,40 +291,19 @@ def query_required_needles(query: str) -> list[str]:
     return out
 
 
-def text_has_query_needles(query: str, text: str) -> bool:
-    """有专名/数字则必须命中；否则至少两个 4+ 字母实词对上，避免近邻充数。"""
+def text_has_query_needles(query: str, text: str, *, default_if_empty: bool = True) -> bool:
+    """有专名/数字则必须命中；否则按中英文实词命中判定，空实词时按 default_if_empty 返回。"""
     needles = query_required_needles(query)
     blob = (text or "").lower()
     if needles:
         return any(token_in_text(n, blob) for n in needles)
-    toks = [t for t in query_tokens(query) if len(t) >= 4]
-    if len(toks) < 2:
-        return True
+    toks = [t for t in query_tokens(query) if " " not in t and (len(t) >= 4 or (not t.isascii() and len(t) >= 2))]
+    if not toks:
+        return default_if_empty
+    if len(toks) == 1:
+        return token_in_text(toks[0], blob)
     hits = sum(1 for t in toks if token_in_text(t, blob))
     return hits >= 2
-
-
-_HYPERNYM_EXPANSIONS: dict[str, tuple[str, ...]] = {
-    "sibling": ("brother", "sister"),
-    "siblings": ("brother", "sister"),
-    "parent": ("father", "mother"),
-    "parents": ("father", "mother"),
-    "grandparent": ("grandfather", "grandmother"),
-    "grandparents": ("grandfather", "grandmother"),
-    "child": ("son", "daughter"),
-    "children": ("son", "daughter"),
-    "furniture": ("table", "chair", "desk", "sofa", "couch", "bed", "mattress", "bookshelf", "cabinet"),
-    "grocery": ("supermarket", "market", "store"),
-    "groceries": ("supermarket", "market", "store"),
-    "pet": ("dog", "cat", "puppy", "kitten"),
-    "pets": ("dog", "cat", "puppy", "kitten"),
-    "vehicle": ("car", "truck", "bike", "bicycle"),
-    "vehicles": ("car", "truck", "bike", "bicycle"),
-    "兄弟姐妹": ("哥哥", "弟弟", "姐姐", "妹妹"),
-    "父母": ("爸爸", "妈妈", "父亲", "母亲"),
-    "家具": ("桌", "椅", "床", "沙发", "柜"),
-    "宠物": ("猫", "狗"),
-}
 
 
 def query_tokens(query: str) -> list[str]:
@@ -354,11 +333,6 @@ def query_tokens(query: str) -> list[str]:
             seen.add(key)
             out.append(piece)
             content.append(piece)
-            if key in _HYPERNYM_EXPANSIONS:
-                for syn in _HYPERNYM_EXPANSIONS[key]:
-                    if syn.lower() not in seen:
-                        seen.add(syn.lower())
-                        out.append(syn)
             if len(out) >= 14:
                 break
         if len(out) >= 14:
@@ -754,61 +728,10 @@ def ordinal_index(query: str) -> str:
     return found.group(1) or found.group(2) or ""
 
 
-_SPREAD_FRAME = frozenset(
-    {
-        "times",
-        "weeks",
-        "days",
-        "months",
-        "minutes",
-        "playing",
-        "past",
-        "two",
-        "three",
-        "four",
-        "five",
-        "six",
-        "seven",
-        "eight",
-        "several",
-        "earliest",
-        "latest",
-        "order",
-        "visited",
-        "classes",
-        "class",
-        "take",
-        "taking",
-        "going",
-        "looking",
-        "want",
-        "wanted",
-        "need",
-        "needed",
-        "help",
-        "please",
-        "some",
-        "more",
-        "good",
-        "best",
-        "just",
-        "really",
-        "think",
-        "thinking",
-        "trying",
-        "actually",
-        "recommend",
-        "suggestion",
-        "suggestions",
-        "tips",
-    }
-)
-
-
 def spread_topic_tokens(query: str) -> list[str]:
-    """铺开用的主题词。去掉次数、时间单位，避免 times/weeks 把 bake 挤掉。"""
+    """提取通用主题词并附带序数（仅滤除通用停用词与度量套话）。"""
     raw = topic_pin_tokens(query, limit=6)
-    kept = [t for t in raw if t.lower() not in _SPREAD_FRAME]
+    kept = [t for t in raw if t.lower() not in _TOPIC_SKIP and t.lower() not in _ASK_FILLER]
     out = (kept or raw)[:2]
     ordinal = ordinal_index(query)
     if ordinal and ordinal.lower() not in {t.lower() for t in out}:
@@ -822,11 +745,12 @@ def fact_sweep_tokens(query: str) -> list[str]:
 
     body = strip_clock_lines(query or "")
     topic = temporal_search_query(body) or body
+    skip = _TOPIC_SKIP | _ASK_FILLER
     merged: list[str] = []
     seen: set[str] = set()
     for tok in spread_topic_tokens(body) + topic_pin_tokens(topic, limit=6):
         key = tok.lower()
-        if key in _SPREAD_FRAME or key in seen:
+        if key in skip or key in seen:
             continue
         seen.add(key)
         merged.append(tok)
@@ -834,7 +758,7 @@ def fact_sweep_tokens(query: str) -> list[str]:
             return merged
     for tok in attribute_content_tokens(body, limit=6):
         key = tok.lower()
-        if key in _SPREAD_FRAME or key in seen or len(tok) < 4:
+        if key in skip or key in seen or len(tok) < 4:
             continue
         seen.add(key)
         merged.append(tok)

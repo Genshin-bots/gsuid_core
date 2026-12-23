@@ -39,10 +39,12 @@ WINDOW_ROUTE_SYSTEM = """你是群聊窗口分诊器。只输出一行 JSON，�
 动作判据：
 - discard：纯表情/复读、无意义寒暄或瞬时口水话、烂梗/定型文/复制段子、广告或推广口令、
   同群第三方机器人或自动化脚本的模板播报/回执/榜单/状态输出（及群友触发它们的纯指令交互）、无具体指代的互怼。
-- episode_only：有实质信息交流的正常对话、问答、建议、方案/清单/知识探讨，但没有提到任何持久个人/项目事实、
-  人际关系、状态变更、本人否认或撤回，或对助手的长期偏好要求（严禁把含实质问答或建议的对话判为 discard）。
-- extract：含明确的个人/项目属性、人际关系、事件进展、事实更新/取消/撤回、本人否认或澄清他人传闻，
-  或对助手的长期偏好要求（只要出现本人否认/澄清传闻或取消/撤回旧计划，即使只有一两句也必须判为 extract）。
+- episode_only：有实质信息交流的正常对话、问答、建议、方案/清单/知识探讨，且用户未透露任何持久个人/项目事实、
+  个人喜好/约束、经历/持有物、人际关系、状态变更、本人否认或撤回，或对助手的长期偏好要求
+  （严禁把含实质问答或建议的对话判为 discard）。
+- extract：含明确的个人/项目属性、个人喜好/口味/习惯/约束、经历或持有物（即使夹在提问或求建议的话里）、人际关系、
+  事件进展、事实更新/取消/撤回、本人否认或澄清他人传闻，或对助手的长期偏好要求
+  （只要出现本人否认/澄清传闻或取消/撤回旧计划，即使只有一两句也必须判为 extract）。
 
 故事线判据（严格解耦日常抽边与建长线故事线）：
 - 日常几句单次小事/单人属性/单次问答/单次消费/偶发吐槽：即使 action="extract"，
@@ -80,11 +82,13 @@ Action criteria:
 - discard: Pure emojis/echoes, meaningless greetings or filler, copypasta/memes, ads/promo codes,
   third-party bot/script template broadcasts/receipts/leaderboards (and pure command triggers), or empty banter.
 - episode_only: Substantive conversation, Q&A, recommendations, plans, lists, or knowledge discussion
-  that contains real information even without durable personal/project facts, relationships,
-  status changes, retractions, or long-term assistant preferences (NEVER discard substantive Q&A or advice).
-- extract: Contains explicit personal/project attributes, relationships, event milestones,
-  fact updates/cancellations/retractions, self-denials/clarifications of rumors, or long-term preferences
-  for the assistant (even 1-2 lines of denial or retraction MUST be "extract").
+  where the user reveals NO durable personal/project facts, personal tastes/habits/constraints,
+  experiences/possessions, relationships, status changes, retractions, or long-term assistant preferences
+  (NEVER discard substantive Q&A or advice).
+- extract: Contains explicit personal/project attributes, personal tastes/habits/constraints,
+  experiences or possessions (even embedded inside a question or advice request), relationships,
+  event milestones, fact updates/cancellations/retractions, self-denials/clarifications of rumors, or long-term
+  preferences for the assistant (even 1-2 lines of denial or retraction MUST be "extract").
 
 Thread criteria (strictly decouple routine fact extraction from long-running threads):
 - One-off daily facts, single Q&A, single purchases, or topics confined to one window: even when action="extract",
@@ -121,9 +125,13 @@ ALGEBRA_SYSTEM = """你是记忆五态代数抽取器。只输出一行 JSON，�
    source / target_name: 主语实体名 / 宾语实体名（单主体 attribute 或 milestone 无独立宾语实体时 target_name 填 null）
    kind: attribute | relation | milestone
    slot: 蛇形英文槽位键；优先复用 [已有实体/槽位预取] 中已有的 slot，常见属性用稳定标准名
-     （如 residence/job/pet/commute/schedule/hobby/car_plan/ownership_<item>），禁止为同一事随意造近义新槽
-   fact: 完整自包含陈述句，保留具体人名/店名/地点/数字/金额，禁止悬空谓语
-   subject: 事实归属人物的 user_id（他人传闻必须填被谈论者的 user_id 或 null，禁止冒充发言人）
+     （如 residence/job/pet/commute/schedule/hobby/car_plan/ownership_<item>/preference_<domain>），
+     个人生活口味/饮食/消费/兴趣偏好记为普通事实边（slot=preference_<domain>），
+     不要放进 preferences，禁止为同一事随意造近义新槽
+   fact: 完整自包含陈述句，保留具体人名/店名/地点/数字/金额，禁止悬空谓语；
+     若原话含相对时间（昨天/上周/两周前等），须在 fact 中同步写明折算后的具体日期 YYYY-MM-DD
+   subject: 事实归属人物的 user_id（他人传闻必须填被谈论者的 user_id 或 null，禁止冒充发言人；
+     句首称呼语如「老王，我买了…」的主语是发言人本人而非被称呼者）
    speaker: 实际说出这句话的发言人的 user_id
    line: 该事实对应的窗口行号
    event_date: 事实发生日期 YYYY-MM-DD 或 null；对话含相对时间（昨天/上周日/两周前等）须结合 [当前窗口日期] 折算具体日期
@@ -193,9 +201,12 @@ Extract from the conversation topic:
    - source / target_name: Subject / object entity name (target_name=null for single-subject attribute/milestone)
    - kind: attribute | relation | milestone
    - slot: snake_case English slot key; REUSE matching slots from [Known Edges] and standard prefixes
-     (residence/job/pet/commute/schedule/hobby/car_plan/ownership_<item>) instead of inventing near-synonyms
-   - fact: Complete, self-contained English declarative sentence with concrete names/stores/locations/numbers
-   - subject: user_id of the person the fact belongs to (for third-party claims use discussed user_id or null)
+     (residence/job/pet/commute/schedule/hobby/car_plan/ownership_<item>/preference_<domain>); store personal
+     tastes/diet/budget/hobby preferences as factual edges (slot=preference_<domain>), NOT in preferences
+   - fact: Complete, self-contained English declarative sentence with concrete names/stores/locations/numbers;
+     when the dialogue uses relative time (yesterday/last week/two weeks ago), include the resolved YYYY-MM-DD in fact
+   - subject: user_id of the person the fact belongs to (for third-party claims use discussed user_id or null;
+     in vocative openings like "Hey Alice, I bought...", the subject of "I" is the speaker, NOT the addressee)
    - speaker: user_id of the person who actually spoke that line
    - line: Window line index corresponding to the fact
    - event_date: YYYY-MM-DD when the event occurred, or null; ALWAYS resolve relative dates

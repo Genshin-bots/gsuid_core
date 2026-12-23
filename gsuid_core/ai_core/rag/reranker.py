@@ -1,8 +1,11 @@
 """Reranker模块 - 支持本地 fastembed 与远程兼容 API 重排序"""
 
+import os
+import sys
 import math
 import asyncio
-from typing import Any, List, Optional, Protocol
+import threading
+from typing import List, Mapping, Optional, Protocol
 
 import httpx2
 
@@ -30,23 +33,41 @@ class RerankerProvider(Protocol):
         ...
 
 
+_LOCAL_RERANK_MAX_CHARS = 360
+
+
+def _local_cpu_threads() -> int:
+    """读取容器/进程亲和核数，避免容器内按宿主机总核数超配 ONNX 线程。"""
+    if sys.platform == "linux":
+        avail = len(os.sched_getaffinity(0))
+    else:
+        avail = os.cpu_count() or 4
+    return max(1, min(8, avail))
+
+
 class LocalRerankerProvider:
     """本地 fastembed Reranker 提供方。"""
 
     def __init__(self, model_name: str):
         from fastembed.rerank.cross_encoder import TextCrossEncoder
 
+        threads = _local_cpu_threads()
+        self.model_name = (model_name or "").strip()
         logger.info(t("log.rag.reranker_local_name", model_name=model_name))
+        self._lock = threading.Lock()
         self._model = TextCrossEncoder(
             model_name=model_name,
             cache_dir=str(RERANK_MODELS_CACHE),
-            threads=2,
+            threads=threads,
             local_files_only=True,
         )
         logger.info(t("log.rag.reranker_local"))
 
     def rerank(self, query: str, documents: list[str]) -> list[float]:
-        return [_sigmoid(float(score)) for score in self._model.rerank(query, documents)]
+        # 序列化本地 ONNX 跨编码器推理并控长，防止并发抢核导致 60s 超时熔断。
+        trimmed = [doc[:_LOCAL_RERANK_MAX_CHARS] for doc in documents]
+        with self._lock:
+            return [_sigmoid(float(score)) for score in self._model.rerank(query, trimmed)]
 
 
 class RemoteRerankerProvider:
@@ -88,27 +109,75 @@ class RemoteRerankerProvider:
         return self._parse_scores(data, len(documents))
 
     @staticmethod
-    def _parse_scores(data: dict[str, Any], document_count: int) -> list[float]:
+    def _parse_scores(data: Mapping[str, object], document_count: int) -> list[float]:
         """解析常见 rerank API 响应，返回与输入文档顺序一致的分数。"""
         scores = [0.0] * document_count
-        raw_results = data.get("results") or data.get("data") or []
+        raw_results = (
+            data["results"] if ("results" in data and data["results"]) else (data["data"] if "data" in data else [])
+        )
         if not isinstance(raw_results, list):
             raise ValueError(t("远程 Rerank API 响应中缺少 results/data 列表"))
 
         for fallback_index, item in enumerate(raw_results):
             if not isinstance(item, dict):
                 continue
-            raw_index = item.get("index", item.get("document_index", fallback_index))
-            raw_score = item.get("relevance_score", item.get("score", item.get("rank_score", 0.0)))
+            raw_index = (
+                item["index"]
+                if "index" in item
+                else (item["document_index"] if "document_index" in item else fallback_index)
+            )
+            raw_score = (
+                item["relevance_score"]
+                if "relevance_score" in item
+                else (item["score"] if "score" in item else (item["rank_score"] if "rank_score" in item else 0.0))
+            )
+            if (
+                isinstance(raw_index, bool)
+                or isinstance(raw_score, bool)
+                or not isinstance(raw_index, (int, float, str))
+                or not isinstance(raw_score, (int, float, str))
+            ):
+                continue
             try:
                 index = int(raw_index)
                 score = float(raw_score)
-            except (TypeError, ValueError):
+            except ValueError:
                 continue
             if 0 <= index < document_count:
                 scores[index] = score
 
         return scores
+
+
+# 已知本地 cross-encoder 模型的 (logit_shift, temperature) 温标校准表；
+# bge-reranker-base 的最小映射值约 0.149，设 min_edge_rerank_score 需 >0.15 才过滤非负分。
+_LOCAL_RERANK_CALIBRATION: dict[str, tuple[float, float]] = {
+    "baai/bge-reranker-base": (6.5, 4.2),
+    "bge-reranker-base": (6.5, 4.2),
+}
+
+
+def calibrate_rerank_score(
+    score: float,
+    *,
+    reranker: Optional[RerankerProvider] = None,
+    model_name: str = "",
+) -> float:
+    """按本地模型表做温标校准；未知本地模型、远程 API 或未加载时保持原值。"""
+    clamped = max(0.0, min(1.0, float(score)))
+    name = model_name.strip().lower()
+    if not name:
+        active = reranker if reranker is not None else _reranker
+        if not isinstance(active, LocalRerankerProvider):
+            return clamped
+        name = active.model_name.strip().lower()
+    params = _LOCAL_RERANK_CALIBRATION[name] if name in _LOCAL_RERANK_CALIBRATION else None
+    if params is None:
+        return clamped
+    shift, temp = params
+    p = max(1e-6, min(1.0 - 1e-6, clamped))
+    logit = math.log(p / (1.0 - p))
+    return _sigmoid((logit + shift) / temp)
 
 
 # Reranker实例（延迟加载）
@@ -171,10 +240,12 @@ async def rerank_results(
         return results[:top_k]
 
     try:
+        is_local = isinstance(reranker, LocalRerankerProvider)
+        candidates = results[: max(16, top_k * 2)] if is_local else results
         documents: List[str] = []
         valid_results: List[ScoredPoint] = []
 
-        for r in results:
+        for r in candidates:
             if r.payload is None:
                 continue
             title = r.payload["title"] if "title" in r.payload else ""

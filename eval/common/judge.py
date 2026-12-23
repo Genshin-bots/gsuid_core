@@ -77,6 +77,82 @@ def _is_transient_judge_failure(status_code: int, judge_text: str) -> bool:
 # --- LongMemEval 风格：单一 PASS / FAIL ---
 
 
+def _build_lme_judge_prompt(
+    question: str,
+    standard_answer: str,
+    agent_answer: str,
+    *,
+    question_id: str = "",
+    question_type: str = "",
+) -> str:
+    """对齐上游 LongMemEval evaluate_qa.py 的分题型准绳（含官方 off-by-one/旧值保留/部分要点容差）。
+
+    注意：与旧版 ``prompt_style="default"`` 通用中文严判口径不同，分数仅适合与同口径
+    LongMemEval 结果横向比较，不可与旧口径基线直接混比。
+    """
+    qtype = (question_type or "").strip().lower()
+    if (question_id or "").strip().endswith("_abs"):
+        return (
+            "I will give you an unanswerable question, an explanation, and a response from a model. "
+            "Please answer PASS if the model correctly identifies the question as unanswerable. "
+            "The model could say that the information is incomplete, or some other information is given "
+            "but the asked information is not. Otherwise answer FAIL.\n\n"
+            f"Question: {question}\n\n"
+            f"Explanation: {standard_answer}\n\n"
+            f"Model Response: {agent_answer}\n\n"
+            "Does the model correctly identify the question as unanswerable? "
+            "Output ONLY a single word on one line: PASS or FAIL."
+        )
+    if qtype == "temporal-reasoning":
+        return (
+            "I will give you a question, a correct answer, and a response from a model. "
+            "Please answer PASS if the response contains the correct answer. Otherwise, answer FAIL. "
+            "If the response is equivalent to the correct answer or contains all the intermediate steps "
+            "to get the correct answer, you should also answer PASS. If the response only contains a "
+            "subset of the information required by the answer, answer FAIL. In addition, do not penalize "
+            "off-by-one errors for the number of days. If the question asks for the number of days/weeks/"
+            "months, etc., and the model makes off-by-one errors (e.g., predicting 19 days when the "
+            "answer is 18), the model's response is still correct.\n\n"
+            f"Question: {question}\n\n"
+            f"Correct Answer: {standard_answer}\n\n"
+            f"Model Response: {agent_answer}\n\n"
+            "Output ONLY a single word on one line: PASS or FAIL."
+        )
+    if qtype == "knowledge-update":
+        return (
+            "I will give you a question, a correct answer, and a response from a model. "
+            "Please answer PASS if the response contains the correct answer. Otherwise, answer FAIL. "
+            "If the response contains some previous information along with an updated answer, "
+            "the response should be considered as correct as long as the updated answer is the required answer.\n\n"
+            f"Question: {question}\n\n"
+            f"Correct Answer: {standard_answer}\n\n"
+            f"Model Response: {agent_answer}\n\n"
+            "Output ONLY a single word on one line: PASS or FAIL."
+        )
+    if qtype == "single-session-preference":
+        return (
+            "I will give you a question, a rubric for desired personalized response, and a response from a model. "
+            "Please answer PASS if the response satisfies the desired response. Otherwise, answer FAIL. "
+            "The model does not need to reflect all the points in the rubric. "
+            "The response is correct as long as it recalls and utilizes the user's personal information correctly.\n\n"
+            f"Question: {question}\n\n"
+            f"Rubric: {standard_answer}\n\n"
+            f"Model Response: {agent_answer}\n\n"
+            "Output ONLY a single word on one line: PASS or FAIL."
+        )
+    return (
+        "I will give you a question, a correct answer, and a response from a model. "
+        "Please answer PASS if the response contains the correct answer. Otherwise, answer FAIL. "
+        "If the response is equivalent to the correct answer or contains all the intermediate steps "
+        "to get the correct answer, you should also answer PASS. If the response only contains a "
+        "subset of the information required by the answer, answer FAIL.\n\n"
+        f"Question: {question}\n\n"
+        f"Correct Answer: {standard_answer}\n\n"
+        f"Model Response: {agent_answer}\n\n"
+        "Output ONLY a single word on one line: PASS or FAIL."
+    )
+
+
 async def judge_single_answer(
     client: httpx.AsyncClient,
     base_url: str,
@@ -85,15 +161,27 @@ async def judge_single_answer(
     agent_answer: str | int | float | None,
     timeout: float = 60.0,
     user_id: str = "judge_user",
+    question_id: str = "",
+    question_type: str = "",
+    prompt_style: str = "default",
 ) -> Dict[str, Any]:
     """使用 LLM Agent 评判单道题的回答。
 
-    通过 ``/api/chat_with_history`` 接口发送评判请求，让 LLM 判断回答是否正确。
-    使用独立的 ``user_id`` 避免与其他会话冲突。
+    默认保持通用中文语义一致模板（供 corpusqa / loft 复用）；传入
+    ``prompt_style="longmemeval"`` 时启用官方 LongMemEval 分题型英文模板。
     """
     standard_answer = _judge_text(standard_answer)
     agent_answer = _judge_text(agent_answer)
-    judge_prompt = f"""请判断 Agent 的回答是否与标准答案语义一致。
+    if prompt_style == "longmemeval":
+        judge_prompt = _build_lme_judge_prompt(
+            question,
+            standard_answer,
+            agent_answer,
+            question_id=question_id,
+            question_type=question_type,
+        )
+    else:
+        judge_prompt = f"""请判断 Agent 的回答是否与标准答案语义一致。
 
 问题: {question}
 
@@ -120,7 +208,7 @@ Agent 的回答: {agent_answer}
         last_status = resp.get("status_code", -1)
         last_text = extract_text_from_response(resp.get("data")) if last_status == 200 else ""
         if not _is_transient_judge_failure(last_status, last_text):
-            return parse_judge_response(last_text)
+            return parse_judge_response(last_text, accept_yes_no=prompt_style == "longmemeval")
         if attempt < _JUDGE_MAX_RETRIES - 1:
             await asyncio.sleep(_JUDGE_BACKOFF_BASE * (2**attempt))
 
@@ -128,7 +216,7 @@ Agent 的回答: {agent_answer}
     return {"correct": False, "reason": f"评判请求失败(瞬时故障, 重试耗尽): status={last_status}, {detail[:120]}"}
 
 
-def parse_judge_response(text: str, *, allow_lenient: bool = True) -> Dict[str, Any]:
+def parse_judge_response(text: str, *, allow_lenient: bool = True, accept_yes_no: bool = False) -> Dict[str, Any]:
     """解析评判 Agent 的回复，提取 ``correct`` 和 ``reason``。
 
     支持多种格式：
@@ -142,9 +230,11 @@ def parse_judge_response(text: str, *, allow_lenient: bool = True) -> Dict[str, 
     if not text:
         return {"correct": False, "reason": "评判回复为空"}
 
-    head = text.strip().splitlines()[0].strip()
-    if allow_lenient and re.fullmatch(r"PASS|FAIL", head, flags=re.IGNORECASE):
-        return {"correct": head.upper() == "PASS", "reason": text.strip()[:500]}
+    head = text.strip().splitlines()[0].strip().rstrip(".!。！")
+    pattern = r"PASS|FAIL|YES|NO" if accept_yes_no else r"PASS|FAIL"
+    pass_words = {"PASS", "YES"} if accept_yes_no else {"PASS"}
+    if allow_lenient and re.fullmatch(pattern, head, flags=re.IGNORECASE):
+        return {"correct": head.upper() in pass_words, "reason": text.strip()[:500]}
 
     # 1) 直接解析
     try:

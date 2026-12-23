@@ -21,6 +21,7 @@ class Episode(TypedDict):
     rerank_score: NotRequired[float]
     retraction_note: NotRequired[str]
     is_chunk: NotRequired[bool]
+    speaker_role: NotRequired[str]
 
 
 class Entity(TypedDict):
@@ -61,6 +62,8 @@ class Edge(TypedDict):
     conflict_note: NotRequired[str]
     provenance_tier: NotRequired[str]
     event_at_ts: NotRequired[Optional[float]]
+    source_episode_id: NotRequired[str]
+    turn_index: NotRequired[int]
 
 
 class ThreadSummary(TypedDict):

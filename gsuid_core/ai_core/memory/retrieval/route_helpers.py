@@ -15,7 +15,47 @@ from gsuid_core.ai_core.memory.config import memory_config
 from .types import Edge, Entity, Episode
 from .prompt_render import coalesce_ts
 
-_RERANK_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="reranker")
+_RERANK_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="reranker")
+_ENTITY_RERANK_CAP = 24
+_EDGE_RERANK_CAP = 48
+_EPISODE_RERANK_CAP = 32
+_EPISODE_RERANK_CHARS = 360
+
+
+def rerank_window(text: str, query: str, max_chars: int) -> str:
+    """长片段送进交叉编码器前按问句实词首次命中位置居中截取，防片头寒暄遮蔽正文。"""
+    if len(text) <= max_chars:
+        return text
+    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens
+
+    low = text.casefold()
+    toks = [tok.casefold() for tok in query_tokens(query) if len(tok) >= 2]
+    best_pos = -1
+    best_score = -1.0
+    half = max(60, max_chars // 2)
+    hits: list[tuple[int, str]] = []
+    for tok in dict.fromkeys(toks[:14]):
+        idx = low.find(tok)
+        per_tok = 0
+        while idx != -1 and per_tok < 8:
+            hits.append((idx, tok))
+            per_tok += 1
+            idx = low.find(tok, idx + len(tok))
+    for pos, _ in hits:
+        lo = max(0, pos - half)
+        hi = min(len(text), pos + half)
+        seen = {t for p2, t in hits if lo <= p2 <= hi}
+        sc = sum(2.0 if (len(t) >= 5 or any(c.isdigit() for c in t)) else 1.0 for t in seen)
+        if sc > best_score:
+            best_score = sc
+            best_pos = pos
+    if best_pos < 0 or best_pos < max_chars // 2:
+        return text[:max_chars]
+    start = max(0, best_pos - half)
+    end = min(len(text), start + max_chars)
+    if end == len(text):
+        start = max(0, end - max_chars)
+    return text[start:end]
 
 
 def _on_pref_task_done(task: asyncio.Task[object]) -> None:
@@ -46,12 +86,17 @@ async def _rerank_entities(
     rr = reranker_factory() if reranker_factory is not None else get_reranker()
     if rr is None:
         return items[:top_k]
-    texts = [item["summary"] for item in items]
+    cap = min(len(items), _ENTITY_RERANK_CAP)
+    head = items[:cap]
+    texts = [f"{item['name']} {item['summary'] or ''}"[:180] for item in head]
     scores = list(await _run_sync_rerank(rr, query, texts))
-    if len(scores) != len(items):
+    if len(scores) != len(head):
         return items[:top_k]
-    ranked = sorted(zip(scores, items), key=lambda x: x[0], reverse=True)
-    return [item for _, item in ranked[:top_k]]
+    ranked = sorted(zip(scores, head), key=lambda x: x[0], reverse=True)
+    out = [item for _, item in ranked]
+    if len(out) < top_k and cap < len(items):
+        out.extend(items[cap : cap + (top_k - len(out))])
+    return out[:top_k]
 
 
 async def _rerank_edges(
@@ -66,26 +111,34 @@ async def _rerank_edges(
     rr = reranker_factory() if reranker_factory is not None else get_reranker()
     if rr is None:
         return items[:top_k]
-    texts = [item["index_text"] if ("index_text" in item and item["index_text"]) else item["fact"] for item in items]
+    cap = min(len(items), _EDGE_RERANK_CAP)
+    head = items[:cap]
+    texts = [
+        (item["index_text"] if ("index_text" in item and item["index_text"]) else item["fact"])[:200] for item in head
+    ]
     scores = list(await _run_sync_rerank(rr, query, texts))
-    if len(scores) != len(items):
+    if len(scores) != len(head):
         return items[:top_k]
-    ranked = sorted(zip(scores, items), key=lambda x: x[0], reverse=True)
+    from gsuid_core.ai_core.rag.reranker import calibrate_rerank_score
+
+    ranked = sorted(zip(scores, head), key=lambda x: x[0], reverse=True)
     kept: list[Edge] = []
-    for score, item in ranked[:top_k]:
+    min_rr = memory_config.min_edge_rerank_score
+    for score, item in ranked:
         item["score"] = score
         item["rerank_score"] = score
-        if score < memory_config.min_edge_rerank_score:
+        cmp_score = score if score < 0.0 else calibrate_rerank_score(score, reranker=rr)
+        if cmp_score < min_rr:
             continue
         kept.append(item)
-    return kept
+    return kept[:top_k]
 
 
 async def _rerank_episodes(
     query: str,
     items: list[Episode],
     *,
-    cap: int = 24,
+    cap: int = _EPISODE_RERANK_CAP,
     reranker_factory: Callable[[], RerankerProvider | None] | None = None,
 ) -> list[Episode]:
     """启用 Reranker 时为候选 Episode 写入 rerank_score 并按分重排。"""
@@ -95,7 +148,7 @@ async def _rerank_episodes(
     if rr is None:
         return items
     head = items[:cap]
-    texts = [(ep["content"] or "")[:400] for ep in head]
+    texts = [rerank_window(ep["content"] or "", query, _EPISODE_RERANK_CHARS) for ep in head]
     scores = list(await _run_sync_rerank(rr, query, texts))
     if len(scores) != len(head):
         return items
@@ -181,6 +234,8 @@ def _edge_to_typed(row: object, names: dict[str, str]) -> Edge | None:
         "contradicts_edge_id": row.contradicts_edge_id,
         "provenance_tier": "transcribed" if row.resolution_state == "staging" else "self",
         "event_at_ts": utc_timestamp(row.event_at),
+        "source_episode_id": row.source_episode_id or "",
+        "turn_index": row.turn_index,
     }
 
 
@@ -597,12 +652,17 @@ def _rrf_fuse_episodes(
 ) -> list[Episode]:
     from gsuid_core.ai_core.memory.privacy import is_assistant_episode
 
+    def _is_asst(ep: Episode) -> bool:
+        if "speaker_role" in ep and isinstance(ep["speaker_role"], str) and ep["speaker_role"]:
+            return ep["speaker_role"] == "assistant"
+        return is_assistant_episode(ep["content"] or "")
+
     scores: dict[str, float] = {}
     ep_map: dict[str, Episode] = {}
     for rank, ep in enumerate(dense_eps):
         eid = ep["id"]
         ep_map[eid] = ep
-        asst = is_assistant_episode(ep["content"] or "")
+        asst = _is_asst(ep)
         mult = 0.8 if asst and not keep_assistant else 1.25
         prev = scores[eid] if eid in scores else 0.0
         scores[eid] = prev + (1.0 / (60.0 + rank)) * mult
@@ -610,7 +670,7 @@ def _rrf_fuse_episodes(
         eid = ep["id"]
         if eid not in ep_map:
             ep_map[eid] = ep
-        asst = is_assistant_episode(ep["content"] or "")
+        asst = _is_asst(ep)
         mult = 0.8 if asst and not keep_assistant else 1.5
         prev = scores[eid] if eid in scores else 0.0
         scores[eid] = prev + (1.0 / (60.0 + rank)) * mult

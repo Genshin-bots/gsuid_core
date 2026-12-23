@@ -482,10 +482,25 @@ def _format_known_edges(edges: list[AIMemEdge], names: dict[str, str], *, lang: 
     return "\n".join(lines)
 
 
-def _format_dialogue(records: list["ObservationRecord"], lines: list[int], *, lang: PromptLang = "zh") -> str:
-    from gsuid_core.ai_core.memory.ingestion.window_router import format_window_line
+_PASS2_ASSISTANT_MAX_CHARS = 480
 
-    return "\n".join(format_window_line(i, records[i], lang=lang) for i in lines if 0 <= i < len(records))
+
+def _format_dialogue(records: list["ObservationRecord"], lines: list[int], *, lang: PromptLang = "zh") -> str:
+    from gsuid_core.ai_core.memory.ingestion.window_router import format_window_line, is_assistant_record
+
+    out: list[str] = []
+    for i in lines:
+        if not (0 <= i < len(records)):
+            continue
+        rec = records[i]
+        line = format_window_line(i, rec, lang=lang)
+        # Pass 2 禁从助手回复抽用户事实；仅按 raw_content 尾段截短，防 reply_preview 含 ": " 误切。
+        raw_c = rec.raw_content
+        if is_assistant_record(rec) and len(raw_c) > _PASS2_ASSISTANT_MAX_CHARS and line.endswith(raw_c):
+            head_prefix = line[: len(line) - len(raw_c)]
+            line = f"{head_prefix}{raw_c[:_PASS2_ASSISTANT_MAX_CHARS].rstrip()}…"
+        out.append(line)
+    return "\n".join(out)
 
 
 def _resolve_preference_user_id(

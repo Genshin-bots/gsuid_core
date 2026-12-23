@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Optional, Sequence, TypedDict
+from typing import Callable, Optional, Sequence, TypedDict
 from datetime import datetime, timezone
 from dataclasses import field, dataclass
 
@@ -37,6 +37,8 @@ from .types import (
     MemoryEventCue,
 )
 from .event_time import effective_event_at, event_at_from_text
+
+_SINGLE_VALUE_PROFILE_SLOTS = frozenset({"residence", "job", "commute", "schedule", "car_plan"})
 
 MemoryIntent = str
 _UNTRUSTED_WRAP_OVERHEAD = len(wrap_untrusted("memory_recall", ""))
@@ -180,7 +182,7 @@ def format_episode_display_time(raw: str, *, now: datetime | None = None) -> tup
 
 
 def _edge_date_prefix(e: Edge) -> str:
-    """仅保留与主日期不同的补充日期标签，避免同一天输出两个 [YYYY-MM-DD]。"""
+    """仅保留与主日期不同的补充日期标签，显式标明「提及/发生」避免模型二次推算。"""
     said = _ts_to_dt(e["valid_at_ts"] if "valid_at_ts" in e else None)
     if said is None:
         return ""
@@ -189,12 +191,12 @@ def _edge_date_prefix(e: Edge) -> str:
     stamp_str = to_display(stamp).strftime("%Y-%m-%d") if 0 < stamp <= _TS_MAX else ""
     parts: list[str] = []
     if said_str and said_str != stamp_str:
-        parts.append(f"[{said_str}] ")
+        parts.append(f"[提及:{said_str}] ")
     ev = event_at_from_text(e["fact"] or "", said)
     if ev.date() != said.date():
         ev_str = ev.strftime("%Y-%m-%d")
         if ev_str != stamp_str:
-            parts.append(f"[发生 {ev_str}] ")
+            parts.append(f"[发生:{ev_str}] ")
     return "".join(parts)
 
 
@@ -477,7 +479,7 @@ def _strip_episode_message_prefix(raw: str) -> str:
     return body.strip()
 
 
-def _episode_in_thread_view(raw: str, thread_view_text: str) -> bool:
+def episode_in_thread_view(raw: str, thread_view_text: str) -> bool:
     """若记忆片段单条正文已原样出现在本轮线程视图中，则跳过以防同轮复读。"""
     if not thread_view_text or not raw:
         return False
@@ -530,6 +532,7 @@ def _filter_point_lookup_episodes(
     relevance_floor: float | None = None,
     speaker_names: Sequence[str] = (),
     persona_surfaces: Sequence[str] = (),
+    rerank_calibrator: Callable[[float], float] | None = None,
 ) -> list[Episode]:
     """点查统一走 is_relevant 相关度门 + 安全去重，无命中返回空列表。"""
     if not episodes:
@@ -546,6 +549,8 @@ def _filter_point_lookup_episodes(
             passed.append(ep)
             continue
         dense_sc, rerank_sc = _episode_relevance_scores(ep)
+        if rerank_sc is not None and rerank_calibrator is not None:
+            rerank_sc = rerank_calibrator(rerank_sc)
         if is_relevant(
             query=query,
             text=raw,
@@ -844,6 +849,39 @@ class MemoryContext:
             if eid:
                 eligible_by_id[eid] = (e, fact)
 
+        def _single_slot_key(edge_item: Edge) -> tuple[str, str] | None:
+            st = edge_item["resolution_state"] if "resolution_state" in edge_item else "active"
+            sk_s = (
+                str(edge_item["slot_key"]).strip().lower() if "slot_key" in edge_item and edge_item["slot_key"] else ""
+            )
+            src_k = (
+                str(edge_item["source_id"])
+                if "source_id" in edge_item and edge_item["source_id"]
+                else (str(edge_item["source_name"]) if "source_name" in edge_item else "")
+            )
+            ek_s = str(edge_item["edge_kind"]) if "edge_kind" in edge_item else ""
+            if (
+                st == "active"
+                and sk_s in _SINGLE_VALUE_PROFILE_SLOTS
+                and src_k
+                and edge_item["id"]
+                and ek_s in ("", "attribute")
+            ):
+                return (src_k, sk_s)
+            return None
+
+        def _slot_order_key(edge_item: Edge) -> tuple[float, int, float, str]:
+            t_idx = int(edge_item["turn_index"]) if "turn_index" in edge_item else 0
+            return (float(edge_item["valid_at_ts"] or 0.0), t_idx, coalesce_ts(edge_item), edge_item["id"])
+
+        newest_by_slot: dict[tuple[str, str], tuple[Edge, str]] = {}
+        for pair in eligible:
+            skey = _single_slot_key(pair[0])
+            if skey is None:
+                continue
+            if skey not in newest_by_slot or _slot_order_key(pair[0]) > _slot_order_key(newest_by_slot[skey][0]):
+                newest_by_slot[skey] = pair
+
         ordered_pairs: list[tuple[Edge, str]] = []
         emitted_ids: set[str] = set()
         max_inject = max_facts if max_facts is not None else memory_config.fact_max_inject
@@ -860,6 +898,51 @@ class MemoryContext:
                 if pid and pid in eligible_by_id and pid not in emitted_ids:
                     ordered_pairs.append(eligible_by_id[pid])
                     emitted_ids.add(pid)
+                # 单值槽位若先入选旧边，把 eligible 中同槽最新边一并拉入配对，防新边排在截断线外被丢弃。
+                skey = _single_slot_key(e)
+                if skey is not None and skey in newest_by_slot:
+                    newest_pair = newest_by_slot[skey]
+                    neid = newest_pair[0]["id"]
+                    if neid and neid not in emitted_ids:
+                        ordered_pairs.append(newest_pair)
+                        emitted_ids.add(neid)
+
+        # 仅对单值可变状态槽位的多条活跃属性边按时间倒序相邻排布并标「最新/较早」，避免误伤多值偏好/持有物。
+        slot_groups: dict[tuple[str, str], list[str]] = {}
+        for e, _ in ordered_pairs:
+            skey = _single_slot_key(e)
+            if skey is not None:
+                slot_groups.setdefault(skey, []).append(e["id"])
+        slot_version_tag: dict[str, str] = {}
+        multi_slot_keys = {k for k, v in slot_groups.items() if len(v) >= 2}
+        if multi_slot_keys:
+            by_eid = {e["id"]: (e, f) for e, f in ordered_pairs if e["id"]}
+            sorted_groups: dict[tuple[str, str], list[str]] = {}
+            eid_to_group: dict[str, tuple[str, str]] = {}
+            for gkey in multi_slot_keys:
+                g_eids = sorted(
+                    slot_groups[gkey],
+                    key=lambda x: _slot_order_key(by_eid[x][0]) if x in by_eid else (0.0, 0, 0.0, x),
+                    reverse=True,
+                )
+                sorted_groups[gkey] = g_eids
+                for idx_g, geid in enumerate(g_eids):
+                    slot_version_tag[geid] = "[最新] " if idx_g == 0 else "[较早] "
+                    eid_to_group[geid] = gkey
+            reordered_pairs: list[tuple[Edge, str]] = []
+            emitted_groups: set[tuple[str, str]] = set()
+            for pair in ordered_pairs:
+                peid = pair[0]["id"]
+                if peid and peid in eid_to_group:
+                    gkey = eid_to_group[peid]
+                    if gkey not in emitted_groups:
+                        emitted_groups.add(gkey)
+                        for geid in sorted_groups[gkey]:
+                            if geid in by_eid:
+                                reordered_pairs.append(by_eid[geid])
+                else:
+                    reordered_pairs.append(pair)
+            ordered_pairs = reordered_pairs
 
         fact_lines: list[str] = []
         has_conflict = False
@@ -869,6 +952,8 @@ class MemoryContext:
             mark = ""
             if "scope_key" in e and e["scope_key"].startswith("self:"):
                 mark = "[自我经历] "
+            if e["id"] and e["id"] in slot_version_tag:
+                mark += slot_version_tag[e["id"]]
             if state == "contradicted" or (e["id"] and e["id"] in contradicted_ids):
                 has_conflict = True
                 mark += MEMORY_RUMOR_DENIED_TAG
@@ -1153,10 +1238,8 @@ class MemoryContext:
             self.inject_ids = [e["id"] for e in packed if "id" in e]
 
         if recent_thread_text:
-            packed = [e for e in packed if not _episode_in_thread_view(e["content"] or "", recent_thread_text)]
-            recent_self = [
-                e for e in recent_self if not _episode_in_thread_view(e["content"] or "", recent_thread_text)
-            ]
+            packed = [e for e in packed if not episode_in_thread_view(e["content"] or "", recent_thread_text)]
+            recent_self = [e for e in recent_self if not episode_in_thread_view(e["content"] or "", recent_thread_text)]
 
         user_eps = [e for e in packed if not is_assistant_episode(e["content"] or "")]
         asst_eps = [e for e in packed if is_assistant_episode(e["content"] or "")]

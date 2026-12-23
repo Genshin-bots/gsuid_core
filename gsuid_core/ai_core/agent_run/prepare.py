@@ -202,6 +202,7 @@ class PreparePhase:
             "has_status_tool": False,
             "parent_create_by": self.create_by,
             "return_mode": st.return_mode,
+            "sync_delegation": st.sync_delegation,
             MODEL_DECLARES_VIDEO_KEY: self._model_declares_video(),
         }
         # 记录原始用户问题，供话术策略与后续总结共用

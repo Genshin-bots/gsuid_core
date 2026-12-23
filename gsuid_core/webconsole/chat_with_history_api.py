@@ -350,6 +350,7 @@ async def chatWithHistory(
             deliver=False,
             settle=req.rel_score is None,
             history_context="",
+            sync_delegation=True,
         )
         memory_text = hook_ctx.retrieved["memory"] if "memory" in hook_ctx.retrieved else ""
         _, out = await finalize_eval_turn_response(

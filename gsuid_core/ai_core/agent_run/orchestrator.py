@@ -92,6 +92,7 @@ class OrchestratorPhase:
             delivery_guard_carry=delivery_guard_carry,
             outbound_stream=self._outbound_stream,
             stats_chat_type=self._stats_chat_type if self._stats_chat_type else _default_stats_type,
+            sync_delegation=self._sync_delegation,
         )
 
         # 1) 预算闸门（可早退；放行返回哨兵，尚未 install 墙钟 / scope token）

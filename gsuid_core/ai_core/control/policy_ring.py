@@ -196,7 +196,7 @@ def _strip_inner_os_spans(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", _INNER_OS_RE.sub("", text)).strip()
 
 
-def _sanitize_outbound_locally(text: str) -> str:
+def sanitize_outbound_locally(text: str) -> str:
     """纯代码本地剥除：非协议尖括号 / <think> 块 / 非媒体内部句柄 / 长内心旁白。"""
     cleaned = _ab.sanitize_illegal_angle_tags(text)
     cleaned = strip_non_media_handles(cleaned)
@@ -229,7 +229,7 @@ def run_outbound_gate(
         if hits:
             text = mask_pii(text)
             logger.warning(i18n_t("log.ai.output_gate_pii_masked", hits=",".join(hits)))
-    cleaned = _sanitize_outbound_locally(text)
+    cleaned = sanitize_outbound_locally(text)
     if not cleaned:
         return GateResult(
             decision=GateDecision.FALLBACK,

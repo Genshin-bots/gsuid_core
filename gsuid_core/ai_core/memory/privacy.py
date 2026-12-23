@@ -31,14 +31,19 @@ _PERSON_ENTITY_TYPE_MARKERS: tuple[str, ...] = (
     "说话人",
     "联系人",
 )
-_LINE_SPEAKER_RE = re.compile(
-    r"^\s*[^\n]{1,60}?\((?:用户ID[:：])?(?P<uid>[0-9A-Za-z_.-]{1,64})\)"
-    r"(?:\s*(?:->\s*回复[^\n:：]*|@[^\n:：]*))?\s*[:：]"
+_SPEAKER_REPLY_SUFFIX = (
+    r"(?:\s*->\s*(?:(?:引用助手前文|引用前文|回复)(?:「[^」\n]*」|[^\n:：]{0,120})?|[^\n:：]{1,120}))?"
+    r"(?:\s*@[^\n:：]{1,80})?"
 )
+_LINE_SPEAKER_RE = re.compile(
+    r"^\s*(?!(?:[-*•+#>]|\d+[.)、]))"
+    r"[^\n:：]{1,60}?\((?P<uid_label>用户ID[:：])?(?P<uid>[0-9A-Za-z_.-]{1,64})\)" + _SPEAKER_REPLY_SUFFIX + r"\s*[:：]"
+)
+_LEGACY_HUMAN_ROLE_RE = re.compile(r"^\s*(?:user|用户)\s*[:：]", re.IGNORECASE)
+_STRUCTURED_UID_RE = re.compile(r"^(?:\d{4,}|[A-Za-z0-9_.-]*_[A-Za-z0-9_.-]*|[A-Za-z]+[-.]?\d{3,})$")
 # 行内「名(uid):」标注：会话摘要等单行汇总会把多人原话拼进一行，行首解析看不到。
 _INLINE_SPEAKER_RE = re.compile(
-    r"\((?:用户ID[:：])?(?P<uid>[0-9A-Za-z_.-]{1,64})\)"
-    r"(?:\s*(?:->\s*回复[^\n:：]*|@[^\n:：]*))?\s*[:：]"
+    r"\((?:用户ID[:：])?(?P<uid>[0-9A-Za-z_.-]{1,64})\)" + _SPEAKER_REPLY_SUFFIX + r"\s*[:：]"
 )
 
 
@@ -98,16 +103,105 @@ def _is_self_or_empty(scope_key: str) -> bool:
     return not scope_key or scope_key.startswith("self:")
 
 
-def _is_assistant_line(text: str) -> bool:
-    s = (text or "").lstrip()
+_GROUP_TAG_PREFIX_RE = re.compile(r"^(?:\[群:[^\]]+\]\s*)+")
+_WINDOW_ASST_HEAD_RE = re.compile(
+    r"^\[#\d+\s+\d{1,2}:\d{2}\s+(?:助手上下文\(禁抽事实\)|assistant context \(no fact extraction\))\]",
+    re.IGNORECASE,
+)
+
+
+def _strip_group_prefix(line: str) -> str:
+    return _GROUP_TAG_PREFIX_RE.sub("", (line or "").lstrip()).lstrip()
+
+
+def is_assistant_dialogue_line(text: str) -> bool:
+    """统一识别观察/历史格式下的助手发言行，仅匹配行头前缀避免误杀人类正文。"""
+    s = _strip_group_prefix(text)
+    if not s:
+        return False
     low = s.lower()
-    return low.startswith("assistant:") or s.startswith("[我此前说过]") or s.startswith("__assistant_")
+    if (
+        low.startswith("assistant:")
+        or low.startswith("assistant(")
+        or s.startswith("[我此前说过]")
+        or s.startswith("__assistant_")
+    ):
+        return True
+    if _WINDOW_ASST_HEAD_RE.match(s) is not None:
+        return True
+    m = _LINE_SPEAKER_RE.match(s)
+    if m is not None:
+        return _is_assistant_uid(m.group("uid"))
+    colon_pos = min((p for p in (s.find(":"), s.find("：")) if p >= 0), default=-1)
+    if 0 < colon_pos <= 96:
+        head = s[:colon_pos]
+        return "(__assistant_" in head or "助手上下文(禁抽事实)" in head
+    return False
+
+
+def _looks_like_speaker_uid(
+    uid: str,
+    *,
+    has_uid_label: bool = False,
+    allowed_speaker_ids: frozenset[str] = frozenset(),
+) -> bool:
+    """区分真实说话人 ID 与正文缩写括号（如 Total(USD):、Example(v2):）。"""
+    clean = (uid or "").strip()
+    if not clean or _is_assistant_uid(clean):
+        return False
+    if has_uid_label or (allowed_speaker_ids and clean in allowed_speaker_ids):
+        return True
+    return _STRUCTURED_UID_RE.match(clean) is not None
+
+
+def has_standard_speaker_header(lines: Sequence[str], *, speaker_ids: Sequence[str] = ()) -> bool:
+    """判断多行片段是否含标准 ``名(uid):`` 或助手行头，避免把助手内 ``user:`` 误认成人类发言。"""
+    allowed = frozenset(str(s).strip() for s in speaker_ids if s is not None and str(s).strip())
+    for raw in lines:
+        s = _strip_group_prefix(raw)
+        if not s:
+            continue
+        m = _LINE_SPEAKER_RE.match(s)
+        if m is not None:
+            uid = m.group("uid").strip()
+            if _is_assistant_uid(uid) or _looks_like_speaker_uid(
+                uid,
+                has_uid_label=bool(m.group("uid_label")),
+                allowed_speaker_ids=allowed,
+            ):
+                return True
+        if _WINDOW_ASST_HEAD_RE.match(s) is not None:
+            return True
+    return False
+
+
+def is_human_dialogue_line(
+    line: str,
+    *,
+    allow_legacy_role: bool = True,
+    speaker_ids: Sequence[str] = (),
+) -> bool:
+    """统一识别人类发言行头（兼容群标签、昵称括号、引用预览含冒号与旧 user:/用户: 格式）。"""
+    s = _strip_group_prefix(line)
+    if not s or is_assistant_dialogue_line(s):
+        return False
+    if allow_legacy_role and _LEGACY_HUMAN_ROLE_RE.match(s):
+        return True
+    m = _LINE_SPEAKER_RE.match(s)
+    if m is None:
+        return False
+    allowed = frozenset(str(x).strip() for x in speaker_ids if x is not None and str(x).strip())
+    return _looks_like_speaker_uid(
+        m.group("uid"),
+        has_uid_label=bool(m.group("uid_label")),
+        allowed_speaker_ids=allowed,
+    )
 
 
 def is_assistant_episode(raw: str) -> bool:
     """统一识别助手自述与会话摘要片段（含 assistant:、[我此前说过]、__assistant_、[会话摘要]）。"""
     s = (raw or "").lstrip()
-    return _is_assistant_line(s) or s.startswith("[会话摘要]")
+    return is_assistant_dialogue_line(s) or s.startswith("[会话摘要]")
 
 
 def _is_assistant_episode(content: str, speaker_ids: Sequence[str]) -> bool:
@@ -133,7 +227,7 @@ def _line_speaker_uid(line: str) -> str:
     m = _LINE_SPEAKER_RE.match(line)
     if m is not None:
         return m.group("uid").strip()
-    return "__assistant__" if _is_assistant_line(line) else ""
+    return "__assistant__" if is_assistant_dialogue_line(line) else ""
 
 
 def _speaker_uids(content: str, speaker_ids: Sequence[str]) -> set[str]:
@@ -280,7 +374,7 @@ def _group_scope_allowed(scope_key: str, allowed_group: str, allowed_uig: str) -
     return bool(allowed_uig and scope_key == allowed_uig)
 
 
-def _group_watermark_ok(scope_key: str, ts: float, watermark_ts: float) -> bool:
+def group_watermark_ok(scope_key: str, ts: float, watermark_ts: float) -> bool:
     return watermark_ts <= 0.0 or not _is_self_or_empty(scope_key) or ts >= watermark_ts
 
 
@@ -297,7 +391,7 @@ def filter_group_entities_by_watermark(
     return [
         ent
         for ent in entities
-        if _group_watermark_ok(ent["scope_key"] if "scope_key" in ent else "", _entity_ts(ent, ts_map), watermark_ts)
+        if group_watermark_ok(ent["scope_key"] if "scope_key" in ent else "", _entity_ts(ent, ts_map), watermark_ts)
     ]
 
 
@@ -312,7 +406,7 @@ def filter_group_episodes_by_watermark(
     return [
         ep
         for ep in episodes
-        if _group_watermark_ok(
+        if group_watermark_ok(
             ep["scope_key"] if "scope_key" in ep else "",
             parse_iso_ts(ep["valid_at"] if "valid_at" in ep else ""),
             watermark_ts,
@@ -462,7 +556,7 @@ def filter_dm_entities_for_user(
             out.append(ent)
             continue
         is_self_owner = eid in user_entity_ids or _contains_exact_uid(name, uid)
-        if not is_self_owner and not _group_watermark_ok(sk, _entity_ts(ent, ts_map), watermark_ts):
+        if not is_self_owner and not group_watermark_ok(sk, _entity_ts(ent, ts_map), watermark_ts):
             continue
         if is_self_owner:
             out.append(ent)
@@ -607,7 +701,7 @@ async def enforce_memory_privacy(
             ed
             for ed in mem.edges
             if _group_scope_allowed(ed["scope_key"] if "scope_key" in ed else "", allowed_group, allowed_uig)
-            and _group_watermark_ok(
+            and group_watermark_ok(
                 ed["scope_key"] if "scope_key" in ed else "",
                 float(ed["valid_at_ts"])
                 if "valid_at_ts" in ed and isinstance(ed["valid_at_ts"], (int, float))
@@ -619,7 +713,7 @@ async def enforce_memory_privacy(
             cue
             for cue in mem.events
             if _group_scope_allowed(cue["scope_key"] if "scope_key" in cue else "", allowed_group, allowed_uig)
-            and _group_watermark_ok(
+            and group_watermark_ok(
                 cue["scope_key"] if "scope_key" in cue else "",
                 parse_iso_ts((cue["stated_at"] or cue["event_at"] or "").strip()),
                 watermark_ts,

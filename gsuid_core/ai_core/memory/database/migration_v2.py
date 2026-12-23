@@ -51,6 +51,7 @@ _QUERY_INDEXES = (
     ("aimementity", "ix_mem_entity_scope_kind"),
     ("aimemedge", "ix_mem_edge_valid_at"),
     ("aimemedge", "ix_mem_edge_scope_id"),
+    ("aimemedge", "ix_mem_edge_scope_event_at"),
     ("aimemthread", "ix_mem_thread_last_at"),
 )
 

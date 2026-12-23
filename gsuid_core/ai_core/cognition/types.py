@@ -32,7 +32,7 @@ class CogKind(str, Enum):
 
 
 # 工具回执里单条非文档片段正文上限（超长片段居中摘录并挂 episode: 句柄供 read_handle 深读）。
-EPISODE_BODY_BUDGET = 560
+EPISODE_BODY_BUDGET = 760
 
 # 面向模型的中文标签（进 prompt 的那一份）
 KIND_LABEL: Dict[CogKind, str] = {

@@ -400,6 +400,9 @@ async def _lm_judge(args: argparse.Namespace) -> None:
                 standard_answer=a.get("standard_answer", ""),
                 agent_answer=a.get("agent_answer", ""),
                 timeout=args.timeout,
+                question_id=str(a.get("question_id", "")),
+                question_type=str(a.get("question_type", "")),
+                prompt_style="longmemeval",
             )
             return {
                 "question_id": a["question_id"],

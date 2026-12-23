@@ -653,21 +653,43 @@ class AIMemEpisode(SQLModel, table=True):
         cls,
         session: AsyncSession,
         scope_keys: Sequence[str],
-        start: datetime,
-        end: datetime,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
         limit: int = 80,
         ascending: bool = False,
+    ) -> list["AIMemEpisode"]:
+        keys = [sk for sk in scope_keys if sk]
+        if not keys or limit <= 0 or (start is None and end is None):
+            return []
+        c = _model_table(cls).c
+        conds: list[ColumnElement[bool]] = [_as_bool_expr(c.scope_key.in_(keys))]
+        if start is not None:
+            conds.append(_as_bool_expr(c.valid_at >= _naive_utc(start)))
+        if end is not None:
+            conds.append(_as_bool_expr(c.valid_at < _naive_utc(end)))
+        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=ascending)
+        stmt = select(cls).where(*conds).order_by(*order).limit(limit)
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def list_recent_by_scopes(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        limit: int = 120,
+        *,
+        max_valid_at: Optional[datetime] = None,
     ) -> list["AIMemEpisode"]:
         keys = [sk for sk in scope_keys if sk]
         if not keys or limit <= 0:
             return []
         c = _model_table(cls).c
-        conds: list[ColumnElement[bool]] = [
-            _as_bool_expr(c.scope_key.in_(keys)),
-            _as_bool_expr(c.valid_at >= _naive_utc(start)),
-            _as_bool_expr(c.valid_at < _naive_utc(end)),
-        ]
-        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=ascending)
+        conds: list[ColumnElement[bool]] = [_as_bool_expr(c.scope_key.in_(keys))]
+        if max_valid_at is not None:
+            conds.append(_as_bool_expr(c.valid_at <= _naive_utc(max_valid_at)))
+        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=False)
         stmt = select(cls).where(*conds).order_by(*order).limit(limit)
         result = await session.execute(stmt)
         return list(result.scalars().all())
@@ -1634,6 +1656,127 @@ class AIMemEntity(SQLModel, table=True):
 
     @classmethod
     @with_read_session
+    async def list_catalog_by_scopes(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        *,
+        entity_kinds: Sequence[str] | None = None,
+        dm_group_touch_entity_ids: Collection[str] | None = None,
+        limit: int = 120,
+    ) -> list[tuple["AIMemEntity", int]]:
+        """按范围列出实体目录及其活跃事实边计数，SQL 下推大类与私聊归属过滤后再排序。"""
+        scopes = [sk for sk in scope_keys if sk]
+        if not scopes or limit <= 0:
+            return []
+        active_states = ["active", "contradicted"]
+        kinds = [k for k in entity_kinds if k] if entity_kinds else []
+        edge_conds: list[ColumnElement[bool]] = [
+            _as_bool_expr(col(AIMemEdge.scope_key).in_(scopes)),
+            _as_bool_expr(col(AIMemEdge.resolution_state).in_(active_states)),
+        ]
+        dm_cond = AIMemEdge._dm_group_touch_cond(dm_group_touch_entity_ids)
+        if dm_cond is not None:
+            edge_conds.append(dm_cond)
+        src_stmt = select(col(AIMemEdge.source_entity_id), func.count(col(AIMemEdge.id))).where(*edge_conds)
+        tgt_stmt = select(col(AIMemEdge.target_entity_id), func.count(col(AIMemEdge.id))).where(
+            *edge_conds,
+            col(AIMemEdge.target_entity_id) != col(AIMemEdge.source_entity_id),
+        )
+        if kinds:
+            src_stmt = src_stmt.join(cls, col(cls.id) == col(AIMemEdge.source_entity_id)).where(
+                col(cls.entity_kind).in_(kinds)
+            )
+            tgt_stmt = tgt_stmt.join(cls, col(cls.id) == col(AIMemEdge.target_entity_id)).where(
+                col(cls.entity_kind).in_(kinds)
+            )
+        src_stmt = src_stmt.group_by(col(AIMemEdge.source_entity_id))
+        tgt_stmt = tgt_stmt.group_by(col(AIMemEdge.target_entity_id))
+        counts: dict[str, int] = {}
+        for eid, cnt in (await session.execute(src_stmt)).all():
+            if isinstance(eid, str) and eid:
+                counts[eid] = (counts[eid] if eid in counts else 0) + int(cnt)
+        for eid, cnt in (await session.execute(tgt_stmt)).all():
+            if isinstance(eid, str) and eid:
+                counts[eid] = (counts[eid] if eid in counts else 0) + int(cnt)
+
+        deg_cap = max(limit * 3, 240)
+        top_deg_ids = [eid for eid, _ in sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:deg_cap]]
+        entities_by_id: dict[str, AIMemEntity] = {}
+        if top_deg_ids:
+            deg_stmt = select(cls).where(col(cls.scope_key).in_(scopes), col(cls.id).in_(top_deg_ids))
+            if kinds:
+                deg_stmt = deg_stmt.where(col(cls.entity_kind).in_(kinds))
+            for ent in (await session.execute(deg_stmt)).scalars().all():
+                entities_by_id[ent.id] = ent
+        if len(entities_by_id) < limit:
+            rec_stmt = select(cls).where(col(cls.scope_key).in_(scopes))
+            if dm_group_touch_entity_ids is not None:
+                touch_ids = list(dict.fromkeys(eid for eid in dm_group_touch_entity_ids if eid))
+                non_group_cond = _as_bool_expr(not_(col(cls.scope_key).startswith("group:")))
+                if touch_ids:
+                    rec_stmt = rec_stmt.where(or_(non_group_cond, _as_bool_expr(col(cls.id).in_(touch_ids))))
+                else:
+                    rec_stmt = rec_stmt.where(non_group_cond)
+            if kinds:
+                rec_stmt = rec_stmt.where(col(cls.entity_kind).in_(kinds))
+            rec_stmt = rec_stmt.order_by(col(cls.updated_at).desc()).limit(max(limit * 2, 160))
+            for ent in (await session.execute(rec_stmt)).scalars().all():
+                if ent.id not in entities_by_id:
+                    entities_by_id[ent.id] = ent
+        if not entities_by_id:
+            return []
+        ranked = sorted(
+            ((ent, counts[ent.id] if ent.id in counts else 0) for ent in entities_by_id.values()),
+            key=lambda pair: (pair[1], pair[0].updated_at),
+            reverse=True,
+        )
+        return [(ent, cnt) for ent, cnt in ranked[:limit]]
+
+    @classmethod
+    @with_read_session
+    async def list_in_date_range_by_scopes(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        *,
+        start_dt: Optional[datetime] = None,
+        end_dt: Optional[datetime] = None,
+        include_ids: Collection[str] = (),
+        entity_kinds: Sequence[str] | None = None,
+        max_created_at: Optional[datetime] = None,
+        limit: int = 120,
+    ) -> list["AIMemEntity"]:
+        """列出在日期区间 [start_dt, end_dt) 内创建或被区间边触达的实体。"""
+        scopes = [sk for sk in scope_keys if sk]
+        if not scopes or limit <= 0:
+            return []
+        norm_start = _naive_utc(start_dt) if start_dt is not None else None
+        norm_end = _naive_utc(end_dt) if end_dt is not None else None
+        created_conds: list[ColumnElement[bool]] = []
+        if norm_start is not None:
+            created_conds.append(_as_bool_expr(col(cls.created_at) >= norm_start))
+        if norm_end is not None:
+            created_conds.append(_as_bool_expr(col(cls.created_at) < norm_end))
+        range_branches: list[ColumnElement[bool]] = []
+        if created_conds:
+            range_branches.append(_as_bool_expr(and_(*created_conds)))
+        ids = list(dict.fromkeys(eid for eid in include_ids if eid))[:500]
+        if ids:
+            range_branches.append(_as_bool_expr(col(cls.id).in_(ids)))
+        if not range_branches:
+            return []
+        stmt = select(cls).where(col(cls.scope_key).in_(scopes), or_(*range_branches))
+        kinds = [k for k in entity_kinds if k] if entity_kinds else []
+        if kinds:
+            stmt = stmt.where(col(cls.entity_kind).in_(kinds))
+        if max_created_at is not None:
+            stmt = stmt.where(col(cls.created_at) <= _naive_utc(max_created_at))
+        stmt = stmt.order_by(col(cls.updated_at).desc()).limit(limit)
+        return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    @with_read_session
     async def list_page_by_scope(
         cls,
         session: AsyncSession,
@@ -1841,6 +1984,7 @@ class AIMemEdge(SQLModel, table=True):
         Index("ix_mem_edge_scope_thread_time", "scope_key", "thread_id", "valid_at", "turn_index"),
         Index("ix_mem_edge_scope_state", "scope_key", "resolution_state"),
         Index("ix_mem_edge_scope_id", "scope_key", "id"),
+        Index("ix_mem_edge_scope_event_at", "scope_key", "event_at"),
         Index("ix_mem_edge_valid_at", "valid_at"),
     )
 
@@ -2083,6 +2227,90 @@ class AIMemEdge(SQLModel, table=True):
                 bucket.append(row)
                 grouped[tid] = bucket
         return grouped
+
+    @classmethod
+    @with_read_session
+    async def list_by_scopes_date_range(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        *,
+        start_dt: Optional[datetime] = None,
+        end_dt: Optional[datetime] = None,
+        limit: int = 120,
+        include_inactive: bool = False,
+        dm_group_touch_entity_ids: Collection[str] | None = None,
+        contains_any: Sequence[str] | None = None,
+    ) -> list["AIMemEdge"]:
+        """按半开日期区间 [start_dt, end_dt) 查询事实边（支持私聊归属与词面下推）。"""
+        scopes = [sk for sk in scope_keys if sk]
+        if not scopes or limit <= 0:
+            return []
+        norm_start = _naive_utc(start_dt) if start_dt is not None else None
+        norm_end = _naive_utc(end_dt) if end_dt is not None else None
+        stmt = select(cls).where(col(cls.scope_key).in_(scopes))
+        if not include_inactive:
+            stmt = stmt.where(col(cls.resolution_state).in_(["active", "contradicted"]))
+        dm_cond = cls._dm_group_touch_cond(dm_group_touch_entity_ids)
+        if dm_cond is not None:
+            stmt = stmt.where(dm_cond)
+        toks = [tok.lower() for tok in (contains_any or ()) if tok][:6]
+        if toks:
+            stmt = stmt.where(or_(*(func.lower(col(cls.fact)).contains(tok, autoescape=True) for tok in toks)))
+        if norm_start is not None and norm_end is not None:
+            stmt = stmt.where(
+                or_(
+                    and_(col(cls.event_at).is_not(None), col(cls.event_at) >= norm_start, col(cls.event_at) < norm_end),
+                    and_(col(cls.valid_at) >= norm_start, col(cls.valid_at) < norm_end),
+                )
+            )
+        elif norm_start is not None:
+            stmt = stmt.where(
+                or_(
+                    and_(col(cls.event_at).is_not(None), col(cls.event_at) >= norm_start),
+                    col(cls.valid_at) >= norm_start,
+                )
+            )
+        elif norm_end is not None:
+            stmt = stmt.where(
+                or_(
+                    and_(col(cls.event_at).is_not(None), col(cls.event_at) < norm_end),
+                    col(cls.valid_at) < norm_end,
+                )
+            )
+        stmt = stmt.order_by(col(cls.valid_at).desc()).limit(limit)
+        return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def list_active_by_scopes(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        *,
+        limit: int = 150,
+        max_valid_at: Optional[datetime] = None,
+        dm_group_touch_entity_ids: Collection[str] | None = None,
+        contains_any: Sequence[str] | None = None,
+    ) -> list["AIMemEdge"]:
+        """按范围列出活跃/冲突事实边（支持私聊归属与词面下推），按 valid_at 倒序。"""
+        scopes = [sk for sk in scope_keys if sk]
+        if not scopes or limit <= 0:
+            return []
+        stmt = select(cls).where(
+            col(cls.scope_key).in_(scopes),
+            col(cls.resolution_state).in_(["active", "contradicted"]),
+        )
+        dm_cond = cls._dm_group_touch_cond(dm_group_touch_entity_ids)
+        if dm_cond is not None:
+            stmt = stmt.where(dm_cond)
+        toks = [tok.lower() for tok in (contains_any or ()) if tok][:6]
+        if toks:
+            stmt = stmt.where(or_(*(func.lower(col(cls.fact)).contains(tok, autoescape=True) for tok in toks)))
+        if max_valid_at is not None:
+            stmt = stmt.where(col(cls.valid_at) <= _naive_utc(max_valid_at))
+        stmt = stmt.order_by(col(cls.valid_at).desc()).limit(limit)
+        return list((await session.execute(stmt)).scalars().all())
 
     @classmethod
     @with_read_session

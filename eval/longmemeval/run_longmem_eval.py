@@ -201,6 +201,7 @@ def flatten_haystack_with_dates(
 
     turns: List[Dict[str, str]] = []
     seen_ts: Dict[str, int] = {}
+    prev_end_dt: Optional[datetime] = None
     for i, session in enumerate(haystack_sessions):
         if not isinstance(session, list):
             continue
@@ -216,24 +217,45 @@ def flatten_haystack_with_dates(
                 except ValueError:
                     continue
         base_dt = datetime.fromisoformat(ts_iso) if ts_iso else None
-        # 同日同分钟的第二条起错开 1 小时，避免 valid_at 重叠后聚成一团。
-        if ts_iso:
+        # 同日重复/逆序时间戳在当日内单调递推（绝不倒拨原时刻，也不跨午夜污染次日日期）。
+        if base_dt is not None:
+            day_end_sec = base_dt.replace(hour=23, minute=59, second=59, microsecond=0)
+            day_end_us = base_dt.replace(hour=23, minute=59, second=59, microsecond=999999)
             dup_n = seen_ts[ts_iso] if ts_iso in seen_ts else 0
             seen_ts[ts_iso] = dup_n + 1
-            if base_dt is not None and dup_n:
-                base_dt = base_dt + timedelta(hours=dup_n)
-        for j, turn in enumerate(session):
-            if not isinstance(turn, dict):
-                continue
-            role = turn.get("role", "")
-            content = turn.get("content", "")
-            if not content or not isinstance(content, str) or role not in ("user", "assistant"):
-                continue
-            item = {"role": role, "content": content}
+            if dup_n:
+                base_dt = min(day_end_sec, base_dt + timedelta(minutes=5 * dup_n))
+            if prev_end_dt is not None and base_dt.date() == prev_end_dt.date() and base_dt <= prev_end_dt:
+                bumped = prev_end_dt + timedelta(minutes=1)
+                if bumped <= day_end_sec:
+                    base_dt = bumped
+                else:
+                    base_dt = min(day_end_us, prev_end_dt + timedelta(microseconds=1000))
+        valid_turns = [
+            t
+            for t in session
+            if isinstance(t, dict)
+            and isinstance(t.get("content", ""), str)
+            and t.get("content", "")
+            and t.get("role", "") in ("user", "assistant")
+        ]
+        n_valid = len(valid_turns)
+        last_dt = base_dt
+        for j, turn in enumerate(valid_turns):
+            item = {"role": turn["role"], "content": turn["content"]}
             if base_dt is not None:
-                # 同一会话内 turn 依次 +1s，保持会话内顺序可排序
-                item["timestamp"] = (base_dt + timedelta(seconds=j)).isoformat()
+                # 常规会话依次 +1s；临近午夜空间不足时按微秒同日压缩，保持严格单调且不跨日。
+                day_end_us = base_dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+                if base_dt + timedelta(seconds=max(0, n_valid - 1)) <= day_end_us:
+                    last_dt = base_dt + timedelta(seconds=j)
+                else:
+                    rem_us = max(0, int((day_end_us - base_dt) / timedelta(microseconds=1)))
+                    step_us = max(1, min(1_000_000, rem_us // max(1, n_valid)))
+                    last_dt = min(day_end_us, base_dt + timedelta(microseconds=step_us * j))
+                item["timestamp"] = last_dt.isoformat()
             turns.append(item)
+        if last_dt is not None:
+            prev_end_dt = last_dt
     return turns
 
 
@@ -772,7 +794,9 @@ async def run_phase2(
                     "reason": "简单字符串匹配",
                 }
             async with sem:
-                print(f"[Judge {idx}/{len(answers)}] ID: {answer_data.get('question_id', '')}")
+                qid = str(answer_data.get("question_id", ""))
+                qtype = str(answer_data.get("question_type", ""))
+                print(f"[Judge {idx}/{len(answers)}] ID: {qid}")
                 return await judge_single_answer(
                     client=client,
                     base_url=base_url,
@@ -780,6 +804,9 @@ async def run_phase2(
                     standard_answer=answer_data.get("standard_answer", ""),
                     agent_answer=agent_answer,
                     timeout=timeout,
+                    question_id=qid,
+                    question_type=qtype,
+                    prompt_style="longmemeval",
                 )
 
         all_judges = await asyncio.gather(*[_judge_one(i, a) for i, a in enumerate(answers)])

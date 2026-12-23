@@ -221,10 +221,15 @@ def _bind_caller_deps(
     distinct_uids = {str(ev.user_id) for ev in deps.events_by_seq.values() if ev.user_id}
     resolved_seq = source_seq
     if source_seq > 0:
-        if source_seq not in deps.events_by_seq:
+        if source_seq in deps.events_by_seq:
+            base_ev = deps.events_by_seq[source_seq]
+        elif source_seq == 1 and not deps.events_by_seq and deps.ev is not None:
+            # 单条非合批轮中模型习惯传 source_seq=1，直接映射至当前唯一发言人事件。
+            base_ev = deps.ev
+            resolved_seq = 0
+        else:
             valid = ", ".join(f"#{s}" for s in sorted(deps.events_by_seq)) or "无"
             return None, "", "", 0, f"⚠️ 无效的 source_seq=#{source_seq}（当前轮可用序号：{valid}）。"
-        base_ev = deps.events_by_seq[source_seq]
     elif len(distinct_uids) > 1:
         valid = ", ".join(f"#{s}({deps.events_by_seq[s].user_id})" for s in sorted(deps.events_by_seq))
         return (

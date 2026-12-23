@@ -219,7 +219,14 @@ async def search_meme_knowledge_backend(query: str, *, scope: CogScope, limit: i
     return ids, hits
 
 
-async def search_outbound(query: str, *, scope: CogScope, limit: int) -> _BackendResult:
+async def search_outbound(
+    query: str,
+    *,
+    scope: CogScope,
+    limit: int,
+    since_ts: int | None = None,
+    until_ts: int | None = None,
+) -> _BackendResult:
     from gsuid_core.ai_core.outbound import ledger_group_key
     from gsuid_core.ai_core.database.outbound import OutboundAudit
 
@@ -233,20 +240,40 @@ async def search_outbound(query: str, *, scope: CogScope, limit: int) -> _Backen
             group_id=gid,
             query=query,
             limit=limit,
+            since_ts=since_ts,
+            until_ts=until_ts,
             bot_self_id=(scope.bot_self_id or "").strip(),
         )
     except (OperationalError, ProgrammingError) as e:
         logger.debug(t("log.ai.cognition_backend_fail", backend="outbound", e=e))
         return _EMPTY
+    from gsuid_core.ai_core.memory.retrieval.prompt_render import is_safe_near_duplicate
+
+    has_date_range = since_ts is not None or until_ts is not None
     ids: List[str] = []
     hits: Dict[str, CognitiveHit] = {}
+    seen_bodies: List[Tuple[str, str]] = []
     for row, score in rows:
         hid = f"ob_{row.id}"
         as_of = to_display(row.ts).strftime("%Y-%m-%d %H:%M") if row.ts else ""
+        day_key = as_of[:10]
         title = row.topic or "出站"
-        summary = " ".join((row.text or title).split())[:160]
+        full_norm = " ".join((row.text or title).split())
+        summary = full_norm[:160]
         if row.image_handles:
             summary = f"{summary} {row.image_handles}".strip()[:180]
+        # 去重基于更长正文，避免相同模板头的长报告在 160 字后差异被误折叠。
+        dedup_body = f"{title} {full_norm[:1000]} {row.image_handles or ''}".strip()
+        # 日期区间查询保留跨日日报仅去同日重复；常规回想用安全近重复去重（数值/极性不同不合并）。
+        if has_date_range:
+            if any(
+                prev_day == day_key and is_safe_near_duplicate(dedup_body, prev_body, jaccard_floor=0.80)
+                for prev_day, prev_body in seen_bodies
+            ):
+                continue
+        elif any(is_safe_near_duplicate(dedup_body, prev_body, jaccard_floor=0.80) for _, prev_body in seen_bodies):
+            continue
+        seen_bodies.append((day_key, dedup_body))
         hits[hid] = CognitiveHit(
             kind=CogKind.OUTBOUND,
             id=hid,

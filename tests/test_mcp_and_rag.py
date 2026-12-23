@@ -1284,7 +1284,7 @@ def test_cognition_rendering_and_hub_selection(tmp_path: Path, monkeypatch: pyte
             == "喜欢喝什么"
         )
         assert strip_speaker_from_query("测试用户A", "100000001", speaker_names=("测试用户A",)) == "测试用户A"
-        assert (OTHER_PAGE, EPISODE_PAGE, KNOWLEDGE_CATALOG) == (6, 6, 5)
+        assert (OTHER_PAGE, EPISODE_PAGE, KNOWLEDGE_CATALOG) == (10, 8, 5)
         cat_txt = format_knowledge_catalog(
             [
                 _CatalogRow("章节一", "kb_plugin:d1", -1, ("预览A",)),
@@ -1294,27 +1294,27 @@ def test_cognition_rendering_and_hub_selection(tmp_path: Path, monkeypatch: pyte
         )
         assert cat_txt.count("<untrusted") == 1 and "章节一" in cat_txt and "章节二" in cat_txt
 
-        # 结构化事实排在对话片段前，单页总字符不超过 4000（整条分页），且 buildin_tools 同步登记 read_handle
+        # 结构化事实排在对话片段前，单页总字符不超过 5250（整条分页），且 buildin_tools 同步登记 read_handle
         from gsuid_core.ai_core import buildin_tools as _bt
 
         assert hasattr(_bt, "read_handle") and hasattr(_bt, "list_persisted_outputs")
         big_eps = [
             CognitiveHit(
-                kind=CogKind.EPISODE, id=f"ep_big_{i}", title="", summary="甲" * 520, score=0.9, high_confidence=True
+                kind=CogKind.EPISODE, id=f"ep_big_{i}", title="", summary="甲" * 620, score=0.9, high_confidence=True
             )
-            for i in range(10)
+            for i in range(12)
         ]
         ordered_pages = line_pages([*big_eps, strong_fact])
         assert ordered_pages and ordered_pages[0][0].id == "fact_1"
         assert len(ordered_pages) >= 2 and all(
-            sum(len(h.render_line(i + 1)) for i, h in enumerate(p)) <= 4050 for p in ordered_pages
+            sum(len(h.render_line(i + 1)) for i, h in enumerate(p)) <= 5250 for p in ordered_pages
         )
-        # 故事线单页至多让位至少 3 槽给事实/偏好，避免旧故事线占满 OTHER_PAGE=6 挤掉近期事实
-        six_threads = [
+        # 故事线单页至多让位至少 3 槽给事实/偏好，避免旧故事线占满 OTHER_PAGE=10 挤掉近期事实
+        ten_threads = [
             CognitiveHit(
                 kind=CogKind.THREAD, id=f"th_{i}", title=f"旧线{i}", summary="摘要", score=0.8, high_confidence=True
             )
-            for i in range(6)
+            for i in range(10)
         ]
         two_facts = [
             CognitiveHit(
@@ -1327,11 +1327,11 @@ def test_cognition_rendering_and_hub_selection(tmp_path: Path, monkeypatch: pyte
             )
             for i in range(2)
         ]
-        mixed_pages = line_pages([*six_threads, *two_facts])
+        mixed_pages = line_pages([*ten_threads, *two_facts])
         p1_ids = [h.id for h in mixed_pages[0]]
-        assert "f_recent_0" in p1_ids and "f_recent_1" in p1_ids and len(p1_ids) == 6
-        only_th_pages = line_pages(six_threads)
-        assert len(only_th_pages) == 1 and len(only_th_pages[0]) == 6
+        assert "f_recent_0" in p1_ids and "f_recent_1" in p1_ids and len(p1_ids) == 10
+        only_th_pages = line_pages(ten_threads)
+        assert len(only_th_pages) == 1 and len(only_th_pages[0]) == 10
 
         clear_entity_index()
         try:

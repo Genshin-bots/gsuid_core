@@ -1218,6 +1218,35 @@ async def _run_toolless_fallback_agent(
     )
 
 
+def _sanitize_return_fallback_text(
+    text: str,
+    *,
+    user_raw: str = "",
+    is_group: bool = False,
+    extra: dict[str, object] | None = None,
+) -> str:
+    """对 return_mode='return' 的兜底文本执行去脏标签/句柄与出站闸核验，防透出内部标记。"""
+    from gsuid_core.ai_core.protocol_text import _strip_resource_handles, _strip_special_control_tokens
+    from gsuid_core.ai_core.control.directive import GateDecision
+    from gsuid_core.ai_core.control.policy_ring import sanitize_outbound_locally
+
+    cleaned = _strip_resource_handles(sanitize_outbound_locally(_strip_special_control_tokens(text)))
+    if not cleaned or is_silence_marker(cleaned):
+        return ""
+    gr = output_gate.pre_send_gate(
+        cleaned,
+        extra,
+        user_text=user_raw,
+        channel="main",
+        is_group=is_group,
+    )
+    if gr.decision in (GateDecision.FUSE, GateDecision.REWRITE):
+        return ""
+    if gr.decision is GateDecision.FALLBACK:
+        return gr.send_text.strip()
+    return (gr.send_text or cleaned).strip()
+
+
 async def _emit_fallback_text_or_silence(
     host: RunOnceHost,
     st: RunOnceState,
@@ -1398,12 +1427,76 @@ class SettlePhase:
             close_chat=True,
         )
 
+        def _build_usage_limit_fallback_prompt() -> tuple[str, str]:
+            q = st.last_user_question or "用户之前提出的问题"
+            tool_outputs = "\n".join(st.run_tool_outputs)
+            thinking = collect_run_thinking(st.thinking_segments)
+            mat = ""
+            if tool_outputs:
+                mat += f"【本轮已查到的内容】\n{tool_outputs}"
+            if thinking:
+                mat += f"\n\n【本轮的推理线索】\n{thinking}"
+            if not mat:
+                return q, ""
+            prompt = (
+                f"【用户的问题】\n{q}\n\n{mat}\n\n"
+                "请只根据以上材料回答用户的问题，人设风格不变。材料里没有的就说没有，"
+                "禁止补充任何未在材料中出现的信息。禁止调用任何工具，只输出自然语言文本。"
+            )
+            return q, prompt
+
         if st.return_mode == "return":
             if salvaged:
                 self._session_logger.log_text_output(salvaged)
                 self._session_logger.log_result(salvaged, st.tool_call_list)
                 self._session_logger.log_run_end()
                 return salvaged
+            can_return_salvage = (
+                not self.is_subagent
+                and self.create_by not in ("CapabilityAgent", "AutoPlanner", "EvalJudge")
+                and not (st.delegated_render and not st.image_sent_this_run)
+                and not st.wall_timed_out
+                and not st.token_budget_exceeded
+            )
+            if can_return_salvage:
+                _, final_message = _build_usage_limit_fallback_prompt()
+                if final_message:
+                    from pydantic_ai.run import AgentRunResult
+
+                    fallback_result = await _run_toolless_fallback_agent(self, final_message, scope=st.budget_scope)
+                    if isinstance(fallback_result, AgentRunResult):
+                        fb_usage = fallback_result.usage()
+                        if fb_usage.input_tokens or fb_usage.output_tokens:
+                            await _note_truncated_usage_for(
+                                self,
+                                st,
+                                statistics_manager,
+                                input_tokens=int(fb_usage.input_tokens or 0),
+                                output_tokens=int(fb_usage.output_tokens or 0),
+                                cache_read_tokens=int(fb_usage.cache_read_tokens or 0),
+                                cache_write_tokens=int(fb_usage.cache_write_tokens or 0),
+                                request_count=max(1, int(fb_usage.requests or 1)),
+                                count_run=False,
+                                close_chat=False,
+                            )
+                    raw_fallback = (
+                        str(fallback_result.output).strip() if isinstance(fallback_result, AgentRunResult) else ""
+                    )
+                    fallback_text = (
+                        _sanitize_return_fallback_text(
+                            raw_fallback,
+                            user_raw=st.ev.raw_text if st.ev is not None and st.ev.raw_text else "",
+                            is_group=bool(st.ev is not None and st.ev.group_id),
+                            extra=st.run_extra,
+                        )
+                        if raw_fallback
+                        else ""
+                    )
+                    if fallback_text and not is_silence_marker(fallback_text):
+                        self._session_logger.log_text_output(fallback_text)
+                        self._session_logger.log_result(fallback_text, st.tool_call_list)
+                        self._session_logger.log_run_end()
+                        return fallback_text
             self._session_logger.log_run_end()
             return usage_limit_return_payload(
                 create_by=self.create_by,
@@ -1421,16 +1514,8 @@ class SettlePhase:
             return "<SILENCE>"
 
         logger.debug(i18n_t("log.agent.chain_too_long_forced_summary", p0=_require_limits(st).request_limit))
-        user_question = st.last_user_question or "用户之前提出的问题"
-        tool_outputs = "\n".join(st.run_tool_outputs)
-        thinking = collect_run_thinking(st.thinking_segments)
-        material = ""
-        if tool_outputs:
-            material += f"【本轮已查到的内容】\n{tool_outputs}"
-        if thinking:
-            material += f"\n\n【本轮的推理线索】\n{thinking}"
-
-        if not material:
+        user_question, final_message = _build_usage_limit_fallback_prompt()
+        if not final_message:
             if _no_material_reply_expected(st):
                 return await _deliver_no_material_reply_for(self, st, user_question)
             logger.debug(i18n_t("log.agent.chain_too_long_no_context_silence"))
@@ -1441,11 +1526,6 @@ class SettlePhase:
 
         from pydantic_ai.run import AgentRunResult
 
-        final_message = (
-            f"【用户的问题】\n{user_question}\n\n{material}\n\n"
-            "请只根据以上材料回答用户的问题，人设风格不变。材料里没有的就说没有，"
-            "禁止补充任何未在材料中出现的信息。禁止调用任何工具，只输出自然语言文本。"
-        )
         fallback_result = await _run_toolless_fallback_agent(self, final_message, scope=st.budget_scope)
         fallback_text = str(fallback_result.output) if isinstance(fallback_result, AgentRunResult) else ""
         return await _emit_fallback_text_or_silence(

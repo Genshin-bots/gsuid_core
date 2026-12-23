@@ -898,7 +898,7 @@ POST /api/ai/memory/hiergraph/rebuild
 不调用 LLM，对指定 `scope_key`（或 `group_id`）执行：
 1. 重建 SQLite `aimemepisode_fts` 全文检索索引；
 2. 检查并补齐 Qdrant 中缺失的 Episode / Entity / Edge 向量；
-3. Episode 任一向量分块缺失或 chunk 0 的 `chunk_total` 漂移时，先按父 `episode_id` 删除再重写全部预期分块。
+3. Episode 任一向量分块缺失、chunk 0 的 `chunk_total` 漂移，或多块片段缺 `speaker_role` 时，先写入全部预期分块，再按父 `episode_id` 删除不再属于新分块集的旧子块（写入期间检索无空窗）。
 
 **Query 参数**: 必须提供 `group_id` 或 `scope_key` 之一；`vectors_only=true` 时跳过第 1 步，只补偿 Qdrant 向量。
 
@@ -915,6 +915,22 @@ POST /api/ai/memory/hiergraph/rebuild
     }
 }
 ```
+
+### 22.18.3 历史 Episode 按角色重切（零 LLM）
+
+```
+GET  /api/ai/memory/episode_rechunk/status?force=false
+POST /api/ai/memory/episode_rechunk/start
+```
+
+新版把长 Episode 按说话人角色（`human` / `assistant`）分开切块并写入 `speaker_role`。存量库里的长混装片段可用这两个端点重切：
+
+- `status`：探测是否还有待重切的片段（单次最多扫 1024 条，结果缓存 60 秒；`force=true` 跳过缓存）。
+- `start`：后台单实例串行全库重切。不调用 LLM，不改 SQLite 原文和事实边，可重复执行。完成后写 `data/ai_core/memory/episode_rechunk_state.json`。
+- Qdrant 或嵌入模型未就绪时两者都返回 `qdrant_ready=false`，不启动任务。
+- 不重切也能用：检索主路用 `must_not=[speaker_role=="assistant"]`，老数据不会漏召回，只是长片段里助手长文仍可能稀释用户原话。
+
+**响应**：`{"status": 0, "msg": "ok", "data": EpisodeRechunkStatus}`，字段见 `memory/vector/startup.py::EpisodeRechunkStatus`。
 
 ---
 
@@ -1171,6 +1187,8 @@ DELETE /api/ai/memory/users/{user_id}/global/clear?dry_run=false
 | DELETE | `/api/ai/memory/preferences/{pref_id}` | 删除偏好规则 |
 | GET | `/api/ai/memory/hiergraph/status` | 虚拟分类投影状态 |
 | POST | `/api/ai/memory/hiergraph/rebuild` | 零 LLM 索引对账（FTS5 + Qdrant 向量补偿） |
+| GET | `/api/ai/memory/episode_rechunk/status` | 探测历史 Episode 是否需按角色重切 |
+| POST | `/api/ai/memory/episode_rechunk/start` | 后台全库按角色重切（零 LLM） |
 | GET | `/api/ai/memory/stats` | 记忆统计（含 `thread_count` 与 `edge_state_counts`） |
 | GET | `/api/ai/memory/config` | 获取记忆配置 |
 | PUT | `/api/ai/memory/config` | 更新运行时记忆配置 |

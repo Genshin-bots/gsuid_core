@@ -63,6 +63,8 @@ class RunOnceState:
     outbound_stream: bool = False
     #: Token 用量分类；空则 settle 用 create_by。HTTP 入口写 Http_Chat。
     stats_chat_type: str = ""
+    #: 调用方无异步回灌通道且显式要求同步等待 Kanban 终态时置 True（与 return_mode 正交）。
+    sync_delegation: bool = False
 
     # 预算
     budget_scope: tuple[str, str, str] | None = None

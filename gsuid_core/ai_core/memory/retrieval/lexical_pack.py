@@ -455,43 +455,98 @@ def pack_sum_episodes(
     *,
     time_range: tuple[datetime, datetime] | None = None,
 ) -> list[Episode]:
-    # 加总题保留各主题带数字或关键原话，相关命中（优先时间窗内）排前，无关邻条严禁挤占首页。
+    # 加总题保留各主题带数字或关键原话，按多词覆盖与语义信号轮转排布，防泛词饿死主题词。
+    from gsuid_core.ai_core.memory.privacy import is_human_dialogue_line, has_standard_speaker_header
+
     cands = topic_pin_tokens(query, limit=6)
     users: list[Episode] = []
     seen_line: set[str] = set()
     for ep in episodes:
         raw = ep["content"] or ""
         is_chunk = bool(ep["is_chunk"]) if "is_chunk" in ep else False
-        if _assistant_turn(raw) and not is_chunk:
+        raw_lines = raw.splitlines()
+        ep_spks = (
+            [str(s) for s in ep["speaker_ids"]] if "speaker_ids" in ep and isinstance(ep["speaker_ids"], list) else ()
+        )
+        allow_legacy = not has_standard_speaker_header(raw_lines, speaker_ids=ep_spks)
+        if (
+            _assistant_turn(raw)
+            and not is_chunk
+            and not any(
+                is_human_dialogue_line(ln, allow_legacy_role=allow_legacy, speaker_ids=ep_spks) for ln in raw_lines
+            )
+        ):
             continue
         key = _normalized_line(raw)
         if key in seen_line:
             continue
         seen_line.add(key)
         users.append(ep)
-    valued = [ep for ep in users if states_a_value(ep["content"] or "")]
 
-    chosen_ids: set[str] = set()
-    matched_group: list[Episode] = []
+    orig_rank = {id(ep): idx for idx, ep in enumerate(users)}
+    cand_lows = [c.lower() for c in cands]
+    ep_overlap: dict[int, int] = {}
+    ep_valued: dict[int, bool] = {}
+    ep_sem: dict[int, float] = {}
+    from gsuid_core.ai_core.rag.reranker import calibrate_rerank_score
+    from gsuid_core.ai_core.memory.config import memory_config
+
+    for ep in users:
+        raw = ep["content"] or ""
+        low = raw.lower()
+        ep_overlap[id(ep)] = sum(1 for c in cand_lows if _topic_word_in_piece(c, low))
+        ep_valued[id(ep)] = states_a_value(raw)
+        if "rerank_score" in ep and isinstance(ep["rerank_score"], (int, float)):
+            raw_rr = float(ep["rerank_score"])
+            ep_sem[id(ep)] = (
+                1.0
+                if (raw_rr >= 0.0 and calibrate_rerank_score(raw_rr) >= memory_config.memory_relevance_floor)
+                else 0.0
+            )
+        else:
+            ep_sem[id(ep)] = 1.0 if _episode_passes_semantic_floor(ep) else 0.0
+
+    def _cand_sort_key(ep: Episode) -> tuple[int, float, int, int]:
+        oid = id(ep)
+        return (ep_overlap[oid], ep_sem[oid], 1 if ep_valued[oid] else 0, -orig_rank[oid])
+
+    valued = [ep for ep in users if ep_valued[id(ep)]]
     per_cand = max(8, cap // max(len(cands), 1))
-    for cand in cands:
-        cand_low = cand.lower()
+    cand_queues: list[list[Episode]] = []
+    for cand_low in cand_lows:
         matched = [ep for ep in valued if _topic_word_in_piece(cand_low, (ep["content"] or "").lower())]
         if not matched:
             matched = [ep for ep in users if _topic_word_in_piece(cand_low, (ep["content"] or "").lower())]
-        for ep in matched[:per_cand]:
-            eid = str(ep["id"]) if "id" in ep else ""
-            if eid and eid in chosen_ids:
-                continue
-            if eid:
-                chosen_ids.add(eid)
-            matched_group.append(ep)
+        matched.sort(key=_cand_sort_key, reverse=True)
+        cand_queues.append(matched[:per_cand])
+
+    chosen_ids: set[str] = set()
+    matched_group: list[Episode] = []
+    # 先轮转有语义精排信号的高相关命中，再轮转纯词面补召回，防低相关泛词插队到精排种子前。
+    sem_queues = [[ep for ep in q if ep_sem[id(ep)] > 0.0] for q in cand_queues]
+    lex_queues = [[ep for ep in q if ep_sem[id(ep)] <= 0.0] for q in cand_queues]
+    for queues_pass in (sem_queues, lex_queues):
+        for step in range(per_cand):
+            progressed = False
+            for queue in queues_pass:
+                if step >= len(queue):
+                    continue
+                progressed = True
+                ep = queue[step]
+                eid = str(ep["id"]) if "id" in ep else ""
+                if eid and eid in chosen_ids:
+                    continue
+                if eid:
+                    chosen_ids.add(eid)
+                matched_group.append(ep)
+            if not progressed:
+                break
 
     for ep in users:
         eid = str(ep["id"]) if "id" in ep else ""
         if eid and eid in chosen_ids:
             continue
-        if _episode_passes_semantic_floor(ep):
+        if ep_sem[id(ep)] > 0.0 or _episode_passes_semantic_floor(ep):
             if eid:
                 chosen_ids.add(eid)
             matched_group.append(ep)

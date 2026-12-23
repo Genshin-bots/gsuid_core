@@ -290,9 +290,10 @@ class GsCoreAIAgent(RunOnceMixin):
         self.task_kind: Optional[str] = task_kind
 
         self.create_by = create_by
-        # 本 run 出站模式 / 用量分类；run() 入口写入，纠正轮读同一份
+        # 本 run 出站模式 / 用量分类 / 委派同步等待；run() 入口写入，纠正轮读同一份
         self._outbound_stream: bool = False
         self._stats_chat_type: str = ""
+        self._sync_delegation: bool = False
         # 能力代理 node_id（仅 CapabilityAgent）；契约/日志用，勿靠 session 子串猜
         self.capability_node_id: str = (capability_node_id or "").strip()
         # 思考配置覆写：None=沿用全局/默认；False/True/ThinkingLevel 显式指定
@@ -1441,6 +1442,7 @@ class GsCoreAIAgent(RunOnceMixin):
         is_framework_injection: bool = False,
         outbound_stream: bool = False,
         stats_chat_type: Optional[str] = None,
+        sync_delegation: bool = False,
     ) -> str: ...
 
     @overload
@@ -1463,6 +1465,7 @@ class GsCoreAIAgent(RunOnceMixin):
         is_framework_injection: bool = False,
         outbound_stream: bool = False,
         stats_chat_type: Optional[str] = None,
+        sync_delegation: bool = False,
     ) -> _T: ...
 
     async def run(
@@ -1483,6 +1486,7 @@ class GsCoreAIAgent(RunOnceMixin):
         is_framework_injection: bool = False,
         outbound_stream: bool = False,
         stats_chat_type: Optional[str] = None,
+        sync_delegation: bool = False,
     ) -> object:
         """
         运行 Agent 并返回结果
@@ -1509,6 +1513,7 @@ class GsCoreAIAgent(RunOnceMixin):
             outbound_stream: True=可见文本按 delta 出站；False=等完整 TextPart。
                 与 pydantic-ai ``node.stream()``（TTFT/TPS）正交。
             stats_chat_type: Token 用量分类；空则用 ``create_by``。HTTP 入口传 Http_Chat。
+            sync_delegation: 调用方无异步回灌通道且显式要求同步等待 Kanban 终态时传 True。
 
         Returns:
             Agent 执行结果。默认返回 str，当 output_type 指定时返回对应模型实例
@@ -1516,6 +1521,7 @@ class GsCoreAIAgent(RunOnceMixin):
         self._outbound_stream = outbound_stream
         self._stats_chat_type = stats_chat_type if stats_chat_type else ""
         async with self._run_lock:
+            self._sync_delegation = sync_delegation
             logger.info(i18n_t("log.agent.acquired_lock"))
             # 本 generation 独立 cancel 事件；上轮 set 过的不得污染本轮
             self._cancel_generation = asyncio.Event()

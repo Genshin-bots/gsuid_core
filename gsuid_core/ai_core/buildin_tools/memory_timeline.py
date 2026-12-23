@@ -141,9 +141,11 @@ async def search_turns(
     lines: list[str] = []
     for _sc, row in ranked[: max(1, min(k, 40))]:
         day = row.valid_at.strftime("%Y-%m-%d") if row.valid_at else ""
-        gist = _speaker_stripped(row.content or "").replace("\n", " ").strip()[:160]
+        raw_body = _speaker_stripped(row.content or "").replace("\n", " ").strip()
+        gist = raw_body[:160]
         sid = row.session_id or "-"
-        lines.append(f"{_mark_for(row.id)} · {day} · session={sid} · {gist}")
+        tail = f" · 读全文: read_handle('episode:{row.id}')" if len(raw_body) > 160 else ""
+        lines.append(f"{_mark_for(row.id)} · {day} · session={sid} · {gist}{tail}")
     if not lines:
         return "没有命中。换更具体的专名或放宽日期。"
     return "【search_turns】\n" + "\n".join(lines)
@@ -218,11 +220,15 @@ async def read_session(
             lo = max(0, idx - max(0, radius))
             hi = min(len(safe_rows), idx + max(0, radius) + 1)
             lines.append("【原文】")
-            for row, content in safe_rows[lo:hi]:
+            for pos in range(lo, hi):
+                row, content = safe_rows[pos]
                 day = row.valid_at.strftime("%Y-%m-%d") if row.valid_at else ""
-                body = _speaker_stripped(content).replace("\n", " ").strip()[:400]
+                flat = _speaker_stripped(content).replace("\n", " ").strip()
+                cap = 1600 if pos == idx else 500
+                body = flat[:cap]
+                tail = f"…（读全文: read_handle('episode:{row.id}')）" if len(flat) > cap else ""
                 mark = _mark_for(row.id)
-                lines.append(f"{mark} · {day} · {body}")
+                lines.append(f"{mark} · {day} · {body}{tail}")
     return "\n".join(lines) if len(lines) > 1 else f"session {sid} 没有可展示的用户发言。"
 
 

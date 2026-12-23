@@ -195,5 +195,7 @@
   "log.memory.vector_backfill_start": "[Memory] 开始按 SQL 真值后台重嵌集合: {name}",
   "log.memory.vector_backfill_progress": "[Memory] 集合 {name} 向量重嵌进度: 已写入 {done} 条",
   "log.memory.vector_backfill_done": "[Memory] 集合 {name} 向量重嵌完成: 共写入 {done} 条（耗时 {elapsed:.2f}s）",
-  "log.memory.vector_backfill_fail": "[Memory] 集合 {name} 向量重嵌异常（已保留断点，下次启动续跑）: {e}"
+  "log.memory.vector_backfill_fail": "[Memory] 集合 {name} 向量重嵌异常（已保留断点，下次启动续跑）: {e}",
+  "log.memory.episode_rechunk_probe_fail": "[Memory] 探测 Episode 角色重切状态失败: {e}",
+  "log.memory.episode_rechunk_start_fail": "[Memory] 启动 Episode 角色重切失败: {e}"
 }

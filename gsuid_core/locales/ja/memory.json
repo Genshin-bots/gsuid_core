@@ -195,5 +195,7 @@
   "log.memory.vector_backfill_start": "[Memory] コレクション {name} の SQL ベース再埋込をバックグラウンド開始",
   "log.memory.vector_backfill_progress": "[Memory] コレクション {name} のベクトル再埋込進捗: {done} 件完了",
   "log.memory.vector_backfill_done": "[Memory] コレクション {name} のベクトル再埋込が完了: {done} 件（{elapsed:.2f}s）",
-  "log.memory.vector_backfill_fail": "[Memory] コレクション {name} のベクトル再埋込でエラー（次回起動時に再開）: {e}"
+  "log.memory.vector_backfill_fail": "[Memory] コレクション {name} のベクトル再埋込でエラー（次回起動時に再開）: {e}",
+  "log.memory.episode_rechunk_probe_fail": "[Memory] エピソード役割再分割の状態取得に失敗: {e}",
+  "log.memory.episode_rechunk_start_fail": "[Memory] エピソード役割再分割の開始に失敗: {e}"
 }

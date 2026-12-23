@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from typing import TYPE_CHECKING, Set, Dict, List, Tuple, TypeVar, Callable, Sequence, FrozenSet
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from dataclasses import field, dataclass
 
 from gsuid_core.i18n import t
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.sql.elements import ColumnElement
 
-    from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemEntity
+    from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemEntity, AIMemEpisode
     from gsuid_core.ai_core.memory.retrieval.prompt_render import MemoryContext, PreferencePrompt
 
 # 一路后端返回的 (排名列表, id→命中) 二元组
@@ -384,12 +384,37 @@ def _center_excerpt_single_line(text: str, query: str, max_chars: int) -> str:
     return f"{prefix}{text[start:end].strip()}{suffix}"
 
 
+def extract_human_lines(rendered: str, *, speaker_ids: Sequence[str] = ()) -> list[str]:
+    """抽取片段中的人类话轮行（过滤助手长回复），用于默认摘要防稀释。"""
+    from gsuid_core.ai_core.memory.privacy import (
+        is_human_dialogue_line,
+        is_assistant_dialogue_line,
+        has_standard_speaker_header,
+    )
+
+    raw_lines = [raw.rstrip() for raw in rendered.splitlines() if raw.strip()]
+    allow_legacy = not has_standard_speaker_header(raw_lines, speaker_ids=speaker_ids)
+    out: list[str] = []
+    cur_role = "human"
+    for ln in raw_lines:
+        if is_assistant_dialogue_line(ln):
+            cur_role = "assistant"
+            continue
+        if is_human_dialogue_line(ln, allow_legacy_role=allow_legacy, speaker_ids=speaker_ids):
+            cur_role = "human"
+        if cur_role == "human":
+            out.append(ln)
+    return out
+
+
 def _excerpt_episode_for_hit(
     rendered: str,
     *,
     query: str,
     max_chars: int,
     speaker_names: Sequence[str],
+    speaker_ids: Sequence[str] = (),
+    prefer_human: bool = True,
 ) -> tuple[str, bool]:
     """对超长非文档片段做查询中心窗口摘录，返回 (展示文本, 是否发生裁剪)。"""
     if "【文档" in rendered or len(rendered) <= max_chars:
@@ -399,6 +424,26 @@ def _excerpt_episode_for_hit(
     lines = [ln.rstrip() for ln in rendered.splitlines() if ln.strip()]
     if len(lines) <= 1:
         return _center_excerpt_single_line(rendered, query, max_chars), True
+    # 混合长对话默认优先从人类话轮摘录，避免数千字助手回复把用户 1 句事实截掉。
+    if prefer_human:
+        human_lines = extract_human_lines(rendered, speaker_ids=speaker_ids)
+        if human_lines and len(human_lines) < len(lines):
+            human_text = "\n".join(human_lines)
+            if len(human_text) <= max_chars:
+                return human_text, True
+            sp_anchors = frozenset(s.strip() for s in speaker_names if isinstance(s, str) and len(s.strip()) >= 2)
+            h_win = _excerpt_dialogue_window(
+                human_text,
+                query=query,
+                speaker_anchors=sp_anchors,
+                fact_anchors=frozenset(),
+                max_chars=max(max_chars * 3, 1800),
+                radius=2,
+            )
+            if len(h_win) <= max_chars:
+                return h_win, True
+            h_flat = " ".join(ln.strip() for ln in h_win.splitlines() if ln.strip() and ln.strip() != "…")
+            return _center_excerpt_single_line(h_flat or human_text, query, max_chars), True
     sp_anchors = frozenset(s.strip() for s in speaker_names if isinstance(s, str) and len(s.strip()) >= 2)
     # 先留足多行预算选出命中行，若首条命中行本身超长再做字符级居中裁剪。
     window = _excerpt_dialogue_window(
@@ -474,6 +519,7 @@ def _append_episode_hits(
     *,
     speaker_names: Sequence[str] = (),
 ) -> None:
+    from gsuid_core.ai_core.rag.reranker import calibrate_rerank_score
     from gsuid_core.ai_core.memory.config import memory_config
     from gsuid_core.ai_core.memory.retrieval.lexical_query import looks_like_count_query
     from gsuid_core.ai_core.memory.retrieval.prompt_render import (
@@ -491,12 +537,38 @@ def _append_episode_hits(
         ep_list = _filter_point_lookup_episodes(
             ep_list,
             search_q,
-            direct_hit_cap=12,
+            direct_hit_cap=16,
             relevance_floor=loose_floor,
             speaker_names=speaker_names,
+            rerank_calibrator=calibrate_rerank_score,
         )
     else:
         ep_list = _dedup_episodes_keep_newest(ep_list)
+
+    # 片段按角色均衡排布：首 8 槽至多 3 条助手长文，防止冗长助手回复挤掉用户原话；合成摘要置于真实片段之后。
+    from gsuid_core.ai_core.memory.privacy import is_assistant_dialogue_line
+
+    def _is_assistant_ep(item: Episode) -> bool:
+        role = str(item["speaker_role"]) if "speaker_role" in item and isinstance(item["speaker_role"], str) else ""
+        c_raw = str(item["content"]) if "content" in item else ""
+        return role == "assistant" or (not role and is_assistant_dialogue_line(c_raw))
+
+    sheet_eps: list[Episode] = []
+    page0_head: list[Episode] = []
+    deferred_asst: list[Episode] = []
+    asst_in_head = 0
+    for item in ep_list:
+        if is_fact_sheet(item):
+            sheet_eps.append(item)
+            continue
+        is_asst = _is_assistant_ep(item)
+        if len(page0_head) < 8 and is_asst and asst_in_head >= 3:
+            deferred_asst.append(item)
+            continue
+        page0_head.append(item)
+        if len(page0_head) <= 8 and is_asst:
+            asst_in_head += 1
+    ep_list = [*page0_head, *deferred_asst, *sheet_eps]
 
     q_stripped = search_q.strip()
     for i, ep in enumerate(ep_list):
@@ -508,10 +580,15 @@ def _append_episode_hits(
         if len(q_stripped) >= 4 and (stripped_c == q_stripped or stripped_c.endswith(f": {q_stripped}")):
             continue
         raw_id = str(ep["id"]) if "id" in ep else ""
-        has_needles = text_has_query_needles(search_q, content)
+        has_needles = text_has_query_needles(search_q, content, default_if_empty=False)
         dense_sc, rerank_sc = _episode_relevance_scores(ep)
         if rerank_sc is not None:
-            cal_sem: float | None = max(0.0, min(1.0, rerank_sc))
+            rr_cal = calibrate_rerank_score(rerank_sc)
+            # 仅在精排未否决（rr_cal >= 0.50）时按精排主导加权稠密分，保留交叉编码器否决权。
+            if rr_cal >= 0.50 and dense_sc is not None:
+                cal_sem: float | None = max(0.0, min(1.0, max(rr_cal, 0.65 * rr_cal + 0.35 * dense_sc)))
+            else:
+                cal_sem = rr_cal
         elif dense_sc is not None:
             cal_sem = max(0.0, min(1.0, dense_sc))
         else:
@@ -522,7 +599,7 @@ def _append_episode_hits(
             ep_score = _EPISODE_NEIGHBOR_SCORE
         elif memory_intent in ("timeline_order", "broad_summary"):
             ep_score = _EPISODE_SEED_SCORE
-        elif has_needles:
+        elif has_needles and (cal_sem is None or cal_sem >= 0.39):
             ep_score = (
                 round(max(0.75, min(1.0, 0.55 + 0.45 * cal_sem)), 4) if cal_sem is not None else _EPISODE_SEED_SCORE
             )
@@ -543,11 +620,17 @@ def _append_episode_hits(
         ep_is_sheet = is_fact_sheet(ep)
         raw_budget = 1200 if ep_is_sheet else EPISODE_BODY_BUDGET
         excerpt_budget = max(80, raw_budget - len(retract_prefix))
+        ep_role = str(ep["speaker_role"]) if "speaker_role" in ep and isinstance(ep["speaker_role"], str) else "human"
+        ep_spks = (
+            [str(s) for s in ep["speaker_ids"]] if "speaker_ids" in ep and isinstance(ep["speaker_ids"], list) else ()
+        )
         preview_text, was_truncated = _excerpt_episode_for_hit(
             scoped_content,
             query=search_q,
             max_chars=excerpt_budget,
             speaker_names=speaker_names,
+            speaker_ids=ep_spks,
+            prefer_human=(ep_role != "assistant"),
         )
         is_chunk = bool(ep["is_chunk"]) if "is_chunk" in ep else False
         ep_handle = f"episode:{raw_id}" if ((was_truncated or is_chunk) and raw_id and not ep_is_sheet) else ""
@@ -562,7 +645,8 @@ def _append_episode_hits(
                 handle=ep_handle,
                 source="memory",
                 body_budget=1200 if ep_is_sheet else 0,
-            )
+            ),
+            dedup_key=f"ep:{raw_id}" if raw_id else "",
         )
 
 
@@ -967,6 +1051,8 @@ async def _append_entity_kind_hits(
     kinds: FrozenSet[CogKind],
     miss_hits_out: list[tuple[CognitiveHit, str]] | None = None,
     entity_hits_out: list[tuple[CognitiveHit, str]] | None = None,
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
 ) -> None:
     """按 entity_kind 跨任意时间跨度查实体及关联事实边（严格遵循群/私聊隔离与时钟）。"""
     from sqlmodel import col, select
@@ -1153,11 +1239,18 @@ async def _append_entity_kind_hits(
         if len(e.name) >= 2:
             ents_by_scope.setdefault(e.scope_key, []).append(e)
 
+    has_date_bounds = start_utc is not None or end_utc is not None
+    clock_naive = _naive_utc_dt(scope.clock_at)
     matched_edges: list[tuple[int, float, float, AIMemEdge]] = []
     visible_ent_ids: set[str] = set()
     for edge in edge_rows:
         is_self = edge.source_entity_id in self_eids or edge.target_entity_id in self_eids
         if scope.is_private and edge.scope_key != user_scope and not is_self:
+            continue
+        edge_valid = _naive_utc_dt(edge.valid_at)
+        if clock_naive is not None and edge_valid is not None and edge_valid > clock_naive:
+            continue
+        if has_date_bounds and not _edge_row_in_utc_bounds(edge, start_utc, end_utc):
             continue
         direct_ids = [eid for eid in (edge.source_entity_id, edge.target_entity_id) if eid in ent_by_id]
         # 仅在同 scope 内按实体名匹配 fact 提及，防止私聊跨群误连。
@@ -1212,6 +1305,11 @@ async def _append_entity_kind_hits(
                 is_other_person = not is_self_ent and (ent.is_speaker or ent.entity_kind in ("person", "speaker"))
                 if is_other_person or (not is_self_ent and ent.id not in visible_ent_ids):
                     continue
+            ent_dt = _naive_utc_dt(ent.created_at)
+            if clock_naive is not None and ent_dt is not None and ent_dt > clock_naive:
+                continue
+            if has_date_bounds and ent.id not in visible_ent_ids and not _dt_in_utc_bounds(ent_dt, start_utc, end_utc):
+                continue
             blob = ent_blob_by_id[ent.id]
             q_bonus = 0.08 if (q_toks and any(tok in blob for tok in q_toks)) else 0.0
             scored_ents.append((round(0.76 + q_bonus + (0.05 if ent.id in visible_ent_ids else 0.0), 4), ent))
@@ -1243,6 +1341,8 @@ async def _append_thread_hits(
     matched_member_uids: set[str],
     memory_intent: str = "point_latest",
     fallback_bag: _HitBag | None = None,
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
 ) -> None:
     """检索全状态长线故事线（含 archived；私聊严格仅放行本人参与线）。"""
     from gsuid_core.ai_core.memory.privacy import resolve_user_entity_ids
@@ -1261,6 +1361,7 @@ async def _append_thread_hits(
     if not scope_keys:
         return
 
+    clock_naive = _naive_utc_dt(scope.clock_at)
     toks = [t.lower() for t in query_tokens(search_q) if len(t) >= 2]
     uid = (scope.user_id or "").strip()
     user_scope = f"user_global:{uid}" if uid else ""
@@ -1270,6 +1371,14 @@ async def _append_thread_hits(
     for th in await AIMemThread.list_by_scopes(scope_keys, limit=120):
         participants = set(th.get_participant_uids())
         if scope.is_private and th.scope_key != user_scope and (not uid or uid not in participants):
+            continue
+        th_first = _naive_utc_dt(th.first_at)
+        th_last = _naive_utc_dt(th.last_at)
+        if clock_naive is not None and th_first is not None and th_first > clock_naive:
+            continue
+        if start_utc is not None and th_last is not None and th_last < start_utc:
+            continue
+        if end_utc is not None and th_first is not None and th_first >= end_utc:
             continue
         eligible_threads.append(th)
         blob = f"{th.title} {' '.join(th.aliases)} {th.summary}".lower()
@@ -1377,6 +1486,7 @@ def _append_edge_hits(
     *,
     keep_versions: bool = False,
 ) -> None:
+    from gsuid_core.ai_core.rag.reranker import calibrate_rerank_score
     from gsuid_core.ai_core.memory.ingestion.algebra import _DANGLING_FACT_RE
     from gsuid_core.ai_core.memory.retrieval.dual_route import _fact_mentions_speaker
     from gsuid_core.ai_core.memory.retrieval.prompt_render import clock_utc_ts
@@ -1400,21 +1510,41 @@ def _append_edge_hits(
     for i, edge in enumerate(ordered):
         fact = str(edge["fact"]) if "fact" in edge else ""
         ts = edge["valid_at_ts"] if "valid_at_ts" in edge else None
-        as_of = (
+        ev_ts = edge["event_at_ts"] if "event_at_ts" in edge else None
+        said_as_of = (
             to_display(ts).strftime("%Y-%m-%d %H:%M")
             if isinstance(ts, (int, float)) and 0 < ts <= 4_102_444_800
             else ""
         )
+        ev_day = (
+            to_display(ev_ts).strftime("%Y-%m-%d")
+            if isinstance(ev_ts, (int, float)) and 0 < ev_ts <= 4_102_444_800
+            else ""
+        )
+        if ev_day and said_as_of and ev_day != said_as_of[:10]:
+            as_of = f"发生:{ev_day} · 提及:{said_as_of}"
+        else:
+            as_of = said_as_of or ev_day
         edge_sk = edge["scope_key"] if "scope_key" in edge else ""
         state = str(edge["resolution_state"]) if "resolution_state" in edge else "active"
         raw_eid = str(edge["id"]) if "id" in edge and edge["id"] else ""
+        if "rerank_score" in edge and isinstance(edge["rerank_score"], (int, float)):
+            raw_rr = float(edge["rerank_score"])
+            rr_cal = calibrate_rerank_score(raw_rr)
+            if rr_cal >= 0.45 and "dense_score" in edge and isinstance(edge["dense_score"], (int, float)):
+                dense_sc = max(0.0, min(1.0, float(edge["dense_score"])))
+                edge_score = round(max(rr_cal, 0.60 * rr_cal + 0.40 * dense_sc), 4)
+            else:
+                edge_score = round(rr_cal, 4)
+        else:
+            edge_score = float(edge["score"]) if "score" in edge else 0.6
         bag.add(
             CognitiveHit(
                 kind=CogKind.FACT,
                 id=f"edge_{raw_eid}" if raw_eid else f"edge_{i}",
                 title=f"{_edge_state_prefix(state)}{_render_scoped_text(scope, edge_sk, fact)}",
                 summary="",
-                score=float(edge["score"]) if "score" in edge else 0.6,
+                score=edge_score,
                 as_of=as_of,
                 source="memory",
             ),
@@ -1459,6 +1589,843 @@ def _is_self_only_query(text: str, bot_self_id: str) -> bool:
     return not _SELF_QUERY_FILLER_RE.sub("", stripped).strip()
 
 
+def parse_date_bounds_utc(
+    date_from: str,
+    date_to: str,
+) -> tuple[datetime | None, datetime | None]:
+    """把显示时区的 YYYY-MM-DD 起止日期转为 UTC naive 半开区间 [start_utc, end_excl_utc)。"""
+    from datetime import timedelta
+
+    from gsuid_core.ai_core.time_display import display_tz
+
+    tz = display_tz()
+
+    def _parse_day(raw: str) -> datetime | None:
+        s = (raw or "").strip()
+        if len(s) != 10:
+            return None
+        try:
+            return datetime.strptime(s, "%Y-%m-%d")
+        except ValueError:
+            return None
+
+    start_local = _parse_day(date_from)
+    end_local = _parse_day(date_to)
+    start_utc = (
+        start_local.replace(tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
+        if start_local is not None
+        else None
+    )
+    end_excl_utc = (
+        (end_local + timedelta(days=1)).replace(tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
+        if end_local is not None
+        else None
+    )
+    return start_utc, end_excl_utc
+
+
+def _format_edge_as_of(event_at: datetime | None, valid_at: datetime | None) -> str:
+    said = to_display(valid_at).strftime("%Y-%m-%d %H:%M") if valid_at is not None else ""
+    ev = to_display(event_at).strftime("%Y-%m-%d") if event_at is not None else ""
+    if ev and said and ev != said[:10]:
+        return f"发生:{ev} · 提及:{said}"
+    return said or ev
+
+
+def _dt_in_utc_bounds(dt: datetime | None, start_utc: datetime | None, end_excl_utc: datetime | None) -> bool:
+    norm = _naive_utc_dt(dt)
+    if norm is None:
+        return False
+    if start_utc is not None and norm < start_utc:
+        return False
+    if end_excl_utc is not None and norm >= end_excl_utc:
+        return False
+    return True
+
+
+def _edge_row_in_utc_bounds(edge: AIMemEdge, start_utc: datetime | None, end_excl_utc: datetime | None) -> bool:
+    return _dt_in_utc_bounds(edge.event_at, start_utc, end_excl_utc) or _dt_in_utc_bounds(
+        edge.valid_at, start_utc, end_excl_utc
+    )
+
+
+def _ts_in_utc_bounds(ts_val: float | None, start_utc: datetime | None, end_excl_utc: datetime | None) -> bool:
+    if not isinstance(ts_val, (int, float)) or ts_val <= 0:
+        return False
+    dt = datetime.fromtimestamp(ts_val, tz=timezone.utc).replace(tzinfo=None)
+    if start_utc is not None and dt < start_utc:
+        return False
+    if end_excl_utc is not None and dt >= end_excl_utc:
+        return False
+    return True
+
+
+def _episode_in_utc_bounds(ep: Episode, start_utc: datetime | None, end_excl_utc: datetime | None) -> bool:
+    raw = str(ep["valid_at"]) if "valid_at" in ep else ""
+    dt = _parse_episode_ts(raw)
+    if dt is None:
+        return False
+    if start_utc is not None and dt < start_utc:
+        return False
+    if end_excl_utc is not None and dt >= end_excl_utc:
+        return False
+    return True
+
+
+def _naive_utc_dt(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _edge_within_clock_and_watermark(
+    edge: AIMemEdge,
+    *,
+    clock_naive: datetime | None,
+    watermark_ts: float,
+    is_self: bool,
+) -> bool:
+    """按 scope.clock_at 截断未来记录，并对 self:* 执行隔离水位线守卫。"""
+    from gsuid_core.ai_core.memory.privacy import utc_timestamp, group_watermark_ok
+
+    edge_dt = _naive_utc_dt(edge.valid_at)
+    if clock_naive is not None and edge_dt is not None and edge_dt > clock_naive:
+        return False
+    if watermark_ts > 0.0 and not is_self:
+        ts = utc_timestamp(edge.valid_at) or 0.0
+        if not group_watermark_ok(edge.scope_key, ts, watermark_ts):
+            return False
+    return True
+
+
+async def _filter_sql_episodes_for_scope(
+    ep_rows: Sequence[AIMemEpisode],
+    *,
+    scope: CogScope,
+    clock_naive: datetime | None,
+    watermark_ts: float,
+) -> list[tuple[AIMemEpisode, str]]:
+    """统一复用 privacy 单一事实源对 SQL Episode 执行私聊行级裁剪、群聊水位线与 clock_at 截断。"""
+    from gsuid_core.ai_core.memory.privacy import (
+        filter_dm_episodes_for_user,
+        filter_group_episodes_by_watermark,
+    )
+
+    ep_dicts: list[Episode] = []
+    row_by_id: dict[str, AIMemEpisode] = {}
+    for row in ep_rows:
+        row_dt = _naive_utc_dt(row.valid_at)
+        if clock_naive is not None and row_dt is not None and row_dt > clock_naive:
+            continue
+        row_by_id[row.id] = row
+        ep_dicts.append(
+            {
+                "id": row.id,
+                "content": row.content,
+                "valid_at": row.valid_at.isoformat() if row.valid_at is not None else "",
+                "scope_key": row.scope_key,
+                "embedding": [],
+                "speaker_ids": list(row.speaker_ids) if isinstance(row.speaker_ids, list) else [],
+                "session_id": row.session_id or "",
+                "turn_index": row.turn_index,
+            }
+        )
+    if not ep_dicts:
+        return []
+    if scope.is_private:
+        safe = filter_dm_episodes_for_user(
+            ep_dicts,
+            user_id=(scope.user_id or "").strip(),
+            watermark_ts=watermark_ts,
+        )
+    else:
+        safe = filter_group_episodes_by_watermark(ep_dicts, watermark_ts=watermark_ts)
+    out: list[tuple[AIMemEpisode, str]] = []
+    for ep in safe:
+        eid = ep["id"]
+        if eid in row_by_id:
+            row = row_by_id[eid]
+            out.append((row, _render_scoped_text(scope, row.scope_key, ep["content"])))
+    return out
+
+
+@dataclass(frozen=True)
+class _BrowseScopeCtx:
+    scope_keys: list[str]
+    user_scope: str
+    dm_group_scopes: list[str]
+    self_eids: frozenset[str]
+    dm_touch_filter: frozenset[str] | None
+    clock_naive: datetime | None
+    watermark_ts: float
+    extra_sensitive: list[str]
+    q_toks: list[str]
+    want_kinds: tuple[str, ...] | None
+
+
+async def _resolve_browse_scope_ctx(
+    scope: CogScope,
+    *,
+    search_q: str,
+    entity_kind: str,
+) -> _BrowseScopeCtx | None:
+    """统一解析日期区间 / 紧凑目录浏览共用的隔离范围、水位线、敏感词与查询词。"""
+    from gsuid_core.ai_core.memory.privacy import resolve_user_entity_ids
+    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens
+    from gsuid_core.ai_core.memory.retrieval.prompt_render import _get_sensitive_extra_terms
+    from gsuid_core.ai_core.migrations.cross_group_isolation_v1 import ensure_isolation_watermark_ts
+
+    scope_keys = await _resolve_memory_scope_keys(scope)
+    if not scope_keys:
+        return None
+    uid = (scope.user_id or "").strip()
+    user_scope = f"user_global:{uid}" if uid else ""
+    dm_group_scopes = [sk for sk in scope_keys if sk.startswith("group:")] if scope.is_private else []
+    self_eids = await resolve_user_entity_ids(uid, dm_group_scopes) if (uid and dm_group_scopes) else frozenset()
+    dm_touch_filter = self_eids if (scope.is_private and dm_group_scopes) else None
+    watermark_ts = await ensure_isolation_watermark_ts()
+    q_toks = [t.lower() for t in query_tokens(search_q) if len(t) >= 2] if search_q else []
+    want_kinds = (("person", "speaker") if entity_kind == "person" else (entity_kind,)) if entity_kind else None
+    return _BrowseScopeCtx(
+        scope_keys=scope_keys,
+        user_scope=user_scope,
+        dm_group_scopes=dm_group_scopes,
+        self_eids=self_eids,
+        dm_touch_filter=dm_touch_filter,
+        clock_naive=_naive_utc_dt(scope.clock_at),
+        watermark_ts=watermark_ts,
+        extra_sensitive=_get_sensitive_extra_terms(),
+        q_toks=q_toks,
+        want_kinds=want_kinds,
+    )
+
+
+def _format_compact_entity_line(ent: AIMemEntity, cnt: int, tags: Sequence[str]) -> str:
+    meta_bits = [b for b in (ent.entity_kind, "/".join(tags[:3])) if b]
+    tag_str = f" [{' · '.join(meta_bits)}]" if meta_bits else ""
+    cnt_str = f" ({cnt}条)" if cnt > 0 else ""
+    brief = ent.summary.replace("\n", " ").strip()[:60]
+    return f"{ent.name}{tag_str}{cnt_str}" + (f" — {brief}" if brief else "")
+
+
+def _fallback_dedup_key(dfid: str) -> str:
+    for prefix, target in (("range_edge_", "edge:"), ("range_ep_", "ep:"), ("range_ent_", "ent:")):
+        if dfid.startswith(prefix):
+            return f"{target}{dfid[len(prefix) :]}"
+    return ""
+
+
+def _dm_entity_visible(
+    ent: AIMemEntity,
+    *,
+    scope: CogScope,
+    user_scope: str,
+    self_eids: frozenset[str],
+    allowed_group_eids: set[str],
+) -> bool:
+    """私聊共享群实体隔离单一真值：禁止输出他人 person/speaker 实体与未授权群实体。"""
+    if not scope.is_private or ent.scope_key == user_scope:
+        return True
+    is_self_ent = ent.id in self_eids
+    is_other_person = not is_self_ent and (ent.is_speaker or ent.entity_kind in ("person", "speaker"))
+    if is_other_person:
+        return False
+    return is_self_ent or ent.id in allowed_group_eids
+
+
+def _edge_passes_browse_guards(
+    edge: AIMemEdge,
+    *,
+    scope: CogScope,
+    user_scope: str,
+    self_eids: frozenset[str],
+    clock_naive: datetime | None,
+    watermark_ts: float,
+    extra_sensitive: Sequence[str],
+) -> tuple[bool, bool]:
+    """统一校验浏览路径下的边归属、时钟、水位线与敏感词守卫；返回 ``(是否保留, 是否本人边)``。"""
+    from gsuid_core.ai_core.memory.retrieval.prompt_render import _sensitive_fact_hit
+
+    is_self = edge.source_entity_id in self_eids or edge.target_entity_id in self_eids
+    if scope.is_private and edge.scope_key != user_scope and not is_self:
+        return False, is_self
+    if not _edge_within_clock_and_watermark(edge, clock_naive=clock_naive, watermark_ts=watermark_ts, is_self=is_self):
+        return False, is_self
+    if not is_self and _sensitive_fact_hit(edge.fact, extra_sensitive):
+        return False, is_self
+    return True, is_self
+
+
+def _append_edge_entity_allowlist(
+    edge: AIMemEdge,
+    *,
+    scope: CogScope,
+    user_scope: str,
+    allowed_group_eids: set[str],
+    edge_ent_counts: dict[str, int] | None = None,
+) -> None:
+    """仅对已通过守卫的边登记端点计数与私聊共享群实体白名单。"""
+    for eid in (edge.source_entity_id, edge.target_entity_id):
+        if not eid:
+            continue
+        if edge_ent_counts is not None:
+            edge_ent_counts[eid] = (edge_ent_counts[eid] if eid in edge_ent_counts else 0) + 1
+        if scope.is_private and edge.scope_key != user_scope:
+            allowed_group_eids.add(eid)
+
+
+async def _append_date_range_hits(
+    bag: _HitBag,
+    *,
+    scope: CogScope,
+    kinds: FrozenSet[CogKind],
+    date_from: str,
+    date_to: str,
+    search_q: str,
+    compact_index: bool,
+    entity_kind: str = "",
+    fallback_bag: _HitBag | None = None,
+) -> set[str]:
+    """确定性 SQL 时间区间查询：按起止日期拉取范围内事实边、实体与对话片段。"""
+    from gsuid_core.ai_core.memory.privacy import utc_timestamp
+    from gsuid_core.ai_core.memory.vector.ops import rich_entity_tags
+    from gsuid_core.utils.database.base_models import async_maker
+    from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemEntity, AIMemEpisode
+    from gsuid_core.ai_core.memory.retrieval.prompt_render import format_episode_display_time
+
+    if async_maker is None:
+        return set()
+    start_utc, end_utc = parse_date_bounds_utc(date_from, date_to)
+    if start_utc is None and end_utc is None:
+        return set()
+    clock_naive = _naive_utc_dt(scope.clock_at)
+    if clock_naive is not None:
+        clock_end_excl = clock_naive + timedelta(microseconds=1)
+        end_utc = min(end_utc, clock_end_excl) if end_utc is not None else clock_end_excl
+    if start_utc is not None and end_utc is not None and start_utc >= end_utc:
+        return set()
+    ctx_b = await _resolve_browse_scope_ctx(scope, search_q=search_q, entity_kind=entity_kind)
+    if ctx_b is None:
+        return set()
+    scope_keys = ctx_b.scope_keys
+    user_scope = ctx_b.user_scope
+    self_eids = ctx_b.self_eids
+    dm_touch_filter = ctx_b.dm_touch_filter
+    watermark_ts = ctx_b.watermark_ts
+    extra_sensitive = ctx_b.extra_sensitive
+    q_toks = ctx_b.q_toks
+    split_unmatched = bool(q_toks) and not compact_index and fallback_bag is not None
+    want_kinds = ctx_b.want_kinds
+
+    range_edge_ent_counts: dict[str, int] = {}
+    dm_allowed_range_eids: set[str] = set(self_eids)
+    if CogKind.FACT in kinds or CogKind.ENTITY in kinds:
+        ent_id_set: set[str] | None = None
+        if want_kinds and CogKind.FACT in kinds:
+            ent_pairs = await AIMemEntity.list_catalog_by_scopes(
+                scope_keys,
+                entity_kinds=want_kinds,
+                dm_group_touch_entity_ids=dm_touch_filter,
+                limit=200,
+            )
+            ent_id_set = {e.id for e, _ in ent_pairs}
+        edge_limit = 240 if q_toks else 120
+        edges = await AIMemEdge.list_by_scopes_date_range(
+            scope_keys,
+            start_dt=start_utc,
+            end_dt=end_utc,
+            limit=edge_limit,
+            dm_group_touch_entity_ids=dm_touch_filter,
+        )
+        if q_toks and len(edges) >= edge_limit:
+            seen_eids = {e.id for e in edges}
+            extra_edges = await AIMemEdge.list_by_scopes_date_range(
+                scope_keys,
+                start_dt=start_utc,
+                end_dt=end_utc,
+                limit=120,
+                dm_group_touch_entity_ids=dm_touch_filter,
+                contains_any=q_toks,
+            )
+            edges.extend(e for e in extra_edges if e.id not in seen_eids)
+        scored_edges: list[tuple[int, float, AIMemEdge]] = []
+        for edge in edges:
+            ok, _is_self = _edge_passes_browse_guards(
+                edge,
+                scope=scope,
+                user_scope=user_scope,
+                self_eids=self_eids,
+                clock_naive=clock_naive,
+                watermark_ts=watermark_ts,
+                extra_sensitive=extra_sensitive,
+            )
+            if not ok:
+                continue
+            _append_edge_entity_allowlist(
+                edge,
+                scope=scope,
+                user_scope=user_scope,
+                allowed_group_eids=dm_allowed_range_eids,
+                edge_ent_counts=range_edge_ent_counts,
+            )
+            if CogKind.FACT not in kinds:
+                continue
+            if (
+                ent_id_set is not None
+                and edge.source_entity_id not in ent_id_set
+                and edge.target_entity_id not in ent_id_set
+            ):
+                continue
+            hits = sum(1 for tok in q_toks if tok in edge.fact.lower()) if q_toks else 0
+            ts_val = utc_timestamp(edge.event_at or edge.valid_at) or 0.0
+            scored_edges.append((hits, ts_val, edge))
+        if q_toks:
+            scored_edges.sort(key=lambda item: (item[0] > 0, item[0], item[1]), reverse=True)
+        for hits, _ts, edge in scored_edges:
+            title_txt = (
+                f"{_edge_state_prefix(edge.resolution_state)}{_render_scoped_text(scope, edge.scope_key, edge.fact)}"
+            )
+            if split_unmatched and hits == 0 and fallback_bag is not None:
+                fallback_bag.add(
+                    CognitiveHit(
+                        kind=CogKind.FACT,
+                        id=f"range_edge_{edge.id}",
+                        title=title_txt,
+                        summary="",
+                        score=0.48,
+                        as_of=_format_edge_as_of(edge.event_at, edge.valid_at),
+                        source="date_range_tail",
+                        body_budget=140 if compact_index else 0,
+                    ),
+                    dedup_key=f"edge:{edge.id}",
+                )
+                continue
+            sc = round(0.84 + min(0.12, hits * 0.04), 4)
+            bag.add(
+                CognitiveHit(
+                    kind=CogKind.FACT,
+                    id=f"range_edge_{edge.id}",
+                    title=title_txt,
+                    summary="",
+                    score=sc,
+                    as_of=_format_edge_as_of(edge.event_at, edge.valid_at),
+                    source="date_range",
+                    body_budget=140 if compact_index else 0,
+                ),
+                dedup_key=f"edge:{edge.id}",
+            )
+
+    if CogKind.ENTITY in kinds:
+        if scope.is_private and ctx_b.dm_group_scopes:
+            personal_ents = await AIMemEntity.list_in_date_range_by_scopes(
+                [user_scope],
+                start_dt=start_utc,
+                end_dt=end_utc,
+                include_ids=range_edge_ent_counts.keys(),
+                entity_kinds=want_kinds,
+                max_created_at=clock_naive,
+                limit=120,
+            )
+            grp_ents = (
+                await AIMemEntity.list_in_date_range_by_scopes(
+                    list(ctx_b.dm_group_scopes),
+                    start_dt=start_utc,
+                    end_dt=end_utc,
+                    include_ids=dm_allowed_range_eids,
+                    entity_kinds=want_kinds,
+                    max_created_at=clock_naive,
+                    limit=120,
+                )
+                if dm_allowed_range_eids
+                else []
+            )
+            seen_ent_ids: set[str] = {e.id for e in personal_ents}
+            ent_rows = personal_ents + [e for e in grp_ents if e.id not in seen_ent_ids]
+        else:
+            ent_rows = await AIMemEntity.list_in_date_range_by_scopes(
+                scope_keys,
+                start_dt=start_utc,
+                end_dt=end_utc,
+                include_ids=range_edge_ent_counts.keys(),
+                entity_kinds=want_kinds,
+                max_created_at=clock_naive,
+                limit=120,
+            )
+        scored_ents: list[tuple[int, int, AIMemEntity]] = []
+        for ent in ent_rows:
+            if not _dm_entity_visible(
+                ent,
+                scope=scope,
+                user_scope=user_scope,
+                self_eids=self_eids,
+                allowed_group_eids=dm_allowed_range_eids,
+            ):
+                continue
+            tags = rich_entity_tags(ent.tag if isinstance(ent.tag, list) else [])
+            blob = f"{ent.name} {ent.summary} {' '.join(tags)}".lower()
+            hits = sum(1 for tok in q_toks if tok in blob) if q_toks else 0
+            cnt = range_edge_ent_counts[ent.id] if ent.id in range_edge_ent_counts else 0
+            scored_ents.append((hits, cnt, ent))
+        scored_ents.sort(key=lambda item: (item[0], item[1], item[2].updated_at), reverse=True)
+        for hits, cnt, ent in scored_ents[: (96 if compact_index else 16)]:
+            tags = rich_entity_tags(ent.tag if isinstance(ent.tag, list) else [])
+            if compact_index:
+                line = _format_compact_entity_line(ent, cnt, tags)
+                hit_ent = CognitiveHit(
+                    kind=CogKind.ENTITY,
+                    id=f"range_ent_{ent.id}",
+                    title=_render_scoped_text(scope, ent.scope_key, line),
+                    summary="",
+                    score=round(0.80 + min(0.14, hits * 0.04), 4),
+                    source="date_range",
+                    body_budget=110,
+                )
+            else:
+                tag_suffix = f" [{' / '.join(tags[:4])}]" if tags else ""
+                hit_ent = CognitiveHit(
+                    kind=CogKind.ENTITY,
+                    id=f"range_ent_{ent.id}",
+                    title=_render_scoped_text(scope, ent.scope_key, f"{ent.name}{tag_suffix}"),
+                    summary=ent.summary,
+                    score=round(0.80 + min(0.14, hits * 0.04), 4),
+                    source="date_range",
+                )
+            if split_unmatched and hits == 0 and fallback_bag is not None:
+                fallback_bag.add(
+                    CognitiveHit(
+                        kind=hit_ent.kind,
+                        id=hit_ent.id,
+                        title=hit_ent.title,
+                        summary=hit_ent.summary,
+                        score=0.46,
+                        source="date_range_tail",
+                        body_budget=hit_ent.body_budget,
+                    ),
+                    dedup_key=f"ent:{ent.id}",
+                )
+            else:
+                bag.add(hit_ent, dedup_key=f"ent:{ent.id}")
+
+    if CogKind.EPISODE in kinds and not entity_kind and (start_utc is not None or end_utc is not None):
+        if scope.is_private and ctx_b.dm_group_scopes:
+            personal_eps = await AIMemEpisode.search_by_valid_at_range_scopes(
+                [user_scope], start_utc, end_utc, limit=120
+            )
+            group_eps = await AIMemEpisode.search_by_valid_at_range_scopes(
+                list(ctx_b.dm_group_scopes), start_utc, end_utc, limit=360
+            )
+            seen_ep_ids: set[str] = {e.id for e in personal_eps}
+            ep_rows = personal_eps + [e for e in group_eps if e.id not in seen_ep_ids]
+        else:
+            ep_rows = await AIMemEpisode.search_by_valid_at_range_scopes(scope_keys, start_utc, end_utc, limit=120)
+        safe_eps = await _filter_sql_episodes_for_scope(
+            ep_rows, scope=scope, clock_naive=clock_naive, watermark_ts=watermark_ts
+        )
+        scored_eps: list[tuple[int, int, float, AIMemEpisode, str]] = []
+        for ep_row, scoped_c in safe_eps:
+            ep_spks = [str(s) for s in ep_row.speaker_ids] if isinstance(ep_row.speaker_ids, list) else ()
+            human_lines = extract_human_lines(scoped_c, speaker_ids=ep_spks)
+            human_low = "\n".join(human_lines).lower() if human_lines else ""
+            full_low = scoped_c.lower()
+            h_hits = sum(1 for tok in q_toks if tok in human_low) if q_toks else 0
+            f_hits = sum(1 for tok in q_toks if tok in full_low) if q_toks else 0
+            ts_val = utc_timestamp(ep_row.valid_at) or 0.0
+            scored_eps.append((f_hits, h_hits, ts_val, ep_row, scoped_c))
+        if q_toks:
+            scored_eps.sort(key=lambda item: (item[0] > 0, item[0], item[1], item[2]), reverse=True)
+        for f_hits, h_hits, _ts, ep_row, scoped_c in scored_eps[:80]:
+            preview_cap = 150 if compact_index else EPISODE_BODY_BUDGET
+            prefer_human = h_hits > 0 or f_hits == 0
+            ep_spks = [str(s) for s in ep_row.speaker_ids] if isinstance(ep_row.speaker_ids, list) else ()
+            preview, was_trunc = _excerpt_episode_for_hit(
+                scoped_c,
+                query=search_q,
+                max_chars=preview_cap,
+                speaker_names=(),
+                speaker_ids=ep_spks,
+                prefer_human=prefer_human,
+            )
+            ep_as_of = format_episode_display_time(str(ep_row.valid_at), now=scope.clock_at)[0][:16]
+            if split_unmatched and f_hits == 0 and fallback_bag is not None:
+                fallback_bag.add(
+                    CognitiveHit(
+                        kind=CogKind.EPISODE,
+                        id=f"range_ep_{ep_row.id}",
+                        title="",
+                        summary=preview,
+                        score=0.46,
+                        as_of=ep_as_of,
+                        handle=f"episode:{ep_row.id}" if (was_trunc or compact_index) else "",
+                        source="date_range_tail",
+                        body_budget=160 if compact_index else 0,
+                    ),
+                    dedup_key=f"ep:{ep_row.id}",
+                )
+                continue
+            bag.add(
+                CognitiveHit(
+                    kind=CogKind.EPISODE,
+                    id=f"range_ep_{ep_row.id}",
+                    title="",
+                    summary=preview,
+                    score=round(0.78 + min(0.16, f_hits * 0.05), 4),
+                    as_of=ep_as_of,
+                    handle=f"episode:{ep_row.id}" if (was_trunc or compact_index) else "",
+                    source="date_range",
+                    body_budget=160 if compact_index else 0,
+                ),
+                dedup_key=f"ep:{ep_row.id}",
+            )
+    return set(range_edge_ent_counts.keys())
+
+
+async def _append_compact_catalog_hits(
+    bag: _HitBag,
+    *,
+    scope: CogScope,
+    kinds: FrozenSet[CogKind],
+    entity_kind: str,
+    search_q: str,
+) -> None:
+    """高密度紧凑目录视图：1 页展示最多 60 条单行事实/实体/片段索引，绕开上位词断层。"""
+    from gsuid_core.ai_core.memory.privacy import utc_timestamp
+    from gsuid_core.ai_core.memory.vector.ops import rich_entity_tags
+    from gsuid_core.utils.database.base_models import async_maker
+    from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemEntity, AIMemEpisode
+    from gsuid_core.ai_core.memory.retrieval.prompt_render import format_episode_display_time
+
+    if async_maker is None:
+        return
+    ctx_b = await _resolve_browse_scope_ctx(scope, search_q=search_q, entity_kind=entity_kind)
+    if ctx_b is None:
+        return
+    scope_keys = ctx_b.scope_keys
+    user_scope = ctx_b.user_scope
+    dm_group_scopes = ctx_b.dm_group_scopes
+    self_eids = ctx_b.self_eids
+    dm_touch_filter = ctx_b.dm_touch_filter
+    clock_naive = ctx_b.clock_naive
+    watermark_ts = ctx_b.watermark_ts
+    extra_sensitive = ctx_b.extra_sensitive
+    q_toks = ctx_b.q_toks
+    want_kinds = ctx_b.want_kinds
+
+    fact_hits: list[tuple[int, CognitiveHit, str]] = []
+    dm_allowed_group_eids: set[str] = set(self_eids)
+    active_edges: list[AIMemEdge] = []
+    if CogKind.FACT in kinds or (scope.is_private and bool(dm_group_scopes) and CogKind.ENTITY in kinds):
+        edge_cap = 360
+        active_edges = await AIMemEdge.list_active_by_scopes(
+            scope_keys,
+            limit=edge_cap,
+            max_valid_at=clock_naive,
+            dm_group_touch_entity_ids=dm_touch_filter,
+        )
+        if q_toks and len(active_edges) >= edge_cap:
+            seen_eids = {e.id for e in active_edges}
+            extra_edges = await AIMemEdge.list_active_by_scopes(
+                scope_keys,
+                limit=120,
+                max_valid_at=clock_naive,
+                dm_group_touch_entity_ids=dm_touch_filter,
+                contains_any=q_toks,
+            )
+            active_edges.extend(e for e in extra_edges if e.id not in seen_eids)
+    # 先统一过归属/时钟/水位线/敏感守卫，再收集私聊共享群实体白名单。
+    safe_active_edges: list[AIMemEdge] = []
+    for edge in active_edges:
+        ok, _is_self = _edge_passes_browse_guards(
+            edge,
+            scope=scope,
+            user_scope=user_scope,
+            self_eids=self_eids,
+            clock_naive=clock_naive,
+            watermark_ts=watermark_ts,
+            extra_sensitive=extra_sensitive,
+        )
+        if not ok:
+            continue
+        _append_edge_entity_allowlist(
+            edge,
+            scope=scope,
+            user_scope=user_scope,
+            allowed_group_eids=dm_allowed_group_eids,
+        )
+        safe_active_edges.append(edge)
+    if CogKind.FACT in kinds:
+        ent_id_set: set[str] | None = None
+        if want_kinds:
+            ent_pairs = await AIMemEntity.list_catalog_by_scopes(
+                scope_keys,
+                entity_kinds=want_kinds,
+                dm_group_touch_entity_ids=dm_touch_filter,
+                limit=200,
+            )
+            ent_id_set = {e.id for e, _ in ent_pairs}
+        scored_edges: list[tuple[int, float, AIMemEdge]] = []
+        for edge in safe_active_edges:
+            if (
+                ent_id_set is not None
+                and edge.source_entity_id not in ent_id_set
+                and edge.target_entity_id not in ent_id_set
+            ):
+                continue
+            hits = sum(1 for tok in q_toks if tok in edge.fact.lower()) if q_toks else 0
+            ts_val = utc_timestamp(edge.event_at or edge.valid_at) or 0.0
+            scored_edges.append((hits, ts_val, edge))
+        if q_toks:
+            scored_edges.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for hits, _ts, edge in scored_edges[:120]:
+            title_txt = (
+                f"{_edge_state_prefix(edge.resolution_state)}{_render_scoped_text(scope, edge.scope_key, edge.fact)}"
+            )
+            fact_hits.append(
+                (
+                    hits,
+                    CognitiveHit(
+                        kind=CogKind.FACT,
+                        id=f"cat_edge_{edge.id}",
+                        title=title_txt,
+                        summary="",
+                        score=round(0.84 + min(0.12, hits * 0.04), 4),
+                        as_of=_format_edge_as_of(edge.event_at, edge.valid_at),
+                        source="catalog",
+                        body_budget=135,
+                    ),
+                    f"edge:{edge.id}",
+                )
+            )
+
+    ent_hits: list[tuple[int, CognitiveHit, str]] = []
+    if CogKind.ENTITY in kinds:
+        ent_pairs = await AIMemEntity.list_catalog_by_scopes(
+            scope_keys,
+            entity_kinds=want_kinds,
+            dm_group_touch_entity_ids=dm_touch_filter,
+            limit=120,
+        )
+        scored_ents: list[tuple[int, int, AIMemEntity]] = []
+        for ent, cnt in ent_pairs:
+            if not _dm_entity_visible(
+                ent,
+                scope=scope,
+                user_scope=user_scope,
+                self_eids=self_eids,
+                allowed_group_eids=dm_allowed_group_eids,
+            ):
+                continue
+            ent_dt = _naive_utc_dt(ent.created_at)
+            if clock_naive is not None and ent_dt is not None and ent_dt > clock_naive:
+                continue
+            tags = rich_entity_tags(ent.tag if isinstance(ent.tag, list) else [])
+            blob = f"{ent.name} {ent.summary} {' '.join(tags)}".lower()
+            hits = sum(1 for tok in q_toks if tok in blob) if q_toks else 0
+            scored_ents.append((hits, cnt, ent))
+        if q_toks:
+            scored_ents.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for hits, cnt, ent in scored_ents[:96]:
+            tags = rich_entity_tags(ent.tag if isinstance(ent.tag, list) else [])
+            line = _format_compact_entity_line(ent, cnt, tags)
+            ent_hits.append(
+                (
+                    hits,
+                    CognitiveHit(
+                        kind=CogKind.ENTITY,
+                        id=f"cat_ent_{ent.id}",
+                        title=_render_scoped_text(scope, ent.scope_key, line),
+                        summary="",
+                        score=round(0.82 + min(0.14, hits * 0.04), 4),
+                        source="catalog",
+                        body_budget=110,
+                    ),
+                    f"ent:{ent.id}",
+                )
+            )
+
+    matched_facts = [(h, k) for cnt, h, k in fact_hits if cnt > 0]
+    rest_facts = [(h, k) for cnt, h, k in fact_hits if cnt == 0]
+    matched_ents = [(h, k) for cnt, h, k in ent_hits if cnt > 0]
+    rest_ents = [(h, k) for cnt, h, k in ent_hits if cnt == 0]
+
+    ep_hits: list[tuple[int, CognitiveHit, str]] = []
+    need_episodes = (
+        CogKind.EPISODE in kinds
+        and not entity_kind
+        and (
+            CogKind.FACT not in kinds
+            or (bool(q_toks) and not matched_facts and not matched_ents)
+            or (not q_toks and not fact_hits and not ent_hits)
+        )
+    )
+    if need_episodes:
+        if scope.is_private and dm_group_scopes:
+            personal_eps = await AIMemEpisode.list_recent_by_scopes([user_scope], limit=160, max_valid_at=clock_naive)
+            group_eps = await AIMemEpisode.list_recent_by_scopes(
+                list(dm_group_scopes), limit=360, max_valid_at=clock_naive
+            )
+            seen_ep_ids: set[str] = {e.id for e in personal_eps}
+            ep_rows = personal_eps + [e for e in group_eps if e.id not in seen_ep_ids]
+        else:
+            ep_rows = await AIMemEpisode.list_recent_by_scopes(scope_keys, limit=160, max_valid_at=clock_naive)
+        safe_eps = await _filter_sql_episodes_for_scope(
+            ep_rows, scope=scope, clock_naive=clock_naive, watermark_ts=watermark_ts
+        )
+        scored_eps: list[tuple[int, float, AIMemEpisode, str]] = []
+        for ep_row, scoped_c in safe_eps:
+            hits = sum(1 for tok in q_toks if tok in scoped_c.lower()) if q_toks else 0
+            ts_val = utc_timestamp(ep_row.valid_at) or 0.0
+            scored_eps.append((hits, ts_val, ep_row, scoped_c))
+        if q_toks:
+            scored_eps.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for hits, _ts, ep_row, scoped_c in scored_eps[:80]:
+            ep_spks = [str(s) for s in ep_row.speaker_ids] if isinstance(ep_row.speaker_ids, list) else ()
+            preview, _ = _excerpt_episode_for_hit(
+                scoped_c,
+                query=search_q,
+                max_chars=150,
+                speaker_names=(),
+                speaker_ids=ep_spks,
+                prefer_human=(hits == 0),
+            )
+            ep_as_of = format_episode_display_time(str(ep_row.valid_at), now=scope.clock_at)[0][:16]
+            ep_hits.append(
+                (
+                    hits,
+                    CognitiveHit(
+                        kind=CogKind.EPISODE,
+                        id=f"cat_ep_{ep_row.id}",
+                        title="",
+                        summary=preview,
+                        score=round(0.78 + min(0.16, hits * 0.05), 4),
+                        as_of=ep_as_of,
+                        handle=f"episode:{ep_row.id}",
+                        source="catalog",
+                        body_budget=160,
+                    ),
+                    f"ep:{ep_row.id}",
+                )
+            )
+
+    matched_eps = [(h, k) for cnt, h, k in ep_hits if cnt > 0]
+    rest_eps = [(h, k) for cnt, h, k in ep_hits if cnt == 0]
+    # 事实、实体、片段同页平衡呈现：先放命中词面的条目，再交错补足未命中目录。
+    for h, k in (*matched_facts, *matched_ents, *matched_eps):
+        bag.add(h, dedup_key=k)
+    fi = 0
+    ei = 0
+    while fi < len(rest_facts) or ei < len(rest_ents):
+        for h, k in rest_facts[fi : fi + 25]:
+            bag.add(h, dedup_key=k)
+        fi += 25
+        for h, k in rest_ents[ei : ei + 15]:
+            bag.add(h, dedup_key=k)
+        ei += 15
+    for h, k in rest_eps:
+        bag.add(h, dedup_key=k)
+
+
 async def _search_memory(
     query: str,
     *,
@@ -1469,10 +2436,14 @@ async def _search_memory(
     member_query: str = "",
     speaker_names: Sequence[str] = (),
     entity_kind: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    compact_index: bool = False,
 ) -> _BackendResult:
     from gsuid_core.ai_core.memory.config import memory_config
     from gsuid_core.ai_core.memory.retrieval.dual_route import dual_route_retrieve
 
+    entity_kind = normalize_entity_kind_filter(entity_kind)
     raw_q = strip_clock_lines(query).strip()
     stripped_speaker = strip_speaker_from_query(query, scope.user_id, speaker_names=speaker_names)
     search_q = strip_clock_lines(stripped_speaker) or stripped_speaker
@@ -1506,6 +2477,44 @@ async def _search_memory(
                 and (not member_query.strip() or _is_self_only_query(dossier_q, bot_self_id))
             ):
                 return bag.result(limit * 2)
+    has_date_range = bool((date_from or "").strip() or (date_to or "").strip())
+    date_fallback_bag = _HitBag()
+    range_ent_ids: set[str] = set()
+    start_utc, end_utc = parse_date_bounds_utc(date_from, date_to) if has_date_range else (None, None)
+    active_date_range = has_date_range and (start_utc is not None or end_utc is not None)
+    if active_date_range:
+        range_ent_ids = await _append_date_range_hits(
+            bag,
+            scope=scope,
+            kinds=kinds,
+            date_from=date_from,
+            date_to=date_to,
+            search_q=search_q,
+            compact_index=compact_index,
+            entity_kind=entity_kind,
+            fallback_bag=date_fallback_bag,
+        )
+        if not search_q or compact_index:
+            if CogKind.THREAD in kinds:
+                await _append_thread_hits(
+                    bag,
+                    scope=scope,
+                    search_q=search_q,
+                    matched_member_uids=set(),
+                    memory_intent="timeline_order" if not search_q else memory_intent,
+                    start_utc=start_utc,
+                    end_utc=end_utc,
+                )
+            return bag.result(max(limit * 2, 160))
+    if compact_index:
+        await _append_compact_catalog_hits(
+            bag,
+            scope=scope,
+            kinds=kinds,
+            entity_kind=entity_kind,
+            search_q=search_q,
+        )
+        return bag.result(max(limit * 2, 160))
     if not search_q:
         if entity_kind and (CogKind.ENTITY in kinds or CogKind.FACT in kinds):
             await _append_entity_kind_hits(bag, scope=scope, entity_kind=entity_kind, search_q="", kinds=kinds)
@@ -1538,7 +2547,12 @@ async def _search_memory(
     neighbor_ep_ids: set[str] = set()
     fallback_thread_bag = _HitBag()
     if entity_kind:
-        if entity_kind == "person" and scope.group_id and (CogKind.ENTITY in kinds or CogKind.FACT in kinds):
+        if (
+            entity_kind == "person"
+            and scope.group_id
+            and not active_date_range
+            and (CogKind.ENTITY in kinds or CogKind.FACT in kinds)
+        ):
             await _append_member_dossier_hits(bag, scope=scope, search_q=dossier_q, kinds=kinds)
         if CogKind.ENTITY in kinds or CogKind.FACT in kinds:
             await _append_entity_kind_hits(
@@ -1549,6 +2563,8 @@ async def _search_memory(
                 kinds=kinds,
                 miss_hits_out=miss_hits,
                 entity_hits_out=kind_ent_hits,
+                start_utc=start_utc if active_date_range else None,
+                end_utc=end_utc if active_date_range else None,
             )
     else:
         if CogKind.EPISODE in kinds:
@@ -1558,7 +2574,11 @@ async def _search_memory(
         if CogKind.PREFERENCE in kinds:
             _append_preference_hits(bag, ctx.preferences, search_q)
         matched_member_uids: set[str] = set()
-        if scope.group_id and (CogKind.ENTITY in kinds or CogKind.FACT in kinds or CogKind.THREAD in kinds):
+        if (
+            scope.group_id
+            and not active_date_range
+            and (CogKind.ENTITY in kinds or CogKind.FACT in kinds or CogKind.THREAD in kinds)
+        ):
             matched_member_uids = await _append_member_dossier_hits(bag, scope=scope, search_q=dossier_q, kinds=kinds)
         if CogKind.THREAD in kinds:
             await _append_thread_hits(
@@ -1568,7 +2588,30 @@ async def _search_memory(
                 matched_member_uids=matched_member_uids,
                 memory_intent=memory_intent,
                 fallback_bag=fallback_thread_bag,
+                start_utc=start_utc if active_date_range else None,
+                end_utc=end_utc if active_date_range else None,
             )
+
+    if active_date_range:
+        ctx.edges = [
+            e
+            for e in ctx.edges
+            if _ts_in_utc_bounds(e["event_at_ts"] if "event_at_ts" in e else None, start_utc, end_utc)
+            or _ts_in_utc_bounds(e["valid_at_ts"] if "valid_at_ts" in e else None, start_utc, end_utc)
+        ]
+        ctx.episodes = [ep for ep in ctx.episodes if _episode_in_utc_bounds(ep, start_utc, end_utc)]
+        in_range_eids = set(range_ent_ids)
+        for e in ctx.edges:
+            if e["source_id"]:
+                in_range_eids.add(e["source_id"])
+            if e["target_id"]:
+                in_range_eids.add(e["target_id"])
+        ctx.entities = [
+            ent
+            for ent in ctx.entities
+            if (ent["id"] in in_range_eids)
+            or _ts_in_utc_bounds(ent["created_at_ts"] if "created_at_ts" in ent else None, start_utc, end_utc)
+        ]
 
     if CogKind.FACT in kinds:
         _append_edge_hits(bag, ctx.edges, scope, speaker_ids, keep_versions=memory_intent == "version_diff")
@@ -1591,4 +2634,6 @@ async def _search_memory(
         for ent_hit, ent_key in kind_ent_hits:
             bag.add(ent_hit, dedup_key=ent_key)
         _append_entity_hits(bag, ctx.entities, scope, speaker_ids)
+    for dfid in date_fallback_bag.ids:
+        bag.add(date_fallback_bag.hits[dfid], dedup_key=_fallback_dedup_key(dfid))
     return _interleave_memory_bag(bag, limit * 2)

@@ -241,6 +241,7 @@ async def evalInboxTurn(
             deliver=False,
             settle=True,
             history_context="",
+            sync_delegation=True,
             inbox_turn=turn,
         )
         memory_text = hook_ctx.retrieved["memory"] if "memory" in hook_ctx.retrieved else ""

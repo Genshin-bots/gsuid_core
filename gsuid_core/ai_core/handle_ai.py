@@ -124,6 +124,7 @@ async def run_passive_interactive_chat(
     settle: bool = True,
     outbound_stream: bool = False,
     stats_chat_type: Optional[str] = None,
+    sync_delegation: bool = False,
     inbox_turn: Optional[InboxTurn] = None,
 ) -> PassiveChatResult:
     """适配器与 HTTP Agent 共用的被动聊天入口（不含 ``_ai_semaphore``）。
@@ -218,6 +219,7 @@ async def run_passive_interactive_chat(
             settle=settle,
             outbound_stream=outbound_stream,
             stats_chat_type=stats_chat_type,
+            sync_delegation=sync_delegation,
             inbox_turn=inbox_turn,
         )
         if turn.is_silence:
@@ -333,6 +335,7 @@ async def run_interactive_turn(
     history_context: Optional[str] = None,
     outbound_stream: bool = False,
     stats_chat_type: Optional[str] = None,
+    sync_delegation: bool = False,
     inbox_turn: Optional[InboxTurn] = None,
 ) -> InteractiveTurnResult:
     """生产与评测共用的一轮编排（H01 之后的分类 / 检索 / 装配 / 结算）。
@@ -549,6 +552,7 @@ async def run_interactive_turn(
         turn_graph=turn_graph,
         outbound_stream=outbound_stream,
         stats_chat_type=stats_chat_type,
+        sync_delegation=sync_delegation,
     )
 
     result_text, is_silence, is_error = classify_run_result(chat_result)

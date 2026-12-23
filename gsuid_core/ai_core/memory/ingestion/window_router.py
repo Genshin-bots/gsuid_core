@@ -40,14 +40,14 @@ class WindowRouteOutput(TypedDict):
     suspected_bots: NotRequired[list[str]]
 
 
-def _is_assistant_record(record: "ObservationRecord") -> bool:
+def is_assistant_record(record: "ObservationRecord") -> bool:
     sid = (record.speaker_id or "").strip().casefold()
     return record.is_assistant_context or sid.startswith("__assistant_") or sid == "assistant"
 
 
 def format_window_line(index: int, record: "ObservationRecord", *, lang: PromptLang = "zh") -> str:
     ts = to_display(record.timestamp).strftime("%H:%M")
-    if _is_assistant_record(record):
+    if is_assistant_record(record):
         ctx_tag = "assistant context (no fact extraction)" if lang == "en" else "助手上下文(禁抽事实)"
         head = f"[#{index} {ts} {ctx_tag}]"
     else:
@@ -231,7 +231,7 @@ _NOISE_ONLY_RE = re.compile(
 
 def _should_skip_window_router(records: list["ObservationRecord"]) -> bool:
     """全为纯图片/链接/短寒暄，或单条极短无数字无纠错闲聊时跳过 LLM 路由，避免误伤安静私聊事实抽提。"""
-    human = [r for r in records if not _is_assistant_record(r)]
+    human = [r for r in records if not is_assistant_record(r)]
     if not human:
         return True
     texts = [(r.raw_content or "").strip() for r in human]
@@ -273,7 +273,7 @@ async def route_window(
     if not get_config_name_for_task("low", TASK_MEMORY_WINDOW_ROUTER):
         return fallback
 
-    human_texts = [r.raw_content for r in records if not _is_assistant_record(r)]
+    human_texts = [r.raw_content for r in records if not is_assistant_record(r)]
     lang = detect_dialogue_language(human_texts or [r.raw_content for r in records])
     system_prompt, user_tmpl = get_window_route_prompts(lang)
 
@@ -302,7 +302,7 @@ async def route_window(
         finally:
             agent._session_logger.close()
         speaker_ids = frozenset(
-            r.speaker_id.strip() for r in records if r.speaker_id.strip() and not _is_assistant_record(r)
+            r.speaker_id.strip() for r in records if r.speaker_id.strip() and not is_assistant_record(r)
         )
         parsed = _parse_output(
             raw if isinstance(raw, str) else str(raw),

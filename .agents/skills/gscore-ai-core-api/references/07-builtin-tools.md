@@ -128,9 +128,13 @@ async def search_cognition(
     intent: Optional[str] = None,
     entity_kind: Optional[str] = None,
     source_seq: int = 0,
+    date_from: Optional[str] = None,  # YYYY-MM-DD，含当日（显示时区）
+    date_to: Optional[str] = None,    # YYYY-MM-DD，含当日；内部转 UTC 半开区间
+    detail: str = "auto",             # auto / index（单行目录，单页≤60）/ full
 ) -> str
 ```
 
+- `date_from` / `date_to` 可单侧给出，格式错误或起晚于止直接返回提示；日期区间、`entity_kind`、`detail="index"` 均属结构化浏览，此时 `query` 可留空，且不跑知识库 / 落盘 / 产物 / 节点后端。换查询条件沿用旧 `offset` 时自动回到首页；同条件缓存失效则按原 `offset` 续翻。
 - 主人格唯一回想入口（不查实时外网）。命中公共认知枢纽时附带**路径卡**（挂件目录 + 本环境事实）；指向唯一栏目单篇时同次内联全文（≤6000 字，超出调 `read_handle`）；只问正式名或同 slot 多篇仅返路径卡。
 - 插件与手动知识只读，全文句柄为 `kb_plugin:{id}` / `kb_kbdoc:{doc_id}`；`to_` 落盘仅列于路径卡，正文须经 `read_handle` 校验属主 ACL。底层门面 `cognition.facade.search_cognition` 返回 `List[CognitiveHit]`，展开失败 fail-open。
 - **不可信包裹**：命中列表与路径卡群事实包裹 `wrap_untrusted("memory_recall", …)`，内联全文包裹 `knowledge_article`；同轮相同 `query` 重入直接短路复用摘要。

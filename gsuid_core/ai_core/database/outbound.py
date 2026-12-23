@@ -26,6 +26,8 @@ from gsuid_core.utils.database.base_models import (
 
 _TTL_SEC = 7 * 24 * 3600
 _SESSION_TARGET_KINDS: tuple[str, ...] = ("group", "private", "channel", "sub_channel")
+# 无检索词时日期区间行给固定中位分：无词面信号可排，仅按时间倒序兜底。
+_DATE_RANGE_NO_QUERY_SCORE = 0.72
 
 
 def session_bot_self_id(session_id: str) -> str:
@@ -170,6 +172,7 @@ class OutboundAudit(BaseIDModel, table=True):
         query: str,
         limit: int = 8,
         since_ts: int | None = None,
+        until_ts: int | None = None,
         scan_limit: int = 160,
         bot_self_id: str = "",
     ) -> List[Tuple["OutboundAudit", float]]:
@@ -178,7 +181,8 @@ class OutboundAudit(BaseIDModel, table=True):
         gid = (group_id or "").strip()
         raw_q = (query or "").strip()
         q_low = raw_q.casefold()
-        if not gid or not q_low:
+        has_time_range = since_ts is not None or until_ts is not None
+        if not gid or (not q_low and not has_time_range):
             return []
         n = max(1, min(int(limit), 20))
         scan = max(n, min(int(scan_limit), 240))
@@ -188,6 +192,8 @@ class OutboundAudit(BaseIDModel, table=True):
         cond = col(cls.group_id) == gid
         if since_ts is not None:
             cond = and_(cond, col(cls.ts) >= int(since_ts))
+        if until_ts is not None:
+            cond = and_(cond, col(cls.ts) < int(until_ts))
         if target_self:
             cond = and_(
                 cond,
@@ -197,12 +203,12 @@ class OutboundAudit(BaseIDModel, table=True):
         rows = list((await session.execute(stmt)).scalars().all())
         if not rows:
             return []
-        tokens = extract_query_content_tokens(raw_q)
+        tokens = extract_query_content_tokens(raw_q) if raw_q else []
         scored: List[Tuple[OutboundAudit, float]] = []
         for row in rows:
             if target_self and session_bot_self_id(row.session_id) != target_self:
                 continue
-            sc = _score_outbound_row(q_low, tokens, row)
+            sc = _score_outbound_row(q_low, tokens, row) if q_low else _DATE_RANGE_NO_QUERY_SCORE
             if sc > 0.0:
                 scored.append((row, sc))
         scored.sort(key=lambda item: (-item[1], -int(item[0].ts)))

@@ -28,12 +28,13 @@ from gsuid_core.ai_core.buildin_tools.visibility import (
     visible_to_capability_only,
 )
 
-# 每页结构化事实/偏好在前（≤6，故事线单页至多占 3 槽以免挤空事实），片段在后（≤6）。
-EPISODE_PAGE = 6
-OTHER_PAGE = 6
+# 每页结构化事实/偏好在前（≤10，故事线单页至多占 3 槽以免挤空事实），片段在后（≤8）。
+EPISODE_PAGE = 8
+OTHER_PAGE = 10
+COMPACT_PAGE = 60
 THREAD_PER_PAGE = 3
 KNOWLEDGE_CATALOG = 5
-_COGNITION_PAGE_MAX_CHARS = 4000
+_COGNITION_PAGE_MAX_CHARS = 5200
 PREVIEW_LINES = 3
 PREVIEW_LINE_CHARS = 80
 POOL_LIMIT = 96
@@ -45,6 +46,7 @@ _SEEN_QUERIES_KEY = "cognition.seen_queries"
 # run 内的空结果标记：旧写法用「无命中」作值，那是检索术语，会被模型照抄讲给群里。
 _NO_MATERIAL = "本轮没有可用材料"
 _POOL_KEY = "cognition.hit_pools"
+_LAST_POOL_KEY = "_cog_last_pool_key"
 _NO_MORE = "没有更多高命中"
 
 
@@ -141,18 +143,22 @@ def format_knowledge_catalog(rows: list[_CatalogRow], offsets: dict[tuple[str, i
 
 
 def _line_source(hits: list[CognitiveHit]) -> tuple[list[CognitiveHit], list[CognitiveHit]]:
-    """返回 (主层候选, 语义扩展次层候选)。首页只出主层，翻页才进入次层。"""
+    """返回 (主层候选, 次层扩展候选)。首页出主层，翻页进入次层（保留事实/实体/片段避免精排截断）。"""
     pool = [hit for hit in hits if hit.kind is not CogKind.KNOWLEDGE]
     has_strong_ep = any(hit.kind is CogKind.EPISODE and hit.high_confidence for hit in pool)
     has_strong_other = any(hit.kind is not CogKind.EPISODE and hit.high_confidence for hit in pool)
     if not has_strong_ep and not has_strong_other:
         return pool, []
     primary = [hit for hit in pool if hit.high_confidence or (hit.kind is CogKind.EPISODE and not has_strong_ep)]
-    secondary = (
-        [hit for hit in pool if hit.kind is CogKind.EPISODE and not hit.high_confidence and hit.score >= 0.4]
-        if has_strong_ep
-        else []
-    )
+    secondary: list[CognitiveHit] = []
+    for hit in pool:
+        if hit.high_confidence:
+            continue
+        if hit.kind is CogKind.EPISODE:
+            if has_strong_ep and hit.score >= 0.4:
+                secondary.append(hit)
+        elif hit.kind in (CogKind.FACT, CogKind.ENTITY) and hit.score >= 0.35:
+            secondary.append(hit)
     return primary, secondary
 
 
@@ -204,9 +210,33 @@ def _paginate_hits(source: list[CognitiveHit]) -> list[list[CognitiveHit]]:
     return pages
 
 
-def line_pages(hits: list[CognitiveHit]) -> list[list[CognitiveHit]]:
-    """主层分页在前，语义扩展次层片段紧跟在后续页（不混入首页）。"""
+def _paginate_compact_hits(source: list[CognitiveHit]) -> list[list[CognitiveHit]]:
+    """高密度紧凑目录分页：单页最多 COMPACT_PAGE 条，严格受字符预算约束。"""
+    pages: list[list[CognitiveHit]] = []
+    cur: list[CognitiveHit] = []
+    used_chars = 0
+    for cand in source:
+        cost = len(cand.render_line(len(cur) + 1)) + 1
+        if cur and (len(cur) >= COMPACT_PAGE or used_chars + cost > _COGNITION_PAGE_MAX_CHARS):
+            pages.append(cur)
+            cur = []
+            used_chars = 0
+            cost = len(cand.render_line(1)) + 1
+        cur.append(cand)
+        used_chars += cost
+    if cur:
+        pages.append(cur)
+    return pages
+
+
+def line_pages(hits: list[CognitiveHit], *, compact: bool = False) -> list[list[CognitiveHit]]:
+    """主层分页在前，语义扩展次层片段紧跟在后续页（紧凑目录模式按单行高密度分页）。"""
     primary, secondary = _line_source(hits)
+    if compact:
+        pages = _paginate_compact_hits(primary)
+        if secondary:
+            pages.extend(_paginate_compact_hits(secondary))
+        return pages
     pages = _paginate_hits(primary)
     if secondary:
         pages.extend(_paginate_hits(secondary))
@@ -324,10 +354,16 @@ def _query_key(
     kinds: FrozenSet[CogKind],
     memory_intent: str = "point_latest",
     entity_kind: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    detail: str = "auto",
 ) -> str:
-    """归一化后的 query + kinds + 记忆模态 + 实体类别作为去重键。"""
+    """归一化后的 query + kinds + 记忆模态 + 实体类别 + 日期/详略作为去重键。"""
     normalized = "".join(query.split()).lower()
-    return f"{normalized}|{','.join(sorted(k.value for k in kinds))}|{memory_intent}|{entity_kind}"
+    return (
+        f"{normalized}|{','.join(sorted(k.value for k in kinds))}|{memory_intent}|"
+        f"{entity_kind}|{date_from}|{date_to}|{detail}"
+    )
 
 
 def _page_key(
@@ -336,10 +372,13 @@ def _page_key(
     offset: int,
     memory_intent: str = "point_latest",
     entity_kind: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    detail: str = "auto",
 ) -> str:
     """同一问法的不同页不是同一次调用。同一页重调才短路。"""
     start = offset if offset > 0 else 0
-    return f"{_query_key(query, kinds, memory_intent, entity_kind)}@{start}"
+    return f"{_query_key(query, kinds, memory_intent, entity_kind, date_from, date_to, detail)}@{start}"
 
 
 def _cached_pool(extra: object, pool_key: str) -> list[CognitiveHit] | None:
@@ -436,23 +475,33 @@ async def search_cognition(
     intent: Optional[str] = None,
     entity_kind: Optional[str] = None,
     source_seq: int = 0,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    detail: str = "auto",
 ) -> str:
     """回想过往记忆、故事线、手账归档、偏好、知识库与落盘产物（不查外网；知识库/故事线/长片段全文用 read_handle）。
 
-    遇到隐含/指代/猜谜式问句时，先把 query 改写成声明式检索词（对象/地点/事件/类别）再查；
-    需要按类别跨时间排查（无论几天前还是一年前）可填 entity_kind（location/person/project/item/org/concept/event）；
-    跨月或阶段话题回顾填 intent="broad_summary"，返回的 ``thread:...`` 句柄可用 ``read_handle`` 展开里程碑与原文片段；
-    如需跨时间段的整体活跃统计、排行或宏观故事线总览，请用 ``find_tools`` 调 ``get_period_overview``。
+    检索建议：
+    - 检索词严格与用户提问/过往对话同语种（英文问句必须纯英文，中文问句用中文，勿翻译或塞入猜测列表），
+      写 2~5 个用户原问核心词，勿只顺着单条已有线索窄化查询；
+    - 查特定日期/月份/时间段（如上周、某月、某天发生的事）直接传 date_from/date_to（YYYY-MM-DD）；
+    - 需跨类盘点、计数、查全貌或个性化推荐摸清用户全部兴趣/偏好时，传 detail="index"
+      （可配 entity_kind 或 kinds="fact,entity"），一次浏览高密度单行目录再点名深查；
+    - 跨月或阶段话题回顾填 intent="broad_summary"，返回的 ``thread:...`` / ``episode:...`` 句柄用 ``read_handle`` 展开；
+    - 需跨时间段活跃统计、排行或宏观总览请用 ``find_tools`` 调 ``get_period_overview``。
 
     Args:
         ctx: 上下文
-        query: 声明式关键词（保留专名/数字；传 entity_kind 时可简短或留空）
-        kinds: 类型过滤（逗号分隔串或列表），留空查全部
-        limit: 候选深度(≤48)
+        query: 聚焦关键词（与提问同语种，英文必纯英文；传 entity_kind / date_from / detail="index" 时可留空）
+        kinds: 类型过滤（逗号分隔串或列表，如 fact/entity/episode/thread/knowledge），留空查全部
+        limit: 候选深度(≤96)
         offset: 翻页偏移
         intent: point_latest/version_diff/timeline_order/broad_summary
         entity_kind: 按实体大类跨时间检索（location/person/project/item/org/concept/event）
-        source_seq: 合批轮按说话人查时填消息序号
+        source_seq: 仅群聊合批多发言轮按说话人查时填消息序号（单条消息或私聊留默认 0）
+        date_from: 可选起始日期 YYYY-MM-DD（含当日，匹配事件日或说话日）
+        date_to: 可选截止日期 YYYY-MM-DD（含当日）
+        detail: auto（默认）/ index（高密度单行目录，单页最多60条）/ full（常规展开）
     """
     from gsuid_core.ai_core.buildin_tools.call_tool import bind_run_context_caller
 
@@ -472,12 +521,25 @@ async def search_cognition(
             f"⚠️ 不支持的 entity_kind={raw_kind!r}，"
             "可选值：location/person/project/item/org/concept/event（不需要按类过滤请留空）。"
         )
+    raw_from = (date_from or "").strip()
+    raw_to = (date_to or "").strip()
+    from gsuid_core.ai_core.cognition.memory_backend import parse_date_bounds_utc
+
+    norm_from = raw_from
+    norm_to = raw_to
+    if raw_from or raw_to:
+        st_chk, ed_chk = parse_date_bounds_utc(raw_from, raw_to)
+        if raw_from and st_chk is None:
+            return f"⚠️ 无效的 date_from={raw_from!r}，请使用 YYYY-MM-DD 格式（如 2026-05-01）。"
+        if raw_to and ed_chk is None:
+            return f"⚠️ 无效的 date_to={raw_to!r}，请使用 YYYY-MM-DD 格式（如 2026-05-31）。"
+        if raw_from and raw_to and raw_from > raw_to:
+            return f"⚠️ date_from={raw_from!r} 晚于 date_to={raw_to!r}，请修正起止日期。"
+    norm_detail = (detail or "auto").strip().lower()
+    if norm_detail not in ("auto", "index", "full"):
+        norm_detail = "auto"
     query = query.strip()
-    if not query and not norm_kind:
-        return (
-            "⚠️ 请至少提供 query 检索词，或通过 entity_kind 指定实体大类"
-            "（location/person/project/item/org/concept/event）。"
-        )
+    has_date_range = bool(norm_from or norm_to)
     raw_kind_names: set[str] = set()
     if isinstance(kinds, str):
         raw_kind_names = {part.strip() for part in kinds.split(",") if part.strip()}
@@ -485,21 +547,26 @@ async def search_cognition(
         for item in kinds:
             if isinstance(item, str):
                 raw_kind_names.update(part.strip() for part in item.split(",") if part.strip())
+    if not query and not norm_kind and not has_date_range and norm_detail != "index" and not raw_kind_names:
+        return "⚠️ 请至少提供 query 检索词，或指定 entity_kind / date_from / detail='index' 进行浏览。"
     selected = kinds_from_names(raw_kind_names) if raw_kind_names else frozenset()
     selected = resolve_recall_kinds(selected, query=query, user_id=scope.user_id)
+    compact_index = norm_detail == "index" or (
+        norm_detail == "auto" and not query and (bool(norm_kind) or has_date_range or bool(raw_kind_names))
+    )
 
     # 同一页重搜必然同结果。不挡的话主会话会把同一页连打到熔断。
     seen = _seen_queries(ctx)
     start = offset if offset > 0 else 0
     page_intent = intent or _deps_memory_intent(ctx)
-    key = _page_key(query, selected, start, page_intent, norm_kind)
+    key = _page_key(query, selected, start, page_intent, norm_kind, norm_from, norm_to, norm_detail)
     if key in seen:
         prev = seen[key]
         same = f"结果同上：{prev}" if prev != _NO_MATERIAL else "仍无可用材料"
         return (
             f"（本轮已拿这个问法问过，{same}。"
-            "换个问法不会变；要外部实时事实走联网来源，要专域信息走对应能力，"
-            "或者直接据已有信息作答。）"
+            "换个问法不会变；可改用 date_from/date_to、detail='index' 或 search_turns 排查，"
+            "外部实时事实走联网来源，或直接据已有信息作答。）"
         )
 
     speaker_names: list[str] = []
@@ -519,10 +586,24 @@ async def search_cognition(
     search_q = strip_trigger_words(search_q, persona_name or None)
     search_q = _append_alias_canonicals(search_q)
 
-    pool_key = _query_key(search_q, selected, page_intent, norm_kind)
+    pool_key = _query_key(search_q, selected, page_intent, norm_kind, norm_from, norm_to, norm_detail)
+    prev_pool_key = ""
+    if isinstance(ctx.deps.extra, dict) and _LAST_POOL_KEY in ctx.deps.extra:
+        raw_last = ctx.deps.extra[_LAST_POOL_KEY]
+        if isinstance(raw_last, str):
+            prev_pool_key = raw_last
     hits = _cached_pool(ctx.deps.extra, pool_key)
+    reset_offset_note = ""
     if hits is None:
-        # limit 不再决定页宽。池子只为后面的 offset 留高命中，不整页交出去。
+        # 换新查询条件沿用旧 offset 时归零到首页；同条件缓存失效（淘汰/新轮）则保留 offset 续翻。
+        if start > 0 and prev_pool_key and prev_pool_key != pool_key:
+            start = 0
+            key = _page_key(query, selected, start, page_intent, norm_kind, norm_from, norm_to, norm_detail)
+            if key in seen:
+                prev = seen[key]
+                same = f"结果同上：{prev}" if prev != _NO_MATERIAL else "仍无可用材料"
+                return f"（本轮已展示过该查询首页，{same}。请换新关键词或调整筛选条件。）"
+            reset_offset_note = "（查询条件已更新，已自动从第 1 条开始展示。）"
         lim = POOL_LIMIT if limit <= POOL_LIMIT else min(limit, 96)
         hits = await federated_search(
             search_q,
@@ -533,26 +614,62 @@ async def search_cognition(
             speaker_names=speaker_names,
             member_query=strip_clock_lines(query) or query,
             entity_kind=norm_kind,
+            date_from=norm_from,
+            date_to=norm_to,
+            compact_index=compact_index,
         )
         _store_pool(ctx.deps.extra, pool_key, hits)
-    all_pages = line_pages(hits)
+    if isinstance(ctx.deps.extra, dict):
+        ctx.deps.extra[_LAST_POOL_KEY] = pool_key
+    all_pages = line_pages(hits, compact=compact_index)
     page, next_offset = page_at(all_pages, start)
     from gsuid_core.ai_core.cognition.hub import expand_hub, render_expand_result
+    from gsuid_core.ai_core.cognition.types import MEMORY_KINDS
+    from gsuid_core.ai_core.cognition.facade import knowledge_mentions_query
 
-    # 路径卡和知识目录只跟第一页。后面的页再挂全文，主会话会被同一篇占满。
-    rows = knowledge_catalog(hits) if start == 0 and CogKind.KNOWLEDGE in selected else []
-    if start == 0 and CogKind.KNOWLEDGE in selected and search_q:
+    # 结构化记忆浏览（目录/日期/实体大类）或已有强记忆命中且无明确高置信知识命中时，不展开插件枢纽噪音。
+    structured_mem_mode = bool(norm_kind or has_date_range or compact_index)
+    explicit_kb = bool(raw_kind_names and (CogKind.KNOWLEDGE in selected))
+    has_strong_mem = any(h.kind in MEMORY_KINDS and h.high_confidence for h in hits)
+    kb_exact_hits = [
+        h
+        for h in hits
+        if h.kind is CogKind.KNOWLEDGE
+        and knowledge_mentions_query(h, search_q)
+        and (explicit_kb or not has_strong_mem or (h.high_confidence and h.score >= 0.72))
+    ]
+    allow_kb_extras = (
+        start == 0
+        and CogKind.KNOWLEDGE in selected
+        and not structured_mem_mode
+        and (explicit_kb or bool(kb_exact_hits) or not has_strong_mem)
+    )
+    rows = knowledge_catalog(kb_exact_hits if (has_strong_mem and not explicit_kb) else hits) if allow_kb_extras else []
+    if allow_kb_extras and search_q and (explicit_kb or not has_strong_mem):
         expansion = await expand_hub(search_q, hits, scope=scope)
     else:
         expansion = None
     from gsuid_core.ai_core.content_guard import wrap_untrusted
 
-    display_q = query.strip() or f"entity_kind={norm_kind}"
+    label_bits = [
+        b
+        for b in (
+            query.strip(),
+            f"entity_kind={norm_kind}" if norm_kind else "",
+            f"{norm_from}..{norm_to}" if has_date_range else "",
+            "index" if compact_index else "",
+        )
+        if b
+    ]
+    display_q = " ".join(label_bits) or "index"
     trusted = [h for h in page if h.kind is CogKind.OUTBOUND]
     others = [h for h in page if h.kind is not CogKind.OUTBOUND]
     trusted_block = render_cognition_block(display_q, trusted, header="出站（可信）") if trusted else ""
     hits_block = render_cognition_block(
-        display_q, others, hint_query=search_q or display_q, coverage_note=bool(search_q)
+        display_q,
+        others,
+        hint_query=search_q or display_q,
+        coverage_note=bool(search_q) and not compact_index,
     )
     card = render_expand_result(query, expansion) if expansion is not None else ""
     catalog = await _render_catalog(rows)
@@ -566,8 +683,13 @@ async def search_cognition(
         extra = f"，知识目录 {len(rows)} 节" if rows else ""
         seen[key] = f"找到 {len(page)} 条{extra}"
     if start > 0 and not page and not card:
-        return f"（{_NO_MORE}。换槽位词再搜，或据已有片段作答。）"
+        return (
+            f"（{_NO_MORE}。可换更聚焦的同语种关键词、改用 date_from/date_to 或 detail='index' 浏览，"
+            "或经 find_tools 调 search_turns 按原话词面直搜，或直接据已有片段作答。）"
+        )
     parts: list[str] = []
+    if reset_offset_note:
+        parts.append(reset_offset_note)
     if trusted_block:
         parts.append(trusted_block)
     if card:

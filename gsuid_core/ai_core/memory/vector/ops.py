@@ -31,7 +31,9 @@ from gsuid_core.ai_core.rag.qmodels import (
     MatchValue,
     PointStruct,
     FieldCondition,
+    HasIdCondition,
 )
+from gsuid_core.ai_core.memory.privacy import is_human_dialogue_line, is_assistant_dialogue_line
 
 _QDRANT_WRITE_ERRORS = (
     OSError,
@@ -163,35 +165,64 @@ def _scope_filter(scope_keys: str | list[str]) -> Optional[Filter]:
 
 
 EPISODE_VECTOR_CHUNK_CHARS: int = 700
-EPISODE_VECTOR_MAX_CHUNKS: int = 24
+EPISODE_VECTOR_MAX_CHUNKS: int = 48
+_EPISODE_HUMAN_CHUNK_CHARS: int = 500
 _EPISODE_OVERLAP_LINE_MAX: int = 260
 
 
-def _episode_chunk_point_id(episode_id: str, chunk_index: int) -> str:
+def episode_chunk_point_id(episode_id: str, chunk_index: int) -> str:
     """分块 0 复用 episode_id（兼容单点历史与向量拉取），其余分块用确定性 UUID5。"""
     if chunk_index <= 0:
         return episode_id
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"gscore:episode_chunk:{episode_id}:{chunk_index}"))
 
 
-def episode_chunk_point_ids(episode_id: str, content: str) -> list[str]:
+def episode_chunk_point_ids(episode_id: str, content: str, *, speaker_ids: Sequence[str] = ()) -> list[str]:
     """按当前切块规则返回一条 Episode 应写入的全部向量 point id。"""
-    return [_episode_chunk_point_id(episode_id, idx) for idx in range(len(split_episode_vector_chunks(content)))]
+    chunks = split_episode_vector_chunks(content, speaker_ids=speaker_ids)
+    return [episode_chunk_point_id(episode_id, idx) for idx in range(len(chunks))]
 
 
 def episode_vector_rewrite_ids(
     episodes: Sequence[tuple[str, str]],
     existing_chunk_totals: Mapping[str, int | None],
+    existing_roles: Mapping[str, str | None] | None = None,
+    speaker_ids_by_id: Mapping[str, Sequence[str]] | None = None,
+    role_chunks_by_id: Mapping[str, Sequence[tuple[str, str]]] | None = None,
 ) -> list[str]:
-    """按预期分块完整性判断需要重写的 Episode point id。"""
+    """按预期分块与角色完整性判断需要重写的 Episode point id。
+
+    纯人类单块存量片段已被 must_not=[speaker_role=='assistant'] 兼容，不强制重写；
+    多块片段缺有效 speaker_role 或纯助手单块缺 speaker_role=='assistant' 时判定需重写。
+    """
     rewrite: list[str] = []
     for episode_id, content in episodes:
-        expected_ids = episode_chunk_point_ids(episode_id, content)
-        expected_total = len(expected_ids)
+        if role_chunks_by_id is not None and episode_id in role_chunks_by_id:
+            role_chunks = list(role_chunks_by_id[episode_id])
+        else:
+            spks = (
+                speaker_ids_by_id[episode_id]
+                if (speaker_ids_by_id is not None and episode_id in speaker_ids_by_id)
+                else ()
+            )
+            role_chunks = split_episode_role_chunks(content, speaker_ids=spks)
+        expected_total = len(role_chunks)
+        expected_ids = [episode_chunk_point_id(episode_id, idx) for idx in range(expected_total)]
         if any(pid not in existing_chunk_totals for pid in expected_ids):
             rewrite.append(episode_id)
         elif existing_chunk_totals[episode_id] != expected_total:
             rewrite.append(episode_id)
+        elif existing_roles is not None:
+            if expected_total > 1:
+                if any(
+                    (existing_roles[pid] if pid in existing_roles else None) not in ("human", "assistant")
+                    for pid in expected_ids
+                ):
+                    rewrite.append(episode_id)
+            elif role_chunks[0][1] == "assistant":
+                cur_role = existing_roles[episode_id] if episode_id in existing_roles else None
+                if cur_role != "assistant":
+                    rewrite.append(episode_id)
     return rewrite
 
 
@@ -217,36 +248,27 @@ def _split_oversized_line(line: str, max_chars: int) -> list[str]:
     return out
 
 
-def split_episode_vector_chunks(
-    content: str,
+def _pack_units_to_chunks(
+    units: Sequence[str],
     *,
-    max_chars: int = EPISODE_VECTOR_CHUNK_CHARS,
-    max_chunks: int = EPISODE_VECTOR_MAX_CHUNKS,
+    max_chars: int,
+    max_chunks: int,
 ) -> list[str]:
-    """按话轮行界把长 Episode 切分为聚焦向量子块（短文本原样返回单块）。"""
-    text = (content or "").strip()
-    if not text or max_chars <= 0 or len(text) <= max_chars:
-        return [text] if text else [""]
-
-    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    units: list[str] = []
-    for ln in raw_lines:
-        if len(ln) <= max_chars:
-            units.append(ln)
-        else:
-            units.extend(_split_oversized_line(ln, max_chars))
-
+    """把同一角色的话轮单元打包为不超过 max_chars 与 max_chunks 的聚焦向量块。"""
+    if not units or max_chunks <= 0:
+        return []
     chunks: list[str] = []
     cur: list[str] = []
     cur_len = 0
     for unit in units:
+        if len(chunks) >= max_chunks:
+            break
         add_len = len(unit) + (1 if cur else 0)
-        if len(chunks) < max_chunks - 1 and cur and cur_len + add_len > max_chars:
+        if cur and cur_len + add_len > max_chars:
             chunks.append("\n".join(cur))
-            if len(chunks) >= max_chunks - 1:
-                cur = [unit]
-                cur_len = len(unit)
-                continue
+            if len(chunks) >= max_chunks:
+                cur = []
+                break
             prev_tail = cur[-1]
             if len(prev_tail) <= _EPISODE_OVERLAP_LINE_MAX and len(prev_tail) + 1 + len(unit) <= max_chars:
                 cur = [prev_tail, unit]
@@ -255,17 +277,93 @@ def split_episode_vector_chunks(
                 cur = [unit]
                 cur_len = len(unit)
         else:
-            if len(chunks) >= max_chunks - 1 and cur_len >= max_chars * 2:
-                break
             cur.append(unit)
             cur_len += add_len
-    if cur:
-        tail_text = "\n".join(cur)
-        if len(chunks) >= max_chunks - 1:
-            chunks.append(tail_text[: max_chars * 2])
+    if cur and len(chunks) < max_chunks:
+        chunks.append("\n".join(cur)[:max_chars])
+    return chunks
+
+
+def split_episode_role_chunks(
+    content: str,
+    *,
+    max_chars: int = EPISODE_VECTOR_CHUNK_CHARS,
+    max_chunks: int = EPISODE_VECTOR_MAX_CHUNKS,
+    speaker_ids: Sequence[str] = (),
+) -> list[tuple[str, str]]:
+    """按说话人角色（human / assistant）分离切块，避免助手长文稀释人类原话向量。"""
+    from gsuid_core.ai_core.memory.privacy import has_standard_speaker_header
+
+    text = (content or "").strip()
+    if not text:
+        return [("", "human")]
+    if max_chars <= 0:
+        role = "assistant" if is_assistant_dialogue_line(text) else "human"
+        return [(text, role)]
+
+    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    allow_legacy = not has_standard_speaker_header(raw_lines, speaker_ids=speaker_ids)
+    human_lines: list[str] = []
+    asst_lines: list[str] = []
+    cur_role = "human"
+    for ln in raw_lines:
+        if is_assistant_dialogue_line(ln):
+            cur_role = "assistant"
+        elif is_human_dialogue_line(ln, allow_legacy_role=allow_legacy, speaker_ids=speaker_ids):
+            cur_role = "human"
+        if cur_role == "assistant":
+            asst_lines.append(ln)
         else:
-            chunks.append(tail_text)
-    return chunks or [text]
+            human_lines.append(ln)
+
+    if not asst_lines and len(text) <= max_chars:
+        return [(text, "human")]
+    if not human_lines and len(text) <= max_chars:
+        return [(text, "assistant")]
+
+    cap = max(1, max_chunks)
+    human_max_chars = min(max_chars, _EPISODE_HUMAN_CHUNK_CHARS) if asst_lines else max_chars
+    human_units: list[str] = []
+    for ln in human_lines:
+        if len(ln) <= human_max_chars:
+            human_units.append(ln)
+        else:
+            human_units.extend(_split_oversized_line(ln, human_max_chars))
+    asst_units: list[str] = []
+    for ln in asst_lines:
+        if len(ln) <= max_chars:
+            asst_units.append(ln)
+        else:
+            asst_units.extend(_split_oversized_line(ln, max_chars))
+
+    # 人类话轮优先占块预算，确保长会话尾部人类发言不被助手长文挤出索引上限。
+    if human_units and asst_units:
+        human_cap = max(1, (cap * 2) // 3)
+        h_chunks = _pack_units_to_chunks(human_units, max_chars=human_max_chars, max_chunks=human_cap)
+        a_cap = max(0, cap - len(h_chunks))
+        a_chunks = _pack_units_to_chunks(asst_units, max_chars=max_chars, max_chunks=a_cap)
+        out = [(c, "human") for c in h_chunks] + [(c, "assistant") for c in a_chunks]
+    elif human_units:
+        out = [(c, "human") for c in _pack_units_to_chunks(human_units, max_chars=human_max_chars, max_chunks=cap)]
+    else:
+        out = [(c, "assistant") for c in _pack_units_to_chunks(asst_units, max_chars=max_chars, max_chunks=cap)]
+    return out or [(text[:max_chars], "human")]
+
+
+def split_episode_vector_chunks(
+    content: str,
+    *,
+    max_chars: int = EPISODE_VECTOR_CHUNK_CHARS,
+    max_chunks: int = EPISODE_VECTOR_MAX_CHUNKS,
+    speaker_ids: Sequence[str] = (),
+) -> list[str]:
+    """按话轮角色与行界把长 Episode 切分为聚焦向量子块（短单角色文本原样返回单块）。"""
+    return [
+        txt
+        for txt, _ in split_episode_role_chunks(
+            content, max_chars=max_chars, max_chunks=max_chunks, speaker_ids=speaker_ids
+        )
+    ]
 
 
 def _expand_episode_chunks(episodes_data: Sequence[Mapping[str, object]]) -> list[tuple[str, str, dict[str, object]]]:
@@ -274,11 +372,19 @@ def _expand_episode_chunks(episodes_data: Sequence[Mapping[str, object]]) -> lis
     for d in episodes_data:
         ep_id = str(d["episode_id"])
         content = str(d["content"])
-        chunks = split_episode_vector_chunks(content)
-        total = len(chunks)
-        for idx, chunk_text in enumerate(chunks):
-            pid = _episode_chunk_point_id(ep_id, idx)
-            payload = _episode_payload(d, content_override=chunk_text, chunk_index=idx, chunk_total=total)
+        raw_spks = d["speaker_ids"] if "speaker_ids" in d and isinstance(d["speaker_ids"], list) else []
+        spks = [str(s) for s in raw_spks if s is not None]
+        role_chunks = split_episode_role_chunks(content, speaker_ids=spks)
+        total = len(role_chunks)
+        for idx, (chunk_text, speaker_role) in enumerate(role_chunks):
+            pid = episode_chunk_point_id(ep_id, idx)
+            payload = _episode_payload(
+                d,
+                content_override=chunk_text,
+                chunk_index=idx,
+                chunk_total=total,
+                speaker_role=speaker_role,
+            )
             expanded.append((pid, chunk_text, payload))
     return expanded
 
@@ -302,6 +408,32 @@ async def _build_episode_points(episodes_data: Sequence[Mapping[str, object]]) -
             )
         )
     return points
+
+
+async def _purge_stale_episode_chunks_locked(points: Sequence[PointStruct]) -> None:
+    """覆写后按批清理本批 episode_id 下不再属于新分块集的旧子块，防孤儿块污染检索。"""
+    from gsuid_core.ai_core.rag.base import client
+
+    if client is None or not points:
+        return
+    keep_by_ep: dict[str, list[str]] = {}
+    for pt in points:
+        pl = pt.payload if isinstance(pt.payload, dict) else {}
+        ep_id_raw = pl["episode_id"] if "episode_id" in pl else ""
+        ep_id = ep_id_raw if isinstance(ep_id_raw, str) and ep_id_raw else ""
+        if ep_id:
+            keep_by_ep.setdefault(ep_id, []).append(str(pt.id))
+    ep_ids = list(keep_by_ep.keys())
+    for start in range(0, len(ep_ids), 64):
+        batch_ep_ids = ep_ids[start : start + 64]
+        batch_keep_ids = list(dict.fromkeys(pid for eid in batch_ep_ids for pid in keep_by_ep[eid]))
+        await client.delete(
+            collection_name=MEMORY_EPISODES_COLLECTION,
+            points_selector=Filter(
+                must=[FieldCondition(key="episode_id", match=MatchAny(any=batch_ep_ids))],
+                must_not=[HasIdCondition(has_id=batch_keep_ids)],
+            ),
+        )
 
 
 async def upsert_episode_vector(
@@ -337,10 +469,11 @@ async def upsert_episode_vector(
     if not points:
         return
 
-    # 2. 锁内写入 Qdrant
+    # 2. 锁内写入 Qdrant 并清理旧子块（先写后删，避免检索出现可见空窗）
     async with _QDRANT_LOCKS[MEMORY_EPISODES_COLLECTION]:
         try:
             await _upsert_locked(MEMORY_EPISODES_COLLECTION, points)
+            await _purge_stale_episode_chunks_locked(points)
         except Exception as e:
             logger.error(t("log.memory.qdrant_write_episode", e=e))
 
@@ -359,6 +492,7 @@ async def upsert_episode_vectors_batch(episodes_data: Sequence[Mapping[str, obje
     async with _QDRANT_LOCKS[MEMORY_EPISODES_COLLECTION]:
         try:
             await _upsert_locked(MEMORY_EPISODES_COLLECTION, points)
+            await _purge_stale_episode_chunks_locked(points)
         except Exception as e:
             logger.error(t("log.memory.qdrant_batch_write_episode", e=e))
             raise
@@ -370,12 +504,14 @@ def _episode_payload(
     content_override: str | None = None,
     chunk_index: int = 0,
     chunk_total: int = 1,
+    speaker_role: str = "human",
 ) -> dict[str, object]:
     speakers = d["speaker_ids"] if "speaker_ids" in d and isinstance(d["speaker_ids"], list) else []
     payload: dict[str, object] = {
         "episode_id": str(d["episode_id"]),
         "chunk_index": chunk_index,
         "chunk_total": chunk_total,
+        "speaker_role": speaker_role,
         "content": content_override if content_override is not None else d["content"],
         "scope_key": d["scope_key"],
         "valid_at_ts": d["valid_at_ts"],
@@ -860,32 +996,68 @@ async def _hybrid_search_episodes(
     session_ids: Optional[list[str]] = None,
     speaker_id: str | None = None,
 ) -> list["Episode"]:
-    """搜索 Episode"""
+    """搜索 Episode：并行执行人类话轮子块路与全角色路，兼顾人类事实抗稀释与助手回复召回。"""
     extra_must: list[Condition] = []
     if speaker_id:
         extra_must.append(FieldCondition(key="speaker_ids", match=MatchValue(value=speaker_id)))
-    # 多子块索引时过采样后按父 episode_id 去重，保证不同片段不被同一长片段的多块挤出。
     fetch_k = max(top_k * 2, top_k + 8)
-    results = await _hybrid_search_impl(
-        MEMORY_EPISODES_COLLECTION,
-        query,
-        scope_keys,
-        fetch_k,
-        score_threshold=score_threshold,
-        ts_range=ts_range,
-        session_ids=session_ids,
-        extra_must=extra_must or None,
+    # 用 must_not 排除 assistant 块而非强匹配 human，确保未回填 speaker_role 的存量老库零漏召回。
+    human_must_not: list[Condition] = [FieldCondition(key="speaker_role", match=MatchValue(value="assistant"))]
+    human_results, any_results = await asyncio.gather(
+        _hybrid_search_impl(
+            MEMORY_EPISODES_COLLECTION,
+            query,
+            scope_keys,
+            fetch_k,
+            score_threshold=score_threshold,
+            ts_range=ts_range,
+            session_ids=session_ids,
+            extra_must=extra_must or None,
+            extra_must_not=human_must_not,
+        ),
+        _hybrid_search_impl(
+            MEMORY_EPISODES_COLLECTION,
+            query,
+            scope_keys,
+            max(8, top_k),
+            score_threshold=score_threshold,
+            ts_range=ts_range,
+            session_ids=session_ids,
+            extra_must=extra_must or None,
+        ),
     )
+    # 同一 episode 命中多块时：若均属 human 块，保留最高分 2 块按 chunk_index 拼回，防同段后半更新被去重吞掉；
+    # human 与 assistant 冲突时优先 human（除非 assistant 显著更高分，如追问助手原话）。
+    by_ep: dict[str, tuple[float, str, dict[str, object]]] = {}
+    human_chunks_by_ep: dict[str, list[tuple[float, int, str]]] = {}
+    for src_list in (human_results, any_results):
+        for r in src_list:
+            raw_parent = r["episode_id"] if "episode_id" in r else None
+            ep_id = str(raw_parent).strip() if isinstance(raw_parent, str) and raw_parent.strip() else str(r["id"])
+            raw_role = r["speaker_role"] if "speaker_role" in r and isinstance(r["speaker_role"], str) else ""
+            raw_text = r["content"] if "content" in r and isinstance(r["content"], str) else ""
+            role = (
+                raw_role
+                if raw_role in ("human", "assistant")
+                else ("assistant" if is_assistant_dialogue_line(raw_text) else "human")
+            )
+            sc = float(r["score"]) if "score" in r and isinstance(r["score"], (int, float)) else 0.0
+            eff_sc = sc * (1.15 if role == "human" else 1.0)
+            if role == "human" and raw_text:
+                cidx = r["chunk_index"] if "chunk_index" in r and isinstance(r["chunk_index"], int) else 0
+                bucket = human_chunks_by_ep.setdefault(ep_id, [])
+                if not any(existing_idx == cidx for _, existing_idx, _ in bucket):
+                    bucket.append((eff_sc, cidx, raw_text))
+            if ep_id not in by_ep or eff_sc > by_ep[ep_id][0]:
+                by_ep[ep_id] = (eff_sc, role, r)
+
+    ranked_rows = sorted(by_ep.values(), key=lambda item: item[0], reverse=True)
     episodes: list["Episode"] = []
-    seen_ep_ids: set[str] = set()
     need_head: list[tuple[int, str]] = []
-    for r in results:
+    joined_segments: dict[int, tuple[tuple[str, float], tuple[str, float]]] = {}
+    for _eff, role, r in ranked_rows:
         raw_parent = r["episode_id"] if "episode_id" in r else None
         ep_id = str(raw_parent).strip() if isinstance(raw_parent, str) and raw_parent.strip() else str(r["id"])
-        if ep_id in seen_ep_ids:
-            continue
-        seen_ep_ids.add(ep_id)
-        # valid_at_ts 是存储的时间戳，需要转换为字符串格式
         valid_at_ts = r["valid_at_ts"] if "valid_at_ts" in r else None
         if isinstance(valid_at_ts, (int, float)):
             from datetime import datetime, timezone
@@ -893,19 +1065,36 @@ async def _hybrid_search_episodes(
             valid_at_str = datetime.fromtimestamp(float(valid_at_ts), tz=timezone.utc).isoformat()
         else:
             valid_at_str = ""
+        merged_content = r["content"] if "content" in r and isinstance(r["content"], str) else ""
+        has_chunk0 = (r["chunk_index"] if "chunk_index" in r and isinstance(r["chunk_index"], int) else 0) == 0
+        seg_pair: tuple[tuple[str, float], tuple[str, float]] | None = None
+        if role == "human" and ep_id in human_chunks_by_ep and len(human_chunks_by_ep[ep_id]) > 1:
+            top2 = sorted(human_chunks_by_ep[ep_id], key=lambda item: item[0], reverse=True)[:2]
+            top2.sort(key=lambda item: item[1])
+            sep = "\n…\n" if (top2[1][1] - top2[0][1]) > 1 else "\n"
+            t0, t1 = top2[0][2].strip(), top2[1][2].strip()
+            joined = sep.join(txt for txt in (t0, t1) if txt)
+            if len(joined) <= 1000:
+                merged_content = joined
+                has_chunk0 = any(cidx == 0 for _, cidx, _ in top2)
+                if t0 and t1:
+                    seg_pair = ((t0, top2[0][0]), (t1, top2[1][0]))
         ep: Episode = {
             "id": ep_id,
-            "content": r["content"] if "content" in r and isinstance(r["content"], str) else "",
+            "content": merged_content,
             "valid_at": valid_at_str,
             "scope_key": r["scope_key"] if "scope_key" in r and isinstance(r["scope_key"], str) else "",
             "embedding": [],
+            "speaker_role": role,
         }
         raw_total = r["chunk_total"] if "chunk_total" in r else None
         if isinstance(raw_total, int) and raw_total > 1:
             ep["is_chunk"] = True
         raw_chunk_idx = r["chunk_index"] if "chunk_index" in r else None
-        if isinstance(raw_chunk_idx, int) and raw_chunk_idx > 0 and ep_id:
+        if isinstance(raw_chunk_idx, int) and raw_chunk_idx > 0 and not has_chunk0 and ep_id:
             need_head.append((len(episodes), ep_id))
+            if seg_pair is not None:
+                joined_segments[len(episodes)] = seg_pair
         raw_score = r["score"] if "score" in r else None
         if isinstance(raw_score, (int, float)):
             ep["score"] = float(raw_score)
@@ -925,16 +1114,37 @@ async def _hybrid_search_episodes(
         if len(episodes) >= top_k:
             break
     if need_head:
-        await _attach_chunk_opening_context(episodes, need_head)
+        await _attach_chunk_opening_context(episodes, need_head, joined_segments=joined_segments or None)
     return episodes
 
 
-_CHUNK_HEAD_ANCHOR_CHARS = 240
+_CHUNK_HEAD_ANCHOR_CHARS = 280
+_CHUNK_WITH_HEAD_MAX_CHARS = 760
+
+
+def _trim_joined_body_preserving_best(
+    seg_pair: tuple[tuple[str, float], tuple[str, float]],
+    budget: int,
+) -> str:
+    """双块拼回超预算时优先保全高分块，再把剩余预算留给另一块，防后段更新被截掉。"""
+    (t0, s0), (t1, s1) = seg_pair
+    sep = "\n…\n"
+    usable = max(240, budget - len(sep))
+    half = usable // 2
+    if s1 >= s0:
+        cap1 = min(len(t1), max(half, usable - min(len(t0), half)))
+        cap0 = max(60, usable - cap1)
+    else:
+        cap0 = min(len(t0), max(half, usable - min(len(t1), half)))
+        cap1 = max(60, usable - cap0)
+    return f"{t0[:cap0].rstrip()}{sep}{t1[:cap1].rstrip()}"
 
 
 async def _attach_chunk_opening_context(
     episodes: list["Episode"],
     need_head: Sequence[tuple[int, str]],
+    *,
+    joined_segments: Mapping[int, tuple[tuple[str, float], tuple[str, float]]] | None = None,
 ) -> None:
     """命中非首子块时批量取回 chunk 0 开场锚点，避免后段助手长文遮蔽开头用户前提。"""
     from gsuid_core.ai_core.rag.base import client
@@ -954,27 +1164,46 @@ async def _attach_chunk_opening_context(
     except _QDRANT_WRITE_ERRORS as e:
         logger.warning(t("log.memory.qdrant_retrieve_hot_episode_fail", e=e))
         return
-    head_by_id: dict[str, str] = {}
+    head_by_id: dict[str, tuple[str, str]] = {}
     for rec in records:
         if rec.payload is None:
             continue
         raw = rec.payload["content"] if "content" in rec.payload else ""
         if isinstance(raw, str) and raw.strip():
-            head_by_id[str(rec.id)] = raw.strip()
+            raw_role = rec.payload["speaker_role"] if "speaker_role" in rec.payload else ""
+            head_role = (
+                raw_role
+                if isinstance(raw_role, str) and raw_role in ("human", "assistant")
+                else ("assistant" if is_assistant_dialogue_line(raw) else "human")
+            )
+            head_by_id[str(rec.id)] = (raw.strip(), head_role)
     if not head_by_id:
         return
     for idx, ep_id in need_head:
         if ep_id not in head_by_id:
             continue
-        head_full = head_by_id[ep_id]
-        body = episodes[idx]["content"] or ""
+        head_full, head_role = head_by_id[ep_id]
+        ep_item = episodes[idx]
+        ep_role = ep_item["speaker_role"] if "speaker_role" in ep_item else "human"
+        # 纯助手多块命中只保留匹配段，避免用无关联助手开场稀释正文。
+        if ep_role == "assistant" and head_role == "assistant":
+            continue
+        body = ep_item["content"] or ""
         first_line = head_full.splitlines()[0].strip() if head_full else ""
         head_snippet = (
             first_line[:_CHUNK_HEAD_ANCHOR_CHARS] if len(first_line) >= 40 else head_full[:_CHUNK_HEAD_ANCHOR_CHARS]
         ).strip()
         if not head_snippet or head_snippet[:48] in body:
             continue
-        episodes[idx]["content"] = f"{head_snippet}\n…\n{body}" if body else head_snippet
+        if len(body) + len(head_snippet) > _CHUNK_WITH_HEAD_MAX_CHARS:
+            body_budget = max(240, _CHUNK_WITH_HEAD_MAX_CHARS - len(head_snippet))
+            if joined_segments is not None and idx in joined_segments:
+                body = _trim_joined_body_preserving_best(joined_segments[idx], body_budget)
+            else:
+                body = body[:body_budget].rstrip()
+        ep_item["content"] = f"{head_snippet}\n…\n{body}" if body else head_snippet
+        if ep_role == "assistant" and head_role == "human":
+            ep_item["speaker_role"] = "human"
 
 
 def _r_str(data: Mapping[str, object], key: str) -> str:
@@ -1191,6 +1420,7 @@ async def _hybrid_search_impl(
     session_ids: Optional[list[str]] = None,
     extra_must: Sequence[Condition] | None = None,
     extra_should: Sequence[Condition] | None = None,
+    extra_must_not: Sequence[Condition] | None = None,
 ) -> list[dict[str, object]]:
     """Qdrant Hybrid Search 实现：Dense + Sparse(BM25) 原生 RRF 融合
 
@@ -1222,12 +1452,13 @@ async def _hybrid_search_impl(
     if extra_must:
         extra_conds.extend(extra_must)
     should_conds: list[Condition] | None = list(extra_should) if extra_should else None
-    if extra_conds or should_conds:
+    must_not_conds: list[Condition] | None = list(extra_must_not) if extra_must_not else None
+    if extra_conds or should_conds or must_not_conds:
         must: list[Condition] = []
         if scope_filter is not None and scope_filter.must is not None:
             must.extend(scope_filter.must)
         must.extend(extra_conds)
-        scope_filter = Filter(must=must or None, should=should_conds)
+        scope_filter = Filter(must=must or None, should=should_conds, must_not=must_not_conds)
 
     # 混合 RRF 时顺带取回 dense 向量以还原并校准余弦分，避免 RRF 名次分与静态模型刻度污染相关度门。
     use_pure_dense = query_sparse is None

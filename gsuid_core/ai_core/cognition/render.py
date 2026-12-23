@@ -93,7 +93,7 @@ def _coverage_note(query: str, shown_lines: List[str]) -> str:
     listed = "、".join(missed[:6])
     return (
         f"（你问的 {len(toks)} 个词里有 {len(missed)} 个没出现在上面这些内容里：{listed}；"
-        f"换个说法、或直接拿这些词再搜一次，更可能捞到你真正要找的。）"
+        f"换个说法、或直接拿这些词再搜一次，更可能捞到你真正要找的；若复查后仍无对应记录，请直接说明缺记录，切勿用相近项替代作答。）"
     )
 
 
@@ -145,6 +145,8 @@ def render_cognition_block(
             weak_n += 1
     if weak_n:
         lines.append(f"（另有 {weak_n} 条弱相关，未展开。）")
+    if not has_any_strong and shown > 0:
+        lines.append("（注意：以上仅为低相关度弱匹配，不一定包含目标信息；若未找到确切记录请如实说明，切勿张冠李戴。）")
     if has_episode_handle:
         lines.append(
             "（长片段预览含 … 且带 episode: 句柄时，若需完整列表、数值或原话细节，请调 read_handle 展开全文。）"

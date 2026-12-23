@@ -83,14 +83,14 @@ def _get_subagent_semaphore() -> asyncio.Semaphore:
     return _subagent_semaphore
 
 
-# create_subagent(agent_profile=...) 转 Kanban：生产立刻 deferred 回灌，不占会话锁。
-# create_by 为 TEST 时同步等待，因为该入口等不到回灌。
+# create_subagent(agent_profile=...) 转 Kanban：默认立刻 deferred 回灌，不占会话锁。
+# 仅 create_by=="TEST" 或显式 sync_delegation=True（无异步回灌通道的同步 HTTP 入口）时等待终态。
 _KANBAN_TEST_WAIT_TIMEOUT_SEC = 90.0
 
 
-def _kanban_wait_sec(parent_create_by: str) -> float:
-    """生产派完即走，由执行体回灌；create_by 为 TEST 时同步等到终态。"""
-    if parent_create_by == "TEST":
+def _kanban_wait_sec(parent_create_by: str, *, sync_delegation: bool = False) -> float:
+    """默认派完即走由执行体回灌；TEST 或显式 sync_delegation=True 时同步等到终态。"""
+    if parent_create_by == "TEST" or sync_delegation:
         return _KANBAN_TEST_WAIT_TIMEOUT_SEC
     return 0.0
 
@@ -402,7 +402,8 @@ async def _dispatch_via_kanban(
     caller_uid = str(ctx.deps.ev.user_id) if ctx.deps.ev is not None and ctx.deps.ev.user_id else ""
     _raw_cb = extra["parent_create_by"] if "parent_create_by" in extra else ""
     parent_cb = _raw_cb if isinstance(_raw_cb, str) else ""
-    wait_sec = _kanban_wait_sec(parent_cb)
+    sync_delegation = "sync_delegation" in extra and extra["sync_delegation"] is True
+    wait_sec = _kanban_wait_sec(parent_cb, sync_delegation=sync_delegation)
     handle = delegation_handle(root.id)
     if wait_sec <= 0:
         note_async_dispatch_user(extra, caller_uid)
@@ -416,6 +417,11 @@ async def _dispatch_via_kanban(
         return f"⚠️ Kanban 任务记录消失（task_id={root.id}）；可能被并发删除，请到 webconsole 看任务列表。"
     final = await AIAgentTask.get_by_id(root.id)
     if final is None or final.status not in ("completed", "failed", "cancelled", "waiting_approval"):
+        if sync_delegation:
+            return (
+                f"⚠️ 委派的 {pid} 在 {int(wait_sec)}s 内未完成，当前为同步返回会话且无后续异步回灌通道。"
+                "严禁让用户「稍等」或承诺稍后补发；请直接基于已有材料作答或如实说明此刻查不到。"
+            )
         note_async_dispatch_user(extra, caller_uid)
         return format_deferred_subagent_ack(
             ordinal=root.ordinal,

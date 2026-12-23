@@ -77,6 +77,7 @@ class RunOnceHost(Protocol):
     _last_assembled_domains: set[str]
     _outbound_stream: bool
     _stats_chat_type: str
+    _sync_delegation: bool
     _disable_direct_image_in_run: bool
 
     # ── GsCoreAIAgent 实现 ──

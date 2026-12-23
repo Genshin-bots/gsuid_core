@@ -991,15 +991,13 @@ async def expand_lexical_recall(
     spread_q = ""
     if orderish or need_spread:
         spread_q = search_q or body
-    # 点查不得被主题扩散/事实清单重排：FTS/向量命中的证据句必须留在头部。
+    # 精排与块锚定种子始终保留在头部，spread 仅追加未命中的新片段，防覆盖重排元数据。
     if spread_q:
         spread = await spread_topic_episodes(spread_q, user_id=user_id, group_id=group_id)
         if spread:
-            if memory_intent == "point_latest" and not (count_q or sum_q or orderish):
-                merged = merge_episode_lists(merged, spread, prefer_extras=False, limit=max(limit, 96))
-            else:
-                merged = merge_episode_lists(spread, merged, prefer_extras=False, limit=max(limit, 96))
+            merged = merge_episode_lists(merged, spread, prefer_extras=False, limit=max(limit, 96))
         assist = await _assistant_topic_hits(spread_q, user_id=user_id, group_id=group_id)
+        existing_merged_ids = {ep["id"] for ep in merged if "id" in ep}
         seeded = await expand_topic_session_turns(
             [*merged, *assist],
             spread_q,
@@ -1009,11 +1007,11 @@ async def expand_lexical_recall(
             named_only=True,
             extra_cap=20,
         )
-        # 长回复默认只当邻句种子。全历程摘要保留关键助手句。
+        # 长回复默认只当邻句种子，但不得反删本已在 merged 中的混合人类片段。
         if memory_intent == "broad_summary":
             merged = merge_episode_lists(assist, seeded, prefer_extras=True, limit=max(limit, 96))
         else:
-            drop = {ep["id"] for ep in assist if "id" in ep}
+            drop = {ep["id"] for ep in assist if "id" in ep and ep["id"] not in existing_merged_ids}
             merged = [ep for ep in seeded if "id" not in ep or ep["id"] not in drop]
         sheet = await build_fact_sweep(
             spread_q,
