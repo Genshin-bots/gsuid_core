@@ -2116,8 +2116,19 @@ def _check_tinyfish_opt_in_routing_key_pool_and_wizard(monkeypatch: pytest.Monke
     monkeypatch.setattr(tinyfish_config.get_config("timeout"), "data", 1)
     replies.append(httpx2.Response(200, json=body))
     assert len(asyncio.run(tinyfish_search(query))) == 3
-    replies.append(httpx2.Response(200, json={"results": [{"url": "https://f.example.test/", "date": "Jan 01, 2999"}]}))
-    assert asyncio.run(tinyfish_search(query))[0]["published_date"] == ""
+    replies.append(
+        httpx2.Response(
+            200,
+            json={
+                "results": [
+                    {"url": "https://f.example.test/", "date": "Jan 01, 2999"},
+                    {"url": "https://g.example.test/", "date": "July 8, 2026"},
+                    {"url": "https://h.example.test/", "date": "Feb 30, 2026"},
+                ]
+            },
+        )
+    )
+    assert [r["published_date"] for r in asyncio.run(tinyfish_search(query))] == ["", "2026-07-08", ""]
     assert client_opts[-1] == (httpx2.Timeout(5.0), False)
     monkeypatch.setattr(tinyfish_config.get_config("timeout"), "data", 999)
     replies.append(httpx2.Response(200, json={"results": [{"url": f"https://r{i}.example.test/"} for i in range(12)]}))

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import re
 import random
-from datetime import datetime
 from urllib.parse import urlsplit
 
 import httpx2
@@ -62,7 +61,9 @@ def tinyfish_api_key_pool() -> list[str]:
 
 def tinyfish_api_key_state() -> tuple[int, int]:
     """返回（填写的 Key 数，可用 Key 数），供配置向导区分未配置、无效与部分被忽略。"""
-    return len(dict.fromkeys(k.strip() for k in _raw_keys())), len(tinyfish_api_key_pool())
+    unique = list(dict.fromkeys(k.strip() for k in _raw_keys()))
+    usable = sum(1 for k in unique if _KEY_RE.fullmatch(k))
+    return len(unique), usable
 
 
 def tinyfish_search_configured() -> bool:
@@ -116,18 +117,6 @@ def _is_source_url(url: str) -> bool:
         return False
 
 
-def _published(raw: object) -> str:
-    """接口日期可能是 ISO，也可能是「Jul 28, 2026」这类文本。"""
-    iso = normalize_published_date(raw)
-    if iso or not isinstance(raw, str):
-        return iso
-    try:
-        parsed = datetime.strptime(raw.strip(), "%b %d, %Y")
-    except ValueError:
-        return ""
-    return parsed.strftime("%Y-%m-%d") if 1990 <= parsed.year <= 2100 else ""
-
-
 def _parse_results(payload: object, max_results: int) -> list[dict[str, str | float]]:
     root = _as_str_dict(payload)
     if root is None or "results" not in root or not isinstance(root["results"], list):
@@ -147,7 +136,7 @@ def _parse_results(payload: object, max_results: int) -> list[dict[str, str | fl
                 "title": _str_field(item, "title").strip()[:_MAX_TITLE_CHARS],
                 "url": url,
                 "content": _str_field(item, "snippet").strip()[:_MAX_SNIPPET_CHARS],
-                "published_date": _published(item["date"]) if "date" in item else "",
+                "published_date": normalize_published_date(item["date"]) if "date" in item else "",
                 "score": 0.0,
             }
         )
