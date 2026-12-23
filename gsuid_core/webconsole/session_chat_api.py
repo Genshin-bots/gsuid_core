@@ -15,14 +15,18 @@
 from __future__ import annotations
 
 import json
+import base64
 import asyncio
 from typing import Any, Set, Dict, List, Tuple, Optional, Sequence, TypedDict
+from urllib.parse import urljoin
 
+import httpx2
 from fastapi import Body, File, Form, Query, Depends, WebSocket, UploadFile, WebSocketDisconnect
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gsuid_core.bot import RecallCapabilityState, _Bot
-from gsuid_core.models import Event
+from gsuid_core.models import Event, Message
 from gsuid_core.message_history import segments_preview, get_history_manager
 from gsuid_core.webconsole.app_app import app
 from gsuid_core.webconsole.web_api import require_auth, livechat_ws_authorized
@@ -440,20 +444,57 @@ async def _session_item(
     return item
 
 
-def _parse_bot_filter(raw: str) -> str:
-    """取筛选的 Bot 号；空串表示不筛。"""
-    return (raw or "").strip()
+_SessionParsed = Tuple[str, str, str, Optional[str], str]
+_RESOURCE_PATH_PREFIX = "/api/history/resource/"
+_REPEAT_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+_REPEAT_IMAGE_MAX_REDIRECTS = 5
+
+
+def _bot_key(parsed: _SessionParsed) -> str:
+    ws_bot_id, _bot_id, bot_self_id, _group_id, _user_id = parsed
+    return f"{ws_bot_id}:{bot_self_id}"
+
+
+def _build_bot_options(headers: Sequence[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """从过滤前表头聚合全量 Bot 下拉项；同号跨 WS 连接时附连接名消歧。"""
+    entries: Dict[str, Tuple[str, str]] = {}
+    label_counts: Dict[str, int] = {}
+    for item in headers:
+        parsed_raw = item["parsed"]
+        if not isinstance(parsed_raw, tuple) or len(parsed_raw) != 5:
+            continue
+        ws_bot_id = str(parsed_raw[0] or "")
+        bot_id = str(parsed_raw[1] or "")
+        bot_self_id = str(parsed_raw[2] or "")
+        label = bot_self_id or bot_id
+        if not label:
+            continue
+        key = f"{ws_bot_id}:{bot_self_id}"
+        if key in entries:
+            continue
+        entries[key] = (label, ws_bot_id)
+        label_counts[label] = label_counts[label] + 1 if label in label_counts else 1
+    options: List[Dict[str, str]] = []
+    for key, (label, ws_bot_id) in entries.items():
+        display = f"{label} ({ws_bot_id})" if label_counts[label] > 1 and ws_bot_id else label
+        options.append({"value": key, "label": display})
+    options.sort(key=lambda option: (option["label"], option["value"]))
+    return options
 
 
 def _match_session_filter(
-    parsed: Tuple[str, str, str, Optional[str], str],
+    parsed: _SessionParsed,
     bot: str = "",
     chat_type: str = "",
 ) -> bool:
-    """会话是否符合 Bot / 群私聊过滤条件。"""
+    """会话是否符合 Bot / 群私聊过滤条件；无冒号时兼容按 bot_self_id/bot_id 匹配。"""
     _ws_bot_id, bot_id, bot_self_id, group_id, _user_id = parsed
-    if bot and bot != (bot_self_id or bot_id):
-        return False
+    if bot:
+        if ":" in bot:
+            if _bot_key(parsed) != bot:
+                return False
+        elif bot != (bot_self_id or bot_id):
+            return False
     if chat_type == "group" and not group_id:
         return False
     if chat_type == "private" and group_id:
@@ -624,9 +665,9 @@ async def list_chat_sessions(
     ``ids`` 是逗号分隔的会话号：只回这几个会话、不分页。给前端「新会话第一句话」
     用 —— 那时只需要往列表里插一项，不必把已经翻过的页整份重拉。
 
-    ``bot`` 传 Bot 号，``type`` 是 ``group`` / ``private``：
-    过滤在排序分页之前做，切换 Bot 或群/私聊时直接拿到该范围的第一页与总数。
-    响应里的 ``bots`` 是全部出现过的 Bot 选项，供前端下拉使用。
+    ``bot`` 传 ``{WS_BOT_ID}:{bot_self_id}``（或仅传 Bot 号兼容），``type`` 是
+    ``group`` / ``private``：过滤在排序分页之前做，切换时直接拿到该范围的第一页与总数。
+    响应里的 ``bots`` 仅在首页（``cursor`` 与 ``ids`` 均为空）返回全量 Bot 选项。
     """
     try:
         capped = max(1, min(int(limit or _SESSION_PAGE_DEFAULT), _SESSION_LIMIT_MAX))
@@ -635,24 +676,16 @@ async def list_chat_sessions(
         # 全局黑名单一次取全，别在循环里反复读配置
         blacklist = set(_blacklist_ids())
         wanted = {item for item in ids.split(",") if item}
-        bot_filter = _parse_bot_filter(bot)
-        type_filter = chat_type if chat_type in ("group", "private") else ""
+        bot_filter = bot.strip()
+        type_filter = chat_type.strip()
+        if type_filter and type_filter not in ("group", "private"):
+            return _fail("type 仅支持 group 或 private")
         # 只构造这几个会话，别为了一项去扫全表；空集合传 None 表示「不筛」
         all_headers = await _session_headers(prefs, wanted or None)
-        bot_options: List[Dict[str, str]] = []
-        if not wanted:
-            # Bot 下拉要列全所有出现过的号：从过滤前的元数据聚合，只给 value/label
-            seen_bots: Set[str] = set()
-            for item in all_headers:
-                parsed = item["parsed"]
-                bot_no = str(parsed[2] or "") or str(parsed[1] or "")
-                if bot_no and bot_no not in seen_bots:
-                    seen_bots.add(bot_no)
-                    bot_options.append({"value": bot_no, "label": bot_no})
-            bot_options.sort(key=lambda option: (option["label"], option["value"]))
+        bot_options = _build_bot_options(all_headers) if (not wanted and after is None) else []
         headers = (
             all_headers
-            if not bot_filter and not type_filter
+            if (wanted or (not bot_filter and not type_filter))
             else [item for item in all_headers if _match_session_filter(item["parsed"], bot_filter, type_filter)]
         )
         # 置顶优先，其次按最后一条消息时间倒序；会话号兜底，让游标比较是全序
@@ -893,6 +926,256 @@ def _card_segments(raw: str) -> List[Any]:
     return MessageSegment.card(content, card_type)
 
 
+def _require_active_bot(ev: Event) -> Tuple[Optional[_Bot], str]:
+    from gsuid_core.gss import gss
+
+    target_id = ev.group_id if ev.group_id else ev.user_id
+    if not target_id:
+        return None, "session_id 中缺少有效的发送目标"
+    ws_bot_id = str(ev.WS_BOT_ID or "")
+    if not gss.active_bot:
+        return None, "当前没有任何已连接的 Bot"
+    ws_bot = gss.active_bot.get(ws_bot_id)
+    if ws_bot is None:
+        return None, f"Bot WS '{ws_bot_id}' 当前未连接，无法发送消息"
+    return ws_bot, ""
+
+
+async def _dispatch_chat_send(
+    session_id: str,
+    ev: Event,
+    ws_bot: _Bot,
+    segments: List[Any],
+) -> Dict[str, Any]:
+    from gsuid_core.bot import Bot
+
+    try:
+        # 旧的空 bot_self_id 会话并到真实会话，避免发完出现两个 session
+        get_history_manager().merge_session(
+            _event_of(str(ev.WS_BOT_ID or ""), ev.bot_id, "", ev.group_id, ev.user_id),
+            ev,
+        )
+        receipts = await Bot(ws_bot, ev).send(segments, wait_recall=True)
+        error = _send_error(receipts, ws_bot)
+        if error:
+            return _fail(f"发送消息失败: {error}")
+        return _ok({"session_id": session_id, "segments": len(segments)})
+    except Exception as e:
+        return _fail(f"发送消息失败: {e}")
+
+
+class RepeatChatMessageBody(BaseModel):
+    key: str = ""
+    msg_id: str = ""
+    timestamp: float = 0.0
+    role: str = ""
+    content: str = ""
+
+
+def _decode_b64_image(raw_b64: str) -> Optional[bytes]:
+    compact = "".join(raw_b64.split())
+    if not compact:
+        return None
+    try:
+        decoded = base64.b64decode(compact, validate=True)
+    except ValueError:
+        return None
+    return decoded if decoded else None
+
+
+async def _fetch_public_image(url: str) -> bytes:
+    """逐跳校验公网 URL 后拉取图片字节，避免复读触发 SSRF 或污染全局 URL_MAP。"""
+    from gsuid_core.ai_core.web_fetch.url_safety import validate_public_url_dns
+
+    current = await validate_public_url_dns(url)
+    timeout = httpx2.Timeout(connect=3.0, read=8.0, write=3.0, pool=3.0)
+    async with asyncio.timeout(12.0):
+        async with httpx2.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            for _ in range(_REPEAT_IMAGE_MAX_REDIRECTS + 1):
+                async with client.stream("GET", current) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        if "location" not in resp.headers:
+                            raise ValueError("图片重定向缺少 Location")
+                        location = resp.headers["location"].strip()
+                        if not location:
+                            raise ValueError("图片重定向缺少 Location")
+                        current = await validate_public_url_dns(urljoin(current, location))
+                        continue
+                    _ = resp.raise_for_status()
+                    chunks: List[bytes] = []
+                    total = 0
+                    async for chunk in resp.aiter_bytes():
+                        total += len(chunk)
+                        if total > _REPEAT_IMAGE_MAX_BYTES:
+                            raise ValueError("图片体积超过 20 MB 上限")
+                        chunks.append(chunk)
+                    return b"".join(chunks)
+    raise ValueError("图片重定向次数过多")
+
+
+async def _resolve_http_image(ev: Event, url: str) -> Message:
+    from gsuid_core.segment import MessageSegment
+    from gsuid_core.ai_core.web_fetch.url_safety import validate_public_url_dns
+    from gsuid_core.utils.plugins_config.gs_config import send_pic_config
+
+    send_type = str(send_pic_config.get_config(ev.bot_id, "base64").data)
+    if send_type == "base64":
+        return MessageSegment.image(await _fetch_public_image(url))
+    return MessageSegment.image(await validate_public_url_dns(url))
+
+
+async def _resolve_rm_image(ev: Event, resource_id: str) -> Optional[Message]:
+    from gsuid_core.segment import MessageSegment
+    from gsuid_core.utils.resource_manager import RM
+
+    if not resource_id or any(ch in resource_id for ch in ("/", "\\", "?", "#")) or ".." in resource_id:
+        return None
+    data: object = RM.peek(resource_id)
+    if data is None:
+        direct_url, gid = get_history_manager().resolve_resource_fallback(resource_id)
+        if direct_url is not None:
+            data = direct_url
+        elif gid and RM.has(resource_id, group_id=gid):
+            data = await RM.get(resource_id, group_id=gid)
+    if isinstance(data, bytes) and data:
+        return MessageSegment.image(data)
+    if not isinstance(data, str):
+        return None
+    stripped = data.strip()
+    if stripped.startswith(("http://", "https://")):
+        return await _resolve_http_image(ev, stripped)
+    if stripped.startswith("data:image/") and ";base64," in stripped:
+        decoded = _decode_b64_image(stripped.split(";base64,", 1)[1])
+        return MessageSegment.image(decoded) if decoded is not None else None
+    if stripped.startswith("base64://"):
+        decoded = _decode_b64_image(stripped[len("base64://") :])
+        return MessageSegment.image(decoded) if decoded is not None else None
+    return None
+
+
+async def _resolve_repeat_image(ev: Event, raw_url: str) -> Optional[Message]:
+    from gsuid_core.segment import MessageSegment
+
+    value = raw_url.strip()
+    if not value:
+        return None
+    if value.startswith("link://"):
+        inner = value[len("link://") :].strip()
+        if not inner.startswith(("http://", "https://")):
+            return None
+        value = inner
+    if value.startswith(_RESOURCE_PATH_PREFIX):
+        return await _resolve_rm_image(ev, value[len(_RESOURCE_PATH_PREFIX) :])
+    if value.startswith(("http://", "https://")):
+        return await _resolve_http_image(ev, value)
+    if value.startswith("data:image/") and ";base64," in value:
+        decoded = _decode_b64_image(value.split(";base64,", 1)[1])
+        return MessageSegment.image(decoded) if decoded is not None else None
+    return None
+
+
+def _memory_record_segments(record: RecordLike) -> List[Dict[str, object]]:
+    msg = chat_message_from_record(record)
+    raw_segs = msg["segments"] if "segments" in msg else None
+    segments: List[Dict[str, object]] = (
+        [seg for seg in raw_segs if isinstance(seg, dict)] if isinstance(raw_segs, list) else []
+    )
+    has_image = any("type" in seg and seg["type"] == "image" for seg in segments)
+    if has_image or not isinstance(record.metadata, dict):
+        return segments
+    meta = record.metadata
+    img_ids: List[str] = []
+    if "image_id_list" in meta and isinstance(meta["image_id_list"], list):
+        for item in meta["image_id_list"]:
+            if item:
+                img_ids.append(str(item))
+    if "image_id" in meta and meta["image_id"]:
+        single = str(meta["image_id"])
+        if single not in img_ids:
+            img_ids.append(single)
+    for img_id in img_ids:
+        segments.append({"type": "image", "url": f"{_RESOURCE_PATH_PREFIX}{img_id}"})
+    return segments
+
+
+async def _find_repeat_segments(
+    session_id: str,
+    ev: Event,
+    body: RepeatChatMessageBody,
+) -> Optional[List[Dict[str, object]]]:
+    key = body.key.strip()
+    if key.startswith("c") and key[1:].isdigit():
+        from gsuid_core.message_history.cache import CoreMessageCache
+
+        row = await CoreMessageCache.select_by_id(session_id, int(key[1:]))
+        if row is None:
+            return None
+        cached_msg = row.to_chat_message()
+        raw_segs = cached_msg["segments"] if "segments" in cached_msg else None
+        if isinstance(raw_segs, list):
+            return [seg for seg in raw_segs if isinstance(seg, dict)]
+        return []
+
+    records = get_history_manager().get_history(ev)
+    target_msg_id = body.msg_id.strip()
+    if target_msg_id:
+        for record in reversed(records):
+            if isinstance(record.metadata, dict) and "msg_id" in record.metadata:
+                if str(record.metadata["msg_id"] or "") == target_msg_id:
+                    return _memory_record_segments(record)
+    if body.timestamp > 0:
+        for record in reversed(records):
+            if body.role and record.role != body.role:
+                continue
+            if record.content == body.content and abs(record.timestamp - body.timestamp) < 0.01:
+                return _memory_record_segments(record)
+    return None
+
+
+def _flush_repeat_text(pending_text: str, segments: List[Message]) -> str:
+    from gsuid_core.segment import MessageSegment
+
+    if pending_text.strip():
+        segments.append(MessageSegment.text(pending_text))
+    return ""
+
+
+async def _build_repeat_segments(ev: Event, raw_segments: Sequence[Dict[str, object]]) -> List[Message]:
+    from gsuid_core.segment import MessageSegment
+
+    segments: List[Message] = []
+    pending_text = ""
+    saw_gap = False
+    for seg in raw_segments:
+        seg_type = seg["type"] if "type" in seg else None
+        if seg_type == "text":
+            text_val = seg["text"] if "text" in seg and isinstance(seg["text"], str) else ""
+            if text_val:
+                if saw_gap and pending_text and not pending_text[-1].isspace() and not text_val[0].isspace():
+                    pending_text += " "
+                pending_text += text_val
+                saw_gap = False
+        elif seg_type == "markdown":
+            pending_text = _flush_repeat_text(pending_text, segments)
+            saw_gap = False
+            md_val = seg["content"] if "content" in seg and isinstance(seg["content"], str) else ""
+            if md_val.strip():
+                segments.extend(MessageSegment.markdown(md_val))
+        elif seg_type == "image":
+            url_val = seg["url"] if "url" in seg and isinstance(seg["url"], str) else ""
+            img_msg = await _resolve_repeat_image(ev, url_val)
+            if img_msg is not None:
+                pending_text = _flush_repeat_text(pending_text, segments)
+                saw_gap = False
+                segments.append(img_msg)
+            elif pending_text:
+                saw_gap = True
+        elif pending_text:
+            saw_gap = True
+    _flush_repeat_text(pending_text, segments)
+    return segments
+
+
 @app.post("/api/history/chat/{session_id}/send", summary="向会话发送消息", tags=SESSION_CHAT)
 async def send_chat_message(
     session_id: str,
@@ -903,7 +1186,6 @@ async def send_chat_message(
     at: str = Form(""),
     reply: str = Form(""),
     images: List[UploadFile] = File(default=[]),
-    image_srcs: List[str] = Form(default=[]),
     records: List[UploadFile] = File(default=[]),
     videos: List[UploadFile] = File(default=[]),
     files: List[UploadFile] = File(default=[]),
@@ -922,26 +1204,15 @@ async def send_chat_message(
     if ev is None:
         return _fail("无效的 session_id 格式")
 
-    from gsuid_core.bot import Bot
-    from gsuid_core.gss import gss
-    from gsuid_core.segment import MessageSegment
-
-    target_id = ev.group_id if ev.group_id else ev.user_id
-    if not target_id:
-        return _fail("session_id 中缺少有效的发送目标")
-
-    ws_bot_id = str(ev.WS_BOT_ID or "")
-    if not gss.active_bot:
-        return _fail("当前没有任何已连接的 Bot")
-    ws_bot = gss.active_bot.get(ws_bot_id)
+    ws_bot, bot_err = _require_active_bot(ev)
     if ws_bot is None:
-        return _fail(f"Bot WS '{ws_bot_id}' 当前未连接，无法发送消息")
+        return _fail(bot_err)
+
+    from gsuid_core.segment import MessageSegment
 
     segments: List[Any] = []
     try:
         if reply.strip():
-            from gsuid_core.models import Message
-
             segments.append(Message(type="reply", data=reply.strip()))
 
         if mode == "card":
@@ -961,19 +1232,6 @@ async def send_chat_message(
             raw = await upload.read()
             if raw:
                 segments.append(MessageSegment.image(raw))
-        # 复读等场景直接传原图地址或 data URL
-        for src in image_srcs:
-            value = src.strip()
-            if value.startswith("link://"):
-                value = value[len("link://") :]
-            if value.startswith(("http://", "https://")):
-                segments.append(MessageSegment.image(value))
-            elif value.startswith("data:image/") and ";base64," in value:
-                b64 = value.split(";base64,", 1)[1]
-                if b64:
-                    segments.append(MessageSegment.image(f"base64://{b64}"))
-            elif value.startswith("base64://"):
-                segments.append(MessageSegment.image(value))
         for upload in records:
             raw = await upload.read()
             if raw:
@@ -994,25 +1252,39 @@ async def send_chat_message(
     if not segments:
         return _fail("消息内容不能为空")
 
+    return await _dispatch_chat_send(session_id, ev, ws_bot, segments)
+
+
+@app.post("/api/history/chat/{session_id}/repeat", summary="复读会话中的原消息", tags=SESSION_CHAT)
+async def repeat_chat_message(
+    session_id: str,
+    body: RepeatChatMessageBody,
+    _: Dict[str, Any] = Depends(require_auth),
+) -> Dict[str, Any]:
+    """按原消息定位符由服务端读取并重发文字、Markdown 与图片，避免回传大图与内网地址。"""
+    ev = _resolve(session_id)
+    if ev is None:
+        return _fail("无效的 session_id 格式")
+
+    ws_bot, bot_err = _require_active_bot(ev)
+    if ws_bot is None:
+        return _fail(bot_err)
+
+    raw_segments = await _find_repeat_segments(session_id, ev, body)
+    if raw_segments is None:
+        return _fail("未找到要复读的原消息")
+
     try:
-        # 旧的空 bot_self_id 会话并到真实会话，避免发完出现两个 session
-        get_history_manager().merge_session(
-            _event_of(
-                ws_bot_id,
-                ev.bot_id,
-                "",
-                ev.group_id,
-                ev.user_id,
-            ),
-            ev,
-        )
-        receipts = await Bot(ws_bot, ev).send(segments, wait_recall=True)
-        error = _send_error(receipts, ws_bot)
-        if error:
-            return _fail(f"发送消息失败: {error}")
-        return _ok({"session_id": session_id, "segments": len(segments)})
+        segments = await _build_repeat_segments(ev, raw_segments)
+    except ValueError as e:
+        return _fail(f"复读图片被安全策略拦截: {e}")
     except Exception as e:
-        return _fail(f"发送消息失败: {e}")
+        return _fail(f"组装复读消息失败: {e}")
+
+    if not segments:
+        return _fail("这条消息没有可复读的内容")
+
+    return await _dispatch_chat_send(session_id, ev, ws_bot, segments)
 
 
 # ---------------------------------------------------------------------------
