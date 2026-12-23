@@ -35,6 +35,7 @@ from gsuid_core.ai_core.agent_run.host import RunOnceHost
 from gsuid_core.ai_core.agent_run.state import (
     ReturnMode,
     RunOnceState,
+    DeliveryGuardCarry,
     _require_limits,
     _require_context,
 )
@@ -263,6 +264,18 @@ async def _try_correction_pass_for(
     """纠正重跑；失败返回 None，原答案按 INV-3 生效。成功时并回父级工具事实。"""
     suppress = st.suppress_intermediate_text if suppress_intermediate_text is None else suppress_intermediate_text
     mode = st.return_mode if return_mode is None else return_mode
+    reason = ",".join(d.reason_code for d in directives if d.reason_code)
+    carry: DeliveryGuardCarry | None = None
+    if any(d.reason_code == "delivery_image_unsent" for d in directives):
+        raw_topic = st.run_extra["outbound_topic"] if "outbound_topic" in st.run_extra else ""
+        raw_ids = st.run_extra["delivery_image_ids"] if "delivery_image_ids" in st.run_extra else None
+        carry = DeliveryGuardCarry(
+            outbound_topic=raw_topic if isinstance(raw_topic, str) else "",
+            image_ids=[item.strip() for item in raw_ids if isinstance(item, str) and item.strip()]
+            if isinstance(raw_ids, list)
+            else [],
+            has_image="delivery_has_image" in st.run_extra and st.run_extra["delivery_has_image"] is True,
+        )
     try:
         corrected = await host._execute_run_once(
             user_message=render_control_envelope(directives),
@@ -275,12 +288,19 @@ async def _try_correction_pass_for(
             suppress_intermediate_text=suppress,
             fake_done_retry=True,
             is_framework_injection=True,
-            injection_reason=",".join(d.reason_code for d in directives if d.reason_code),
+            injection_reason=reason,
+            delivery_guard_carry=carry,
         )
     except Exception as fe:
         logger.warning(i18n_t("log.agent.fakedone_correction_run_keeping_fail", _fe=fe))
         host._last_attempt_tool_calls = st.tool_call_list
         return None
+    finally:
+        if carry is not None:
+            st.run_extra["delivery_image_ids"] = list(carry.image_ids)
+            st.run_extra["delivery_has_image"] = carry.has_image
+            if carry.outbound_topic and "outbound_topic" not in st.run_extra:
+                st.run_extra["outbound_topic"] = carry.outbound_topic
     _absorb_attempt_facts(
         st,
         tool_calls=host._last_attempt_tool_calls,
@@ -1436,7 +1456,18 @@ class SettlePhase:
         )
 
     def _run_once_cleanup(self: RunOnceHost, st: RunOnceState) -> None:
-        """finally：还原 budget scope / 墙钟 / 单轮节流。"""
+        """finally：还原 budget scope / 墙钟 / 单轮节流并回写交付销账状态。"""
+        if st.delivery_guard_carry is not None:
+            raw_ids = st.run_extra["delivery_image_ids"] if "delivery_image_ids" in st.run_extra else None
+            if isinstance(raw_ids, list):
+                st.delivery_guard_carry.image_ids = [
+                    item.strip() for item in raw_ids if isinstance(item, str) and item.strip()
+                ]
+            if "delivery_has_image" in st.run_extra:
+                st.delivery_guard_carry.has_image = st.run_extra["delivery_has_image"] is True
+            raw_topic = st.run_extra["outbound_topic"] if "outbound_topic" in st.run_extra else ""
+            if isinstance(raw_topic, str) and raw_topic.strip():
+                st.delivery_guard_carry.outbound_topic = raw_topic.strip()
         self._last_attempt_delegated_render = st.delegated_render
         self._last_attempt_image_sent = st.image_sent_this_run
         self._last_attempt_pending_async = st.pending_async_delivery

@@ -24,6 +24,10 @@ _GROUP_MEDIA_MAX_FILES = 200
 _GROUP_MEDIA_MAX_SIDE = 800
 
 
+class ResourceNotFoundError(ValueError):
+    """资源 ID 不存在或已过期（继承 ValueError 以兼容旧调用方）。"""
+
+
 def _encode_group_webp_sync(data: bytes, target: Path, max_files: int) -> bool:
     try:
         with Image.open(io.BytesIO(data)) as img:
@@ -172,7 +176,7 @@ class ResourceManager:
     def peek(self, resource_id: str) -> Union[str, bytes]:
         """取回登记时的原始值，不下载、不解码。"""
         if resource_id not in self._store:
-            raise ValueError(t("找不到资源 ID: {resource_id}", resource_id=resource_id))
+            raise ResourceNotFoundError(t("找不到资源 ID: {resource_id}", resource_id=resource_id))
         data, _created_at = self._store[resource_id]
         return data
 
@@ -188,7 +192,7 @@ class ResourceManager:
             path = self._group_image_path(resource_id, group_id) if group_id else None
             if path is not None and path.is_file():
                 return await asyncio.to_thread(path.read_bytes)
-            raise ValueError(t("找不到资源 ID: {resource_id}", resource_id=resource_id))
+            raise ResourceNotFoundError(t("找不到资源 ID: {resource_id}", resource_id=resource_id))
 
         data, _ = result
         if isinstance(data, str):

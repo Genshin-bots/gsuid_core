@@ -64,6 +64,7 @@
   "log.memory.gist_backfill": "[Memory] scope={scope_key} gist を {n} 件補完 source={source}",
   "log.memory.gist_backfill_fail": "[Memory] scope={scope_key} gist 補完をスキップ: {e}",
   "log.memory.groupprofile_scope_key_group_create": "[GroupProfile] {scope_key} のグループメンバーの呼称を更新した: {alias} = {result}",
+  "log.memory.groupprofile_scope_key_group_remove": "[GroupProfile] {scope_key} のグループメンバー呼称を削除した: {alias} (user={user_id}, 残り={remaining})",
   "log.memory.groupprofile_scope_key_vocabulary_update": "[GroupProfile] {scope_key} の語彙マッピングを更新した: {mappings}",
   "log.memory.hier_incremental_rebuild": "[HierGraph] 増分再構築が完了した。所要時間 {p0:.1f}s",
   "log.memory.hier_incremental_rebuild_unassigned_start": "[HierGraph] 増分再構築を開始する。今回処理する未割り当て Entity 数: {n}{capped_suffix}",

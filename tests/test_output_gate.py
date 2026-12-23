@@ -279,7 +279,7 @@ def test_report_speech_and_allow_render_gate() -> None:
     assert evaluate_speech_policy(SpeechContext(policy=resume_policy), "已查到结果，请选一项。") == (False, "ok")
 
 
-def test_settle_policy_ring_skips_rewrite_after_direct_send() -> None:
+def test_settle_policy_ring_skips_rewrite_after_direct_send(monkeypatch: pytest.MonkeyPatch) -> None:
     """send_message_by_ai 已向当前用户直发时，settle 策略环不得对被拦截的尾部复述触发二次纠偏/重渲。"""
     from gsuid_core.bot import Bot, _Bot
     from gsuid_core.models import Event
@@ -362,6 +362,508 @@ def test_settle_policy_ring_skips_rewrite_after_direct_send() -> None:
     assert ring_out.replacement_visible is True
     assert direct_st.silence_reason == "already_sent_by_tool"
     assert host.scrubbed == [{"我刚才已经发了"}]
+
+    # 交付漏图防线：结构化回灌元数据透传、纠正轮补发、按剩余句柄兜底发图与安全/防重台账守卫
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    from tests._support import make_run_ctx
+    from gsuid_core.models import Message
+    from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
+    from gsuid_core.ai_core.rag.tools import ToolList
+    from gsuid_core.utils.resource_manager import RM
+    from gsuid_core.ai_core.agent_run.state import DeliveryGuardCarry
+    from gsuid_core.ai_core.agent_run.settle import _try_correction_pass_for
+    from gsuid_core.ai_core.planning.runtime import (
+        DeliveryWakePayload,
+        bind_delivery_wake_payload,
+        reset_delivery_wake_payload,
+    )
+    from gsuid_core.ai_core.control.policy_ring import delivery_image_unsent_directive
+    from gsuid_core.ai_core.interaction_scaffold import TurnGraph
+    from gsuid_core.ai_core.buildin_tools.message_sender import (
+        send_message_by_ai,
+        _settle_delivery_image_ids,
+        deliver_pending_delivery_images,
+    )
+
+    sample_frame = (
+        "[框架·任务完成]\n💡 主图：`res_aabbcc112233` → send_message_by_ai(image_id=)。\n"
+        "[已生成 1 张图片，资源ID: img_ddeeff445566。如需发送给用户，请调用 send_message_by_ai]"
+    )
+
+    # Case A: 模型在交付轮只发了纯文本，纠正轮成功调用 send_message_by_ai 发图 → 不走兜底、不重复文本
+    class _ImageFixHost(_NoCorrectionHost):
+        async def try_correction_pass(
+            self,
+            st: RunOnceState,
+            directives: tuple[Directive, ...],
+            *,
+            suppress_intermediate_text: bool = True,
+            return_mode: ReturnMode = "return",
+        ) -> object:
+            self.correction_calls += 1
+            assert directives[0].reason_code == "delivery_image_unsent"
+            st.image_sent_this_run = True
+            return "<SILENCE>"
+
+    fix_st = make_run_state(
+        sample_frame,
+        bot=Bot(_Bot("ws_test"), dummy_ev),
+        ev=dummy_ev,
+        has_active_task=True,
+        suppress_intermediate_text=False,
+        is_framework_injection=True,
+    )
+    fix_st.main_channel_sends = 1
+    fix_st.run_extra = {
+        "delivery_wake": True,
+        "delivery_has_image": True,
+        "delivery_image_ids": ["res_aabbcc112233"],
+    }
+    fix_host = _ImageFixHost()
+    fix_out = asyncio.run(
+        run_settle_policy_ring(
+            fix_host,
+            SettleRingInput(
+                st=fix_st,
+                result_msg="行程图做好啦，发你看看",
+                match_msg="行程图做好啦，发你看看",
+                resend_fab_blocked=_noop_resend,
+            ),
+        )
+    )
+    assert fix_host.correction_calls == 1 and fix_st.image_sent_this_run is True
+    assert fix_out.replacement_visible is True
+
+    # Case B: 纠正轮部分销账后，兜底仅重读并发送剩余未销账图片（不重复处理已销账句柄），且保留 direct_user_sent 静默收尾
+    sent_media_calls: list[object] = []
+
+    class _CaptureImgBot(Bot):
+        async def send(self, message: object, at_sender: bool = False, **kwargs: object) -> int:
+            sent_media_calls.append(message)
+            return 0
+
+    from gsuid_core.ai_core.control.lines import format_rm_resource_hint, extract_rm_image_ids_from_hint
+    from gsuid_core.utils.resource_manager import ResourceNotFoundError
+    from gsuid_core.ai_core.background_tools import _normalize_bg_output
+
+    tiny_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc`\x00\x00"
+        b"\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    rm_settled_id = RM.register(tiny_png)
+    rm_img_id = RM.register(tiny_png)
+    # 仅提取显式返回图与资源提示行，忽略内部 RM.register 副作用与自由文本否定提及。
+    explicit_imgs: list[str] = []
+    asyncio.run(_normalize_bg_output(tiny_png, raw_passthrough=False, image_ids=explicit_imgs))
+    assert len(explicit_imgs) == 1 and RM.has(explicit_imgs[0])
+    assert extract_rm_image_ids_from_hint("不要发 img_1234abcd5678") == ()
+    assert extract_rm_image_ids_from_hint(format_rm_resource_hint("image", [rm_img_id])) == (rm_img_id,)
+    # 旧无列表路径下，无关失败句柄不得误清 delivery_has_image。
+    legacy_extra: dict[str, object] = {"delivery_has_image": True}
+    _settle_delivery_image_ids(legacy_extra, ["img_unrelated_1"])
+    assert legacy_extra["delivery_has_image"] is True
+    # ResourceNotFoundError 独立于 locale 文本。
+    with pytest.raises(ResourceNotFoundError):
+        RM.peek("img_nonexistent_9999")
+
+    class _PartialSettleHost(_NoCorrectionHost):
+        async def try_correction_pass(
+            self,
+            st: RunOnceState,
+            directives: tuple[Directive, ...],
+            *,
+            suppress_intermediate_text: bool = True,
+            return_mode: ReturnMode = "return",
+        ) -> object:
+            self.correction_calls += 1
+            _settle_delivery_image_ids(st.run_extra, [rm_settled_id])
+            return "<SILENCE>"
+
+    fb_st = make_run_state(
+        f"[框架·任务完成]\n[已生成 2 张图片，资源ID: {rm_settled_id}, {rm_img_id}。]",
+        bot=_CaptureImgBot(_Bot("ws_test"), dummy_ev),
+        ev=dummy_ev,
+        has_active_task=True,
+        suppress_intermediate_text=False,
+        is_framework_injection=True,
+    )
+    fb_st.run_extra = {
+        "delivery_wake": True,
+        "delivery_has_image": True,
+        "delivery_image_ids": [rm_settled_id, rm_img_id],
+        "direct_user_sent": True,
+    }
+    fb_host = _PartialSettleHost()
+    fb_out = asyncio.run(
+        run_settle_policy_ring(
+            fb_host,
+            SettleRingInput(
+                st=fb_st,
+                result_msg="图做好了",
+                match_msg="图做好了",
+                resend_fab_blocked=_noop_resend,
+            ),
+        )
+    )
+    assert fb_host.correction_calls == 1 and fb_st.image_sent_this_run is True
+    assert len(sent_media_calls) == 1 and isinstance(sent_media_calls[0], Message)
+    assert sent_media_calls[0].type == "image"
+    assert fb_st.run_extra["delivery_has_image"] is False and fb_st.run_extra["delivery_image_ids"] == []
+    assert fb_out.result_msg == "<SILENCE>"
+
+    # Case C: 失败回灌不触发漏图纠正；缺失 img_ 句柄调用 send_message_by_ai 后应自动销账
+    failed_st = make_run_state(
+        sample_frame,
+        bot=Bot(_Bot("ws_test"), dummy_ev),
+        ev=dummy_ev,
+        is_framework_injection=True,
+    )
+    failed_st.run_extra = {
+        "delivery_wake": True,
+        "delivery_failed": True,
+        "delivery_has_image": True,
+        "delivery_image_ids": ["res_aabbcc112233"],
+    }
+    no_op_host = _NoCorrectionHost()
+    asyncio.run(
+        run_settle_policy_ring(
+            no_op_host,
+            SettleRingInput(st=failed_st, result_msg="失败啦", match_msg="失败啦", resend_fab_blocked=_noop_resend),
+        )
+    )
+    assert no_op_host.correction_calls == 0
+
+    missing_extra: dict[str, object] = {
+        "delivery_wake": True,
+        "delivery_has_image": True,
+        "delivery_image_ids": ["img_missing_expired_1"],
+    }
+    missing_ctx = make_run_ctx(
+        bot=_CaptureImgBot(_Bot("ws_test"), dummy_ev),
+        ev=dummy_ev,
+        allow_user_outbound=True,
+        extra=missing_extra,
+    )
+    missing_res = asyncio.run(send_message_by_ai(missing_ctx, image_ids=["img_missing_expired_1"]))
+    assert "找不到资源ID" in missing_res
+    assert missing_ctx.deps.extra["delivery_has_image"] is False
+    assert missing_ctx.deps.extra["delivery_image_ids"] == []
+
+    # Case D: 结构化 DeliveryWakePayload 区分空集（不落回正文正则）与有图，且纠正轮继承 topic 并回传销账
+    class _CarryRunner(GsCoreAIAgent):
+        captured_topic: str = ""
+        captured_ids: list[str] = []
+
+        async def _execute_run_once(
+            self,
+            user_message: object,
+            bot: Bot | None = None,
+            ev: Event | None = None,
+            rag_context: str | None = None,
+            tools: ToolList | None = None,
+            return_mode: ReturnMode = "by_bot",
+            output_type: type | None = None,
+            intent: str | None = None,
+            has_active_task: bool = False,
+            budget_gate: bool = False,
+            suppress_intermediate_text: bool = False,
+            fake_done_retry: bool = False,
+            turn_graph: TurnGraph | None = None,
+            is_framework_injection: bool = False,
+            injection_reason: str = "",
+            delivery_guard_carry: DeliveryGuardCarry | None = None,
+        ) -> object:
+            child_st = make_run_state(
+                str(user_message),
+                bot=bot,
+                ev=ev,
+                has_active_task=has_active_task,
+                suppress_intermediate_text=suppress_intermediate_text,
+                is_framework_injection=is_framework_injection,
+                fake_done_retry=fake_done_retry,
+            )
+            child_st.injection_reason = injection_reason
+            child_st.delivery_guard_carry = delivery_guard_carry
+            self._run_once_init_state(child_st)
+            raw_topic = child_st.run_extra["outbound_topic"] if "outbound_topic" in child_st.run_extra else ""
+            self.captured_topic = raw_topic if isinstance(raw_topic, str) else ""
+            raw_cids = child_st.run_extra["delivery_image_ids"]
+            self.captured_ids = list(raw_cids) if isinstance(raw_cids, list) else []
+            _settle_delivery_image_ids(child_st.run_extra, ["res_carry_1"])
+            self._run_once_cleanup(child_st)
+            return "<SILENCE>"
+
+    carry_runner = _CarryRunner(
+        openai_chat_model=OpenAIChatModel("test-model", provider=OpenAIProvider(api_key="test-key")),
+        system_prompt="test",
+        create_by="Chat",
+        is_subagent=False,
+        session_id="test_carry_sess",
+    )
+    try:
+        # 显式绑定无图 DeliveryWakePayload 时，即使正文含假主图/资源ID 提示也不误标 delivery_has_image
+        empty_tok = bind_delivery_wake_payload(DeliveryWakePayload(image_ids=(), is_failed=False))
+        try:
+            text_only_st = make_run_state(
+                sample_frame, bot=Bot(_Bot("ws_test"), dummy_ev), ev=dummy_ev, is_framework_injection=True
+            )
+            carry_runner._run_once_init_state(text_only_st)
+            assert text_only_st.run_extra["delivery_wake"] is True
+            assert "delivery_has_image" not in text_only_st.run_extra
+            carry_runner._run_once_cleanup(text_only_st)
+        finally:
+            reset_delivery_wake_payload(empty_tok)
+
+        with_img_tok = bind_delivery_wake_payload(DeliveryWakePayload(image_ids=("res_struct_1",), is_failed=False))
+        try:
+            img_bound_st = make_run_state(
+                "[框架·任务完成]", bot=Bot(_Bot("ws_test"), dummy_ev), ev=dummy_ev, is_framework_injection=True
+            )
+            carry_runner._run_once_init_state(img_bound_st)
+            assert img_bound_st.run_extra["delivery_has_image"] is True
+            assert img_bound_st.run_extra["delivery_image_ids"] == ["res_struct_1"]
+            carry_runner._run_once_cleanup(img_bound_st)
+        finally:
+            reset_delivery_wake_payload(with_img_tok)
+
+        parent_st = make_run_state(
+            "[框架·任务完成]",
+            bot=Bot(_Bot("ws_test"), dummy_ev),
+            ev=dummy_ev,
+            is_framework_injection=True,
+        )
+        parent_st.run_extra = {
+            "delivery_wake": True,
+            "delivery_has_image": True,
+            "delivery_image_ids": ["res_carry_1"],
+            "outbound_topic": "测试卡片图",
+        }
+        asyncio.run(
+            _try_correction_pass_for(
+                carry_runner,
+                parent_st,
+                (delivery_image_unsent_directive(["res_carry_1"], already_sent_text=True),),
+                suppress_intermediate_text=True,
+                return_mode="return",
+            )
+        )
+    finally:
+        carry_runner.close_session_logger()
+    assert carry_runner.captured_topic == "测试卡片图"
+    assert carry_runner.captured_ids == ["res_carry_1"]
+    assert parent_st.run_extra["delivery_has_image"] is False
+    assert parent_st.run_extra["delivery_image_ids"] == []
+
+    # Case E: 即使主通道已发过字（main_channel_sends=1），纠正与兜底均未发出图时仍须回退主结算环校验
+    fall_st = make_run_state(
+        sample_frame,
+        bot=Bot(_Bot("ws_test"), dummy_ev),
+        ev=dummy_ev,
+        has_active_task=True,
+        suppress_intermediate_text=False,
+        is_framework_injection=True,
+    )
+    fall_st.main_channel_sends = 1
+    fall_st.tool_names = ["cancel_scheduled_task"]
+    fall_st.run_extra = {
+        "delivery_wake": True,
+        "delivery_has_image": True,
+        "delivery_image_ids": ["img_missing_999"],
+    }
+    fall_host = _NoCorrectionHost()
+    fall_out = asyncio.run(
+        run_settle_policy_ring(
+            fall_host,
+            SettleRingInput(
+                st=fall_st,
+                result_msg="已经帮你取消好明天8点的提醒啦",
+                match_msg="已经帮你取消好明天8点的提醒啦",
+                resend_fab_blocked=_noop_resend,
+            ),
+        )
+    )
+    assert fall_host.correction_calls == 2 and fall_out.replacement_visible is False
+
+    # Case F: 兜底发图成功后若后续记账抛异常，不得释放已发出 res_ 的 7 天防重台账占位
+    from gsuid_core.ai_core import outbound as outbound_mod
+    from gsuid_core.ai_core.planning import kanban_executor as ke_mod
+    from gsuid_core.ai_core.buildin_tools import message_sender as ms_mod
+
+    released_ids: list[str] = []
+    marked_roots: list[str] = []
+
+    async def _fake_owner(_rid: str) -> outbound_mod.ResOwner:
+        return outbound_mod.ResOwner(
+            found=True,
+            owner_user_id="100000001",
+            root_task_id="root_1",
+            is_draft=False,
+            task_running=False,
+        )
+
+    async def _fake_claim(_ev: Event | None, _rid: str, *, session_id: str) -> outbound_mod.ImageClaim:
+        return outbound_mod.ImageClaim(occupied=True, refuse=None)
+
+    async def _cap_release(_ev: Event | None, rid: str) -> None:
+        released_ids.append(rid)
+
+    async def _fake_resolve(_rid: str) -> bytes:
+        return tiny_png
+
+    async def _boom_record(**_kwargs: object) -> None:
+        raise RuntimeError("audit write boom")
+
+    post_err_extra: dict[str, object] = {"delivery_has_image": True, "delivery_image_ids": ["res_post_err"]}
+    with monkeypatch.context() as mp_fb:
+        mp_fb.setattr(outbound_mod, "lookup_res_owner", _fake_owner)
+        mp_fb.setattr(outbound_mod, "try_claim_image_delivery", _fake_claim)
+        mp_fb.setattr(outbound_mod, "release_image_delivery", _cap_release)
+        mp_fb.setattr(outbound_mod, "record_outbound", _boom_record)
+        mp_fb.setattr(ms_mod, "_resolve_kanban_artifact", _fake_resolve)
+        mp_fb.setattr(ke_mod, "mark_root_delivered", marked_roots.append)
+        with pytest.raises(RuntimeError, match="audit write boom"):
+            asyncio.run(
+                deliver_pending_delivery_images(
+                    _CaptureImgBot(_Bot("ws_test"), dummy_ev),
+                    dummy_ev,
+                    post_err_extra,
+                    ["res_post_err"],
+                    session_id="sess_post_err",
+                )
+            )
+    assert released_ids == []
+    assert marked_roots == ["root_1"]
+    assert post_err_extra["image_sent_this_run"] is True
+    assert post_err_extra["delivery_has_image"] is False
+
+    # Case G: 兜底发裸图时不放出纠正轮的无效文本，改校验并补发尚未送出的原台词
+    emitted_texts: list[str] = []
+
+    class _FallbackTextHost(_NoCorrectionHost):
+        async def try_correction_pass(
+            self,
+            st: RunOnceState,
+            directives: tuple[Directive, ...],
+            *,
+            suppress_intermediate_text: bool = True,
+            return_mode: ReturnMode = "return",
+        ) -> object:
+            self.correction_calls += 1
+            return "已经在发了，稍等一下"
+
+        async def emit_unsent_reply(self, st: RunOnceState, text: str) -> None:
+            emitted_texts.append(text)
+            self.sent_texts.add(text)
+
+    rm_fb_orig_id = RM.register(tiny_png)
+    fb_orig_st = make_run_state(
+        f"[框架·任务完成]\n[已生成 1 张图片，资源ID: {rm_fb_orig_id}。]",
+        bot=_CaptureImgBot(_Bot("ws_test"), dummy_ev),
+        ev=dummy_ev,
+        has_active_task=True,
+        suppress_intermediate_text=False,
+        is_framework_injection=True,
+    )
+    fb_orig_st.run_extra = {
+        "delivery_wake": True,
+        "delivery_has_image": True,
+        "delivery_image_ids": [rm_fb_orig_id],
+    }
+    fb_orig_host = _FallbackTextHost()
+    fb_orig_out = asyncio.run(
+        run_settle_policy_ring(
+            fb_orig_host,
+            SettleRingInput(
+                st=fb_orig_st,
+                result_msg="行程图做好啦，发你看看",
+                match_msg="行程图做好啦，发你看看",
+                resend_fab_blocked=_noop_resend,
+            ),
+        )
+    )
+    assert fb_orig_st.image_sent_this_run is True
+    assert emitted_texts == ["行程图做好啦，发你看看"]
+    assert fb_orig_out.result_msg == "行程图做好啦，发你看看"
+
+    # Case H: 纠正轮内通过 send_message_by_ai 直发了文本（direct_user_sent）时不再重复补发改写尾句
+    emitted_after_direct: list[str] = []
+
+    class _DirectInCorrectionHost(_NoCorrectionHost):
+        async def try_correction_pass(
+            self,
+            st: RunOnceState,
+            directives: tuple[Directive, ...],
+            *,
+            suppress_intermediate_text: bool = True,
+            return_mode: ReturnMode = "return",
+        ) -> object:
+            self.correction_calls += 1
+            st.image_sent_this_run = True
+            st.run_extra["direct_user_sent"] = True
+            return "好啦发给你了~"
+
+        async def emit_unsent_reply(self, st: RunOnceState, text: str) -> None:
+            emitted_after_direct.append(text)
+
+    dc_st = make_run_state(
+        sample_frame,
+        bot=Bot(_Bot("ws_test"), dummy_ev),
+        ev=dummy_ev,
+        has_active_task=True,
+        suppress_intermediate_text=False,
+        is_framework_injection=True,
+    )
+    dc_st.run_extra = {
+        "delivery_wake": True,
+        "delivery_has_image": True,
+        "delivery_image_ids": ["res_dc_1"],
+    }
+    dc_out = asyncio.run(
+        run_settle_policy_ring(
+            _DirectInCorrectionHost(),
+            SettleRingInput(st=dc_st, result_msg="原句", match_msg="原句", resend_fab_blocked=_noop_resend),
+        )
+    )
+    assert emitted_after_direct == [] and dc_out.result_msg == "<SILENCE>"
+
+    # Case I: send_message_by_ai 图片发出后若后续文件发送抛异常，图片销账与 image_sent_this_run 仍须落定
+    rm_before_file_err = RM.register(tiny_png)
+    rm_file_err = RM.register_file("report.txt|aGVsbG8=")
+    assert rm_file_err is not None
+    send_calls = 0
+
+    class _FailOnSecondSendBot(Bot):
+        async def send(self, message: object, at_sender: bool = False, **kwargs: object) -> int:
+            nonlocal send_calls
+            send_calls += 1
+            if send_calls >= 2:
+                raise RuntimeError("file send boom")
+            return 0
+
+    file_err_ctx = make_run_ctx(
+        bot=_FailOnSecondSendBot(_Bot("ws_test"), dummy_ev),
+        ev=dummy_ev,
+        allow_user_outbound=True,
+        extra={
+            "delivery_wake": True,
+            "delivery_has_image": True,
+            "delivery_image_ids": [rm_before_file_err],
+        },
+    )
+    fe_res = asyncio.run(
+        send_message_by_ai(
+            file_err_ctx,
+            image_ids=[rm_before_file_err],
+            file_ids=[rm_file_err],
+        )
+    )
+    assert send_calls == 2 and "发送失败" in fe_res
+    assert file_err_ctx.deps.extra["image_sent_this_run"] is True
+    assert file_err_ctx.deps.extra["delivery_has_image"] is False
+    assert file_err_ctx.deps.extra["delivery_image_ids"] == []
 
     # 假完成闸门：第一人称/受益人无支撑声明必拦，第三人称客观叙述与已成功修改轮不误杀
     from gsuid_core.ai_core.agent_run.support import _claims_fake_done, is_unbacked_fake_done

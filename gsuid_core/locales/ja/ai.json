@@ -300,6 +300,7 @@
   "log.ai.heartbeat_zone_summary_degraded": "[Heartbeat] 在席ユーザーの関係温度の取得に失敗、今回は注入しません: {e}",
   "log.ai.heavy_import_blocked": "[AI Core] AI がオフのため、起動時に onnxruntime、fastembed は読み込みません",
   "log.ai.identity_remember_alias": "[Identity] 称号の記憶に失敗: {e}",
+  "log.ai.identity_scope_key_forget": "[Identity] {scope_key} 呼称を削除: {alias} (user={target_id}, 削除 {total} 件)",
   "log.ai.identity_scope_key_remember": "[Identity] {scope_key} 称号を記憶: {alias} = ユーザー {target_id}（候補 {ids}）",
   "log.ai.identity_user_target_id_pm": "[Identity] ユーザー {target_id} (pm={caller_pm}) が保護対象称号「{alias}」の登録を試みたため拒否",
   "log.ai.imgund_hit_image_understanding_skip": "[ImageUnderstand] 画像理解キャッシュにヒット、重複パースをスキップ",

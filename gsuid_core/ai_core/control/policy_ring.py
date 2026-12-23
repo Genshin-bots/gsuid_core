@@ -16,7 +16,10 @@ from collections.abc import Callable, Awaitable
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.control import angle_guard as _ab
-from gsuid_core.ai_core.control.lines import PURE_MEME_NO_MATCH_OBSERVATION
+from gsuid_core.ai_core.control.lines import (
+    PURE_MEME_NO_MATCH_OBSERVATION,
+    delivery_image_unsent_observation,
+)
 from gsuid_core.ai_core.protocol_text import is_silence_marker, strip_non_media_handles
 from gsuid_core.ai_core.agent_run.state import ReturnMode, RunOnceState
 from gsuid_core.ai_core.agent_run.support import (
@@ -130,6 +133,19 @@ def master_title_directive(title: str) -> Directive:
         must="deliver",
         satisfied_by=("user_visible_sent",),
         detail="主人称呼",
+    )
+
+
+def delivery_image_unsent_directive(image_ids: Sequence[str], *, already_sent_text: bool) -> Directive:
+    """交付回灌包含图片产物但模型遗漏调用 send_message_by_ai 发图时的纠正指令。"""
+    detail = f"待发图片: {', '.join(image_ids[:4])}" if image_ids else "交付待发图片"
+    return _correction(
+        "delivery_image_unsent",
+        delivery_image_unsent_observation(image_ids, already_sent_text=already_sent_text),
+        must="call_tool",
+        tool_name="send_message_by_ai",
+        satisfied_by=("image_sent",),
+        detail=detail,
     )
 
 
@@ -561,24 +577,46 @@ _SETTLE_PRE_RING: tuple[_SettlePreRule, ...] = (
 )
 
 
-async def run_settle_policy_ring(host: SettleRingHost, inp: SettleRingInput) -> SettleRingOutcome:
-    """执行回合结束极简策略环：发送工具已直发时跳过，仅校验假完成 / 无后台承诺 / 主人称呼。"""
-    st = inp.st
-    if (
-        host.create_by in _MAIN_PERSONA_CREATE_BY
-        and st.return_mode != "return"
-        and "direct_user_sent" in st.run_extra
-        and st.run_extra["direct_user_sent"] is True
-    ):
-        if st.fab_blocked:
-            host.scrub_fake_done_history({t.strip() for t in st.fab_blocked})
-        rs_direct = inp.result_msg.strip()
-        if rs_direct and not is_silence_marker(rs_direct) and rs_direct not in host.sent_texts:
-            if not st.silence_reason:
-                st.silence_reason = "already_sent_by_tool"
-            return SettleRingOutcome(result_msg="<SILENCE>", replacement_visible=True)
-        return SettleRingOutcome(result_msg=inp.result_msg, replacement_visible=True)
+def _pending_delivery_image_ids(extra: Mapping[str, object]) -> list[str]:
+    raw = extra["delivery_image_ids"] if "delivery_image_ids" in extra else None
+    if not isinstance(raw, list):
+        return []
+    return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
 
+
+def _has_unsent_delivery_image(st: RunOnceState, create_by: str) -> bool:
+    """交付回灌携带待发图片、但本轮结束时仍未发图。"""
+    if st.fake_done_retry or st.image_sent_this_run:
+        return False
+    if create_by not in _MAIN_PERSONA_CREATE_BY or st.bot is None or st.return_mode not in ("always", "by_bot"):
+        return False
+    extra = st.run_extra
+    if "delivery_wake" not in extra or extra["delivery_wake"] is not True:
+        return False
+    if "delivery_failed" in extra and extra["delivery_failed"] is True:
+        return False
+    return "delivery_has_image" in extra and extra["delivery_has_image"] is True
+
+
+def _finish_direct_user_sent(host: SettleRingHost, st: RunOnceState, result_msg: str) -> SettleRingOutcome:
+    """工具已直发用户文本时的统一收尾：清暂扣假完成并抑制主通道复述。"""
+    if st.fab_blocked:
+        host.scrub_fake_done_history({t.strip() for t in st.fab_blocked})
+    rs_direct = result_msg.strip()
+    if rs_direct and not is_silence_marker(rs_direct) and rs_direct not in host.sent_texts:
+        if not st.silence_reason:
+            st.silence_reason = "already_sent_by_tool"
+        return SettleRingOutcome(result_msg="<SILENCE>", replacement_visible=True)
+    return SettleRingOutcome(result_msg=result_msg, replacement_visible=True)
+
+
+async def _run_settle_pre_ring(
+    host: SettleRingHost,
+    st: RunOnceState,
+    result_msg: str,
+    match_msg: str,
+    resend_fab_blocked: Callable[[], Awaitable[None]],
+) -> SettleRingOutcome:
     post_fab_only = bool(
         st.fab_blocked
         and (st.effectual_mutate or st.pending_async_delivery)
@@ -587,16 +625,16 @@ async def run_settle_policy_ring(host: SettleRingHost, inp: SettleRingInput) -> 
     )
     if post_fab_only:
         logger.info(i18n_t("log.agent.fakedone_claim"))
-        await inp.resend_fab_blocked()
+        await resend_fab_blocked()
 
     sctx = _SettlePreState(
         host=host,
         st=st,
-        result_msg=inp.result_msg,
-        match_msg=inp.match_msg,
-        resend_fab_blocked=inp.resend_fab_blocked,
+        result_msg=result_msg,
+        match_msg=match_msg,
+        resend_fab_blocked=resend_fab_blocked,
     )
-    outcome = SettleRingOutcome(result_msg=inp.result_msg)
+    outcome = SettleRingOutcome(result_msg=result_msg)
     for rule in _SETTLE_PRE_RING:
         if post_fab_only and not rule.post_fab_allowed:
             continue
@@ -604,3 +642,126 @@ async def run_settle_policy_ring(host: SettleRingHost, inp: SettleRingInput) -> 
             outcome = await rule.apply(sctx)
             break
     return outcome
+
+
+async def _apply_delivery_image_unsent(
+    host: SettleRingHost,
+    st: RunOnceState,
+    result_msg: str,
+    *,
+    direct_user_sent: bool,
+    resend_fab_blocked: Callable[[], Awaitable[None]],
+) -> SettleRingOutcome | None:
+    """交付漏图防线：先让当前人格补调 send_message_by_ai；仍未发出时按原安全台账仅补发图片。"""
+    pending_ids = _pending_delivery_image_ids(st.run_extra)
+    already_sent_text = st.main_channel_sends > 0 or direct_user_sent
+    sent_before = len(host.sent_texts)
+    logger.warning(
+        i18n_t(
+            "log.agent.delivery_image_unsent_correction",
+            image_ids=",".join(pending_ids) if pending_ids else "unknown",
+        )
+    )
+    corrected = await host.try_correction_pass(
+        st,
+        (delivery_image_unsent_directive(pending_ids, already_sent_text=already_sent_text),),
+        suppress_intermediate_text=True,
+        return_mode="return",
+    )
+    image_sent_by_correction = st.image_sent_this_run
+    fallback_sent = False
+
+    remaining_ids = _pending_delivery_image_ids(st.run_extra)
+    if not st.image_sent_this_run and remaining_ids and st.bot is not None:
+        still_pending = "delivery_has_image" in st.run_extra and st.run_extra["delivery_has_image"] is True
+        if still_pending:
+            from gsuid_core.ai_core.buildin_tools.message_sender import deliver_pending_delivery_images
+
+            try:
+                sent_ids = await deliver_pending_delivery_images(
+                    st.bot,
+                    st.ev,
+                    st.run_extra,
+                    remaining_ids,
+                    session_id=str(st.ev.session_id) if st.ev is not None and st.ev.session_id else "",
+                    include_at=not already_sent_text,
+                    tool_ctx=st.context,
+                )
+            finally:
+                # 若兜底已发图但后续记账抛异常，仍须同步 st 旗标避免上游误判未交付。
+                if "image_sent_this_run" in st.run_extra and st.run_extra["image_sent_this_run"] is True:
+                    st.image_sent_this_run = True
+            if sent_ids:
+                st.image_sent_this_run = True
+                fallback_sent = True
+                logger.warning(
+                    i18n_t(
+                        "log.agent.delivery_image_fallback_sent",
+                        image_ids=",".join(sent_ids),
+                    )
+                )
+
+    direct_sent_after = "direct_user_sent" in st.run_extra and st.run_extra["direct_user_sent"] is True
+    if direct_user_sent or direct_sent_after:
+        return _finish_direct_user_sent(host, st, result_msg)
+
+    sent_during_correction = len(host.sent_texts) > sent_before
+    if already_sent_text:
+        if st.image_sent_this_run or sent_during_correction:
+            if st.fab_blocked:
+                host.scrub_fake_done_history({t.strip() for t in st.fab_blocked})
+            return SettleRingOutcome(result_msg=result_msg, replacement_visible=True)
+        return None
+
+    if st.image_sent_this_run or sent_during_correction:
+        if st.fab_blocked:
+            host.scrub_fake_done_history({t.strip() for t in st.fab_blocked})
+        candidate_msg = ""
+        if fallback_sent and not image_sent_by_correction and not sent_during_correction:
+            # 兜底仅发裸图：不发纠正轮无效文本，改为校验并补发尚未送出的原台词。
+            orig = result_msg.strip()
+            if orig and not is_silence_marker(orig) and orig not in host.sent_texts:
+                candidate_msg = orig
+        elif (
+            not sent_during_correction
+            and isinstance(corrected, str)
+            and correction_is_deliverable(corrected, user_text=turn_user_text(st))
+        ):
+            candidate_msg = corrected.strip()
+        if candidate_msg:
+            checked = await _run_settle_pre_ring(host, st, candidate_msg, candidate_msg, resend_fab_blocked)
+            if checked.replacement_visible:
+                return checked
+            if checked.result_msg.strip() and not is_silence_marker(checked.result_msg.strip()):
+                await host.emit_unsent_reply(st, checked.result_msg.strip())
+                return SettleRingOutcome(result_msg=checked.result_msg.strip(), replacement_visible=True)
+        return SettleRingOutcome(result_msg=result_msg, replacement_visible=True)
+
+    # 图片与纠正台词都未发出：回退主结算环，避免跳过 fake_done / 无后台承诺 / 主人称呼校验。
+    return None
+
+
+async def run_settle_policy_ring(host: SettleRingHost, inp: SettleRingInput) -> SettleRingOutcome:
+    """执行回合结束极简策略环：漏图防线优先，其余仅校验假完成 / 无后台承诺 / 主人称呼。"""
+    st = inp.st
+    direct_sent = (
+        host.create_by in _MAIN_PERSONA_CREATE_BY
+        and st.return_mode != "return"
+        and "direct_user_sent" in st.run_extra
+        and st.run_extra["direct_user_sent"] is True
+    )
+    if _has_unsent_delivery_image(st, host.create_by):
+        img_out = await _apply_delivery_image_unsent(
+            host,
+            st,
+            inp.result_msg,
+            direct_user_sent=direct_sent,
+            resend_fab_blocked=inp.resend_fab_blocked,
+        )
+        if img_out is not None:
+            return img_out
+
+    if direct_sent:
+        return _finish_direct_user_sent(host, st, inp.result_msg)
+
+    return await _run_settle_pre_ring(host, st, inp.result_msg, inp.match_msg, inp.resend_fab_blocked)

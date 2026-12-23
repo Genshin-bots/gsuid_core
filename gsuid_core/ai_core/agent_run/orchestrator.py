@@ -18,6 +18,7 @@ from gsuid_core.ai_core.agent_run.host import RunOnceHost
 from gsuid_core.ai_core.agent_run.state import (
     BUDGET_GATE_PASS,
     RunOnceState,
+    DeliveryGuardCarry,
 )
 from gsuid_core.ai_core.configs.ai_config import ai_config
 from gsuid_core.ai_core.configs.task_kinds import capability_agent_task_kind
@@ -42,6 +43,7 @@ class OrchestratorPhase:
         turn_graph: Optional[TurnGraph] = None,
         is_framework_injection: bool = False,
         injection_reason: str = "",
+        delivery_guard_carry: Optional[DeliveryGuardCarry] = None,
     ) -> object:
         """
         实际执行 Agent 运行的内部方法（单次尝试）
@@ -87,6 +89,7 @@ class OrchestratorPhase:
             turn_graph=turn_graph,
             is_framework_injection=is_framework_injection,
             injection_reason=injection_reason,
+            delivery_guard_carry=delivery_guard_carry,
             outbound_stream=self._outbound_stream,
             stats_chat_type=self._stats_chat_type if self._stats_chat_type else _default_stats_type,
         )

@@ -300,6 +300,7 @@
   "log.ai.heartbeat_zone_summary_degraded": "[Heartbeat] 在场关系温度摘要读取失败, 本轮不注入: {e}",
   "log.ai.heavy_import_blocked": "[AI Core] AI 总开关已关闭，启动不加载 onnxruntime、fastembed",
   "log.ai.identity_remember_alias": "[Identity] 记忆称呼失败: {e}",
+  "log.ai.identity_scope_key_forget": "[Identity] {scope_key} 删除称呼: {alias} (user={target_id}, 清理 {total} 项)",
   "log.ai.identity_scope_key_remember": "[Identity] {scope_key} 记住称呼: {alias} = 用户{target_id}（候选 {ids}）",
   "log.ai.identity_user_target_id_pm": "[Identity] 用户{target_id}(pm={caller_pm}) 试图注册受保护称谓「{alias}」，已拒绝",
   "log.ai.imgund_hit_image_understanding_skip": "[ImageUnderstand] 命中图片理解缓存，跳过重复解析",

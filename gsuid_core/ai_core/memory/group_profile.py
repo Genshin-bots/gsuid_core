@@ -219,21 +219,23 @@ async def clear_learned_terms() -> int:
     return len(keys)
 
 
-async def record_member_alias(scope_key: str, alias: str, user_id: str) -> List[str]:
+async def record_member_alias(
+    scope_key: str,
+    alias: str,
+    user_id: str,
+    *,
+    exclusive: bool = False,
+) -> List[str]:
     """A-4：记录"群成员称呼/外号 → 用户ID"到确定性身份库。
 
-    当群里明确指定某人的称呼（"以后叫她小C"）时由 ``remember_user_alias`` 工具写入。
-    与易抽错、靠相似度召回的图记忆不同，这里是**确定性映射**，注入时作为高可信身份事实呈现。
-
-    **同名多人的处理**：同一个称呼可能先后指给不同的人（群里恰好同名，或换了个人这么叫）。
-    仅凭 ``(alias, user_id)`` 无法区分"纠正同一个人"和"两个人同名"，因此本函数**不静默覆盖**：
-    把本次 user_id 放到候选列表最前（最近/纠正优先），其余旧绑定保留。注入时单候选呈现为
-    确定身份、多候选呈现为歧义交由 Agent 按上下文消歧。
+    仅由 ``remember_user_alias`` 或控制台人工维护写入。默认同名多人保留旧绑定并置顶新
+    绑定；传入 ``exclusive=True`` 时独占覆盖该称呼（用于显式纠错改绑）。
 
     Args:
         scope_key: 群组 scope key
         alias:     称呼 / 外号 / 昵称
         user_id:   被指称的用户ID
+        exclusive: 为 True 时替换掉该称呼此前的其他用户绑定，仅保留当前 user_id
 
     Returns:
         该称呼写入后的完整候选用户ID列表（最近绑定在前）。长度 > 1 表示该称呼现指向多人。
@@ -244,24 +246,48 @@ async def record_member_alias(scope_key: str, alias: str, user_id: str) -> List[
         return []
     from gsuid_core.ai_core.state_store import state_mutate
 
+    target_norm = _normalize_surface_key(alias)
+
     def _mutate(current: object) -> GroupProfileData:
         profile = _as_profile(current, scope_key)
         alias_ids: Dict[str, List[str]] = dict(profile["member_alias_ids"])
-        # 本次绑定置顶、去重，旧绑定保留在后——既支持现场纠正（最近的排最前作首选），
-        # 又不丢弃同名其他人的绑定（避免静默覆盖导致认错人）。
-        existing = alias_ids[alias] if alias in alias_ids else []
-        ids = [user_id] + [uid for uid in existing if uid != user_id]
-        if len(ids) > _MAX_IDS_PER_ALIAS:
-            ids = ids[:_MAX_IDS_PER_ALIAS]
-        alias_ids[alias] = ids
+        if exclusive:
+            if target_norm:
+                for key in [k for k in alias_ids if k != alias and _normalize_surface_key(k) == target_norm]:
+                    del alias_ids[key]
+            ids = [user_id]
+            alias_ids[alias] = ids
+        else:
+            matched_keys = [
+                k for k in alias_ids if k == alias or (target_norm and _normalize_surface_key(k) == target_norm)
+            ]
+            target_key = alias if alias in alias_ids else (matched_keys[0] if matched_keys else alias)
+            existing: List[str] = []
+            for key in matched_keys:
+                for uid in alias_ids[key]:
+                    if uid not in existing:
+                        existing.append(uid)
+                if key != target_key:
+                    del alias_ids[key]
+            ids = [user_id] + [uid for uid in existing if uid != user_id]
+            if len(ids) > _MAX_IDS_PER_ALIAS:
+                ids = ids[:_MAX_IDS_PER_ALIAS]
+            alias_ids[target_key] = ids
         if len(alias_ids) > _MAX_MEMBER_ALIASES:
             alias_ids = dict(list(alias_ids.items())[-_MAX_MEMBER_ALIASES:])
         profile["member_alias_ids"] = alias_ids
         return profile
 
     new_profile: GroupProfileData = await state_mutate(_PROFILE_SCOPE, scope_key, _mutate)
+    from gsuid_core.ai_core.mention_resolver import invalidate_group_members_cache
+
+    invalidate_group_members_cache(scope_key)
     alias_map = new_profile["member_alias_ids"]
-    result = alias_map[alias] if alias in alias_map else [user_id]
+    result_key = next(
+        (k for k in alias_map if k == alias or (target_norm and _normalize_surface_key(k) == target_norm)),
+        "",
+    )
+    result = alias_map[result_key] if result_key else [user_id]
     logger.debug(
         i18n_t(
             "log.memory.groupprofile_scope_key_group_create",
@@ -271,6 +297,103 @@ async def record_member_alias(scope_key: str, alias: str, user_id: str) -> List[
         )
     )
     return result
+
+
+async def remove_member_alias(
+    scope_key: str,
+    alias: str,
+    user_id: str | None = None,
+) -> tuple[bool, List[str]]:
+    """从群成员确定性称呼表中删除称呼（指定 user_id 时仅解绑该用户，否则整条移除）。"""
+    cleaned = (alias or "").strip()
+    uid = (user_id or "").strip()
+    if not scope_key or not cleaned:
+        return False, []
+    from gsuid_core.ai_core.state_store import state_mutate
+
+    target_norm = _normalize_surface_key(cleaned)
+    removed = False
+    remaining_uids: List[str] = []
+
+    def _mutate(current: object) -> GroupProfileData:
+        nonlocal removed, remaining_uids
+        profile = _as_profile(current, scope_key)
+        alias_ids: Dict[str, List[str]] = dict(profile["member_alias_ids"])
+        matched_keys = [
+            k for k in alias_ids if k == cleaned or (target_norm and _normalize_surface_key(k) == target_norm)
+        ]
+        if not matched_keys:
+            return profile
+        for key in matched_keys:
+            ids = list(alias_ids[key])
+            if uid:
+                kept = [item for item in ids if item != uid]
+                if len(kept) != len(ids):
+                    removed = True
+                if kept:
+                    alias_ids[key] = kept
+                    for item in kept:
+                        if item not in remaining_uids:
+                            remaining_uids.append(item)
+                else:
+                    del alias_ids[key]
+            else:
+                if ids:
+                    removed = True
+                del alias_ids[key]
+        if removed:
+            profile["member_alias_ids"] = alias_ids
+        return profile
+
+    await state_mutate(_PROFILE_SCOPE, scope_key, _mutate)
+    if removed:
+        from gsuid_core.ai_core.mention_resolver import invalidate_group_members_cache
+
+        invalidate_group_members_cache(scope_key)
+        logger.debug(
+            i18n_t(
+                "log.memory.groupprofile_scope_key_group_remove",
+                scope_key=scope_key,
+                alias=cleaned,
+                user_id=uid or "*",
+                remaining=remaining_uids,
+            )
+        )
+    return removed, remaining_uids
+
+
+async def restore_member_alias_entries(
+    scope_key: str,
+    entries: Dict[str, List[str]],
+    *,
+    clear_keys: Sequence[str] = (),
+) -> None:
+    """回滚群成员称呼表指定键（用于跨库写失败时恢复原绑定或删除新写入键）。"""
+    if not scope_key:
+        return
+    from gsuid_core.ai_core.state_store import state_mutate
+
+    exact_targets = set(entries) | {k.strip() for k in clear_keys if k and k.strip()}
+    norm_targets = {_normalize_surface_key(k) for k in exact_targets if _normalize_surface_key(k)}
+    if not exact_targets and not norm_targets:
+        return
+
+    def _mutate(current: object) -> GroupProfileData:
+        profile = _as_profile(current, scope_key)
+        alias_ids: Dict[str, List[str]] = dict(profile["member_alias_ids"])
+        for key in [k for k in alias_ids if k in exact_targets or _normalize_surface_key(k) in norm_targets]:
+            del alias_ids[key]
+        for key, ids in entries.items():
+            cleaned_ids = [uid.strip() for uid in ids if uid and uid.strip()]
+            if cleaned_ids:
+                alias_ids[key] = cleaned_ids
+        profile["member_alias_ids"] = alias_ids
+        return profile
+
+    await state_mutate(_PROFILE_SCOPE, scope_key, _mutate)
+    from gsuid_core.ai_core.mention_resolver import invalidate_group_members_cache
+
+    invalidate_group_members_cache(scope_key)
 
 
 async def get_member_aliases(scope_key: str) -> Dict[str, List[str]]:
@@ -438,6 +561,10 @@ async def prune_member_aliases(
         return profile
 
     await state_mutate(_PROFILE_SCOPE, scope_key, _mutate)
+    if removed > 0:
+        from gsuid_core.ai_core.mention_resolver import invalidate_group_members_cache
+
+        invalidate_group_members_cache(scope_key)
     return removed
 
 

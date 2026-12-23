@@ -28,6 +28,15 @@ _BUDGET_GATE_PASS = BUDGET_GATE_PASS
 
 
 @dataclass
+class DeliveryGuardCarry:
+    """漏图纠正轮与父轮之间共享的交付元数据（防覆盖 topic、回传终态销账）。"""
+
+    outbound_topic: str = ""
+    image_ids: list[str] = field(default_factory=list)
+    has_image: bool = False
+
+
+@dataclass
 class RunOnceState:
     """``_execute_run_once`` 单次尝试的共享可变状态。"""
 
@@ -48,6 +57,8 @@ class RunOnceState:
     is_framework_injection: bool
     #: 纠正轮的 reason_code。只进会话日志，不写进给模型的信封。
     injection_reason: str = ""
+    #: 漏图纠正轮继承的交付上下文（topic 与待发图片句柄），用于防覆盖与终态销账回传。
+    delivery_guard_carry: DeliveryGuardCarry | None = None
     #: 出站是否按 delta 推。与 pydantic-ai node.stream（TTFT/TPS）正交。
     outbound_stream: bool = False
     #: Token 用量分类；空则 settle 用 create_by。HTTP 入口写 Http_Chat。

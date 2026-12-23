@@ -80,6 +80,18 @@ _CACHE_TTL_SECONDS: float = 60.0
 _MAX_CACHED_GROUPS: int = 1000
 
 
+def invalidate_group_members_cache(group_id: str | None = None) -> None:
+    """刷新群成员称呼缓存；未传 group_id 时全量清空。"""
+    if group_id is None:
+        _GROUP_MEMBERS_CACHE.clear()
+        return
+    gid = group_id.strip()
+    if gid.startswith("group:"):
+        gid = gid[len("group:") :].strip()
+    if gid:
+        _GROUP_MEMBERS_CACHE.pop(gid, None)
+
+
 async def _get_group_members(group_id: str) -> Dict[str, str]:
     """获取指定群的成员名与别名映射，带 60 秒内存 TTL 缓存。"""
     from gsuid_core.ai_core.memory.identity import is_human_speaker_id

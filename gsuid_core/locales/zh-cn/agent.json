@@ -85,6 +85,8 @@
   "log.agent.load_contextual_pool": "[GsCoreAIAgent] 语境工具池加载失败: {e}",
   "log.agent.lock_ok": "[GsCoreAIAgent] 执行完成，释放锁",
   "log.agent.main_persona_stripped_capability": "[GsCoreAIAgent] 主人格剥离能力代理专属工具 {n} 个: {names}",
+  "log.agent.delivery_image_fallback_sent": "[DeliveryGuard] 纠正轮后交付图片仍未发出，已按原安全台账直接补发图片: {image_ids}",
+  "log.agent.delivery_image_unsent_correction": "[DeliveryGuard] 交付回灌含待发图片({image_ids})但本轮尚未发图，追加补发纠正轮",
   "log.agent.master_title_correction": "[GsCoreAIAgent] 非主人收件人的台词含主人称呼，追加改写",
   "log.agent.node_trigger_end": "[GsCoreAIAgent] ⚡ 触发节点: End",
   "log.agent.passed_tools_list_arguments": "[GsCoreAIAgent] 传入Tools列表: {p0}，已传入参数",

@@ -86,8 +86,9 @@ Buildin Tools 模块 —— 框架内置 AI 工具集中入口
 - ``update_self_note``（``self_info.py``）：写 self_note
   （``capability_domain="自我认知"``）
 - ``set_user_favorability``（``favorability_manager.py``）：绝对值设置好感度
-- ``remember_user_alias``（``identity_tools.py``，``capability_domain="用户档案"``）：
-  记群成员称呼（受保护称谓仅 PM=0 可注册）
+- ``remember_user_alias`` / ``forget_user_alias`` / ``list_group_members``
+  （``identity_tools.py``，``capability_domain="用户档案"``）：
+  记/改/删群成员确定性称呼（受保护称谓仅 PM=0 可增删）与按需查当前群成员名册
 - ``lookup_person_memory``（``memory_dossier.py``，``capability_domain="用户档案"``）：
   按昵称/外号/UID 查成员长期档案、活跃统计与关联故事线
 - ``get_period_overview``（``memory_period.py``，``capability_domain="记忆概览"``）：
@@ -279,8 +280,10 @@ from gsuid_core.ai_core.buildin_tools.approval_tools import (
     request_master_approval,
 )
 
-# A-4：群成员称呼 / 身份确定性记忆与人物档案
+# A-4：群成员称呼 / 身份确定性记忆、删除纠错、名册与人物档案
 from gsuid_core.ai_core.buildin_tools.identity_tools import (
+    forget_user_alias,
+    list_group_members,
     remember_user_alias,
 )
 from gsuid_core.ai_core.buildin_tools.memory_dossier import (
@@ -352,8 +355,10 @@ __all__ = [
     "request_master_approval",
     # 好感度管理工具（仅主人绝对值覆盖；增量由框架结算）
     "set_user_favorability",
-    # 群成员称呼 / 身份、人物档案与周期概览
+    # 群成员称呼 / 身份、名册、人物档案与周期概览
     "remember_user_alias",
+    "forget_user_alias",
+    "list_group_members",
     "lookup_person_memory",
     "get_period_overview",
     # 表情包工具

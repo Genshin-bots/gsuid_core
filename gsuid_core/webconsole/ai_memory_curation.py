@@ -351,6 +351,7 @@ async def patch_entity_record(
     if async_maker is None:
         return False, "数据库未初始化", None
     promoted_aliases: list[str] = []
+    removed_aliases: list[str] = []
     updated_entity: AIMemEntity | None = None
 
     async with sqlite_write_gate, async_maker() as session:
@@ -413,10 +414,16 @@ async def patch_entity_record(
                 changed = True
 
         if aliases is not None:
+            from gsuid_core.ai_core.memory.group_profile import _normalize_surface_key
+
             cleaned = [a.strip()[:32] for a in aliases if a.strip() and a.strip() != entity.name]
             prev = set(entity.get_aliases())
+            cleaned_norms = {_normalize_surface_key(a) for a in cleaned if _normalize_surface_key(a)}
             entity.set_aliases(cleaned)
             promoted_aliases.extend(a for a in cleaned if a not in prev)
+            removed_aliases.extend(
+                a for a in prev if a not in cleaned and _normalize_surface_key(a) not in cleaned_norms
+            )
             changed = True
 
         if promote_pending_alias is not None:
@@ -447,11 +454,16 @@ async def patch_entity_record(
 
     if updated_entity is not None:
         await _sync_entity_vector_safe(updated_entity)
-        if promoted_aliases and updated_entity.scope_key.startswith("group:") and updated_entity.user_id:
-            from gsuid_core.ai_core.memory.group_profile import record_member_alias
+        if updated_entity.scope_key.startswith("group:") and updated_entity.user_id:
+            from gsuid_core.ai_core.memory.group_profile import (
+                record_member_alias,
+                remove_member_alias,
+            )
 
             for al in promoted_aliases:
                 await record_member_alias(updated_entity.scope_key, al, updated_entity.user_id)
+            for al in removed_aliases:
+                await remove_member_alias(updated_entity.scope_key, al, updated_entity.user_id)
 
     payload = await load_entity_detail_payload(entity_id)
     return True, "ok", payload

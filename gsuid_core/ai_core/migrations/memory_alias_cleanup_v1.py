@@ -207,9 +207,9 @@ async def migrate_memory_alias_cleanup_v1(*, force: bool = False) -> AliasCleanu
             )
 
     if entities_demoted or entity_aliases_pruned or profile_aliases_pruned:
-        from gsuid_core.ai_core.mention_resolver import _GROUP_MEMBERS_CACHE
+        from gsuid_core.ai_core.mention_resolver import invalidate_group_members_cache
 
-        _GROUP_MEMBERS_CACHE.clear()
+        invalidate_group_members_cache()
 
     await state_set_value(
         _MARKER_SCOPE,

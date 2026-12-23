@@ -931,11 +931,18 @@ def test_phase4_webconsole_curation_and_reconcile_contracts(tmp_path: Path, monk
                 captured_ent_payload_patches.extend(updates)
                 return len(updates)
 
+            removed_gp_calls: list[tuple[str, str, str | None]] = []
+
+            async def _cap_remove_alias(sk: str, al: str, uid: str | None = None) -> tuple[bool, list[str]]:
+                removed_gp_calls.append((sk, al, uid))
+                return True, []
+
             monkeypatch.setattr(cur_mod, "_sync_entity_vector_safe", _noop)
             monkeypatch.setattr("gsuid_core.ai_core.memory.vector.ops.upsert_edge_vectors_batch", _cap_edge_upsert)
             monkeypatch.setattr("gsuid_core.ai_core.memory.vector.ops.update_edge_lifecycle_payloads", _cap_lifecycle)
             monkeypatch.setattr("gsuid_core.ai_core.memory.vector.ops.set_entity_payloads_batch", _cap_ent_patch_batch)
             monkeypatch.setattr(gp_mod, "record_member_alias", _noop)
+            monkeypatch.setattr(gp_mod, "remove_member_alias", _cap_remove_alias)
 
             now = datetime.now(timezone.utc)
             e1 = AIMemEntity(
@@ -1072,6 +1079,9 @@ def test_phase4_webconsole_curation_and_reconcile_contracts(tmp_path: Path, monk
                 and "测试用户A" in patched["aliases"]
                 and "老A" in patched["aliases"]
             )
+            ok_rm, _msg_rm, patched_rm = await cur_mod.patch_entity_record("e1", aliases=["测试用户A"])
+            assert ok_rm and patched_rm is not None and patched_rm["aliases"] == ["测试用户A"]
+            assert ("group:200000001", "老A", "100000001") in removed_gp_calls
             ok_bad_kind, _msg_bk, _ = await cur_mod.patch_entity_record("e1", entity_kind="item")
             assert ok_bad_kind is False
 
@@ -1371,12 +1381,20 @@ def test_persona_wakeword_and_msgid_isolation_and_cleanup(
     import gsuid_core.ai_core.memory.group_profile as gp_mod
     import gsuid_core.ai_core.memory.database.models as mem_models
     import gsuid_core.ai_core.memory.ingestion.algebra as algebra_mod
-    from gsuid_core.ai_core.state_store import models as _state_models  # noqa: F401
+    from gsuid_core.ai_core.state_store import (
+        models as _state_models,  # noqa: F401
+        state_mutate,
+    )
     from gsuid_core.utils.database.models import CoreUser
+    from gsuid_core.ai_core.memory.prompts import format_algebra_user_prompt
     from gsuid_core.ai_core.memory.observer import ObservationRecord, format_pending_line
     from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemEntity, AIMemEpisode
     from gsuid_core.ai_core.memory.ingestion.algebra import AlgebraExtractOutput, apply_algebra_output
-    from gsuid_core.ai_core.buildin_tools.identity_tools import remember_user_alias
+    from gsuid_core.ai_core.buildin_tools.identity_tools import (
+        forget_user_alias,
+        list_group_members,
+        remember_user_alias,
+    )
     from gsuid_core.ai_core.memory.ingestion.window_router import format_window_line
     from gsuid_core.ai_core.migrations.memory_alias_cleanup_v1 import migrate_memory_alias_cleanup_v1
 
@@ -1427,18 +1445,62 @@ def test_persona_wakeword_and_msgid_isolation_and_cleanup(
             )
 
             async with maker() as session:
-                session.add(
-                    CoreUser(
-                        user_id="100000001",
-                        bot_id="onebot",
-                        group_id="200000001",
-                        user_name="测试用户A",
-                        user_icon="https://example.invalid/a.png",
-                    )
+                session.add_all(
+                    [
+                        CoreUser(
+                            user_id="100000001",
+                            bot_id="onebot",
+                            group_id="200000001",
+                            user_name="测试用户A",
+                            user_icon="https://example.invalid/a.png",
+                        ),
+                        CoreUser(
+                            user_id="100000002",
+                            bot_id="onebot",
+                            group_id="200000001",
+                            user_name="测试小乙",
+                            user_icon="https://example.invalid/b.png",
+                        ),
+                    ]
                 )
                 await session.commit()
 
-            # 1) Pass 2 落库护栏：即使 ObservationRecord.persona_name 为空，也拦截 msg_id / 负数 / 幻影 UID 与唤醒词别名
+            # 1) Pass 2 落库护栏：后台外号仅落 AIMemEntity（不写 group_profile），
+            #    Track-2 统一跨 2 窗佐证，精确撞名与纯数字直接拦截
+            rec_self_intro = ObservationRecord(
+                scope_key="group:200000001",
+                speaker_id="100000001",
+                speaker_name="测试用户A",
+                group_id="200000001",
+                message_type="group_msg",
+                raw_content="大家好，平时喊我阿测就行",
+                timestamp=now,
+                message_id="555000112",
+                persona_name="",
+            )
+            rec_human_at = ObservationRecord(
+                scope_key="group:200000001",
+                speaker_id="100000001",
+                speaker_name="测试用户A",
+                group_id="200000001",
+                message_type="group_msg",
+                raw_content="@100000002 今晚吃什么",
+                timestamp=now,
+                at_targets=("100000002",),
+                persona_name="",
+            )
+            rec_asst_at = ObservationRecord(
+                scope_key="group:200000001",
+                speaker_id="__assistant_onebot__",
+                speaker_name="测试助手",
+                group_id="200000001",
+                message_type="group_msg",
+                raw_content="好的",
+                timestamp=now,
+                at_targets=("100000002",),
+                is_assistant_context=True,
+                persona_name="",
+            )
             bad_out: AlgebraExtractOutput = {
                 "entities": [
                     {
@@ -1462,41 +1524,243 @@ def test_persona_wakeword_and_msgid_isolation_and_cleanup(
                 ],
                 "edges": [],
                 "aliases": [
-                    {"user_id": "188888888", "alias": "alpha_nick", "evidence": "at_mention"},
-                    {"user_id": "100000001", "alias": "alpha_nick", "evidence": "self_claim"},
-                    {"user_id": "-682546844", "alias": "假别名", "evidence": "at_mention"},
-                    {"user_id": "100000001", "alias": "阿测", "evidence": "self_claim"},
+                    {"user_id": "188888888", "alias": "alpha_nick"},
+                    {"user_id": "100000001", "alias": "alpha_nick"},
+                    {"user_id": "-682546844", "alias": "假别名"},
+                    {"user_id": "100000001", "alias": "100000999"},
+                    {"user_id": "100000001", "alias": "测试用户A"},
+                    {"user_id": "100000001", "alias": "测试小乙"},
+                    {"user_id": "100000001", "alias": "测试用户"},
+                    {"user_id": "100000001", "alias": "阿测"},
+                    {"user_id": "100000002", "alias": "他人观察外号"},
                 ],
                 "thread_summary": "",
                 "preferences": [],
             }
             await apply_algebra_output(
                 "group:200000001",
-                [rec_reply],
-                [0],
+                [rec_reply, rec_self_intro, rec_asst_at, rec_human_at],
+                [0, 1, 2, 3],
                 bad_out,
                 known_edges=[],
                 thread_ref=None,
                 topic_title="",
-                episode_id="ep_guard",
+                episode_id="ep_guard_w1",
                 threads=[],
             )
 
             gp_after = await gp_mod.get_member_aliases("group:200000001")
-            assert "alpha_nick" not in gp_after and "假别名" not in gp_after
-            assert gp_after == {"阿测": ["100000001"]}
+            assert gp_after == {}
 
             async with maker() as session:
                 ents = list((await session.execute(select(AIMemEntity))).scalars().all())
                 by_name = {e.name: e for e in ents}
                 assert by_name["alpha_nick"].user_id is None and by_name["alpha_nick"].is_speaker is False
                 assert by_name["用户-682546844"].user_id is None and by_name["用户-682546844"].is_speaker is False
+                spk_a = by_name["测试用户A"]
+                # 统一走跨 2 窗佐证（无词法直晋），首窗仅进 pending
+                assert spk_a.get_aliases() == []
+                pending_a = [p["alias"] for p in spk_a.get_pending_aliases()]
+                assert "阿测" in pending_a and "测试用户" in pending_a
+                assert "100000999" not in pending_a and "测试小乙" not in pending_a and "测试用户A" not in pending_a
+                spk_b = by_name["测试小乙"]
+                assert spk_b.get_aliases() == []
+                assert [p["alias"] for p in spk_b.get_pending_aliases()] == ["他人观察外号"]
 
-            # 2) remember_user_alias 工具拒绝对机器人自身或唤醒词登记他人称呼
+            # 第二独立窗口佐证后才晋升入 AIMemEntity.aliases（全角/空格等价归一合并），且不写入 group_profile
+            await apply_algebra_output(
+                "group:200000001",
+                [rec_self_intro],
+                [0],
+                {
+                    "entities": [],
+                    "edges": [],
+                    "aliases": [
+                        {"user_id": "100000001", "alias": "阿　测"},
+                        {"user_id": "100000001", "alias": "测试用户"},
+                        {"user_id": "100000002", "alias": "他人观察外号"},
+                    ],
+                    "thread_summary": "",
+                    "preferences": [],
+                },
+                known_edges=[],
+                thread_ref=None,
+                topic_title="",
+                episode_id="ep_guard_w2",
+                threads=[],
+            )
+            assert await gp_mod.get_member_aliases("group:200000001") == {}
+
+            async with maker() as session:
+                ents_w2 = list((await session.execute(select(AIMemEntity))).scalars().all())
+                by_name_w2 = {e.name: e for e in ents_w2}
+                assert set(by_name_w2["测试用户A"].get_aliases()) == {"测试用户", "阿测"}
+                assert by_name_w2["测试小乙"].get_aliases() == ["他人观察外号"]
+
+                # 非说话人 person 实体（user_id=None）在无 UID 批量解绑时不受误伤
+                fictional = AIMemEntity(
+                    id="ent_person_fic",
+                    scope_key="group:200000001",
+                    name="虚构人物甲",
+                    entity_kind="person",
+                    user_id=None,
+                    is_speaker=False,
+                    qdrant_id="ent_person_fic",
+                )
+                fictional.set_aliases(["误绑称呼"])
+                session.add(fictional)
+                await session.commit()
+
+            # 2) 显式工具链：权限隔离（PM=6 禁改删他人/全群）、名册排序与归一化去重
             ev = Event("onebot", "900000001", "m_alias", "group", "200000001", "100000001", {}, 6)
+            ev_admin = Event("onebot", "900000001", "m_alias_adm", "group", "200000001", "100000003", {}, 3)
+            ev_master = Event("onebot", "900000001", "m_alias_m", "group", "200000001", "100000001", {}, 0)
+            ev_dm = Event("onebot", "900000001", "m_alias_dm", "direct", None, "100000001", {}, 6)
             r_ctx = make_run_ctx(ev=ev)
+            adm_ctx = make_run_ctx(ev=ev_admin)
             assert "冲突" in await remember_user_alias(r_ctx, "ALPHA_NICK", user_id="100000001")
             assert "不能给机器人" in await remember_user_alias(r_ctx, "合法外号", user_id="900000001")
+            assert "不合法" in await remember_user_alias(r_ctx, "100000999", user_id="100000001")
+            assert "不合法" in await remember_user_alias(r_ctx, "---", user_id="100000001")
+            assert "泛指代词" in await remember_user_alias(r_ctx, "我", user_id="100000001")
+            assert "我" not in await gp_mod.get_member_aliases("group:200000001")
+            assert "其他群成员的昵称" in await remember_user_alias(r_ctx, "测试小乙", user_id="100000001")
+            assert "测试小乙" not in await gp_mod.get_member_aliases("group:200000001")
+
+            assert "已记住" in await remember_user_alias(r_ctx, "阿测", user_id="100000001")
+            await gp_mod.record_member_alias("group:200000001", "阿　测", "100000001", exclusive=False)
+            assert len(await gp_mod.get_member_aliases("group:200000001")) == 1
+            # PM=6 不可借 replace=True 覆盖或清除他人仅存在于 AIMemEntity 中的外号
+            assert "需群管理员或主人权限" in await remember_user_alias(
+                r_ctx, "他人观察外号", user_id="100000001", replace=True
+            )
+            assert "已记住" in await remember_user_alias(r_ctx, "误绑称呼", user_id="100000001")
+            assert "需群管理员或主人权限" in await remember_user_alias(
+                r_ctx, "误绑称呼", user_id="100000002", replace=True
+            )
+            assert "已更正" in await remember_user_alias(adm_ctx, "误绑称呼", user_id="100000002", replace=True)
+            gp_replaced = await gp_mod.get_member_aliases("group:200000001")
+            assert gp_replaced["误绑称呼"] == ["100000002"]
+
+            # 存量同时存在精确键与全角/空格等价键时，remove_member_alias 应一并清理
+            def _inject_legacy_dup(cur: object) -> dict[str, object]:
+                base = gp_mod._normalize(cur, "group:200000001")
+                dup_map = dict(base["member_alias_ids"])
+                dup_map["旧重名"] = ["100000001"]
+                dup_map["旧　重名"] = ["100000001"]
+                return {**base, "member_alias_ids": dup_map}
+
+            await state_mutate(gp_mod._PROFILE_SCOPE, "group:200000001", _inject_legacy_dup)
+            removed_dup, _rem_dup = await gp_mod.remove_member_alias("group:200000001", "旧重名")
+            gp_after_dup = await gp_mod.get_member_aliases("group:200000001")
+            assert removed_dup is True and "旧重名" not in gp_after_dup and "旧　重名" not in gp_after_dup
+
+            assert "已记住" in await remember_user_alias(r_ctx, "自撤外号", user_id="100000001")
+            assert "已删除" in await forget_user_alias(r_ctx, "自撤外号", user_id="100000001")
+            await gp_mod.record_member_alias("group:200000001", "仅表外号", "100000002")
+            gp_only_forget = await forget_user_alias(adm_ctx, "仅表外号")
+            assert "用户100000002" in gp_only_forget
+
+            roster = await identity_mod.list_group_member_roster("group:200000001", prioritize_text="问一下测试小乙")
+            assert [r["user_id"] for r in roster] == ["100000002", "100000001"]
+            roster_absent = await identity_mod.list_group_member_roster(
+                "group:200000001",
+                limit=1,
+                prioritize_text="测试用户A和测试小乙",
+                deprioritize_user_ids={"100000001"},
+            )
+            assert [r["user_id"] for r in roster_absent] == ["100000002"]
+            roster_prompt = format_algebra_user_prompt(
+                "zh",
+                reference_date="2026-12-23",
+                thread_card="（无）",
+                known_edges="（无）",
+                dialogue="line0",
+                member_roster=identity_mod.format_group_member_roster(roster, lang="zh"),
+            )
+            assert "[群成员名册]" in roster_prompt and "测试小乙(100000002)" in roster_prompt
+            members_txt = await list_group_members(r_ctx)
+            assert "测试用户A（UID: 100000001）" in members_txt and "已确认称呼：阿测" in members_txt
+            assert "仅在群聊中可用" in await list_group_members(make_run_ctx(ev=ev_dm))
+            await gp_mod.record_member_alias("group:200000001", "重名测试", "100000001")
+            await gp_mod.record_member_alias("group:200000001", "重名测试", "100000002")
+            assert "重名测试" not in await list_group_members(r_ctx, query="不存在关键字")
+            await gp_mod.remove_member_alias("group:200000001", "重名测试")
+
+            assert "已记住" in await remember_user_alias(make_run_ctx(ev=ev_master), "管理员", user_id="100000001")
+            assert "受保护称谓" in await forget_user_alias(r_ctx, "管理员", user_id="100000001")
+            assert "已删除" in await forget_user_alias(make_run_ctx(ev=ev_master), "管理员", user_id="100000001")
+            assert "需群管理员或主人权限" in await forget_user_alias(r_ctx, "误绑称呼")
+            assert "需群管理员或主人权限" in await forget_user_alias(r_ctx, "误绑称呼", user_id="100000002")
+            assert "已删除" in await forget_user_alias(adm_ctx, "误绑称呼")
+            assert "误绑称呼" not in await gp_mod.get_member_aliases("group:200000001")
+            async with maker() as session:
+                ents_after = list((await session.execute(select(AIMemEntity))).scalars().all())
+                by_uid = {e.user_id: e for e in ents_after if e.user_id}
+                by_id = {e.id: e for e in ents_after}
+                assert "误绑称呼" not in by_uid["100000001"].get_aliases()
+                assert "误绑称呼" not in by_uid["100000002"].get_aliases()
+                assert "误绑称呼" in by_id["ent_person_fic"].get_aliases()
+
+            assert (
+                await identity_mod.record_entity_alias("group:200000001", "100000001", "测试", track="self_claim")
+                == "promoted"
+            )
+            assert (
+                await identity_mod.record_entity_alias("group:200000001", "100000001", "测　试", track="self_claim")
+                == "unchanged"
+            )
+            assert "测试" not in await gp_mod.get_member_aliases("group:200000001")
+
+            # 新增称呼写实体失败时必须彻底删掉新写入的 group_profile 键；replace 失败同步回滚实体晋升
+            async def _boom_sync(**_kwargs: object) -> identity_mod.AliasOutcome:
+                raise RuntimeError("entity sync boom")
+
+            real_remove_entity_alias = identity_mod.remove_entity_alias
+
+            async def _boom_remove(**kwargs: object) -> identity_mod.AliasRemoveResult:
+                if "exclude_user_id" in kwargs and kwargs["exclude_user_id"]:
+                    raise RuntimeError("entity remove boom")
+                raw_scope = kwargs["scope_key"] if "scope_key" in kwargs else ""
+                raw_alias = kwargs["alias"] if "alias" in kwargs else ""
+                raw_uid = kwargs["user_id"] if "user_id" in kwargs else None
+                return await real_remove_entity_alias(
+                    str(raw_scope),
+                    str(raw_alias),
+                    user_id=str(raw_uid) if isinstance(raw_uid, str) else None,
+                    sync_group_profile=False,
+                )
+
+            with monkeypatch.context() as mp_rb:
+                mp_rb.setattr(identity_mod, "sync_group_profile_alias_to_entity", _boom_sync)
+                fail_new = await remember_user_alias(r_ctx, "新回滚外号", user_id="100000001")
+                assert "操作失败" in fail_new
+            assert "新回滚外号" not in await gp_mod.get_member_aliases("group:200000001")
+
+            with monkeypatch.context() as mp_rb2:
+                mp_rb2.setattr(identity_mod, "remove_entity_alias", _boom_remove)
+                fail_rep = await remember_user_alias(adm_ctx, "替换回滚外号", user_id="100000002", replace=True)
+                assert "操作失败" in fail_rep
+            assert "替换回滚外号" not in await gp_mod.get_member_aliases("group:200000001")
+            async with maker() as session:
+                ents_rb = list((await session.execute(select(AIMemEntity))).scalars().all())
+                by_uid_rb = {e.user_id: e for e in ents_rb if e.user_id}
+                assert "替换回滚外号" not in by_uid_rb["100000002"].get_aliases()
+
+            with pytest.raises(ValueError, match="exclude_user_id"):
+                await identity_mod.remove_entity_alias(
+                    "group:200000001",
+                    "阿测",
+                    exclude_user_id="100000001",
+                    sync_group_profile=True,
+                )
+
+            # 名册优先级排序忽略纯数字展示名片段（避免 "26" 命中 "2026"）
+            digit_roster = await identity_mod.list_group_member_roster(
+                "group:200000001",
+                prioritize_text="今天是2026年12月23日",
+            )
+            assert [r["user_id"] for r in digit_roster] == [r["user_id"] for r in roster]
 
             # 3) 启动期存量无损清理：清理旧脏数据（撞人设称呼 + -> 回复{msg_id} 假人 + 负数 UID），保留正常成员与边
             await gp_mod.record_member_alias("group:200000001", "alpha_nick", "188888888")

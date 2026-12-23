@@ -85,6 +85,8 @@
   "log.agent.load_contextual_pool": "[GsCoreAIAgent] Failed to load contextual tool pool: {e}",
   "log.agent.lock_ok": "[GsCoreAIAgent] Execution complete; releasing lock",
   "log.agent.main_persona_stripped_capability": "[GsCoreAIAgent] Main persona stripped {n} capability-agent-only tools: {names}",
+  "log.agent.delivery_image_fallback_sent": "[DeliveryGuard] Delivery images remained unsent after correction; sent verified images directly via fallback: {image_ids}",
+  "log.agent.delivery_image_unsent_correction": "[DeliveryGuard] Delivery wake includes pending images ({image_ids}) not yet sent; triggering correction pass",
   "log.agent.master_title_correction": "[GsCoreAIAgent] Reply to a non-master contains the master title; appending a rewrite",
   "log.agent.node_trigger_end": "[GsCoreAIAgent] ⚡ Trigger node: End",
   "log.agent.passed_tools_list_arguments": "[GsCoreAIAgent] Passed-in Tools list: {p0}; arguments already passed",

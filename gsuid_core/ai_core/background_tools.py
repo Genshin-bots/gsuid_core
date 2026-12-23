@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import re
 import time
 import base64
 import asyncio
@@ -30,6 +29,7 @@ from gsuid_core.ai_core.control.lines import (
     format_rm_resource_hint,
     background_tool_wake_line,
     background_tool_detached_ack,
+    extract_rm_image_ids_from_hint,
     background_tool_failure_wake_line,
     background_tool_already_running_ack,
 )
@@ -92,12 +92,15 @@ def should_detach_background(deps: ToolContext) -> bool:
     return has_live_async_channel(deps.ev, deps.bot)
 
 
-def _normalize_message_without_send(msg: Message) -> str:
+def _normalize_message_without_send(msg: Message, image_ids: list[str] | None = None) -> str:
     from gsuid_core.utils.resource_manager import RM
 
     data = msg.data
     if msg.type == "image" and isinstance(data, (str, bytes)):
-        return format_rm_resource_hint("image", [RM.register(data)])
+        rid = RM.register(data)
+        if image_ids is not None:
+            image_ids.append(rid)
+        return format_rm_resource_hint("image", [rid])
     if msg.type == "record" and isinstance(data, (str, bytes)):
         return format_rm_resource_hint("audio", [RM.register_audio(data)])
     if msg.type == "video" and isinstance(data, (str, bytes)):
@@ -112,7 +115,7 @@ def _normalize_message_without_send(msg: Message) -> str:
     return f"[{msg.type or 'unknown'}消息]"
 
 
-def _register_binary_content(data: bytes, media_type: str) -> str:
+def _register_binary_content(data: bytes, media_type: str, image_ids: list[str] | None = None) -> str:
     from gsuid_core.utils.resource_manager import RM
 
     mt = (media_type or "").lower()
@@ -121,7 +124,10 @@ def _register_binary_content(data: bytes, media_type: str) -> str:
     if mt.startswith("video/"):
         return format_rm_resource_hint("video", [RM.register_video(data)])
     if not mt or mt.startswith("image/"):
-        return format_rm_resource_hint("image", [RM.register(data)])
+        rid = RM.register(data)
+        if image_ids is not None:
+            image_ids.append(rid)
+        return format_rm_resource_hint("image", [rid])
     ext = mt.split("/", 1)[1].split(";", 1)[0].strip() or "bin"
     payload = f"attachment.{ext}|{base64.b64encode(data).decode('ascii')}"
     fid = RM.register_file(payload)
@@ -130,7 +136,7 @@ def _register_binary_content(data: bytes, media_type: str) -> str:
     return format_rm_resource_hint("file", [fid])
 
 
-def _normalize_tool_return(raw_result: object) -> str:
+def _normalize_tool_return(raw_result: object, image_ids: list[str] | None = None) -> str:
     from pydantic_ai import ToolReturn
     from pydantic_ai.messages import BinaryContent
 
@@ -146,23 +152,21 @@ def _normalize_tool_return(raw_result: object) -> str:
         if content.strip():
             parts.append(content.strip())
     elif isinstance(content, BinaryContent):
-        parts.append(_register_binary_content(content.data, content.media_type))
+        parts.append(_register_binary_content(content.data, content.media_type, image_ids))
     elif isinstance(content, Sequence):
         for item in content:
             if isinstance(item, str) and item.strip():
                 parts.append(item.strip())
             elif isinstance(item, BinaryContent):
-                parts.append(_register_binary_content(item.data, item.media_type))
+                parts.append(_register_binary_content(item.data, item.media_type, image_ids))
     return "\n".join(parts) if parts else "（工具已执行，无文本返回）"
-
-
-_RM_IMAGE_ID_RE = re.compile(r"\bimg_[0-9a-fA-F]{3,}\b")
 
 
 async def _normalize_bg_output(
     raw_result: object,
     *,
     raw_passthrough: bool,
+    image_ids: list[str] | None = None,
 ) -> str:
     """后台终态纯归一化：仅登记 RM 资源 ID，绝不直接 bot.send 以防与主会话回灌重复发图。"""
     from pydantic_ai import ToolReturn
@@ -174,20 +178,30 @@ async def _normalize_bg_output(
     if raw_result is None:
         return "（工具已执行，无文本返回）"
     if isinstance(raw_result, ToolReturn):
-        return _normalize_tool_return(raw_result)
+        return _normalize_tool_return(raw_result, image_ids)
     if isinstance(raw_result, bytes):
-        return format_rm_resource_hint("image", [RM.register(raw_result)])
+        rid = RM.register(raw_result)
+        if image_ids is not None:
+            image_ids.append(rid)
+        return format_rm_resource_hint("image", [rid])
     if isinstance(raw_result, Image.Image):
         img_bytes = await convert_img(raw_result)
-        return format_rm_resource_hint("image", [RM.register(img_bytes)])
+        rid = RM.register(img_bytes)
+        if image_ids is not None:
+            image_ids.append(rid)
+        return format_rm_resource_hint("image", [rid])
     if isinstance(raw_result, Message):
-        return _normalize_message_without_send(raw_result)
+        return _normalize_message_without_send(raw_result, image_ids)
     if isinstance(raw_result, (list, tuple)) and any(
         isinstance(item, (Message, bytes, Image.Image)) for item in raw_result
     ):
         seq_parts: list[str] = []
         for item in raw_result:
-            part_str = await _normalize_bg_output(item, raw_passthrough=raw_passthrough)
+            part_str = await _normalize_bg_output(
+                item,
+                raw_passthrough=raw_passthrough,
+                image_ids=image_ids,
+            )
             if part_str.strip():
                 seq_parts.append(part_str.strip())
         return "\n".join(seq_parts) if seq_parts else "（工具已执行，无文本返回）"
@@ -197,7 +211,10 @@ async def _normalize_bg_output(
         out_str = await handle_tool_result(None, raw_result)
     stripped = out_str.strip()
     if stripped.startswith(("base64://", "link://", "data:image/")):
-        return format_rm_resource_hint("image", [RM.register(stripped)])
+        rid = RM.register(stripped)
+        if image_ids is not None:
+            image_ids.append(rid)
+        return format_rm_resource_hint("image", [rid])
     return out_str
 
 
@@ -210,6 +227,7 @@ async def _deliver_background_result(
     fallback_bot: Optional[Bot],
     result_text: str,
     is_failed: bool,
+    image_ids: tuple[str, ...] = (),
 ) -> None:
     from gsuid_core.ai_core.inbox.turn import detached_turn_scope
 
@@ -223,6 +241,7 @@ async def _deliver_background_result(
             fallback_bot=fallback_bot,
             result_text=result_text,
             is_failed=is_failed,
+            image_ids=image_ids,
         )
 
 
@@ -235,6 +254,7 @@ async def _deliver_background_result_detached(
     fallback_bot: Optional[Bot],
     result_text: str,
     is_failed: bool,
+    image_ids: tuple[str, ...] = (),
 ) -> None:
     live_bot = resolve_live_bot(ev.WS_BOT_ID or "", ev, fallback_bot)
     session = await resolve_live_session(session_id, ev, live_bot)
@@ -265,8 +285,9 @@ async def _deliver_background_result_detached(
                 )
             from gsuid_core.utils.resource_manager import RM
 
+            fallback_imgs = image_ids if image_ids else extract_rm_image_ids_from_hint(result_text)
             seen_imgs: set[str] = set()
-            for img_id in _RM_IMAGE_ID_RE.findall(result_text):
+            for img_id in fallback_imgs:
                 if img_id in seen_imgs or not RM.has(img_id):
                     continue
                 seen_imgs.add(img_id)
@@ -295,13 +316,28 @@ async def _deliver_background_result_detached(
             title_ban=title_ban,
         )
 
-    await session.run(
-        user_message=frame_text,
-        bot=live_bot,
-        ev=ev,
-        return_mode="by_bot",
-        is_framework_injection=True,
+    from gsuid_core.ai_core.planning.runtime import (
+        DeliveryWakePayload,
+        bind_delivery_wake_payload,
+        reset_delivery_wake_payload,
     )
+
+    wake_token = bind_delivery_wake_payload(
+        DeliveryWakePayload(
+            image_ids=() if is_failed else image_ids,
+            is_failed=is_failed,
+        )
+    )
+    try:
+        await session.run(
+            user_message=frame_text,
+            bot=live_bot,
+            ev=ev,
+            return_mode="by_bot",
+            is_framework_injection=True,
+        )
+    finally:
+        reset_delivery_wake_payload(wake_token)
 
     note_delivery_followup_if_sent(
         session,
@@ -326,14 +362,21 @@ async def _watch_and_deliver(
     track_health: bool,
     raw_passthrough: bool,
 ) -> None:
+    from gsuid_core.utils.resource_manager import RM
+
     is_failed = False
     result_text = ""
+    returned_images: list[str] = []
     try:
         if remaining_timeout is None:
             raw_result = await inner_task
         else:
             raw_result = await asyncio.wait_for(inner_task, timeout=remaining_timeout)
-        result_text = await _normalize_bg_output(raw_result, raw_passthrough=raw_passthrough)
+        result_text = await _normalize_bg_output(
+            raw_result,
+            raw_passthrough=raw_passthrough,
+            image_ids=returned_images,
+        )
         is_error_return = result_text.lstrip().startswith("❌")
         if is_error_return:
             is_failed = True
@@ -370,6 +413,10 @@ async def _watch_and_deliver(
         if cur is not None and cur.task is inner_task:
             _INFLIGHT.pop(key, None)
 
+    hint_images = extract_rm_image_ids_from_hint(result_text)
+    live_image_ids = (
+        () if is_failed else tuple(iid for iid in dict.fromkeys((*returned_images, *hint_images)) if RM.has(iid))
+    )
     try:
         await _deliver_background_result(
             tool_name=tool_name,
@@ -379,6 +426,7 @@ async def _watch_and_deliver(
             fallback_bot=fallback_bot,
             result_text=result_text,
             is_failed=is_failed,
+            image_ids=live_image_ids,
         )
     except asyncio.CancelledError:
         return

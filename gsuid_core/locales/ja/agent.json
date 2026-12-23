@@ -85,6 +85,8 @@
   "log.agent.load_contextual_pool": "[GsCoreAIAgent] コンテキストツールプールの読み込みに失敗しました: {e}",
   "log.agent.lock_ok": "[GsCoreAIAgent] 実行完了。ロックを解放します",
   "log.agent.main_persona_stripped_capability": "[GsCoreAIAgent] 主ペルソナから能力エージェント専用ツールを {n} 件除去: {names}",
+  "log.agent.delivery_image_fallback_sent": "[DeliveryGuard] 修正ターン後も交付画像が未送信だったため、検証済み画像をフォールバック送信しました: {image_ids}",
+  "log.agent.delivery_image_unsent_correction": "[DeliveryGuard] 交付ウェイクに未送信画像({image_ids})が含まれるため、補完修正ターンを追加します",
   "log.agent.master_title_correction": "[GsCoreAIAgent] 主人以外への台詞に主人の呼称が含まれるため、書き直しを追加します",
   "log.agent.node_trigger_end": "[GsCoreAIAgent] ⚡ トリガーノード: End",
   "log.agent.passed_tools_list_arguments": "[GsCoreAIAgent] 渡された Tools 一覧: {p0}。引数はすでに渡されています",

@@ -257,6 +257,28 @@ async def lookup_person_memory(
     include_history: bool = False, # 是否含历史变更与归档故事线
 ) -> str  # 群聊查本群成员近一年统计/属性/关系/故事线；私聊仅查本人跨群档案；亦入 INTERNAL_DATA_PACK
 
+@ai_tools(category="common", capability_domain="用户档案", code_callable=True)
+async def list_group_members(
+    ctx: RunContext[ToolContext],
+    query: str = "",               # 可选筛选词（按昵称、外号或 UID 子串过滤）
+    limit: int = 50,               # 1–100
+) -> str  # 仅群聊可用；返回本群成员昵称、UID、已确认称呼与历史观察外号；亦入 INTERNAL_DATA_PACK
+
+@ai_tools(category="common", capability_domain="用户档案", code_callable=False)
+async def remember_user_alias(
+    ctx: RunContext[ToolContext],
+    alias: str,                    # 称呼/外号（禁止纯数字、纯标点、泛称代词）
+    user_id: Optional[str] = None, # 被指称者 UID（自称可省略）
+    replace: bool = False,         # True 时独占改绑（改绑他人或覆盖其他成员在称呼表/实体表的旧绑定需 PM ≤ 3）
+) -> str  # 写入群确定性称呼表与实体外号（写失败自动回滚）；受保护称谓仅 PM=0 可注册，普通成员撞他人昵称需 PM ≤ 3
+
+@ai_tools(category="common", capability_domain="用户档案", code_callable=False)
+async def forget_user_alias(
+    ctx: RunContext[ToolContext],
+    alias: str,                    # 要移除的称呼/外号
+    user_id: Optional[str] = None, # 仅解绑本人可由普通成员调用；解绑他人或全群清除需 PM ≤ 3
+) -> str  # 同步移除群确定性称呼表、实体外号与待证实队列（不误伤无 UID person 实体）；受保护称谓仅 PM=0 可删除
+
 @ai_tools(category="common", capability_domain="用户档案", check_func=_set_favor_master_only)
 async def set_user_favorability(
     ctx: RunContext[ToolContext], value: int, user_id: Optional[str] = None

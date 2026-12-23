@@ -64,6 +64,7 @@
   "log.memory.gist_backfill": "[Memory] scope={scope_key} gist 回填 {n} 条 source={source}",
   "log.memory.gist_backfill_fail": "[Memory] scope={scope_key} gist 回填跳过: {e}",
   "log.memory.groupprofile_scope_key_group_create": "[GroupProfile] {scope_key} 群成员称呼已更新: {alias} = {result}",
+  "log.memory.groupprofile_scope_key_group_remove": "[GroupProfile] {scope_key} 群成员称呼已移除: {alias} (user={user_id}, 剩余={remaining})",
   "log.memory.groupprofile_scope_key_vocabulary_update": "[GroupProfile] {scope_key} 词汇映射已更新: {mappings}",
   "log.memory.hier_incremental_rebuild": "[HierGraph] 增量重建完成，总耗时 {p0:.1f}s",
   "log.memory.hier_incremental_rebuild_unassigned_start": "[HierGraph] 开始增量重建，本轮处理未分配 Entity 数: {n}{capped_suffix}",

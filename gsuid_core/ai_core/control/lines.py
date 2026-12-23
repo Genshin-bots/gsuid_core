@@ -49,6 +49,22 @@ PURE_MEME_NO_MATCH_OBSERVATION = (
     "现在请直接用当前角色口吻回一句简短台词回应对方，不要再写 `<meme:...>`，也不要只输出 `<SILENCE>`。"
 )
 
+
+def delivery_image_unsent_observation(image_ids: Sequence[str], *, already_sent_text: bool) -> str:
+    """交付回灌含待发图片但本轮未发图时的纠正观察文案。"""
+    id_hint = f"（资源ID: {', '.join(image_ids)}）" if image_ids else ""
+    if already_sent_text:
+        return (
+            f"本轮交付回灌包含已生成的图片产物{id_hint}，你只发了文字却尚未调用 send_message_by_ai 发送图片。"
+            "现在立即调用 send_message_by_ai(image_ids=[...]) 只发送图片（不要重复再发一遍刚才的配文），"
+            "发完后直接输出 <SILENCE>。"
+        )
+    return (
+        f"本轮交付回灌包含已生成的图片产物{id_hint}，但你尚未调用 send_message_by_ai 把图片发给发起人。"
+        "现在立即调用 send_message_by_ai(image_ids=[...]) 把图片发出去，并可附一句简短角色配文。"
+    )
+
+
 OOC_FEEDBACK_PREFIXES: tuple[str, ...] = (
     FUND_CLAIM_PREFIX,
     MACHINE_DUMP_PREFIX,
@@ -387,6 +403,18 @@ def format_rm_resource_hint(
 
 
 _RM_HINT_LINE_RE = re.compile(r"资源ID:.*(?:res|img|aud|vid|fil)_[0-9a-fA-F]{3,}")
+_RM_IMAGE_HINT_RE = re.compile(r"\[已生成\s+\d+\s*张图片，资源ID:\s*([^。\]\n]+)")
+
+
+def extract_rm_image_ids_from_hint(text: str) -> tuple[str, ...]:
+    """从 format_rm_resource_hint('image', ...) 提示中提取图片句柄，避免误抓自由文本。"""
+    ids: list[str] = []
+    for match in _RM_IMAGE_HINT_RE.finditer(text or ""):
+        for raw in match.group(1).split(","):
+            token = raw.strip()
+            if token.startswith("img_") and MEDIA_HANDLE_RE.fullmatch(token) and token not in ids:
+                ids.append(token)
+    return tuple(ids)
 
 
 def _trim_result_preserving_rm_hints(result_body: str, limit: int = 2000) -> str:

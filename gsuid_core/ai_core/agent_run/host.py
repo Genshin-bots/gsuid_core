@@ -15,7 +15,7 @@ from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.rag.tools import ToolList
 from gsuid_core.ai_core.configs.models import AnyModel
 from gsuid_core.ai_core.session_logger import AISessionLogger
-from gsuid_core.ai_core.agent_run.state import RunOnceState
+from gsuid_core.ai_core.agent_run.state import RunOnceState, DeliveryGuardCarry
 from gsuid_core.ai_core.agent_run.support import TraceKind
 from gsuid_core.ai_core.interaction_scaffold import TurnGraph
 from gsuid_core.ai_core.control.outbound_detectors import FirewallHit
@@ -173,4 +173,5 @@ class RunOnceHost(Protocol):
         turn_graph: Optional[TurnGraph] = None,
         is_framework_injection: bool = False,
         injection_reason: str = "",
+        delivery_guard_carry: Optional[DeliveryGuardCarry] = None,
     ) -> object: ...

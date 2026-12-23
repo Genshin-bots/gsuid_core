@@ -300,6 +300,7 @@
   "log.ai.heartbeat_zone_summary_degraded": "[Heartbeat] Failed to read present-user relationship summary; skipping injection: {e}",
   "log.ai.heavy_import_blocked": "[AI Core] AI is off; onnxruntime and fastembed stay unloaded at startup",
   "log.ai.identity_remember_alias": "[Identity] Failed to remember alias: {e}",
+  "log.ai.identity_scope_key_forget": "[Identity] {scope_key} removed alias: {alias} (user={target_id}, cleared={total})",
   "log.ai.identity_scope_key_remember": "[Identity] {scope_key} remember alias: {alias} = user {target_id} (candidates {ids})",
   "log.ai.identity_user_target_id_pm": "[Identity] User {target_id} (pm={caller_pm}) attempted to register protected alias '{alias}', rejected",
   "log.ai.imgund_hit_image_understanding_skip": "[ImageUnderstand] Hit image understanding cache, skipping duplicate parsing",

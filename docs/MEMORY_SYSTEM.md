@@ -103,7 +103,7 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 
 `memory/ingestion/algebra.py`（`max_tokens = 12000`，兼容 thinking 模型 reasoning 开销；按本聚类主语种自动匹配中/英静态提示词，要求同语种输出并折算相对日期写入 `event_date`、复用预取槽位、禁抽纯咨询行为边与过往事件 `ttl_days`）
 
-0. 预取旧边（`_prefetch`）：合并说话人最近 50 条活跃边与按当前窗口人类发言向 Qdrant `memory_edges` 语义召回的 Top-30 相关旧边（去重封顶 80 条；离线/无向量时退回纯 SQL 最近 80 条），确保跨多周状态变更能命中旧 E 编号执行 `SUPERSEDE / RETRACT`。
+0. 预取旧边（`_prefetch`）与群成员名册：合并说话人最近 50 条活跃边与按当前窗口人类发言向 Qdrant `memory_edges` 语义召回的 Top-30 相关旧边（去重封顶 80 条；离线/无向量时退回纯 SQL 最近 80 条），确保跨多周状态变更能命中旧 E 编号执行 `SUPERSEDE / RETRACT`；群聊同时按窗口内容优先注入最多 40 人的 `[群成员名册]`，防止缺席群友被张冠李戴。
 
 1. 解析实体（名称、7 类 `entity_kind`、受控摘要及非说话人 1–4 个开放上位词 `tags`），经 `AIMemEntity.extract_and_upsert` 两阶段去重写入。
 2. 解析边操作：
@@ -117,6 +117,7 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 5. 偏好写入 `USER_GLOBAL` scope。
 6. `milestone` 边绑定 `thread_id`、`event_at`、`source_episode_id`，并按消息真实 UTC 时间初始化新建故事线 `first_at / last_at` 与单调推进 `last_at / mention_count / n_sessions / milestone_count`。
 7. Pass 2 整体受 `sqlite_write_gate` 保护，单条坏输出只丢该条；全链路 Qdrant `valid_at_ts / invalid_at_ts` 统一按 UTC 转换。
+8. 群成员称呼权威隔离：Pass 2 后台抽取的外号通过统一校验（真实人类 UID、非助手、非消息 ID、纯数字/纯标点/泛称代词过滤、本群昵称去重、跨成员撞名拦截）后，**只写入 `AIMemEntity`**（`record_entity_alias` 默认 `sync_group_profile=False`）作检索弱线索，并统一经跨 2 窗佐证（`corroboration`）后晋升（已移除单窗词法直晋正则，提示词不再要求冗余 `evidence` 字段），绝不自动写入 `group_profile.member_alias_ids`。`group_profile` 权威称呼表仅由显式工具（`remember_user_alias` / `forget_user_alias`）与控制台人工治理维护，变更即时刷新 `mention_resolver` 缓存并支持写失败回滚；受保护称谓仅 `PM=0` 可增删，独占改绑他人/跨成员已有绑定、冒用他人昵称或全群清除/解绑他人均需 `PM ≤ 3`，无 `user_id` 删除不误伤无 UID 的 `person` 实体。
 
 ---
 
@@ -201,6 +202,8 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 | `cognition/facade.py` | `search_cognition` 联邦检索、`entity_kind` 跨期图谱、`JOURNAL` 手账检索 |
 | `buildin_tools/memory_period.py` | `get_period_overview` 通用周期概览（纯 SQL 活跃/指令/故事线里程碑/热议实体/手账索引） |
 | `buildin_tools/memory_dossier.py` | `lookup_person_memory` 成员长期档案（含活跃统计、里程碑与 `thread:` 句柄） |
+| `buildin_tools/identity_tools.py` | `remember_user_alias`（含 `replace` 独占改绑）、`forget_user_alias` 与 `list_group_members` 群成员名册工具 |
+| `memory/identity.py` & `memory/group_profile.py` | 群成员身份脊柱、名册构造、称呼权威隔离、跨成员撞名守卫与跨存储称呼删除 |
 | `planning/handle_resolver.py` | 统一句柄解析（含 `thread:<id>` 故事线与 `episode:<id>` 原始片段深读及私聊发言裁剪） |
 | `memory/observer.py` | 富元数据观察、噪声/命令门控、环形窗口 |
 | `memory/ingestion/window_router.py` | Pass 1 话题分诊 |

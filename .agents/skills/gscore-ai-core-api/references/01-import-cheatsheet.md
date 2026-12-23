@@ -165,6 +165,7 @@ from gsuid_core.ai_core.buildin_tools import (
 
     # --- Common 工具 (category="common") --- 向量检索按需
     get_period_overview, lookup_person_memory,
+    remember_user_alias, forget_user_alias, list_group_members,
     search_image, get_self_persona_info, set_user_favorability, create_subagent,
     collect_meme, search_meme,
     list_scheduled_tasks, query_scheduled_task, modify_scheduled_task,

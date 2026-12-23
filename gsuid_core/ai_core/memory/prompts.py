@@ -128,8 +128,9 @@ ALGEBRA_SYSTEM = """你是记忆五态代数抽取器。只输出一行 JSON，�
    line: 该事实对应的窗口行号
    event_date: 事实发生日期 YYYY-MM-DD 或 null；对话含相对时间（昨天/上周日/两周前等）须结合 [当前窗口日期] 折算具体日期
    ttl_days: 仅限当下正在发生的短暂状态（生病/临时忙碌/今天出差）填 3~7；已发生的过往事件/消费/持久事实一律填 null
-3) aliases（可选）：对话中明确指认某群友的外号/真名。
-   每条含 user_id、alias、evidence("self_claim"|"at_mention"|"corroboration")。
+3) aliases（可选）：仅当对话明确指认某群友的长期外号/真名时输出，每条含 user_id、alias。
+   - 严禁把口癖/感叹词/脏话/一次性玩笑/纯数字/泛称代词或与该群友当前昵称完全相同的名字抽成 alias；
+   - 被讨论者未在本窗口发言时先查 [群成员名册]，严禁把缺席群友的名字或外号错绑给当前发言人。
 4) thread_summary（可选）：若本话题关联已有故事线，须保留该故事线原有主干主题并融合本次进展，
    输出 <=120 字滚动摘要（严禁用无关插曲覆写原主题）；无关联故事线则 ""。
 5) preferences：仅抽针对助手未来回复方式、称呼、工具行为或输出规范的**长期**规则与纠错
@@ -140,8 +141,9 @@ ALGEBRA_SYSTEM = """你是记忆五态代数抽取器。只输出一行 JSON，�
 硬约束与五态规则：
 - 严禁把标有「助手上下文(禁抽事实)」或 __assistant_ 的行中的信息抽成用户的行为、主张或事实边；
   但允许参考助手上下文与常识补全非说话人实体的上位分类与地理归属（写进 entities 的 s 与 tags）。
-- 身份ID约束：entities.u 与 aliases.user_id 只能取自窗口中真实发言人括号内的 user_id 或显式 @ 后的数字 ID；
-  严禁把消息编号、引用数字或未知编号当成 user_id，严禁为当前助手或其常用称呼建群友实体或别名。
+- 身份ID约束：entities.u 与 aliases.user_id 只能取自窗口中真实发言人括号内的 user_id、显式 @ 后的数字 ID
+  或 [群成员名册] 中的 user_id；严禁把消息编号、引用数字或未知编号当成 user_id，
+  严禁为当前助手或其常用称呼建群友实体或别名。
 - 第三方自动化输出忽略：忽略同群第三方机器人或自动化脚本发出的模板化回执、播报、榜单、状态通知或娱乐指令输出，
   以及群友触发它们的纯指令交互，禁止为其建实体或抽事实边。
 - ADD：新增事实；追加式 milestone 事件永远用 ADD，禁止用 SUPERSEDE 抹除历史次数。
@@ -199,8 +201,11 @@ Extract from the conversation topic:
    - event_date: YYYY-MM-DD when the event occurred, or null; ALWAYS resolve relative dates
      (yesterday/last Sunday/two weeks ago) against [Window Date]
    - ttl_days: 3-7 ONLY for ongoing ephemeral states (currently sick/busy); NEVER set ttl_days on past events/facts
-3) aliases (optional): Explicit nicknames or real names identified in conversation.
-   Each item has user_id, alias, evidence ("self_claim"|"at_mention"|"corroboration").
+3) aliases (optional): Extract ONLY explicit durable nicknames or real names identified in conversation.
+   Each item has user_id and alias.
+   - NEVER extract curses, exclamations, one-off jokes, pure digits, generic pronouns,
+     or exact copies of the member's display name.
+   - Check [Group Member Roster] for absent members; NEVER attach an absent member's name to an active speaker.
 4) thread_summary (optional): If linked to a thread, preserve the main thread theme and merge the latest progress
    into a rolling English summary (<=220 chars); otherwise "".
 5) preferences: Extract ONLY durable rules or corrections governing how the assistant should respond, address the user,
@@ -212,8 +217,9 @@ Hard guardrails & five-state rules:
 - NEVER extract facts, actions, or claims attributed to the user from lines marked
   "assistant context (no fact extraction)" or __assistant_;
   you may only use assistant context to enrich non-speaker entity hypernyms/definitions (s and tags).
-- Identity guardrail: entities.u and aliases.user_id may ONLY come from real speaker user_ids in parentheses
-  or explicit @ mentions; NEVER use message IDs as user_id, and NEVER create speaker entities/aliases for the assistant.
+- Identity guardrail: entities.u and aliases.user_id may ONLY come from real speaker user_ids in parentheses,
+  explicit @ mentions, or [Group Member Roster]; NEVER use message IDs as user_id or create speaker aliases
+  for the assistant.
 - Ignore third-party bot/script automated templates, receipts, leaderboards, and pure command triggers.
 - ADD: New fact; ALWAYS use ADD for cumulative milestone occurrences (never SUPERSEDE past counts/events).
 - MERGE: Semantically equivalent to target; enriches details and reinforces corroboration.
@@ -250,3 +256,27 @@ def get_algebra_prompts(lang: PromptLang) -> tuple[str, str]:
     if lang == "en":
         return ALGEBRA_SYSTEM_EN, ALGEBRA_USER_EN
     return ALGEBRA_SYSTEM, ALGEBRA_USER
+
+
+def format_algebra_user_prompt(
+    lang: PromptLang,
+    *,
+    reference_date: str,
+    thread_card: str,
+    known_edges: str,
+    dialogue: str,
+    member_roster: str = "",
+) -> str:
+    """渲染 Pass 2 用户侧输入；群聊提供成员名册时按语言前置名册区块，保持模板占位符向后兼容。"""
+    _, user_tmpl = get_algebra_prompts(lang)
+    body = user_tmpl.format(
+        reference_date=reference_date,
+        thread_card=thread_card,
+        known_edges=known_edges,
+        dialogue=dialogue,
+    )
+    roster = member_roster.strip()
+    if not roster:
+        return body
+    header = "[Group Member Roster]" if lang == "en" else "[群成员名册]"
+    return f"{header}\n{roster}\n\n{body}"

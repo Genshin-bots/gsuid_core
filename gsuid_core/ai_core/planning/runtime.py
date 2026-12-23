@@ -81,3 +81,34 @@ def reset_delivery_root(token: contextvars.Token[str]) -> None:
 def current_delivery_root_id() -> str:
     """当前回灌帧的任务根；不在回灌里时是空串。"""
     return _delivery_root_id.get()
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryWakePayload:
+    """异步交付回灌的结构化元数据（由 kanban_executor / background_tools 绑定）。"""
+
+    image_ids: tuple[str, ...] = ()
+    is_failed: bool = False
+
+
+_delivery_wake_payload: contextvars.ContextVar[DeliveryWakePayload | None] = contextvars.ContextVar(
+    "_delivery_wake_payload",
+    default=None,
+)
+
+
+def bind_delivery_wake_payload(
+    payload: DeliveryWakePayload,
+) -> contextvars.Token[DeliveryWakePayload | None]:
+    """回灌主 session 期间绑定结构化交付元数据，避免入口正则反解析渲染文本。"""
+    return _delivery_wake_payload.set(payload)
+
+
+def reset_delivery_wake_payload(token: contextvars.Token[DeliveryWakePayload | None]) -> None:
+    """复原回灌交付元数据绑定。"""
+    _delivery_wake_payload.reset(token)
+
+
+def current_delivery_wake_payload() -> DeliveryWakePayload | None:
+    """读取当前回灌帧的结构化交付元数据；非结构化回灌时返回 None。"""
+    return _delivery_wake_payload.get()

@@ -64,6 +64,7 @@
   "log.memory.gist_backfill": "[Memory] scope={scope_key} gist backfill {n} rows source={source}",
   "log.memory.gist_backfill_fail": "[Memory] scope={scope_key} gist backfill skipped: {e}",
   "log.memory.groupprofile_scope_key_group_create": "[GroupProfile] {scope_key} group member form of address updated: {alias} = {result}",
+  "log.memory.groupprofile_scope_key_group_remove": "[GroupProfile] {scope_key} group member alias removed: {alias} (user={user_id}, remaining={remaining})",
   "log.memory.groupprofile_scope_key_vocabulary_update": "[GroupProfile] {scope_key} vocabulary mappings updated: {mappings}",
   "log.memory.hier_incremental_rebuild": "[HierGraph] Incremental rebuild completed in {p0:.1f}s",
   "log.memory.hier_incremental_rebuild_unassigned_start": "[HierGraph] Starting incremental rebuild; unassigned Entity count for this run: {n}{capped_suffix}",

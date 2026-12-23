@@ -18,11 +18,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.utils import extract_json_from_text
-from gsuid_core.ai_core.memory.prompts import PromptLang, get_algebra_prompts, detect_dialogue_language
+from gsuid_core.ai_core.memory.prompts import (
+    PromptLang,
+    get_algebra_prompts,
+    detect_dialogue_language,
+    format_algebra_user_prompt,
+)
 from gsuid_core.ai_core.memory.identity import (
-    AliasTrack,
+    GroupMemberRosterEntry,
     is_human_speaker_id,
     record_entity_alias,
+    list_group_member_roster,
+    format_group_member_roster,
 )
 from gsuid_core.utils.database.write_gate import sqlite_write_gate
 from gsuid_core.ai_core.configs.task_kinds import TASK_MEMORY_ALGEBRA
@@ -148,7 +155,6 @@ class ExtractedEdgeOpSpec(TypedDict):
 class ExtractedAliasSpec(TypedDict):
     user_id: str
     alias: str
-    evidence: AliasTrack
 
 
 class ExtractedPreferenceSpec(TypedDict):
@@ -228,14 +234,6 @@ def _as_entity_kind(raw: object) -> EntityKind:
     if raw == "event":
         return "event"
     return "person"
-
-
-def _as_alias_track(raw: object) -> AliasTrack:
-    if raw == "self_claim":
-        return "self_claim"
-    if raw == "at_mention":
-        return "at_mention"
-    return "corroboration"
 
 
 def _parse_output(raw: str) -> AlgebraExtractOutput | None:
@@ -368,8 +366,7 @@ def _parse_output(raw: str) -> AlgebraExtractOutput | None:
             alias = item["alias"] if "alias" in item and isinstance(item["alias"], str) else ""
             if not uid.strip() or not alias.strip():
                 continue
-            ev = _as_alias_track(item["evidence"] if "evidence" in item else "corroboration")
-            aliases.append({"user_id": uid.strip(), "alias": alias.strip()[:32], "evidence": ev})
+            aliases.append({"user_id": uid.strip(), "alias": alias.strip()[:32]})
 
     raw_tsum = data["thread_summary"] if "thread_summary" in data and isinstance(data["thread_summary"], str) else ""
     thread_summary = raw_tsum.strip()[:240]
@@ -627,6 +624,7 @@ async def apply_algebra_output(
     topic_title: str,
     episode_id: str,
     threads: list[AIMemThread] | None = None,
+    group_roster: Sequence[GroupMemberRosterEntry] | None = None,
 ) -> AlgebraStats:
     """确定性执行五态记忆代数落库与全部生产防抖/隔离护栏（无 LLM 依赖，可供离线单测直测）。"""
     from gsuid_core.utils.database.models import CoreUser
@@ -664,6 +662,11 @@ async def apply_algebra_output(
     window_at_uids = {
         aid.strip()
         for r in cluster_recs
+        if (
+            not r.is_assistant_context
+            and is_human_speaker_id(r.speaker_id)
+            and not _is_known_bot_speaker(r.speaker_id, "")
+        )
         for aid in r.at_targets
         if aid and is_human_speaker_id(aid) and not _is_known_bot_speaker(aid, "")
     }
@@ -1142,8 +1145,11 @@ async def apply_algebra_output(
     if lifecycle_updates:
         await update_edge_lifecycle_payloads(lifecycle_updates)
 
-    # 双轨外号佐证与晋升（后台抽取一律按 caller_pm=6 严防受保护权力称谓提权与假 msg_id 污染）
+    # 后台外号仅落 AIMemEntity（不自动写 group_profile），统一走跨 2 窗佐证防单窗误抽。
     win_tag = episode_id or str(int(_utc_ts(latest_valid_at)))
+    resolved_roster: Sequence[GroupMemberRosterEntry] | None = group_roster
+    if resolved_roster is None and is_group_scope and output["aliases"]:
+        resolved_roster = await list_group_member_roster(scope_key, limit=400)
     for alias_spec in output["aliases"]:
         alias_uid = (alias_spec["user_id"] or "").strip()
         if not alias_uid or not is_human_speaker_id(alias_uid) or _is_known_bot_speaker(alias_uid, ""):
@@ -1156,11 +1162,12 @@ async def apply_algebra_output(
             scope_key=scope_key,
             user_id=alias_uid,
             alias=alias_spec["alias"],
-            track=alias_spec["evidence"],
+            track="corroboration",
             window_id=win_tag,
             persona_name=cluster_persona,
             caller_pm=6,
-            sync_group_profile=is_group_scope,
+            sync_group_profile=False,
+            member_roster=resolved_roster,
         )
 
     addresses_bot = (not is_group_scope) or _cluster_addresses_bot(records, lines)
@@ -1221,7 +1228,21 @@ async def extract_cluster(
         r.raw_content for r in cluster_recs if not r.is_assistant_context and is_human_speaker_id(r.speaker_id)
     ]
     lang = detect_dialogue_language(human_texts or [r.raw_content for r in cluster_recs])
-    system_prompt, user_tmpl = get_algebra_prompts(lang)
+    system_prompt, _ = get_algebra_prompts(lang)
+    dialogue_text = _format_dialogue(records, lines, lang=lang)
+    member_roster_text = ""
+    roster_entries: list[GroupMemberRosterEntry] | None = None
+    if scope_key.startswith("group:"):
+        active_uids = {
+            r.speaker_id for r in cluster_recs if not r.is_assistant_context and is_human_speaker_id(r.speaker_id)
+        }
+        roster_entries = await list_group_member_roster(
+            scope_key,
+            limit=400,
+            prioritize_text=dialogue_text,
+            deprioritize_user_ids=active_uids,
+        )
+        member_roster_text = format_group_member_roster(roster_entries, lang=lang, max_entries=40)
 
     if thread_ref == "new" and topic_title:
         thread_card = f"[New Thread] {topic_title}" if lang == "en" else f"[新故事线] {topic_title}"
@@ -1240,11 +1261,13 @@ async def extract_cluster(
         (_utc_dt(records[i].timestamp) for i in lines if 0 <= i < len(records)),
         default=datetime.now(timezone.utc),
     )
-    prompt = user_tmpl.format(
+    prompt = format_algebra_user_prompt(
+        lang,
         reference_date=ref_dt.strftime("%Y-%m-%d"),
         thread_card=thread_card,
         known_edges=_format_known_edges(known_edges, names, lang=lang),
-        dialogue=_format_dialogue(records, lines, lang=lang),
+        dialogue=dialogue_text,
+        member_roster=member_roster_text,
     )
     try:
         # thinking 模型的 reasoning 也计入 max_tokens，4096 会在复杂窗口被顶爆。
@@ -1279,4 +1302,5 @@ async def extract_cluster(
         topic_title=topic_title,
         episode_id=episode_id,
         threads=thread_list,
+        group_roster=roster_entries,
     )
