@@ -18,7 +18,7 @@ import json
 import asyncio
 from typing import Any, Set, Dict, List, Tuple, Optional, Sequence, TypedDict
 
-from fastapi import Body, File, Form, Depends, WebSocket, UploadFile, WebSocketDisconnect
+from fastapi import Body, File, Form, Query, Depends, WebSocket, UploadFile, WebSocketDisconnect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gsuid_core.bot import RecallCapabilityState, _Bot
@@ -440,6 +440,27 @@ async def _session_item(
     return item
 
 
+def _parse_bot_filter(raw: str) -> str:
+    """取筛选的 Bot 号；空串表示不筛。"""
+    return (raw or "").strip()
+
+
+def _match_session_filter(
+    parsed: Tuple[str, str, str, Optional[str], str],
+    bot: str = "",
+    chat_type: str = "",
+) -> bool:
+    """会话是否符合 Bot / 群私聊过滤条件。"""
+    _ws_bot_id, bot_id, bot_self_id, group_id, _user_id = parsed
+    if bot and bot != (bot_self_id or bot_id):
+        return False
+    if chat_type == "group" and not group_id:
+        return False
+    if chat_type == "private" and group_id:
+        return False
+    return True
+
+
 async def _session_headers(
     prefs: Dict[str, Any],
     only: Optional[Set[str]] = None,
@@ -454,18 +475,19 @@ async def _session_headers(
     for session_id, info in get_history_manager().get_all_sessions_info().items():
         if only is not None and session_id not in only:
             continue
+        parsed = (
+            str(info.get("WS_BOT_ID") or ""),
+            str(info.get("bot_id") or ""),
+            str(info.get("bot_self_id") or ""),
+            info.get("group_id"),
+            str(info.get("user_id") or ""),
+        )
         seen.add(session_id)
         headers.append(
             {
                 "session_id": session_id,
                 "pinned": session_id in prefs["pins"],
-                "parsed": (
-                    str(info.get("WS_BOT_ID") or ""),
-                    str(info.get("bot_id") or ""),
-                    str(info.get("bot_self_id") or ""),
-                    info.get("group_id"),
-                    str(info.get("user_id") or ""),
-                ),
+                "parsed": parsed,
                 "message_count": int(info.get("history_length") or 0),
                 "last_time": float(info.get("last_access") or info.get("created_at") or 0.0),
                 "last_access": info.get("last_access"),
@@ -495,8 +517,7 @@ async def _session_headers(
                 }
             )
 
-    # 置顶优先，其次按最后一条消息时间倒序；会话号兜底，让游标比较是全序
-    headers.sort(key=_session_sort_key, reverse=True)
+    # 返回未排序表头，由调用方过滤后再排序
     return headers
 
 
@@ -591,6 +612,8 @@ async def list_chat_sessions(
     limit: int = _SESSION_PAGE_DEFAULT,
     cursor: str = "",
     ids: str = "",
+    bot: str = "",
+    chat_type: str = Query("", alias="type"),
     _: Dict[str, Any] = Depends(require_auth),
 ) -> Dict[str, Any]:
     """会话管理页左侧列表，置顶优先、其余按最后消息时间倒序。
@@ -600,6 +623,10 @@ async def list_chat_sessions(
 
     ``ids`` 是逗号分隔的会话号：只回这几个会话、不分页。给前端「新会话第一句话」
     用 —— 那时只需要往列表里插一项，不必把已经翻过的页整份重拉。
+
+    ``bot`` 传 Bot 号，``type`` 是 ``group`` / ``private``：
+    过滤在排序分页之前做，切换 Bot 或群/私聊时直接拿到该范围的第一页与总数。
+    响应里的 ``bots`` 是全部出现过的 Bot 选项，供前端下拉使用。
     """
     try:
         capped = max(1, min(int(limit or _SESSION_PAGE_DEFAULT), _SESSION_LIMIT_MAX))
@@ -608,8 +635,28 @@ async def list_chat_sessions(
         # 全局黑名单一次取全，别在循环里反复读配置
         blacklist = set(_blacklist_ids())
         wanted = {item for item in ids.split(",") if item}
+        bot_filter = _parse_bot_filter(bot)
+        type_filter = chat_type if chat_type in ("group", "private") else ""
         # 只构造这几个会话，别为了一项去扫全表；空集合传 None 表示「不筛」
-        headers = await _session_headers(prefs, wanted or None)
+        all_headers = await _session_headers(prefs, wanted or None)
+        bot_options: List[Dict[str, str]] = []
+        if not wanted:
+            # Bot 下拉要列全所有出现过的号：从过滤前的元数据聚合，只给 value/label
+            seen_bots: Set[str] = set()
+            for item in all_headers:
+                parsed = item["parsed"]
+                bot_no = str(parsed[2] or "") or str(parsed[1] or "")
+                if bot_no and bot_no not in seen_bots:
+                    seen_bots.add(bot_no)
+                    bot_options.append({"value": bot_no, "label": bot_no})
+            bot_options.sort(key=lambda option: (option["label"], option["value"]))
+        headers = (
+            all_headers
+            if not bot_filter and not type_filter
+            else [item for item in all_headers if _match_session_filter(item["parsed"], bot_filter, type_filter)]
+        )
+        # 置顶优先，其次按最后一条消息时间倒序；会话号兜底，让游标比较是全序
+        headers.sort(key=_session_sort_key, reverse=True)
         if wanted:
             capped = len(headers)
         total = len(headers)
@@ -651,6 +698,7 @@ async def list_chat_sessions(
                 "total": total,
                 "has_more": len(headers) > capped,
                 "next_cursor": _encode_cursor(page[-1]) if page and len(headers) > capped else "",
+                "bots": bot_options,
             }
         )
     except Exception as e:

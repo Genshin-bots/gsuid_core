@@ -47,11 +47,17 @@
 ## 47.3 会话列表
 
 ```
-GET /api/history/chat/sessions?limit=30&cursor=<上一页的 next_cursor>
+GET /api/history/chat/sessions?limit=30&cursor=<上一页的 next_cursor>&bot=<bot_self_id>&type=group|private
 ```
 
-返回 `{sessions: [...], count, total, has_more, next_cursor}`，每项含 `session_id`、`type`、`title`（群名 / 昵称，取不到退回 id）、
+返回 `{sessions: [...], count, total, has_more, next_cursor, bots}`，每项含 `session_id`、`type`、`title`（群名 / 昵称，取不到退回 id）、
 `avatar`、`message_count`、`last_preview`、`last_time`，以及 `pinned` / `note` / `blacklisted`。
+
+`bot` 传 Bot 号 `bot_self_id`（不区分 WS 连接），`type` 传 `group` / `private`。
+过滤在排序与分页之前生效，`total`、`has_more` 与 `next_cursor` 都只针对当前范围，
+所以某个 Bot 或私聊会话不会被其他 Bot 的大量活跃会话挤出第一页。
+`bots` 是过滤前从全部会话聚合出的 Bot 下拉选项（`{value: bot_self_id, label}`），
+前端切换 Bot 时直接拿它渲染，不依赖当前页里出现过的会话；传 `ids=` 时返回空数组。
 排序规则：置顶优先，其次按最后一条消息时间倒序。开启消息缓存时，仅在数据库中存在的历史会话也会被还原到列表中。
 
 首屏只回一页（`limit` 默认 30，上限 200）：排序与分页先只用会话元数据，
