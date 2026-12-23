@@ -1137,6 +1137,26 @@ class Bot:
     def get_mutiply_map(cls):
         return cls.mutiply_map
 
+    def release_single_waiter(self) -> None:
+        """释放本实例登记的单轮等待器，不误伤同会话其他实例。"""
+        self.receive_tag = False
+        if self.session_id in self.instances and self.instances[self.session_id] is self:
+            self.instances.pop(self.session_id, None)
+
+    def release_mutiply_waiter(self) -> None:
+        """释放本实例登记的多轮等待器及群映射，不误伤同群或同会话其他实例。"""
+        self.mutiply_tag = False
+        self.mutiply_resp.clear()
+        if self.session_id in self.mutiply_instances and self.mutiply_instances[self.session_id] is self:
+            self.mutiply_instances.pop(self.session_id, None)
+            if self.temp_gid in self.mutiply_map and self.mutiply_map[self.temp_gid] == self.session_id:
+                self.mutiply_map.pop(self.temp_gid, None)
+
+    def release_waiters(self) -> None:
+        """释放本实例登记的所有交互等待器（单轮与多轮）。"""
+        self.release_single_waiter()
+        self.release_mutiply_waiter()
+
     async def wait_for_key(self, timeout: float) -> Optional[Event]:
         try:
             await asyncio.wait_for(self.event.wait(), timeout=timeout)
@@ -1340,9 +1360,7 @@ class Bot:
                 result = await self.wait_for_key(timeout)
             finally:
                 # 无论正常返回还是超时异常，都仅清理自己登记的单轮交互引用
-                self.receive_tag = False
-                if self.session_id in self.instances and self.instances[self.session_id] is self:
-                    self.instances.pop(self.session_id, None)
+                self.release_single_waiter()
             return result
 
     def _should_auto_decorate(self, extra_metadata: Optional[Mapping[str, object]]) -> bool:
