@@ -14,8 +14,9 @@ safety best practices)：请求带上它，上游网关就能把用量、日志�
 配置文件而非全局配置，因为「该不该把标识发给这个上游」是逐上游的判断——发给自建网关
 与发给第三方官方端点显然不是一回事。
 
-仅 OpenAI 兼容 provider 支持：``user`` 是 OpenAI 协议字段，Anthropic / Gemini 没有
-对等的标准字段。
+请求体 ``user`` 字段仅 OpenAI 兼容 provider 支持（Anthropic / Gemini / Vertex 没有
+对等标准字段），但四类配置均保留 ``forward_end_user_id`` 开关用于决定是否触发归属解析
+并透传 ``extra_headers``。
 
 宿主可注册 :func:`register_attribution_resolver` 接管解析结果，把框架内部标识映射为
 上游认得的主体、或附加自定义请求头。本模块是只读旁路：不接触任何凭据，解析不出结果
@@ -35,8 +36,7 @@ from pydantic_ai.models.openai import OpenAIChatModelSettings
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 
-from .models import PROVIDER_CONFIG_SEPARATOR
-from .provider_config_manager import provider_manager
+from .provider_config_manager import PROVIDER_CONFIG_SEPARATOR, provider_manager
 
 #: ``forward_end_user_id`` 的合法取值
 FORWARD_OFF = "off"

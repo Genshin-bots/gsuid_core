@@ -859,6 +859,7 @@ def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.Monke
     # 声明式厂商/套餐预设校验：ID 唯一、字段值满足各 provider 模板约束、纯文本默认模型不误标 image
     from tests._support import make_session_record
     from gsuid_core.utils.plugins_config.models import GsIntConfig, GsStrConfig, GsListStrConfig
+    from gsuid_core.ai_core.configs.request_headers import is_valid_session_header_name
     from gsuid_core.ai_core.configs.provider_presets import list_provider_presets
     from gsuid_core.ai_core.configs.provider_config_manager import PROVIDER_MANAGERS
 
@@ -870,6 +871,8 @@ def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.Monke
         assert p["provider"] in models_mod.SUPPORTED_PROVIDERS
         assert "+" not in p["default_config_name"]
         assert p["default_model"] in p["recommended_models"]
+        if p["session_id_header"]:
+            assert is_valid_session_header_name(p["session_id_header"])
         if p["category"] == "coding_plan":
             assert p["remote_web_search"] == "off"
         tmpl = PROVIDER_MANAGERS[p["provider"]]._config_template
@@ -883,6 +886,7 @@ def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.Monke
             "auth_mode",
             "location",
             "max_tokens",
+            "session_id_header",
         ):
             if key in tmpl:
                 cfg_item = tmpl[key]
@@ -895,6 +899,11 @@ def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.Monke
             assert all(cap in ms_opts for cap in p["model_support"])
         assert 1 <= p["max_concurrency"] <= 32
     assert by_id["siliconflow"]["usage_stats_mode"] == "cumulative"
+    assert by_id["opencode_go_openai"]["session_id_header"] == "x-opencode-session"
+    assert by_id["opencode_go_anthropic"]["session_id_header"] == "x-opencode-session"
+    assert by_id["commandcode_openai"]["session_id_header"] == "CommandCode-Session-Id"
+    assert by_id["commandcode_anthropic"]["session_id_header"] == "CommandCode-Session-Id"
+    assert not any(m.startswith("anthropic/") for m in by_id["commandcode_anthropic"]["recommended_models"])
     for text_only_id in ("siliconflow", "dashscope_coding_openai", "huawei_maas", "deepseek_openai"):
         assert by_id[text_only_id]["model_support"] == ["text"]
 
@@ -905,7 +914,7 @@ def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.Monke
         VertexProbeRequest,
         probe_vertex_models,
         _sanitize_probe_error,
-        _resolve_vertex_probe_config_name,
+        _resolve_probe_config_name,
     )
 
     @dataclass(frozen=True)
@@ -984,22 +993,37 @@ def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.Monke
     assert "api_key" not in provider_kwargs_log[-1]
     models_mod._VERTEX_CREDENTIALS_CACHE.clear()
 
-    # probe_vertex_models 路由安全边界：路径穿越、prefix、敏感头/查询串清洗、base_url 绑定与超时
-    assert _resolve_vertex_probe_config_name("") == ""
-    assert _resolve_vertex_probe_config_name("vertex++DemoCfg") == "DemoCfg"
-    assert _resolve_vertex_probe_config_name("openai++DemoCfg") is None
-    assert _resolve_vertex_probe_config_name("../escape") is None
+    # probe_models 路由安全边界：路径穿越、prefix、敏感头/查询串清洗、base_url 绑定与超时
+    assert _resolve_probe_config_name("", "vertex") == ""
+    assert _resolve_probe_config_name("vertex++DemoCfg", "vertex") == "DemoCfg"
+    assert _resolve_probe_config_name("openai++DemoCfg", "vertex") is None
+    assert _resolve_probe_config_name("../escape", "vertex") is None
     sanitized_err = _sanitize_probe_error(
         RuntimeError(
-            "GET https://x.invalid?key=AIzaSecret&ok=1 Authorization: Bearer tok-secret x-goog-api-key: gs-sec"
+            "GET https://x.invalid?key=AIzaSecret&ok=1 Authorization: Bearer tok-secret "
+            "x-goog-api-key: gs-sec x-api-key: ant-sec"
         )
     )
-    assert "AIzaSecret" not in sanitized_err and "tok-secret" not in sanitized_err and "gs-sec" not in sanitized_err
+    assert all(s not in sanitized_err for s in ("AIzaSecret", "tok-secret", "gs-sec", "ant-sec"))
 
     bad_resp = asyncio.run(
         probe_vertex_models(VertexProbeRequest(config_name="../evil", api_key="vx-1"), _=make_session_record())
     )
     assert bad_resp["status"] == 1 and bad_resp["data"]["models"] == []
+
+    # create_or_update_config 保存期拦截非法及协议/鉴权保留 session_id_header
+    from gsuid_core.webconsole.provider_config_api import create_or_update_config
+
+    for bad_hdr in ("CommandCode-Session-Id:", "Bad Header", "Authorization", "User-Agent", "x-api-key"):
+        rej = asyncio.run(
+            create_or_update_config(
+                "openai",
+                "RejectDemo",
+                {"config": {"session_id_header": {"data": bad_hdr}}},
+                _={"username": "admin"},
+            )
+        )
+        assert rej["status"] == 1, f"expected rejection for {bad_hdr!r}"
 
     @dataclass(frozen=True)
     class _StubCfgItem:
@@ -1022,7 +1046,84 @@ def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.Monke
         def get_config(self, _name: str) -> _StubVertexConfig:
             return self._saved
 
+    # 统一后端模型探测 list_provider_models：openai/anthropic/gemini URL、请求头、禁重定向与非法 URL 拦截
     import gsuid_core.webconsole.provider_config_api as pca_mod
+    from gsuid_core.webconsole.provider_config_api import ProviderModelsProbeRequest, probe_provider_models
+    from gsuid_core.ai_core.configs.request_headers import CLIENT_USER_AGENT
+
+    recorded_probe_reqs: list[tuple[str, dict[str, str], bool]] = []
+
+    class _StubProbeResp:
+        def __init__(self, status_code: int, body: dict[str, object]) -> None:
+            self.status_code: int = status_code
+            self._body: dict[str, object] = body
+
+        def json(self) -> dict[str, object]:
+            return self._body
+
+    class _StubProbeClient:
+        def __init__(self, *, timeout: float, follow_redirects: bool) -> None:
+            _ = timeout
+            self._follow_redirects: bool = follow_redirects
+
+        async def __aenter__(self) -> "_StubProbeClient":
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def get(self, url: str, *, headers: dict[str, str]) -> _StubProbeResp:
+            recorded_probe_reqs.append((url, dict(headers), self._follow_redirects))
+            if "generativelanguage" in url:
+                return _StubProbeResp(200, {"models": [{"name": "models/gemini-2.5-flash"}, {"name": "models/g-pro"}]})
+            return _StubProbeResp(200, {"data": [{"id": "m-1"}, {"id": "m-1"}, {"name": "m-2"}]})
+
+    with monkeypatch.context() as probe_mp:
+        probe_mp.setattr(models_mod, "_SafeProxyAsyncClient", _StubProbeClient)
+        assert asyncio.run(
+            models_mod.list_provider_models(
+                provider="openai", base_url="https://api.example.invalid/v1/", api_key="sk-1"
+            )
+        ) == ["m-1", "m-2"]
+        assert recorded_probe_reqs[-1][0] == "https://api.example.invalid/v1/models"
+        assert recorded_probe_reqs[-1][1]["Authorization"] == "Bearer sk-1"
+        assert recorded_probe_reqs[-1][1]["User-Agent"] == CLIENT_USER_AGENT
+        assert recorded_probe_reqs[-1][2] is False
+
+        assert asyncio.run(
+            models_mod.list_provider_models(
+                provider="anthropic", base_url="https://api.commandcode.ai/provider", api_key="cmd-1"
+            )
+        ) == ["m-1", "m-2"]
+        assert recorded_probe_reqs[-1][0] == "https://api.commandcode.ai/provider/v1/models"
+        assert recorded_probe_reqs[-1][1]["x-api-key"] == "cmd-1"
+        assert recorded_probe_reqs[-1][1]["User-Agent"] == CLIENT_USER_AGENT
+
+        assert asyncio.run(
+            models_mod.list_provider_models(provider="anthropic", base_url="https://gw.invalid/v1beta1", api_key="sk-b")
+        ) == ["m-1", "m-2"]
+        assert recorded_probe_reqs[-1][0] == "https://gw.invalid/v1beta1/models"
+
+        assert asyncio.run(
+            models_mod.list_provider_models(
+                provider="gemini", base_url="https://generativelanguage.googleapis.com/v1beta", api_key="gm-1"
+            )
+        ) == ["gemini-2.5-flash", "g-pro"]
+        assert recorded_probe_reqs[-1][0] == "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200"
+        assert "gm-1" not in recorded_probe_reqs[-1][0]
+        assert recorded_probe_reqs[-1][1]["x-goog-api-key"] == "gm-1"
+
+        with pytest.raises(ValueError, match="http://"):
+            asyncio.run(
+                models_mod.list_provider_models(provider="openai", base_url="file:///etc/passwd", api_key="sk-1")
+            )
+        for bad_url in (
+            "https://gw.invalid/v1?x=1",
+            "https://gw.invalid/v1#frag",
+            "https://user:pass@gw.invalid/v1",
+        ):
+            with pytest.raises(ValueError, match="base_url"):
+                asyncio.run(models_mod.list_provider_models(provider="openai", base_url=bad_url, api_key="sk-1"))
 
     saved_mgr = _StubVertexManager(
         {
@@ -1034,12 +1135,45 @@ def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.Monke
     monkeypatch.setattr(pca_mod, "provider_manager", lambda _p: saved_mgr)
     probe_calls: list[dict[str, object]] = []
 
-    async def _fake_list_vertex_models(**kwargs: object) -> list[str]:
+    async def _fake_list_provider_models(**kwargs: object) -> list[str]:
         probe_calls.append(dict(kwargs))
         return ["gemini-2.5-flash"]
 
-    monkeypatch.setattr(pca_mod, "list_vertex_models", _fake_list_vertex_models)
+    monkeypatch.setattr(pca_mod, "list_provider_models", _fake_list_provider_models)
     admin_sess = make_session_record()
+
+    # 统一探测接口：非法 provider/配置名与改 base_url 带掩码拒绝；同 base_url 还原旧 api_key
+    bad_prov = asyncio.run(
+        probe_provider_models(
+            ProviderModelsProbeRequest(provider="unknown", base_url="https://x.invalid", api_key=["k"]), _=admin_sess
+        )
+    )
+    assert bad_prov["status"] == 1
+    ok_unified_oai = asyncio.run(
+        probe_provider_models(
+            ProviderModelsProbeRequest(
+                provider="openai",
+                config_name="SavedCfg",
+                base_url="https://proxy-a.invalid/",
+                api_key=["vx****99"],
+            ),
+            _=admin_sess,
+        )
+    )
+    assert ok_unified_oai["status"] == 0 and probe_calls[-1]["api_key"] == "vx-saved-key-9999"
+    blocked_unified_oai = asyncio.run(
+        probe_provider_models(
+            ProviderModelsProbeRequest(
+                provider="openai",
+                config_name="SavedCfg",
+                base_url="https://evil.invalid/",
+                api_key=["vx****99"],
+            ),
+            _=admin_sess,
+        )
+    )
+    assert blocked_unified_oai["status"] == 1 and len(probe_calls) == 1
+    probe_calls.clear()
 
     # 同 base_url 还原旧 api_key；改 base_url 传掩码拒绝；切换 SA 模式忽略未激活旧 api_key 掩码
     ok_key = asyncio.run(
@@ -1093,7 +1227,7 @@ def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.Monke
     async def _timeout_list(**_kwargs: object) -> list[str]:
         raise asyncio.TimeoutError
 
-    monkeypatch.setattr(pca_mod, "list_vertex_models", _timeout_list)
+    monkeypatch.setattr(pca_mod, "list_provider_models", _timeout_list)
     to_resp = asyncio.run(probe_vertex_models(VertexProbeRequest(auth_mode="api_key", api_key="vx-1"), _=admin_sess))
     assert to_resp["status"] == 1 and to_resp["data"]["models"] == []
 

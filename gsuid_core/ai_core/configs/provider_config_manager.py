@@ -24,6 +24,32 @@ from gsuid_core.utils.plugins_config.gs_config import StringConfig, ConfigSetMan
 
 ProviderType = Literal["openai", "anthropic", "gemini", "vertex"]
 
+#: 配置全名分隔符（"provider++config_name"），置叶子模块避免 models ↔ attribution 环导入
+PROVIDER_CONFIG_SEPARATOR = "++"
+
+#: 会话亲和请求头常见候选（空串表示不发送，也允许自由填写任意合法 HTTP Header 名）
+SESSION_ID_HEADER_OPTIONS: list[str] = [
+    "",
+    "x-opencode-session",
+    "CommandCode-Session-Id",
+    "x-session-id",
+    "x-session-affinity",
+    "session-id",
+]
+
+
+def _session_id_header_config() -> GsStrConfig:
+    return GsStrConfig(
+        title="会话 ID 请求头",
+        desc=(
+            "每次 LLM 请求携带稳定会话 ID 时使用的 HTTP Header 名（如 x-opencode-session、"
+            "CommandCode-Session-Id），供上游按会话路由与命中前缀缓存；留空表示不发送"
+        ),
+        data="",
+        options=list(SESSION_ID_HEADER_OPTIONS),
+    )
+
+
 OPENAI_CONFIG_TEMPLATE: dict[str, GSC] = {
     "base_url": GsStrConfig(
         title="OpenAI API基础URL",
@@ -193,6 +219,7 @@ OPENAI_CONFIG_TEMPLATE: dict[str, GSC] = {
         data="",
         secret=True,
     ),
+    "session_id_header": _session_id_header_config(),
     "send_back_thinking": GsStrConfig(
         title="思考回传",
         desc=(
@@ -349,6 +376,7 @@ ANTHROPIC_CONFIG_TEMPLATE: dict[str, GSC] = {
         data="",
         secret=True,
     ),
+    "session_id_header": _session_id_header_config(),
 }
 
 GEMINI_CONFIG_TEMPLATE: dict[str, GSC] = {
@@ -436,6 +464,7 @@ GEMINI_CONFIG_TEMPLATE: dict[str, GSC] = {
         data="",
         secret=True,
     ),
+    "session_id_header": _session_id_header_config(),
 }
 
 VERTEX_CONFIG_TEMPLATE: dict[str, GSC] = {
@@ -554,6 +583,7 @@ VERTEX_CONFIG_TEMPLATE: dict[str, GSC] = {
         data="",
         secret=True,
     ),
+    "session_id_header": _session_id_header_config(),
 }
 
 PROVIDER_MANAGERS: dict[ProviderType, ConfigSetManager] = {

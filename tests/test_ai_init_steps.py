@@ -270,6 +270,198 @@ def test_init_steps_and_master_switch_gating(monkeypatch: pytest.MonkeyPatch, tm
             session_id="sess_1",
             create_by="Test",
         ) == {"Authorization": "Bearer tok-100000001"}
+
+        # 请求头组装契约：默认 UA、Google 单一小写 UA、真实配置读写、保留头拦截与实例级亲和 ID 轮换
+        from google.genai import _api_client as genai_api_client
+
+        from gsuid_core.ai_core import gs_agent as gs_agent_mod, session_logger as sl_mod
+        from gsuid_core.version import __version__ as core_version
+        from gsuid_core.ai_core.configs import request_headers as rh_mod
+        from gsuid_core.ai_core.agent_run.settle import _build_toolless_fallback_agent
+        from gsuid_core.utils.plugins_config.gs_config import ConfigSetManager
+        from gsuid_core.ai_core.configs.provider_config_manager import OPENAI_CONFIG_TEMPLATE
+
+        assert rh_mod.CLIENT_USER_AGENT == f"GsCore/{core_version}"
+        assert rh_mod.is_valid_session_header_name("CommandCode-Session-Id")
+        assert not rh_mod.is_valid_session_header_name("Bad Header\r\n")
+        assert not rh_mod.is_valid_session_header_name("CommandCode-Session-Id\r\n")
+        assert rh_mod.validate_session_id_header("CommandCode-Session-Id\r\n") is not None
+        assert rh_mod.validate_session_id_header("\tx-opencode-session") is not None
+        assert rh_mod.validate_session_id_header("  x-opencode-session  ") is None
+        assert not rh_mod.is_valid_session_header_name("Authorization")
+        assert not rh_mod.is_valid_session_header_name("user-agent")
+        assert not rh_mod.is_valid_session_header_name("x-goog-api-key")
+        assert not rh_mod.is_valid_session_header_name("x-cmd-zdr")
+        assert not rh_mod.is_valid_session_header_name("x-goog-user-project")
+        # 漏传亲和 ID 时必须生成随机 ID，而非无盐 hash
+        gen1 = rh_mod.format_session_header_value("")
+        gen2 = rh_mod.format_session_header_value("")
+        assert gen1.startswith("ses_") and len(gen1) == 36 and gen1 != gen2
+
+        # 1) Google GenAI 归一化：折叠大小写 User-Agent 为单一小写 user-agent，防 SDK 双头重复
+        g_hdrs = rh_mod.normalize_google_genai_headers({"User-Agent": rh_mod.CLIENT_USER_AGENT, "X-Trace": "t1"})
+        assert g_hdrs == {"user-agent": rh_mod.CLIENT_USER_AGENT, "X-Trace": "t1"}
+        genai_api_client.append_library_version_headers(g_hdrs)
+        ua_keys = [k for k in g_hdrs if k.lower() == "user-agent"]
+        assert ua_keys == ["user-agent"] and rh_mod.CLIENT_USER_AGENT in g_hdrs["user-agent"]
+
+        from google import genai as genai_mod
+        from google.genai.types import HttpOptions, UploadFileConfig
+
+        from gsuid_core.ai_core.multimodal.gemini_files import upload_media_to_gemini
+
+        seen_genai_headers: list[dict[str, str] | None] = []
+
+        class _StubGenaiUploaded:
+            name: str = "files/demo1"
+            state: str = "ACTIVE"
+            uri: str = "https://generativelanguage.googleapis.com/v1beta/files/demo1"
+
+        class _StubGenaiFiles:
+            async def upload(self, *, file: object, config: UploadFileConfig) -> _StubGenaiUploaded:
+                _ = file
+                http_opts = config.http_options
+                hdrs = http_opts.headers if http_opts is not None else None
+                seen_genai_headers.append(dict(hdrs) if hdrs is not None else None)
+                return _StubGenaiUploaded()
+
+        class _StubGenaiAio:
+            files: _StubGenaiFiles = _StubGenaiFiles()
+
+        class _StubGenaiClient:
+            def __init__(self, *, api_key: str, http_options: HttpOptions | None = None) -> None:
+                _ = api_key
+                hdrs = http_options.headers if http_options is not None else None
+                seen_genai_headers.append(dict(hdrs) if hdrs is not None else None)
+                self.aio: _StubGenaiAio = _StubGenaiAio()
+
+        monkeypatch.setattr(genai_mod, "Client", _StubGenaiClient)
+        uri = asyncio.run(
+            upload_media_to_gemini(
+                b"demo",
+                "video/mp4",
+                api_key="AIzaDemo",
+                headers={"User-Agent": rh_mod.CLIENT_USER_AGENT, "X-Test": "1"},
+            )
+        )
+        assert uri.endswith("/files/demo1") and len(seen_genai_headers) == 2
+        for captured in seen_genai_headers:
+            assert captured == {"user-agent": rh_mod.CLIENT_USER_AGENT, "X-Test": "1"}
+
+        # 直调 upload_media_to_gemini 未传 headers 时也默认携带 GsCore/<version>
+        seen_genai_headers.clear()
+        uri2 = asyncio.run(upload_media_to_gemini(b"demo", "video/mp4", api_key="AIzaDemo"))
+        assert uri2.endswith("/files/demo1") and len(seen_genai_headers) == 2
+        for captured in seen_genai_headers:
+            assert captured == {"user-agent": rh_mod.CLIENT_USER_AGENT}
+
+        # 2) 真实 ConfigSetManager 路径：读取合法头、忽略空/非法/保留头、缺配置不落盘
+        cfg_dir = tmp_path / "provider_cfgs"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        real_mgr = ConfigSetManager(base_path=cfg_dir, config_template=OPENAI_CONFIG_TEMPLATE, name_suffix="Test")
+        real_mgr.get_config("OkCfg").set_config("session_id_header", "x-opencode-session")
+        real_mgr.get_config("EmptyCfg").set_config("session_id_header", "")
+        real_mgr.get_config("SpacesCfg").set_config("session_id_header", "   ")
+        real_mgr.get_config("BadCfg").set_config("session_id_header", "CommandCode-Session-Id:")
+        real_mgr.get_config("CtrlCfg").set_config("session_id_header", "x-opencode-session\r\n")
+        real_mgr.get_config("ReservedCfg").set_config("session_id_header", "Authorization")
+        monkeypatch.setattr(rh_mod, "provider_manager", lambda _p: real_mgr)
+        assert rh_mod.read_session_id_header("OkCfg", "openai") == "x-opencode-session"
+        assert rh_mod.read_session_id_header("EmptyCfg", "openai") == ""
+        assert rh_mod.read_session_id_header("SpacesCfg", "openai") == ""
+        assert rh_mod.read_session_id_header("BadCfg", "openai") == ""
+        assert rh_mod.read_session_id_header("CtrlCfg", "openai") == ""
+        assert rh_mod.read_session_id_header("ReservedCfg", "openai") == ""
+        assert rh_mod.read_session_id_header("MissingCfg", "openai") == ""
+        assert not (cfg_dir / "MissingCfg.json").exists()
+
+        # 3) forward_end_user_id=off 时仍发 GsCore/<version>；配了 session_id_header 独立发送亲和头
+        monkeypatch.setattr(attr_mod, "read_forward_config", lambda _n, _p="openai": ("off", ""))
+        plain_settings = rh_mod.resolve_model_request_settings(
+            config_full_name="openai++EmptyCfg",
+            task_level="high",
+            scope=("group_1", "100000001", "bot_1"),
+            session_id="bot:onebot:100000001:group:group_1",
+            create_by="Chat",
+        )
+        assert "extra_headers" in plain_settings
+        assert plain_settings["extra_headers"] == {"User-Agent": rh_mod.CLIENT_USER_AGENT}
+
+        unicode_sid = "测试机器人:测试群:" + ("测试内容" * 40)
+        s_a1 = rh_mod.resolve_model_request_settings(
+            config_full_name="openai++OkCfg",
+            task_level="high",
+            scope=None,
+            session_id=unicode_sid,
+            create_by="Chat",
+            session_affinity_id="ses_0123456789abcdef0123456789abcdef",
+        )
+        assert "extra_headers" in s_a1
+        hdrs_a1 = s_a1["extra_headers"]
+        assert hdrs_a1["User-Agent"] == rh_mod.CLIENT_USER_AGENT
+        assert hdrs_a1["x-opencode-session"] == "ses_0123456789abcdef0123456789abcdef"
+
+        # 4) 同时启用 session_id_header + 归属解析器：深合并保留双头并按大小写无关覆写 User-Agent
+        real_mgr.get_config("CmdCfg").set_config("session_id_header", "CommandCode-Session-Id")
+        monkeypatch.setattr(attr_mod, "read_forward_config", lambda _n, _p="openai": ("raw", ""))
+        attr_mod.register_attribution_resolver(
+            lambda req: attr_mod.CallAttribution(
+                end_user_id=req.user_id,
+                extra_headers={"Authorization": f"Bearer tok-{req.user_id}", "user-agent": "HostGW/2.0"},
+            )
+        )
+        merged_settings = rh_mod.resolve_model_request_settings(
+            config_full_name="openai++CmdCfg",
+            task_level="high",
+            scope=("group_1", "100000001", "bot_1"),
+            session_id="sess_1",
+            create_by="Chat",
+            session_affinity_id="ses_abcdef0123456789abcdef0123456789",
+        )
+        assert "extra_headers" in merged_settings
+        merged_hdrs = merged_settings["extra_headers"]
+        assert merged_hdrs["Authorization"] == "Bearer tok-100000001"
+        assert merged_hdrs["user-agent"] == "HostGW/2.0"
+        assert "User-Agent" not in merged_hdrs
+        assert merged_hdrs["CommandCode-Session-Id"] == "ses_abcdef0123456789abcdef0123456789"
+        assert ("openai_user", "100000001") in merged_settings.items()
+
+        # 5) 真实 GsCoreAIAgent 实例生命周期：1h 内重建/清历史立即换新亲和 ID，且兜底收口 Agent 同带双头
+        monkeypatch.setattr(attr_mod, "read_forward_config", lambda _n, _p="openai": ("off", ""))
+        monkeypatch.setattr(sl_mod, "AI_SESSION_LOGS_PATH", tmp_path / "sess_logs")
+        monkeypatch.setattr(sl_mod, "AI_SUBAGENT_LOGS_PATH", tmp_path / "sub_logs")
+        monkeypatch.setattr(gs_agent_mod, "get_model_for_task", lambda _lvl, _tk=None: None)
+        monkeypatch.setattr(gs_agent_mod, "get_config_name_for_task", lambda _lvl, _tk=None: "openai++CmdCfg")
+        monkeypatch.setattr(gs_agent_mod, "get_model_fingerprint_for_task", lambda _lvl, _tk=None: "fp")
+
+        shared_sid = "bot:onebot:100000001:group:group_1"
+        agent1 = gs_agent_mod.GsCoreAIAgent(session_id=shared_sid, create_by="Chat")
+        try:
+            aff1 = agent1._session_affinity_id_for("openai++CmdCfg")
+            aff_backup = agent1._session_affinity_id_for("anthropic++BackupCfg")
+            assert aff1.startswith("ses_") and aff1.isascii() and len(aff1) == 36
+            assert aff_backup.startswith("ses_") and aff_backup != aff1
+            assert agent1._session_affinity_id_for("openai++CmdCfg") == aff1
+            fb_agent = _build_toolless_fallback_agent(agent1)
+            fb_settings = fb_agent.model_settings
+            assert isinstance(fb_settings, dict) and "extra_headers" in fb_settings
+            fb_hdrs = fb_settings["extra_headers"]
+            assert fb_hdrs["User-Agent"] == rh_mod.CLIENT_USER_AGENT
+            assert fb_hdrs["CommandCode-Session-Id"] == aff1
+
+            rotated = agent1.rotate_session_affinity_id()
+            assert rotated != aff1 and rotated.startswith("ses_")
+            assert agent1._session_affinity_id_for("anthropic++BackupCfg") != aff_backup
+        finally:
+            agent1._session_logger.close()
+
+        # 模拟 1 小时内 coreclear/切人格后重建同 session_id 的新实例：日志可续写但亲和 ID 必换新
+        agent2 = gs_agent_mod.GsCoreAIAgent(session_id=shared_sid, create_by="Chat")
+        try:
+            assert agent2._session_affinity_id_for("openai++CmdCfg") != aff1
+            assert agent2._session_affinity_id_for("openai++CmdCfg") != rotated
+        finally:
+            agent2._session_logger.close()
     finally:
         if prev_resolver is None:
             attr_mod.unregister_attribution_resolver()

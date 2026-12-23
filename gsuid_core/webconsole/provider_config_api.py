@@ -32,8 +32,9 @@ from gsuid_core.webconsole.web_api import (
 from gsuid_core.ai_core.configs.models import (
     SUPPORTED_PROVIDERS,
     PROVIDER_CONFIG_SEPARATOR,
-    list_vertex_models,
+    list_provider_models,
     sync_saved_graph_slot,
+    normalize_gemini_base_url,
     normalize_vertex_base_url,
     parse_provider_config_name,
     format_provider_config_name,
@@ -41,17 +42,29 @@ from gsuid_core.ai_core.configs.models import (
 )
 from gsuid_core.ai_core.configs.ai_config import ai_config
 from gsuid_core.utils.plugins_config.models import GsIntConfig, GsStrConfig, GsListStrConfig
+from gsuid_core.ai_core.configs.request_headers import validate_session_id_header
 from gsuid_core.ai_core.configs.provider_presets import ProviderPreset, list_provider_presets
-from gsuid_core.ai_core.configs.provider_config_manager import provider_manager
+from gsuid_core.ai_core.configs.provider_config_manager import is_provider_type, provider_manager
 
 from ._api_tags import PROVIDER_CONFIG
 
 _SENSITIVE_QUERY_RE = re.compile(r"([?&](?:key|api_key|token|access_token)=)[^&\s'\"]+", re.IGNORECASE)
 _SENSITIVE_HEADER_RE = re.compile(
-    r"((?:authorization\s*[:=]\s*bearer\s+)|(?:x-goog-api-key\s*[:=]\s*))[^\s'\",;]+",
+    r"((?:authorization\s*[:=]\s*bearer\s+)|(?:x-(?:goog-)?api-key\s*[:=]\s*))[^\s'\",;]+",
     re.IGNORECASE,
 )
 _PROBE_ERR_MAX_LEN = 300
+
+
+class ProviderModelsProbeRequest(BaseModel):
+    provider: str
+    base_url: str = ""
+    api_key: str | list[str] | None = None
+    auth_mode: str = "api_key"
+    project: str = ""
+    location: str = "global"
+    service_account_json: str | None = None
+    config_name: str = ""
 
 
 class VertexProbeRequest(BaseModel):
@@ -118,8 +131,8 @@ def _sanitize_probe_error(err: BaseException) -> str:
     return msg
 
 
-def _resolve_vertex_probe_config_name(raw_name: str) -> str | None:
-    """剥离可选的 vertex++ 前缀并校验文件名安全；空串返回空串，非法返回 None。"""
+def _resolve_probe_config_name(raw_name: str, expected_provider: str) -> str | None:
+    """剥离可选的 provider++ 前缀并校验文件名安全；空串返回空串，非法返回 None。"""
     cleaned = raw_name.strip()
     if not cleaned:
         return ""
@@ -128,12 +141,109 @@ def _resolve_vertex_probe_config_name(raw_name: str) -> str | None:
             provider, cfg_name = parse_provider_config_name(cleaned)
         except ValueError:
             return None
-        if provider != "vertex":
+        if provider != expected_provider:
             return None
         cleaned = cfg_name.strip()
     if not cleaned or not is_safe_filename(cleaned):
         return None
     return cleaned
+
+
+def _normalize_probe_base_url(provider: str, base_url: str) -> str:
+    if provider == "vertex":
+        return normalize_vertex_base_url(base_url)
+    if provider == "gemini":
+        return normalize_gemini_base_url(base_url)
+    return base_url.strip().rstrip("/")
+
+
+def _first_non_empty_key(raw_api_key: str | list[str] | None) -> str:
+    if isinstance(raw_api_key, list):
+        for item in raw_api_key:
+            s = item.strip()
+            if s:
+                return s
+        return ""
+    if isinstance(raw_api_key, str):
+        return raw_api_key.strip()
+    return ""
+
+
+async def _probe_models_impl(data: ProviderModelsProbeRequest) -> _VertexModelsResponse:
+    if not is_provider_type(data.provider):
+        return {
+            "status": 1,
+            "msg": f"不支持的 provider 类型: {data.provider}",
+            "data": {"models": []},
+        }
+    provider = data.provider
+    config_name = _resolve_probe_config_name(data.config_name, provider)
+    if config_name is None:
+        return {
+            "status": 1,
+            "msg": f"非法的 {provider} 配置名: {data.config_name}",
+            "data": {"models": []},
+        }
+
+    is_sa_mode = provider == "vertex" and data.auth_mode.strip().lower() == "service_account"
+    raw_api_key: str | list[str] | None = None if is_sa_mode else data.api_key
+    raw_sa_json: str | None = data.service_account_json if is_sa_mode else None
+    allow_file_path = False
+
+    if config_name:
+        manager = provider_manager(provider)
+        if manager.exists(config_name):
+            existing = manager.get_config(config_name)
+            saved_base_url = str(existing.get_config("base_url").data) if "base_url" in existing.config else ""
+            base_url_matches = _normalize_probe_base_url(provider, data.base_url) == _normalize_probe_base_url(
+                provider, saved_base_url
+            )
+            wants_unmask = (raw_api_key is not None and looks_masked(raw_api_key)) or (
+                raw_sa_json is not None and looks_masked(raw_sa_json)
+            )
+            if wants_unmask and not base_url_matches:
+                return {
+                    "status": 1,
+                    "msg": "修改 base_url 后请重新填写 API 密钥或凭证再探测",
+                    "data": {"models": []},
+                }
+            if base_url_matches and "api_key" in existing.config and raw_api_key is not None:
+                unmasked_key: object = unmask_against(raw_api_key, existing.get_config("api_key").data)
+                if isinstance(unmasked_key, list):
+                    raw_api_key = [str(item) for item in unmasked_key]
+                elif isinstance(unmasked_key, str):
+                    raw_api_key = unmasked_key
+            if base_url_matches and "service_account_json" in existing.config and raw_sa_json is not None:
+                saved_sa: object = existing.get_config("service_account_json").data
+                unmasked_sa: object = unmask_against(raw_sa_json, saved_sa)
+                if isinstance(unmasked_sa, str):
+                    raw_sa_json = unmasked_sa
+                    if isinstance(saved_sa, str) and unmasked_sa == saved_sa:
+                        allow_file_path = True
+
+    api_key_str = _first_non_empty_key(raw_api_key)
+    sa_json_str = raw_sa_json if isinstance(raw_sa_json, str) else ""
+
+    try:
+        models = await list_provider_models(
+            provider=provider,
+            base_url=data.base_url,
+            api_key=api_key_str,
+            auth_mode=data.auth_mode,
+            project=data.project,
+            location=data.location,
+            service_account_json=sa_json_str,
+            allow_file_path=allow_file_path,
+        )
+        return {"status": 0, "msg": "ok", "data": {"models": models}}
+    except asyncio.TimeoutError:
+        return {"status": 1, "msg": t("log.ai.gscore_vertex_probe_timeout"), "data": {"models": []}}
+    except (ValueError, RuntimeError) as e:
+        return {"status": 1, "msg": _sanitize_probe_error(e), "data": {"models": []}}
+    except Exception as e:
+        safe_msg = _sanitize_probe_error(e)
+        logger.warning(t("log.ai.gscore_vertex_probe_failed", error=safe_msg))
+        return {"status": 1, "msg": safe_msg, "data": {"models": []}}
 
 
 def _string_config_to_dict(config: Any) -> Dict[str, Any]:
@@ -241,85 +351,33 @@ async def get_provider_presets(_: SessionRecord = Depends(require_auth)) -> _Pre
     }
 
 
+@app.post("/api/provider_config/models", summary="探测可用模型列表", tags=PROVIDER_CONFIG)
+async def probe_provider_models(
+    data: ProviderModelsProbeRequest,
+    _: SessionRecord = Depends(require_admin_header),
+) -> _VertexModelsResponse:
+    """统一经后端代理探测各 provider 可用模型（避开浏览器 CORS 与密钥直露）。"""
+    return await _probe_models_impl(data)
+
+
 @app.post("/api/provider_config/vertex/models", summary="探测 Vertex AI 可用模型", tags=PROVIDER_CONFIG)
 async def probe_vertex_models(
     data: VertexProbeRequest,
     _: SessionRecord = Depends(require_admin_header),
 ) -> _VertexModelsResponse:
-    """经后端 google-genai 代理列举 Vertex AI 基础发布模型（避开浏览器 CORS / OAuth2 限制）。"""
-    config_name = _resolve_vertex_probe_config_name(data.config_name)
-    if config_name is None:
-        return {
-            "status": 1,
-            "msg": f"非法的 Vertex 配置名: {data.config_name}",
-            "data": {"models": []},
-        }
-
-    is_sa_mode = data.auth_mode.strip().lower() == "service_account"
-    raw_api_key: str | list[str] | None = None if is_sa_mode else data.api_key
-    raw_sa_json: str | None = data.service_account_json if is_sa_mode else None
-    allow_file_path = False
-
-    if config_name:
-        manager = provider_manager("vertex")
-        if manager.exists(config_name):
-            existing = manager.get_config(config_name)
-            saved_base_url = str(existing.get_config("base_url").data) if "base_url" in existing.config else ""
-            base_url_matches = normalize_vertex_base_url(data.base_url) == normalize_vertex_base_url(saved_base_url)
-            wants_unmask = (raw_api_key is not None and looks_masked(raw_api_key)) or (
-                raw_sa_json is not None and looks_masked(raw_sa_json)
-            )
-            if wants_unmask and not base_url_matches:
-                return {
-                    "status": 1,
-                    "msg": "修改 base_url 后请重新填写 API 密钥或 Service Account 凭证再探测",
-                    "data": {"models": []},
-                }
-            if base_url_matches and "api_key" in existing.config and raw_api_key is not None:
-                unmasked_key: object = unmask_against(raw_api_key, existing.get_config("api_key").data)
-                if isinstance(unmasked_key, list):
-                    raw_api_key = [str(item) for item in unmasked_key]
-                elif isinstance(unmasked_key, str):
-                    raw_api_key = unmasked_key
-            if base_url_matches and "service_account_json" in existing.config and raw_sa_json is not None:
-                saved_sa: object = existing.get_config("service_account_json").data
-                unmasked_sa: object = unmask_against(raw_sa_json, saved_sa)
-                if isinstance(unmasked_sa, str):
-                    raw_sa_json = unmasked_sa
-                    if isinstance(saved_sa, str) and unmasked_sa == saved_sa:
-                        allow_file_path = True
-
-    api_key_str = ""
-    if isinstance(raw_api_key, list):
-        for item in raw_api_key:
-            s = item.strip()
-            if s:
-                api_key_str = s
-                break
-    elif isinstance(raw_api_key, str):
-        api_key_str = raw_api_key.strip()
-
-    sa_json_str = raw_sa_json if isinstance(raw_sa_json, str) else ""
-
-    try:
-        models = await list_vertex_models(
+    """经后端 google-genai 代理列举 Vertex AI 基础发布模型（兼容既有接口）。"""
+    return await _probe_models_impl(
+        ProviderModelsProbeRequest(
+            provider="vertex",
+            base_url=data.base_url,
+            api_key=data.api_key,
             auth_mode=data.auth_mode,
-            api_key=api_key_str,
             project=data.project,
             location=data.location,
-            service_account_json=sa_json_str,
-            base_url=data.base_url,
-            allow_file_path=allow_file_path,
+            service_account_json=data.service_account_json,
+            config_name=data.config_name,
         )
-        return {"status": 0, "msg": "ok", "data": {"models": models}}
-    except asyncio.TimeoutError:
-        return {"status": 1, "msg": t("log.ai.gscore_vertex_probe_timeout"), "data": {"models": []}}
-    except (ValueError, RuntimeError) as e:
-        return {"status": 1, "msg": _sanitize_probe_error(e), "data": {"models": []}}
-    except Exception as e:
-        safe_msg = _sanitize_probe_error(e)
-        logger.warning(t("log.ai.gscore_vertex_probe_failed", error=safe_msg))
-        return {"status": 1, "msg": safe_msg, "data": {"models": []}}
+    )
 
 
 @app.get("/api/provider_config/providers", summary="获取 Provider 列表", tags=PROVIDER_CONFIG)
@@ -697,6 +755,26 @@ async def create_or_update_config(
 
     config_data = data.get("config", {})
 
+    # 落盘前校验 session_id_header，避免非法或保留头静默保存后在运行时触发 400
+    if isinstance(config_data, dict) and "session_id_header" in config_data:
+        raw_hdr_entry = config_data["session_id_header"]
+        raw_hdr = (
+            raw_hdr_entry["data"] if isinstance(raw_hdr_entry, dict) and "data" in raw_hdr_entry else raw_hdr_entry
+        )
+        if not isinstance(raw_hdr, str):
+            return {
+                "status": 1,
+                "msg": "session_id_header 必须是字符串",
+                "data": None,
+            }
+        hdr_err = validate_session_id_header(raw_hdr)
+        if hdr_err is not None:
+            return {
+                "status": 1,
+                "msg": hdr_err,
+                "data": None,
+            }
+
     try:
         manager = provider_manager(provider)
 
@@ -710,6 +788,8 @@ async def create_or_update_config(
             if key not in valid_keys:
                 continue
             raw = value["data"] if isinstance(value, dict) and "data" in value else value
+            if key == "session_id_header" and isinstance(raw, str):
+                raw = raw.strip()
             old = config.get_config(key).data if key in config.config else None
             success = config.set_config(key, unmask_against(raw, old))
 

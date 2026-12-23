@@ -7,7 +7,7 @@ from asyncio import Event as AsyncEvent
 from datetime import datetime
 
 from pydantic_ai.messages import UserContent, ModelMessage
-from pydantic_ai.settings import ThinkingLevel
+from pydantic_ai.settings import ModelSettings, ThinkingLevel
 
 from gsuid_core.bot import Bot
 from gsuid_core.models import Event
@@ -87,6 +87,13 @@ class RunOnceHost(Protocol):
     def _emit_trace(self, kind: TraceKind, text: str) -> None: ...
 
     def _resolve_budget_scope(self, ev: Event | None) -> tuple[str, str, str] | None: ...
+
+    def _resolve_request_settings(
+        self,
+        *,
+        base_settings: ModelSettings | None = None,
+        scope: tuple[str, str, str] | None = None,
+    ) -> ModelSettings: ...
 
     def _scrub_fake_done_history(self, fabricated_texts: set[str]) -> None: ...
 

@@ -40,6 +40,7 @@ class ProviderPreset(TypedDict):
     max_tokens: str
     auth_mode: str
     location: str
+    session_id_header: str
     key_prefix_hint: str
     note: str
     icon_model_hint: str
@@ -68,6 +69,7 @@ def _preset(
     max_tokens: str = "8192",
     auth_mode: str = "",
     location: str = "",
+    session_id_header: str = "",
     key_prefix_hint: str = "sk-",
     note: str = "",
 ) -> ProviderPreset:
@@ -92,6 +94,7 @@ def _preset(
         "max_tokens": max_tokens,
         "auth_mode": auth_mode,
         "location": location,
+        "session_id_header": session_id_header,
         "key_prefix_hint": key_prefix_hint,
         "note": note,
         "icon_model_hint": icon_model_hint,
@@ -315,47 +318,107 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
         note="华为云 ModelArts MaaS Token Plan 套餐端点",
     ),
     _preset(
+        preset_id="opencode_go_openai",
+        name="OpenCode Go (OpenAI)",
+        vendor="OpenCode",
+        category="coding_plan",
+        provider="openai",
+        base_url="https://opencode.ai/inference/go/openai/v1",
+        default_config_name="OpenCodeGo",
+        default_model="deepseek-v4.1-flash",
+        recommended_models=[
+            "deepseek-v4.1-flash",
+            "kimi-k3.1-pro",
+            "kimi-k3.2-flash",
+            "glm-5.3",
+            "minimax-m4",
+            "gpt-6-luna",
+        ],
+        model_support=["text", "image"],
+        key_prefix_hint="oc_sk_",
+        remote_web_search="off",
+        session_id_header="x-opencode-session",
+        icon_model_hint="opencode",
+        note=(
+            "OpenCode Go 订阅（OpenAI 通道，已预设 x-opencode-session；适用于 Go/Go Plus/Go Teams。"
+            "glm-5.3 为纯文本，gpt-6-luna 推荐 responses；该套餐面向编码 Agent 流量并受工作区 Privacy 区域控制）"
+        ),
+    ),
+    _preset(
+        preset_id="opencode_go_anthropic",
+        name="OpenCode Go (Anthropic)",
+        vendor="OpenCode",
+        category="coding_plan",
+        provider="anthropic",
+        base_url="https://opencode.ai/inference/go/anthropic",
+        default_config_name="OpenCodeGoClaude",
+        default_model="claude-haiku-5-5",
+        recommended_models=[
+            "claude-haiku-5-5",
+            "minimax-m4",
+            "minimax-m3",
+            "qwen4-max",
+            "qwen3.8-max",
+        ],
+        model_support=["text", "image"],
+        max_tokens="16384",
+        key_prefix_hint="oc_sk_",
+        remote_web_search="off",
+        session_id_header="x-opencode-session",
+        icon_model_hint="opencode",
+        note=(
+            "OpenCode Go 订阅（Anthropic 通道，已预设 x-opencode-session 与关闭 web_search；"
+            "该套餐面向编码 Agent 流量并受工作区 Privacy 区域控制）"
+        ),
+    ),
+    _preset(
         preset_id="commandcode_openai",
-        name="Command Code (OpenAI)",
+        name="Command Code GOAT (OpenAI)",
         vendor="Command Code",
         category="coding_plan",
         provider="openai",
         base_url="https://api.commandcode.ai/provider/v1",
         default_config_name="CommandCode",
-        default_model="deepseek/deepseek-v4-pro",
+        default_model="deepseek/deepseek-v4.1-flash",
         recommended_models=[
+            "deepseek/deepseek-v4.1-flash",
             "deepseek/deepseek-v4-pro",
-            "deepseek/deepseek-v4-flash",
-            "openai/gpt-5",
-            "kimi/kimi-k2.6",
+            "z-ai/glm-5.3-flash",
+            "zai-org/GLM-5.4",
+            "moonshotai/Kimi-K3.1-Pro",
+            "MiniMaxAI/MiniMax-M3",
+            "gpt-6-astra",
         ],
+        model_support=["text", "image"],
         key_prefix_hint="cmd_sk_",
         remote_web_search="off",
+        session_id_header="CommandCode-Session-Id",
         icon_model_hint="commandcode",
-        note=(
-            "Command Code Provider API（OpenAI 通道，用于 GPT/DeepSeek/Kimi 等非 Claude 模型；需 GOAT/Pro 及以上套餐）"
-        ),
+        note=("Command Code Provider API（OpenAI 通道，已预设 CommandCode-Session-Id；适用于 GOAT/Pro/Max 套餐）"),
     ),
     _preset(
         preset_id="commandcode_anthropic",
-        name="Command Code (Anthropic)",
+        name="Command Code GOAT (Anthropic)",
         vendor="Command Code",
         category="coding_plan",
         provider="anthropic",
         base_url="https://api.commandcode.ai/provider",
         default_config_name="CommandCodeClaude",
-        default_model="anthropic/claude-sonnet-4-6",
+        default_model="claude-sonnet-4-6",
         recommended_models=[
-            "anthropic/claude-sonnet-4-6",
-            "anthropic/claude-opus-4-6",
-            "anthropic/claude-haiku-4-5",
+            "claude-sonnet-5-6",
+            "claude-opus-5-6",
+            "claude-sonnet-4-6",
+            "claude-opus-4-7",
+            "claude-haiku-5-5",
         ],
         model_support=["text", "image"],
         max_tokens="16384",
         key_prefix_hint="cmd_sk_",
         remote_web_search="off",
+        session_id_header="CommandCode-Session-Id",
         icon_model_hint="commandcode",
-        note="Command Code Provider API（Anthropic 通道，专用于 Claude 系列模型；不同模型族需走对应通道）",
+        note="Command Code Provider API（Anthropic 通道，专用于 Claude 系列；已预设 CommandCode-Session-Id）",
     ),
     # ---- china_cloud：国内云厂商标准 API ----
     _preset(

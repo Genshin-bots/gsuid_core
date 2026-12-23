@@ -70,14 +70,20 @@ async def upload_media_to_gemini(
             t('🎬 [GeminiFiles] 需要安装 google-genai 依赖: pip install "pydantic-ai-slim[google]" ({e})', e=e)
         ) from e
 
-    extra_headers = dict(headers) if headers else None
+    from gsuid_core.ai_core.configs.request_headers import (
+        CLIENT_USER_AGENT,
+        merge_extra_headers,
+        normalize_google_genai_headers,
+    )
+
+    extra_headers = normalize_google_genai_headers(merge_extra_headers({"user-agent": CLIENT_USER_AGENT}, headers))
     http_options = (
-        HttpOptions(base_url=base_url or None, headers=extra_headers) if (base_url or extra_headers) else None
+        HttpOptions(base_url=base_url or None, headers=dict(extra_headers)) if (base_url or extra_headers) else None
     )
     client = genai.Client(api_key=api_key, http_options=http_options)
 
     # 分片续传只读 UploadFileConfig.http_options.headers，需一并透传
-    upload_http_options = HttpOptions(headers=extra_headers) if extra_headers else None
+    upload_http_options = HttpOptions(headers=dict(extra_headers)) if extra_headers else None
     uploaded = await client.aio.files.upload(
         file=io.BytesIO(data),
         config=UploadFileConfig(mime_type=mime_type, http_options=upload_http_options),

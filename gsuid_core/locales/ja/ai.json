@@ -517,6 +517,7 @@
   "log.ai.send_stripped_residual_private_ok": "[send] モデル固有の制御トークンの残骸を除去しました（長さ {p0} → {p1}）",
   "log.ai.session_gc_distill_fail": "[Session] アイドル回収の蒸留失敗: {e}",
   "log.ai.session_gc_observe_fail": "[Session] アイドル回収の観察書き込みをスキップ: {e}",
+  "log.ai.session_id_header_invalid": "[RequestHeaders] 設定 {config_name} の session_id_header が不正なため無視しました: {header}",
   "log.ai.session_id_persona": "session {session_id} に persona が設定されていません",
   "log.ai.skills_skill_target_directory": "[Skills] ai_skill 対象ディレクトリが存在しないためスキップ: {abspath}",
   "log.ai.state_append": "[StateStore] state_append に失敗: {e}",

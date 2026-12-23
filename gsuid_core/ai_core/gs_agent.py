@@ -22,7 +22,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     UserPromptPart,
 )
-from pydantic_ai.settings import ThinkingLevel
+from pydantic_ai.settings import ModelSettings, ThinkingLevel
 from pydantic_ai.exceptions import ModelHTTPError
 
 from gsuid_core.bot import Bot
@@ -114,6 +114,10 @@ from gsuid_core.ai_core.configs.provider_router import (
     provider_router,
     priority_for_create_by,
     looks_like_provider_failure,
+)
+from gsuid_core.ai_core.configs.request_headers import (
+    new_session_affinity_id,
+    resolve_model_request_settings,
 )
 from gsuid_core.ai_core.control.outbound_detectors import (
     SOFT_JUDGE_CATEGORIES as _SOFT_JUDGE_CATEGORIES,
@@ -304,6 +308,8 @@ class GsCoreAIAgent(RunOnceMixin):
             is_subagent = True
         self.session_id: str = session_id
         self.is_subagent: bool = is_subagent
+        # 实例级按配置隔离的随机亲和 ID（不耦合日志 chain_id）：防跨上游关联，清会话/切人格自动换新
+        self._session_affinity_ids: dict[str, str] = {}
         # 五层自动装配（dynamic 能力族）开关：True=每轮装配并与显式 tools 合并；
         # False=永不装配；None=沿用旧门（create_by ∈ _AGENTIC_CREATE_BY 且未传 tools）。
         self.dynamic_tools: Optional[bool] = dynamic_tools
@@ -975,6 +981,38 @@ class GsCoreAIAgent(RunOnceMixin):
         finally:
             self._disable_direct_image_in_run = False
 
+    def _session_affinity_id_for(self, config_full_name: str) -> str:
+        """按配置全名懒生成并复用随机亲和 ID，隔离主备故障切换时的跨上游关联。"""
+        key = config_full_name or "__default__"
+        if key not in self._session_affinity_ids:
+            self._session_affinity_ids[key] = new_session_affinity_id()
+        return self._session_affinity_ids[key]
+
+    def rotate_session_affinity_id(self) -> str:
+        """原地清空对话历史时轮换会话亲和 ID，避免沿用旧上游会话缓存键。"""
+        self._session_affinity_ids.clear()
+        active = self._active_config_name or self.model_config_name or ""
+        return self._session_affinity_id_for(active)
+
+    def _resolve_request_settings(
+        self,
+        *,
+        base_settings: ModelSettings | None = None,
+        scope: Optional[Tuple[str, str, str]] = None,
+    ) -> ModelSettings:
+        """统一组装单次模型请求的 ModelSettings（User-Agent、会话亲和头与归属透传）。"""
+        resolved_scope = scope if scope is not None else self._resolve_budget_scope(None)
+        config_full_name = self._active_config_name or self.model_config_name or ""
+        return resolve_model_request_settings(
+            config_full_name=config_full_name,
+            task_level=self.task_level,
+            scope=resolved_scope,
+            session_id=self.session_id,
+            create_by=self.create_by,
+            session_affinity_id=self._session_affinity_id_for(config_full_name),
+            base_settings=base_settings,
+        )
+
     async def _lightweight_text_rewrite(
         self,
         rewrite_message: str,
@@ -986,10 +1024,13 @@ class GsCoreAIAgent(RunOnceMixin):
         if cap is None:
             cap = 1024
         try:
+            rewrite_settings = self._resolve_request_settings(
+                base_settings=ModelSettings(max_tokens=cap),
+            )
             rewrite_agent = Agent(
                 model=self.model,
                 system_prompt=self.system_prompt or "你是一个智能助手。",
-                model_settings={"max_tokens": cap},
+                model_settings=rewrite_settings,
                 tools=[],
                 toolsets=[],
                 retries=0,

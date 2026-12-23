@@ -504,7 +504,15 @@ Authorization: Bearer <token>
             ],
             "model_support": ["text", "image", "audio", "video"],
             "request_method": ["chat_completions", "responses"],
-            "forward_end_user_id": ["off", "hashed", "raw"]
+            "forward_end_user_id": ["off", "hashed", "raw"],
+            "session_id_header": [
+                "",
+                "x-opencode-session",
+                "CommandCode-Session-Id",
+                "x-session-id",
+                "x-session-affinity",
+                "session-id"
+            ]
         }
     }
 }
@@ -514,7 +522,19 @@ Authorization: Bearer <token>
 > 走 `/v1/chat/completions`（通用兼容）；`responses` 走 `/v1/responses`（仅 OpenAI 官方及
 > 实现该端点的网关支持）。改动后存活会话下次 run 即热替换，无需 `coreclear`。
 
-> **`forward_end_user_id`（仅 openai provider）**：见下方「终端用户标识透传」。
+> **`forward_end_user_id`**：见下方「终端用户标识透传」。
+
+> **`session_id_header`（全 provider 共有）**：配置每次 LLM 请求携带稳定会话 ID 的 HTTP
+> Header 名（如 `x-opencode-session`、`CommandCode-Session-Id`），默认留空不发送；禁止
+> 填写 `Authorization`、`User-Agent`、`x-api-key`、`x-cmd-zdr`、`x-goog-user-project`、
+> `Content-Type`、`Host` 等协议/鉴权/策略保留头及换行/控制字符（保存接口与运行期均会拒绝）。
+> 每个存活会话实例按配置全名（`provider++name`）独立持有 128 位随机纯 ASCII 亲和
+> ID（`ses_<32hex>`），清会话、切换人格、重置历史或新建子代理时立即换新，主备故障切换
+> 时不同上游不会收到同一关联 ID，不暴露真实群号或用户 ID。同时，框架在 OpenAI / Anthropic
+> 客户端、`OpenAIEmbeddingProvider`、模型探测代理（`POST /api/provider_config/models`）
+> 与 `upload_media_to_gemini` 默认携带 `User-Agent: GsCore/<version>`；Gemini / Vertex
+> 对话请求经 `GsCoreAIAgent` 注入 `user-agent`（`google-genai` 客户端请求会在其前附加
+> `google-genai-sdk/<ver> gl-python/<pyver>` 前缀，分片上传 `files.upload` 仅带 `GsCore/<version>`）。
 
 ---
 
@@ -544,8 +564,9 @@ OpenAI 协议定义了标准的请求体字段 `user`（end-user ID）：请求�
 `bind_budget_scope` / `set_budget_scope_context` 绑定；嵌套调用沿 contextvar 自动继承。
 真正无归属的调用（如共享素材库打标）不携带该字段，由上游归入匿名桶。
 
-**仅 openai provider 支持**：`user` 是 OpenAI 协议字段，Anthropic / Gemini 没有对等的标准
-字段，这两类配置不提供该开关。
+**请求体 `user` 字段仅 openai provider 支持**：`user` 是 OpenAI 协议字段，Anthropic /
+Gemini / Vertex 没有对等的标准请求体字段，但这四类配置均保留 `forward_end_user_id` 开关，
+用于决定是否触发归属解析器并透传 `extra_headers`。
 
 ### 鉴权身份 vs 归属标识
 
@@ -693,35 +714,37 @@ Provider 代表 AI 服务提供方的格式类型：
 GET /api/provider_config/presets
 ```
 
-需要已登录鉴权（`Authorization: Bearer <token>`）。返回声明式厂商、云平台与 Coding Plan / Token Plan 预设模板列表，供前端新建配置时自动填入端点、推荐模型、`model_support` 及网关适配项（如硅基流动 `usage_stats_mode="cumulative"`、Coding Plan 关闭 `remote_web_search`）。落盘后与手填配置完全同构，运行时无额外耦合。
+需要已登录鉴权（`Authorization: Bearer <token>`）。返回声明式厂商、云平台与 Coding Plan / Token Plan 预设模板列表，供前端新建配置时自动填入端点、推荐模型、`model_support`、`session_id_header`（如 OpenCode Go 的 `x-opencode-session`、Command Code GOAT 的 `CommandCode-Session-Id`）及网关适配项（如硅基流动 `usage_stats_mode="cumulative"`、Coding Plan 关闭 `remote_web_search`）。落盘后与手填配置完全同构，运行时无额外耦合。
 
 ---
 
-## 24.12 探测 Vertex AI 可用模型
+## 24.12 探测可用模型（统一代理 / Vertex 兼容入口）
 
 ```
-POST /api/provider_config/vertex/models
+POST /api/provider_config/models
+POST /api/provider_config/vertex/models   # 兼容既有 Vertex 调用方
 ```
 
-需要管理员权限且仅接受请求头鉴权（`require_admin_header`）。经后端 `google-genai` 代理列举 Vertex AI 基础发布模型（`publishers/google/models`，最多翻页 3 页，Gemini 模型置前排序），避开浏览器 CORS 与 OAuth2 签名限制。
+需要管理员权限且仅接受请求头鉴权（`require_admin_header`）。统一经后端代理探测 `openai` / `anthropic` / `gemini` / `vertex` 可用模型列表，避开浏览器 CORS、`x-api-key` / `anthropic-version` 预检拦截与 OAuth2 签名限制，且不将 API Key 暴露给浏览器或 URL 查询串（Gemini 使用 `x-goog-api-key` 请求头，并禁用跨源 3xx 重定向）。
 
-**请求体**：
+**请求体（`/api/provider_config/models`）**：
 ```json
 {
+    "provider": "anthropic",
+    "base_url": "https://api.commandcode.ai/provider",
+    "api_key": ["cmd_sk_xxx"],
     "auth_mode": "api_key",
-    "api_key": "AQ.xxx",
     "project": "",
     "location": "global",
     "service_account_json": "",
-    "base_url": "",
     "config_name": ""
 }
 ```
 
-- `auth_mode`：`api_key`（Express Mode）或 `service_account`（Service Account / ADC）。
-- `config_name`：可选，编辑已有配置时传入（支持 `Name` 或 `vertex++Name`）用于还原前端打码字段；仅当归一化后的 `base_url` 与已保存配置一致时才允许还原旧凭证（改动 `base_url` 须重填凭证），且仅当 `service_account_json` 与服务端已保存值一致时才允许按本地文件路径读取，禁止探测任意未保存的服务器路径。
-- `service_account_json`：在 `service_account` 模式下留空或省略（`null`）均回退宿主机 ADC。
-- `base_url`：留空或填写官方默认地址 `https://aiplatform.googleapis.com` 均走 SDK 按区域自动路由；仅反向代理需要自定义。
+- `provider`：`openai` / `anthropic` / `gemini` / `vertex`；其中 `auth_mode`、`project`、`location`、`service_account_json` 仅 `vertex` 使用。
+- `config_name`：可选，编辑已有配置时传入（支持 `Name` 或 `provider++Name`）用于还原前端打码字段；仅当归一化后的 `base_url` 与已保存配置一致时才允许还原旧凭证（改动 `base_url` 须重填凭证），且 Vertex 模式下仅当 `service_account_json` 与服务端已保存值一致时才允许按本地文件路径读取，禁止探测任意未保存的服务器路径。
+- `openai` / `anthropic` / `gemini` 通道统一发送 `User-Agent: GsCore/<version>`；`anthropic` 自动兼容裸前缀（拼 `/v1/models`）与带版本后缀（如 `/v1`、`/v1beta`、`/v1beta1`，拼 `/models`）；`base_url` 允许本机与内网网关地址，但拒绝查询参数、片段或内嵌账号密码。探测错误清洗会脱敏 URL 凭证参数与 `Authorization` / `x-api-key` / `x-goog-api-key`。
+- `vertex` 通道经 `google-genai` 列举 `publishers/google/models`（最多翻页 3 页，Gemini 模型置前排序）；`service_account_json` 留空或 `null` 时回退宿主机 ADC，`base_url` 留空或填写官方默认地址 `https://aiplatform.googleapis.com` 均走 SDK 按区域自动路由。
 
 ---
 

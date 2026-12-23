@@ -376,8 +376,9 @@ async def clear_session_history(
                 registry = get_ai_session_registry()
                 if registry.has_ai_session(session_id):
                     session = registry.get_ai_session(session_id)
-                    if session and hasattr(session, "history"):
+                    if session is not None:
                         session.history.clear()
+                        session.rotate_session_affinity_id()
 
             if success:
                 return {

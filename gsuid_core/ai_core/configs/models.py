@@ -19,6 +19,7 @@ pydantic-ai 升级: ModelProfile 在 2.0 起改 `TypedDict`, ``from_profile`` �
 
 from __future__ import annotations
 
+import re
 import ssl
 import json
 import math
@@ -27,6 +28,7 @@ import hashlib
 import threading
 from typing import TYPE_CHECKING, Union, Literal, Protocol
 from dataclasses import field, dataclass
+from urllib.parse import urlsplit
 from collections.abc import Callable
 from typing_extensions import override
 
@@ -44,7 +46,13 @@ from gsuid_core.utils.plugins_config.gs_config import StringConfig
 
 from .ai_config import ai_config
 from .task_kinds import TaskLevel, parent_task_kind
-from .provider_config_manager import ProviderType, is_provider_type, provider_manager
+from .request_headers import CLIENT_USER_AGENT
+from .provider_config_manager import (
+    PROVIDER_CONFIG_SEPARATOR as PROVIDER_CONFIG_SEPARATOR,
+    ProviderType,
+    is_provider_type,
+    provider_manager,
+)
 
 if TYPE_CHECKING:
     import httpx
@@ -55,9 +63,6 @@ if TYPE_CHECKING:
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
 
     from gsuid_core.ai_core.multimodal.openai_files import OpenAIVideoInputFormat
-
-# 配置名称分隔符
-PROVIDER_CONFIG_SEPARATOR = "++"
 
 # 受支持的 provider 类型（webconsole API 与配置解析共用一份定义）
 SUPPORTED_PROVIDERS: tuple[str, ...] = ("openai", "anthropic", "gemini", "vertex")
@@ -534,6 +539,7 @@ def get_openai_model_by_name(config_name: str, *, fast: bool = False) -> OpenAIM
         timeout=MODEL_REQUEST_TIMEOUT_HTTPX2,
         max_retries=0,
         http_client=_shared_model_httpx2_client("openai", config_name),
+        default_headers={"User-Agent": CLIENT_USER_AGENT},
     )
     provider = OpenAIProvider(openai_client=_client)
 
@@ -616,6 +622,7 @@ def make_anthropic_model(
         timeout=MODEL_REQUEST_TIMEOUT_HTTPX2,
         max_retries=0,
         http_client=http_client,
+        default_headers={"User-Agent": CLIENT_USER_AGENT},
     )
     learned = anthropic_profile_for_model(model_name)
     eff_for_profile = (
@@ -1025,7 +1032,7 @@ async def list_vertex_models(
 ) -> list[str]:
     """经 google-genai 后端探测 Vertex AI 可用基础发布模型（publishers/google/models）。"""
     try:
-        from google.genai.types import ListModelsConfig
+        from google.genai.types import HttpOptions, ListModelsConfig
     except ImportError as e:
         raise RuntimeError(t("log.ai.gscore_gemini_google_genai_pip", e=e)) from e
 
@@ -1057,7 +1064,13 @@ async def list_vertex_models(
     )
 
     async def _collect_raw_names() -> list[str]:
-        pager = await provider.client.aio.models.list(config=ListModelsConfig(query_base=True, page_size=100))
+        pager = await provider.client.aio.models.list(
+            config=ListModelsConfig(
+                query_base=True,
+                page_size=100,
+                http_options=HttpOptions(headers={"user-agent": CLIENT_USER_AGENT}),
+            )
+        )
         names: list[str] = []
         for page_idx in range(_VERTEX_MODEL_LIST_MAX_PAGES):
             for item in pager.page:
@@ -1092,6 +1105,121 @@ async def list_vertex_models(
     gemini_models.sort()
     other_models.sort()
     return [*gemini_models, *other_models]
+
+
+_ANTHROPIC_VERSION_SUFFIX_RE = re.compile(r"/v\d+(?:(?:alpha|beta)\d*)?$", re.IGNORECASE)
+
+
+def _validate_probe_base_url(base_url: str) -> str:
+    """校验模型探测 base_url 为纯净 http/https 地址，允许本机/内网自建网关。"""
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("base_url 必须是合法的 http:// 或 https:// 地址")
+    if parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None:
+        raise ValueError("base_url 不能包含查询参数、片段或内嵌账号密码")
+    return cleaned
+
+
+def _extract_probed_model_ids(
+    payload: object,
+    *,
+    provider: Literal["openai", "anthropic", "gemini"],
+) -> list[str]:
+    if not isinstance(payload, dict):
+        return []
+    list_key = "models" if provider == "gemini" else "data"
+    if list_key not in payload:
+        return []
+    raw_items = payload[list_key]
+    if not isinstance(raw_items, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        model_id = ""
+        if provider == "gemini":
+            raw_name = item["name"] if "name" in item else None
+            if isinstance(raw_name, str):
+                model_id = raw_name.removeprefix("models/").strip()
+        else:
+            raw_id = item["id"] if "id" in item else None
+            raw_name = item["name"] if "name" in item else None
+            if isinstance(raw_id, str) and raw_id.strip():
+                model_id = raw_id.strip()
+            elif isinstance(raw_name, str) and raw_name.strip():
+                model_id = raw_name.strip()
+        if model_id and model_id not in seen:
+            seen.add(model_id)
+            out.append(model_id)
+    return out
+
+
+async def list_provider_models(
+    *,
+    provider: ProviderType,
+    base_url: str = "",
+    api_key: str = "",
+    auth_mode: str = "api_key",
+    project: str = "",
+    location: str = "global",
+    service_account_json: str = "",
+    allow_file_path: bool = False,
+    timeout: float = 15.0,
+) -> list[str]:
+    """统一经后端代理探测 openai / anthropic / gemini / vertex 可用模型列表。"""
+    if provider == "vertex":
+        return await list_vertex_models(
+            auth_mode=auth_mode,
+            api_key=api_key,
+            project=project,
+            location=location,
+            service_account_json=service_account_json,
+            base_url=base_url,
+            allow_file_path=allow_file_path,
+            timeout=timeout,
+        )
+
+    cleaned_key = api_key.strip()
+    if not cleaned_key:
+        raise ValueError("API 密钥不能为空")
+
+    if provider == "openai":
+        validated = _validate_probe_base_url(base_url)
+        url = f"{validated}/models"
+        headers = {
+            "Authorization": f"Bearer {cleaned_key}",
+            "Content-Type": "application/json",
+            "User-Agent": CLIENT_USER_AGENT,
+        }
+    elif provider == "anthropic":
+        validated = _validate_probe_base_url(base_url)
+        url = f"{validated}/models" if _ANTHROPIC_VERSION_SUFFIX_RE.search(validated) else f"{validated}/v1/models"
+        headers = {
+            "x-api-key": cleaned_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+            "User-Agent": CLIENT_USER_AGENT,
+        }
+    else:
+        normalized = normalize_gemini_base_url(base_url) or GEMINI_OFFICIAL_BASE_URL
+        validated = _validate_probe_base_url(normalized)
+        url = f"{validated}/v1beta/models?pageSize=200"
+        headers = {
+            "x-goog-api-key": cleaned_key,
+            "Content-Type": "application/json",
+            "User-Agent": CLIENT_USER_AGENT,
+        }
+
+    # 禁用跨源重定向并复用防代理隧道泄漏客户端，防止密钥随 3xx 外泄
+    async with _SafeProxyAsyncClient(timeout=timeout, follow_redirects=False) as client:
+        resp = await client.get(url, headers=headers)
+    if resp.status_code >= 300:
+        raise RuntimeError(f"HTTP {resp.status_code}")
+    payload: object = resp.json()
+    return _extract_probed_model_ids(payload, provider=provider)
 
 
 def get_high_level_config_name() -> str:

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from pydantic_ai import Agent
 from pydantic_ai.tools import Tool
-from pydantic_ai.settings import ModelSettings, merge_model_settings
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.capabilities import AbstractCapability
 
 from gsuid_core.i18n import t as i18n_t
@@ -51,7 +51,6 @@ from gsuid_core.ai_core.agent_run.support import (
     _matched_delegation_only_profile,
 )
 from gsuid_core.ai_core.configs.ai_config import ai_config
-from gsuid_core.ai_core.configs.attribution import resolve_attribution_settings
 from gsuid_core.ai_core.agent_run.remote_web_search import attach_remote_web_search
 
 if TYPE_CHECKING:
@@ -1241,15 +1240,9 @@ class ToolsPhase:
                 "ImageDescSummary",
             ):
                 _base_settings["thinking"] = False
-            _model_settings: ModelSettings | None = merge_model_settings(
-                _base_settings,
-                resolve_attribution_settings(
-                    config_full_name=self._active_config_name or "",
-                    task_level=self.task_level,
-                    scope=st.budget_scope,
-                    session_id=self.session_id,
-                    create_by=self.create_by,
-                ),
+            _model_settings: ModelSettings | None = self._resolve_request_settings(
+                base_settings=_base_settings,
+                scope=st.budget_scope,
             )
         else:
             _model_settings = None

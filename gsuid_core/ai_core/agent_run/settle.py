@@ -1165,12 +1165,19 @@ async def _capability_salvage_material_for(host: RunOnceHost, st: RunOnceState) 
     return "\n\n".join(sections)
 
 
-def _build_toolless_fallback_agent(host: RunOnceHost) -> Agent[None, str]:
+def _build_toolless_fallback_agent(
+    host: RunOnceHost,
+    scope: tuple[str, str, str] | None = None,
+) -> Agent[None, str]:
     """构建无工具收口 Agent，统一超轮数兜底与无材料致歉路径。"""
+    model_settings = host._resolve_request_settings(
+        base_settings=ModelSettings(max_tokens=int(host.max_tokens)),
+        scope=scope,
+    )
     return Agent(
         model=host.model,
         system_prompt=host.system_prompt or "你是一个智能助手。",
-        model_settings=ModelSettings(max_tokens=int(host.max_tokens)),
+        model_settings=model_settings,
         tools=[],
         toolsets=[],
         retries=0,
@@ -1178,8 +1185,13 @@ def _build_toolless_fallback_agent(host: RunOnceHost) -> Agent[None, str]:
     )
 
 
-async def _run_toolless_fallback_agent(host: RunOnceHost, prompt: str) -> object:
-    return await _build_toolless_fallback_agent(host).run(
+async def _run_toolless_fallback_agent(
+    host: RunOnceHost,
+    prompt: str,
+    *,
+    scope: tuple[str, str, str] | None = None,
+) -> object:
+    return await _build_toolless_fallback_agent(host, scope=scope).run(
         prompt,
         message_history=list(host.history),
         usage_limits=UsageLimits(request_limit=1),
@@ -1250,7 +1262,7 @@ async def _salvage_capability_delivery_for(host: RunOnceHost, st: RunOnceState) 
     )
     from pydantic_ai.run import AgentRunResult
 
-    result = await _run_toolless_fallback_agent(host, prompt)
+    result = await _run_toolless_fallback_agent(host, prompt, scope=st.budget_scope)
     if isinstance(result, AgentRunResult):
         usage = result.usage
         st.usage_requests += max(1, int(usage.requests))
@@ -1292,7 +1304,7 @@ async def _deliver_no_material_reply_for(host: RunOnceHost, st: RunOnceState, us
         "一句话、20 字以内。禁止编造内容，禁止解释为什么没查到，"
         "禁止提到检索、工具、数据库一类的东西。"
     )
-    result = await _run_toolless_fallback_agent(host, msg)
+    result = await _run_toolless_fallback_agent(host, msg, scope=st.budget_scope)
     text = str(result.output) if isinstance(result, AgentRunResult) else ""
     return await _emit_fallback_text_or_silence(host, st, text, silence_reason="no_material_reply_silence")
 
@@ -1414,7 +1426,7 @@ class SettlePhase:
             "请只根据以上材料回答用户的问题，人设风格不变。材料里没有的就说没有，"
             "禁止补充任何未在材料中出现的信息。禁止调用任何工具，只输出自然语言文本。"
         )
-        fallback_result = await _run_toolless_fallback_agent(self, final_message)
+        fallback_result = await _run_toolless_fallback_agent(self, final_message, scope=st.budget_scope)
         fallback_text = str(fallback_result.output) if isinstance(fallback_result, AgentRunResult) else ""
         return await _emit_fallback_text_or_silence(
             self,
