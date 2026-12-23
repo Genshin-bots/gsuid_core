@@ -45,14 +45,7 @@ def modify_func(func):
             logger.error(t("log.sv.error_occurred_executing", p0=event.command))
             logger.exception(e)
         finally:
-            instancess = Bot.get_instances()
-            mutiply_instances = Bot.get_mutiply_instances()
-            mutiply_map = Bot.get_mutiply_map()
-            if bot.session_id in instancess:
-                instancess.pop(bot.session_id)
-            if bot.session_id in mutiply_instances and bot.mutiply_tag:
-                mutiply_instances.pop(bot.session_id)
-                mutiply_map.pop(bot.temp_gid)
+            bot.release_waiters()
 
     return wrapper
 

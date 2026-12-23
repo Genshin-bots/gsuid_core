@@ -344,11 +344,7 @@ async def ask_user_form(
                     target["answer"] = answer
         finally:
             # mutiply 注册是持久的,必须显式注销——否则该会话后续所有消息都被吞掉
-            bot.mutiply_tag = False
-            bot.mutiply_resp.clear()
-            Bot.mutiply_instances.pop(bot.session_id, None)
-            if bot.temp_gid in Bot.mutiply_map and Bot.mutiply_map[bot.temp_gid] == bot.session_id:
-                Bot.mutiply_map.pop(bot.temp_gid)
+            bot.release_mutiply_waiter()
 
     lines: List[str] = []
     for i, q in enumerate(parsed):

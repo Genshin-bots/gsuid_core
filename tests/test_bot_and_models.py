@@ -112,6 +112,7 @@ def test_bot_wrapper_and_connection_states(monkeypatch: pytest.MonkeyPatch) -> N
     assert low.recall_capability_state == RecallCapabilityState.UNSUPPORTED
 
     _assert_reply_switches(monkeypatch)
+    _assert_waiter_ownership()
 
 
 def test_chat_style_contract(tmp_path: Path) -> None:
@@ -1490,5 +1491,113 @@ def _assert_reply_switches(monkeypatch: pytest.MonkeyPatch) -> None:
             assert [seg.type for seg in e2e_sent["cmd"]] == ["reply", "at", "text", "group"]
             assert e2e_sent["cmd"][0].data == "mid_e2e"
             assert [seg.type for seg in e2e_sent["msg"]] == ["text", "group"]
+
+    asyncio.run(_main())
+
+
+def _assert_waiter_ownership() -> None:
+    """等待器仅由登记实例释放：并发触发器、覆盖竞态与同群多轮映射互不误删。"""
+    from gsuid_core.sv import modify_func
+
+    async def _main() -> None:
+        low = _Bot("ws-waiter")
+        ev_a = Event(
+            bot_id="OneBot",
+            bot_self_id="900000001",
+            msg_id="mid_w1",
+            user_type="group",
+            group_id="group_waiter_1",
+            user_id="100000001",
+            WS_BOT_ID="ws-waiter",
+        )
+        ev_b = Event(
+            bot_id="OneBot",
+            bot_self_id="900000001",
+            msg_id="mid_w2",
+            user_type="group",
+            group_id="group_waiter_1",
+            user_id="100000002",
+            WS_BOT_ID="ws-waiter",
+        )
+        reply_ev = Event(
+            bot_id="OneBot",
+            bot_self_id="900000001",
+            msg_id="mid_w3",
+            user_type="group",
+            group_id="group_waiter_1",
+            user_id="100000001",
+            text="是",
+            raw_text="是",
+            WS_BOT_ID="ws-waiter",
+        )
+
+        cmd_bot = Bot(low, ev_a, is_command=True)
+        msg_bot = Bot(low, ev_a)
+        old_bot = Bot(low, ev_a)
+        new_bot = Bot(low, ev_a)
+        mul_a = Bot(low, ev_a)
+        mul_b = Bot(low, ev_b)
+
+        @modify_func
+        async def _cmd_wait(bot: Bot, _ev: Event) -> Optional[Event]:
+            return await bot.receive_resp(timeout=2.0)
+
+        @modify_func
+        async def _msg_noop(_bot: Bot, _ev: Event) -> None:
+            return None
+
+        @modify_func
+        async def _mul_wait(bot: Bot, _ev: Event) -> Optional[Event]:
+            return await bot.receive_mutiply_resp(timeout=2.0)
+
+        try:
+            # 1) 同会话 on_message 先结束，不得误删正在 receive_resp 的命令等待器
+            cmd_task: asyncio.Task[Optional[Event]] = asyncio.create_task(_cmd_wait(cmd_bot, ev_a))
+            await asyncio.sleep(0)
+            assert cmd_bot.session_id in Bot.instances and Bot.instances[cmd_bot.session_id] is cmd_bot
+            await _msg_noop(msg_bot, ev_a)
+            assert cmd_bot.session_id in Bot.instances and Bot.instances[cmd_bot.session_id] is cmd_bot
+            Bot.instances[cmd_bot.session_id].resp.append(reply_ev)
+            Bot.instances[cmd_bot.session_id].set_event()
+            assert await cmd_task is reply_ev
+            assert cmd_bot.session_id not in Bot.instances
+
+            # 2) 新实例覆盖登记后，旧实例超时退出不得删掉新实例
+            old_task: asyncio.Task[Optional[Event]] = asyncio.create_task(old_bot.receive_resp(timeout=0.05))
+            await asyncio.sleep(0)
+            assert old_bot.session_id in Bot.instances and Bot.instances[old_bot.session_id] is old_bot
+            new_task: asyncio.Task[Optional[Event]] = asyncio.create_task(new_bot.receive_resp(timeout=2.0))
+            await asyncio.sleep(0)
+            assert new_bot.session_id in Bot.instances and Bot.instances[new_bot.session_id] is new_bot
+            assert await old_task is None
+            assert new_bot.session_id in Bot.instances and Bot.instances[new_bot.session_id] is new_bot
+            new_bot.resp.append(reply_ev)
+            new_bot.set_event()
+            assert await new_task is reply_ev
+            assert new_bot.session_id not in Bot.instances
+
+            # 3) 同群用户 B 结束多轮等待，不得误删用户 A 的 mutiply_map，且 A 结束不抛 KeyError
+            mul_a_task: asyncio.Task[Optional[Event]] = asyncio.create_task(_mul_wait(mul_a, ev_a))
+            await asyncio.sleep(0)
+            mul_b_task: asyncio.Task[Optional[Event]] = asyncio.create_task(_mul_wait(mul_b, ev_b))
+            await asyncio.sleep(0)
+            assert mul_a.session_id in Bot.mutiply_instances and mul_b.session_id in Bot.mutiply_instances
+            assert Bot.mutiply_map[mul_a.temp_gid] == mul_a.session_id
+
+            mul_b.mutiply_resp.append(ev_b)
+            mul_b.set_mutiply_event()
+            assert await mul_b_task is ev_b
+            assert mul_b.session_id not in Bot.mutiply_instances
+            assert mul_a.session_id in Bot.mutiply_instances
+            assert mul_a.temp_gid in Bot.mutiply_map and Bot.mutiply_map[mul_a.temp_gid] == mul_a.session_id
+
+            mul_a.mutiply_resp.append(reply_ev)
+            mul_a.set_mutiply_event()
+            assert await mul_a_task is reply_ev
+            assert mul_a.session_id not in Bot.mutiply_instances
+            assert mul_a.temp_gid not in Bot.mutiply_map
+        finally:
+            for b in (cmd_bot, msg_bot, old_bot, new_bot, mul_a, mul_b):
+                b.release_waiters()
 
     asyncio.run(_main())
