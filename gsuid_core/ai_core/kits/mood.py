@@ -54,16 +54,20 @@ class MoodKit(AgentKit):
             return
         import time
 
+        from gsuid_core.ai_core.control.lines import HOMEO_TIRED_LINE
         from gsuid_core.ai_core.persona.presence import render_presence, refresh_persona_state
         from gsuid_core.ai_core.persona.homeostasis import homeostasis_hint
 
         now = time.time()
         state, ribbon = await refresh_persona_state(ctx.persona_name, now)
+        hint = homeostasis_hint(state)
+        if ctx.skip_observe and hint == HOMEO_TIRED_LINE:
+            hint = ""
         is_private = ctx.ev.user_type == "direct"
         target_key = f"private:{ctx.ev.user_id}" if is_private else str(ctx.ev.group_id or "")
         text = render_presence(
             ribbon,
-            homeostasis_hint(state),
+            hint,
             target_key=target_key,
             is_private=is_private,
             now=now,
@@ -74,8 +78,8 @@ class MoodKit(AgentKit):
             ctx.set_context_block("presence", text)
 
     async def _turn_shock(self, ctx: AgentHookContext) -> None:
-        """只在本轮真的产生了可见回复时耗能——沉默/出错不扣。"""
-        if not ctx.persona_name:
+        """只在本轮真的产生了可见回复时耗能——沉默/出错/只读轮不扣。"""
+        if not ctx.persona_name or ctx.skip_observe:
             return
         import time
 

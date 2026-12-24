@@ -21,6 +21,7 @@ from dataclasses import replace
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.time_display import to_display
 from gsuid_core.ai_core.cognition.types import (
     WORK_KINDS,
     MEDIA_KINDS,
@@ -257,7 +258,7 @@ async def search_cognition(
         logger.debug(t("log.ai.cognition_empty", q=search_q[:40]))
         return []
 
-    fuse_limit = max(limit, 160) if structured_mem_mode else limit
+    fuse_limit = max(limit, 240) if structured_mem_mode else limit
     fused_ids = _fuse_ids(ranked_lists, labels, limit=fuse_limit, merged=merged, query=search_q)
     ordered = [merged[i] for i in fused_ids if i in merged]
     kind_hi: Dict[CogKind, int] = {}
@@ -700,6 +701,10 @@ async def _collect_hybrid_hits(
     return hybrid_ids, hybrid_meta
 
 
+def _clock_display_day(scope: CogScope) -> str:
+    return to_display(scope.clock_at).strftime("%Y-%m-%d") if scope.clock_at is not None else ""
+
+
 async def _search_fileos(query: str, *, scope: CogScope, limit: int) -> _BackendResult:
     from gsuid_core.ai_core.planning.tool_output_store import (
         AIToolOutputRecord,
@@ -724,9 +729,13 @@ async def _search_fileos(query: str, *, scope: CogScope, limit: int) -> _Backend
     fused = rrf_fuse([hybrid_ids, [r.id for r in sql_rows]], limit=limit)
 
     bag = _HitBag()
+    clock_day = _clock_display_day(scope)
     for rid in fused:
         if rid in sql_map:
             rec = sql_map[rid]
+            rec_day = rec.date_str[:10] if rec.date_str else ""
+            if clock_day and rec_day and rec_day > clock_day:
+                continue
             bag.add(
                 CognitiveHit(
                     kind=CogKind.TOOL_OUTPUT,
@@ -741,6 +750,9 @@ async def _search_fileos(query: str, *, scope: CogScope, limit: int) -> _Backend
             )
         elif rid in hybrid_meta:
             meta = hybrid_meta[rid]
+            meta_day = str(meta["date_str"])[:10] if "date_str" in meta and meta["date_str"] else ""
+            if clock_day and meta_day and meta_day > clock_day:
+                continue
             sm = str(meta["summary"]) if "summary" in meta else ""
             tn = str(meta["tool_name"]) if "tool_name" in meta else ""
             indexed_title = str(meta["title"]) if "title" in meta else ""
@@ -782,9 +794,13 @@ async def _search_artifacts(query: str, *, scope: CogScope, limit: int) -> _Back
     )
     fused = rrf_fuse([hybrid_ids, sql_ids], limit=limit) if hybrid_ids else sql_ids[:limit]
     bag = _HitBag()
+    clock_day = _clock_display_day(scope)
     for rid in fused:
         if rid in sql_map:
             row = sql_map[rid]
+            row_day = to_display(row.created_at).strftime("%Y-%m-%d")
+            if clock_day and row_day and row_day > clock_day:
+                continue
             bag.add(
                 CognitiveHit(
                     kind=CogKind.ARTIFACT,
@@ -792,13 +808,16 @@ async def _search_artifacts(query: str, *, scope: CogScope, limit: int) -> _Back
                     title=row.from_profile or row.artifact_kind,
                     summary=row.summary[:200],
                     score=0.55 if rid in hybrid_meta else 0.45,
-                    as_of=row.created_at.strftime("%Y-%m-%d"),
+                    as_of=row_day,
                     handle=row.id,
                     source="artifact",
                 )
             )
         elif rid in hybrid_meta:
             meta = hybrid_meta[rid]
+            meta_day = str(meta["date_str"])[:10] if "date_str" in meta and meta["date_str"] else ""
+            if clock_day and meta_day and meta_day > clock_day:
+                continue
             sm = str(meta["summary"]) if "summary" in meta else ""
             bag.add(
                 CognitiveHit(
@@ -849,7 +868,11 @@ async def _search_nodes(
         private_strict_owner_for_groups=scope.is_private,
     )
     bag = _HitBag()
+    clock_day = _clock_display_day(scope)
     for row in rows:
+        row_day = row.as_of[:10] if row.as_of else ""
+        if clock_day and row_day and row_day > clock_day:
+            continue
         bag.add(
             CognitiveHit(
                 kind=CogKind(row.kind),

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal, Optional
+from datetime import datetime, timezone
 from dataclasses import dataclass
 
 from gsuid_core.ai_core.planning.tool_output_store import (
@@ -397,25 +398,32 @@ async def resolve_episode_handle(
     *,
     viewer_user_id: str = "",
     is_private: bool = False,
+    max_valid_at: Optional[datetime] = None,
 ) -> Optional[ResolvedHandle]:
-    """将 ``episode:<id>`` 解析为完整对话原文（私聊跨群按说话人行级裁剪）。"""
+    """将 ``episode:<id>`` 解析为完整对话原文（私聊跨群按说话人行级裁剪，可选 clock_at 截断）。"""
     hid = (handle_id or "").strip()
     if not hid.startswith("episode:"):
         return None
     eid = hid[len("episode:") :].strip()
     if not eid:
         return None
+    from gsuid_core.ai_core.time_display import to_display
     from gsuid_core.ai_core.memory.privacy import (
         _speaker_uids,
         utc_timestamp,
+        is_assistant_episode,
         excise_group_episode_content_for_user,
     )
-    from gsuid_core.ai_core.memory.database.models import AIMemEpisode
-    from gsuid_core.ai_core.memory.retrieval.thread_recall import format_utc_local_day
+    from gsuid_core.ai_core.memory.database.models import AIMemEpisode, stitch_episode_chunks
 
     ep = await AIMemEpisode.get_by_id(eid)
     if ep is None:
         return None
+    if max_valid_at is not None and ep.valid_at is not None:
+        ep_naive = ep.valid_at.astimezone(timezone.utc).replace(tzinfo=None) if ep.valid_at.tzinfo else ep.valid_at
+        cap_naive = max_valid_at.astimezone(timezone.utc).replace(tzinfo=None) if max_valid_at.tzinfo else max_valid_at
+        if ep_naive > cap_naive:
+            return None
     spks = [str(s).strip() for s in ep.speaker_ids if str(s).strip()] if isinstance(ep.speaker_ids, list) else []
     content = ep.content or ""
     ep_ts = utc_timestamp(ep.valid_at) or 0.0
@@ -441,7 +449,26 @@ async def resolve_episode_handle(
                 if excised is None:
                     return None
                 content = excised
-    day = format_utc_local_day(ep.valid_at) if ep.valid_at is not None else ""
+    elif ep.scope_key.startswith("user_global:"):
+        same_chunks, follow_asst = await AIMemEpisode.list_turn_context_for_episode(
+            ep,
+            assistant_window_sec=5,
+            max_valid_at=max_valid_at,
+        )
+        content = stitch_episode_chunks([c.content or "" for c in same_chunks]) or content
+        if is_assistant_episode(content):
+            content = "【助手旧回复（供回顾当时讨论/讲解内容；非用户本人陈述或已确认决定）】\n" + content
+        elif follow_asst:
+            asst_text = stitch_episode_chunks([c.content or "" for c in follow_asst])
+            if len(asst_text) > 4500:
+                asst_text = asst_text[:4500].rstrip() + "…"
+            if asst_text:
+                asst_banner = (
+                    "\n\n--- 紧邻助手回复（供回顾当时讨论/讲解内容；"
+                    "其中建议或示例代码不等于用户已采纳或执行的决定） ---\n"
+                )
+                content = content + asst_banner + asst_text
+    day = to_display(ep.valid_at).strftime("%Y-%m-%d %H:%M:%S") if ep.valid_at is not None else ""
     summary = f"历史对话片段 ({day})" if day else "历史对话片段"
     return ResolvedHandle(
         id=hid,

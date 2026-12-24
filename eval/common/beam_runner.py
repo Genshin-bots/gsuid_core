@@ -475,16 +475,38 @@ def extract_turns_from_plan(plan_norm: Dict[str, Any]) -> List[Dict[str, str]]:
     return turns
 
 
-def parse_time_anchor(time_anchor: str, fallback: Optional[float] = None) -> Optional[str]:
+_DATETIME_FORMATS: tuple[str, ...] = (
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%dT%H:%M",
+)
+_DATE_ONLY_FORMATS: tuple[str, ...] = (
+    "%Y-%m-%d",
+    "%Y/%m/%d",
+    "%B-%d-%Y",
+    "%b-%d-%Y",
+    "%d-%B-%Y",
+    "%d-%b-%Y",
+)
+
+
+def parse_time_anchor(
+    time_anchor: str,
+    fallback: Optional[float] = None,
+    *,
+    end_of_day_for_date: bool = False,
+) -> Optional[str]:
     """把 BEAM-10M turn.time_anchor 解析为 ISO8601 字符串。
 
     BEAM-10M 中常见的几种 time_anchor 写法：
 
-    - ``"July-01-2024"``         → 2024-07-01T00:00:00Z
-    - ``"2024-07-01"``           → 2024-07-01T00:00:00Z
-    - ``"2024-07-01 10:00:00"``  → 2024-07-01T10:00:00Z
-    - ``"2024-07-01T10:00:00"``  → 2024-07-01T10:00:00Z
-    - ``"2024/07/01 10:00:00"``  → 2024-07-01T10:00:00Z
+    - ``"July-01-2024"``         → 2024-07-01T00:00:00+00:00（``end_of_day_for_date=True`` 时为 23:59:59）
+    - ``"2024-07-01"``           → 2024-07-01T00:00:00+00:00
+    - ``"2024-07-01 10:00:00"``  → 2024-07-01T10:00:00+00:00
+    - ``"2024-07-01T10:00:00"``  → 2024-07-01T10:00:00+00:00
+    - ``"2024/07/01 10:00:00"``  → 2024-07-01T10:00:00+00:00
 
     一律按 UTC 解析。无法解析时返回 ``None``，调用方退到当前时间。
     """
@@ -496,22 +518,17 @@ def parse_time_anchor(time_anchor: str, fallback: Optional[float] = None) -> Opt
     if not s:
         return None
 
-    formats = (
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y/%m/%d %H:%M:%S",
-        "%Y-%m-%d",
-        "%Y/%m/%d",
-        "%B-%d-%Y",
-        "%b-%d-%Y",
-        "%d-%B-%Y",
-        "%d-%b-%Y",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%dT%H:%M",
-    )
-    for fmt in formats:
+    for fmt in _DATETIME_FORMATS:
         try:
             return _dt.strptime(s, fmt).replace(tzinfo=_tz.utc).isoformat()
+        except ValueError:
+            continue
+    for fmt in _DATE_ONLY_FORMATS:
+        try:
+            parsed = _dt.strptime(s, fmt)
+            if end_of_day_for_date:
+                parsed = parsed.replace(hour=23, minute=59, second=59)
+            return parsed.replace(tzinfo=_tz.utc).isoformat()
         except ValueError:
             continue
     return None
@@ -855,9 +872,9 @@ async def cmd_probe(
 
             async with sem:
                 print(f"\n[Probe] ({category} #{idx_in_cat}) {question[:80]}", flush=True)
-                clock_at = parse_time_anchor(str(time_anchor)) if time_anchor else None
+                clock_at = parse_time_anchor(str(time_anchor), end_of_day_for_date=True) if time_anchor else None
                 if not clock_at and fallback_clock:
-                    clock_at = parse_time_anchor(str(fallback_clock)) or str(fallback_clock)
+                    clock_at = parse_time_anchor(str(fallback_clock), end_of_day_for_date=True) or str(fallback_clock)
                 status_code = -1
                 agent_answer = ""
                 memory = None

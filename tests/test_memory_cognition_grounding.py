@@ -2281,6 +2281,7 @@ def test_period_overview_thread_handle_milestones_and_backfill(tmp_path: Path, m
             monkeypatch.setattr(display_tz_cfg, "data", "Asia/Shanghai")
             assert format_episode_display_time("2023-05-30 16:00:00")[0] == "2023-05-31 00:00:00"
             assert current_time_line(naive_utc) == "[当前时间：2023-05-31 00:00:00] 星期三"
+            monkeypatch.setattr(display_tz_cfg, "data", "UTC")
 
             strong_ep = _CH(
                 kind=_CK.EPISODE, id="ep_s1", title="", summary="主层片段", score=0.85, high_confidence=True
@@ -3936,5 +3937,692 @@ def test_period_overview_thread_handle_milestones_and_backfill(tmp_path: Path, m
                     date_to="2025-1-2",
                 )
                 assert called_ob == ["日报"]
+
+            # 12) Round-1 召回/时序/只读防漏与非扮演疲倦抑制回归断言
+            from gsuid_core.ai_core.hooks import AgentHookPoint as _AHP, AgentHookContext as _AHC
+            from gsuid_core.ai_core.models import ToolContext as _ToolCtx
+            from gsuid_core.ai_core.kits.mood import MoodKit
+            from gsuid_core.ai_core.kits.memory import MemoryKit
+            from gsuid_core.ai_core.control.lines import HOMEO_TIRED_LINE
+            from gsuid_core.ai_core.persona.homeostasis import PersonaHomeostasis
+            from gsuid_core.ai_core.memory.retrieval.types import Episode as _EpDict
+            from gsuid_core.ai_core.buildin_tools.visibility import visible_when_timeline_query
+            from gsuid_core.ai_core.cognition.memory_backend import (
+                _HitBag as _HitBagR1,
+                _append_episode_hits,
+                _stratified_sample_episodes,
+            )
+
+            async with maker() as s_tl:
+                await s_tl.execute(_sa_delete(AIMemEpisode))
+                t0 = datetime(2025, 1, 10, 0, 0, 5)
+                t1 = datetime(2025, 1, 10, 0, 0, 12)
+                t2 = datetime(2025, 2, 10, 0, 0, 20)
+                t3 = datetime(2025, 3, 10, 0, 0, 30)
+                s_tl.add_all(
+                    [
+                        AIMemEpisode(
+                            id="tl_u1",
+                            scope_key="user_global:100000001",
+                            content="100000001: 起点事件A",
+                            speaker_ids=["100000001"],
+                            valid_at=t0,
+                            session_id="sess_a",
+                            qdrant_id="tl_u1",
+                        ),
+                        AIMemEpisode(
+                            id="tl_a1",
+                            scope_key="user_global:100000001",
+                            content="assistant: 助手长建议B",
+                            speaker_ids=["assistant"],
+                            valid_at=t1,
+                            session_id="sess_a",
+                            qdrant_id="tl_a1",
+                        ),
+                        AIMemEpisode(
+                            id="tl_u2",
+                            scope_key="user_global:100000001",
+                            content="100000001: 中期事件C",
+                            speaker_ids=["100000001"],
+                            valid_at=t2,
+                            session_id="sess_b",
+                            qdrant_id="tl_u2",
+                        ),
+                        AIMemEpisode(
+                            id="tl_u3",
+                            scope_key="user_global:100000001",
+                            content="100000001: 未来事件D",
+                            speaker_ids=["100000001"],
+                            valid_at=t3,
+                            session_id="sess_c",
+                            qdrant_id="tl_u3",
+                        ),
+                    ]
+                )
+                await s_tl.commit()
+
+            tl_rows = await AIMemEpisode.list_timeline_by_scopes(
+                ["user_global:100000001"],
+                limit=20,
+                max_valid_at=datetime(2025, 2, 28, 23, 59, 59),
+                user_only=True,
+            )
+            assert [r.id for r in tl_rows] == ["tl_u1", "tl_u2"]
+
+            sample_in = [
+                (
+                    AIMemEpisode(
+                        id=f"sp_{sess}_{idx}",
+                        scope_key="user_global:100000001",
+                        content=f"100000001: 条目 {sess}-{idx}",
+                        speaker_ids=["100000001"],
+                        valid_at=datetime(2025, 1, 1 + si, 0, 0, idx),
+                        session_id=sess,
+                        qdrant_id=f"sp_{sess}_{idx}",
+                    ),
+                    f"100000001: 条目 {sess}-{idx}",
+                )
+                for si, sess in enumerate(("s1", "s2", "s3"))
+                for idx in range(5)
+            ]
+            sampled = _stratified_sample_episodes(sample_in, 7)
+            assert len(sampled) == 7
+            assert {r.session_id for r, _ in sampled} == {"s1", "s2", "s3"}
+            assert [r.valid_at for r, _ in sampled] == sorted(r.valid_at for r, _ in sampled)
+
+            ep_bag = _HitBagR1()
+            _append_episode_hits(
+                ep_bag,
+                [
+                    _EpDict(
+                        id="ep_ts_h",
+                        content="100000001: 用户设定规则测试",
+                        valid_at="2025-01-10 08:09:42",
+                        scope_key="user_global:100000001",
+                        embedding=[],
+                        speaker_role="human",
+                        dense_score=0.90,
+                    ),
+                    _EpDict(
+                        id="ep_ts_a",
+                        content="assistant: 助手示例建议测试",
+                        valid_at="2025-01-10 08:09:45",
+                        scope_key="user_global:100000001",
+                        embedding=[],
+                        speaker_role="assistant",
+                        dense_score=0.88,
+                    ),
+                ],
+                dm_clock_scope,
+                "规则测试",
+                "point_latest",
+                set(),
+                set(),
+            )
+            assert ep_bag.hits["ep_ep_ts_h"].as_of.endswith("08:09:42")
+            assert ep_bag.hits["ep_ep_ts_a"].as_of.endswith("08:09:45")
+            assert "助手旧回复" in ep_bag.hits["ep_ep_ts_a"].title
+
+            en_ev = Event(
+                bot_id="test_bot",
+                bot_self_id="100000999",
+                user_id="100000001",
+                user_type="direct",
+                raw_text="Please list these milestones in order across our sessions.",
+                text="Please list these milestones in order across our sessions.",
+            )
+
+            class _ScanStub:
+                def __init__(self, deps: _ToolCtx) -> None:
+                    self._deps = deps
+
+                @property
+                def deps(self) -> _ToolCtx | None:
+                    return self._deps
+
+                @property
+                def messages(self) -> tuple[object, ...]:
+                    return ()
+
+            assert visible_when_timeline_query(_ScanStub(_ToolCtx(ev=en_ev))) is True
+            for non_tl_q in (
+                "What is the difference between Python and Rust?",
+                "What is the latest iPhone price?",
+                "How many planets are in the solar system?",
+            ):
+                non_tl_ev = Event(
+                    bot_id="test_bot",
+                    bot_self_id="100000999",
+                    user_id="100000001",
+                    user_type="direct",
+                    raw_text=non_tl_q,
+                    text=non_tl_q,
+                )
+                assert visible_when_timeline_query(_ScanStub(_ToolCtx(ev=non_tl_ev))) is False
+
+            import gsuid_core.ai_core.buildin_tools.memory_timeline as _mt_mod
+            from gsuid_core.ai_core.register import find_tool_base as _find_tb
+
+            _ = _mt_mod.search_turns
+            tb_st = _find_tb("search_turns")
+            tb_rs = _find_tb("read_session")
+            assert tb_st is not None and tb_st.skip_persist is True
+            assert tb_rs is not None and tb_rs.skip_persist is True
+
+            skip_ctx = _AHC(
+                point=_AHP.AFTER_RUN,
+                ev=en_ev,
+                persona_name="测试助手",
+                skip_observe=True,
+                delivered_text="不应落库的只读回答",
+            )
+            obs_called: list[str] = []
+
+            async def _fake_observe(**kw: object) -> None:
+                obs_called.append(str(kw["content"]) if "content" in kw else "")
+
+            with monkeypatch.context() as mp_skip:
+                import gsuid_core.ai_core.memory as _mem_pkg
+                import gsuid_core.ai_core.persona.presence as _pres_mod
+
+                mp_skip.setattr(_mem_pkg, "observe", _fake_observe)
+                await MemoryKit(kit_id="gscore.memory", slot="memory", display_name="记忆").observe_assistant_reply(
+                    skip_ctx
+                )
+                assert obs_called == []
+
+                async def _fake_refresh(_p: str, _n: float) -> tuple[PersonaHomeostasis, str]:
+                    return PersonaHomeostasis(energy=0.10, social_satiety=0.50), ""
+
+                seen_hints: list[str] = []
+
+                def _fake_render(_r: str, hint: str, **_kw: object) -> str:
+                    seen_hints.append(hint)
+                    return hint
+
+                mp_skip.setattr(_pres_mod, "refresh_persona_state", _fake_refresh)
+                mp_skip.setattr(_pres_mod, "render_presence", _fake_render)
+                mood_ctx = _AHC(
+                    point=_AHP.COMPOSE_CONTEXT,
+                    ev=en_ev,
+                    persona_name="测试助手",
+                    skip_observe=True,
+                )
+                await MoodKit(kit_id="gscore.mood", slot="mood", display_name="情绪")._presence(mood_ctx)
+                assert seen_hints == [""]
+                assert "presence" not in mood_ctx.blocks or HOMEO_TIRED_LINE not in mood_ctx.blocks["presence"]
+
+                import gsuid_core.ai_core.persona.config as _p_cfg_mod
+
+                class _CfgItemStub:
+                    def __init__(self, data: object) -> None:
+                        self.data = data
+
+                class _PersonaCfgStub:
+                    def get_config(self, key: str) -> _CfgItemStub:
+                        return _CfgItemStub(1200 if key == "speech_len_hard" else None)
+
+                mp_skip.setattr(_p_cfg_mod.persona_config_manager, "exists", lambda _name: True)
+                mp_skip.setattr(_p_cfg_mod.persona_config_manager, "get_config", lambda _name: _PersonaCfgStub())
+                seen_hints.clear()
+                normal_mood_ctx = _AHC(
+                    point=_AHP.COMPOSE_CONTEXT,
+                    ev=en_ev,
+                    persona_name="测试助手",
+                    skip_observe=False,
+                )
+                await MoodKit(kit_id="gscore.mood", slot="mood", display_name="情绪")._presence(normal_mood_ctx)
+                assert seen_hints == [HOMEO_TIRED_LINE]
+
+            # 13) Round-2 分块拼接、配对助手要点与全期时间线概览回归断言
+            from gsuid_core.ai_core.cognition.memory_backend import _compact_assistant_takeaway
+            from gsuid_core.ai_core.planning.handle_resolver import resolve_episode_handle
+
+            async with maker() as s_r2:
+                await s_r2.execute(_sa_delete(AIMemEpisode))
+                u_dt = datetime(2025, 2, 1, 10, 0, 0)
+                a_dt = datetime(2025, 2, 1, 10, 0, 1)
+                s_r2.add_all(
+                    [
+                        AIMemEpisode(
+                            id="r2_u_prev_day",
+                            scope_key="user_global:100000001",
+                            content="100000001: 前一日讨论开题",
+                            speaker_ids=["100000001"],
+                            valid_at=datetime(2025, 1, 20, 9, 0, 0),
+                            session_id="sess_r2_prev",
+                            qdrant_id="r2_u_prev_day",
+                        ),
+                        AIMemEpisode(
+                            id="r2_u_c1",
+                            scope_key="user_global:100000001",
+                            content="100000001: 问题前半段",
+                            speaker_ids=["100000001"],
+                            valid_at=u_dt,
+                            session_id="sess_r2",
+                            qdrant_id="r2_u_c1",
+                        ),
+                        AIMemEpisode(
+                            id="r2_u_c2",
+                            scope_key="user_global:100000001",
+                            content="100000001: 问题后半段",
+                            speaker_ids=["100000001"],
+                            valid_at=u_dt,
+                            session_id="sess_r2",
+                            qdrant_id="r2_u_c2",
+                        ),
+                        AIMemEpisode(
+                            id="r2_a_1",
+                            scope_key="user_global:100000001",
+                            content="assistant: ### 关键结论\n**方案对比**：使用 `AbortController` 控制请求。",
+                            speaker_ids=["assistant"],
+                            valid_at=a_dt,
+                            session_id="sess_r2",
+                            qdrant_id="r2_a_1",
+                        ),
+                        AIMemEpisode(
+                            id="r2_grp_u",
+                            scope_key="group:200000001",
+                            content="测试用户A(100000001): 群内独立消息",
+                            speaker_ids=["100000001"],
+                            valid_at=u_dt,
+                            session_id="sess_grp_r2",
+                            qdrant_id="r2_grp_u",
+                        ),
+                    ]
+                )
+                await s_r2.commit()
+
+            r2_ep = await AIMemEpisode.get_by_id("r2_u_c1")
+            assert r2_ep is not None
+            same_c, fol_a = await AIMemEpisode.list_turn_context_for_episode(r2_ep, assistant_window_sec=5)
+            assert [r.id for r in same_c] == ["r2_u_c1", "r2_u_c2"]
+            assert [r.id for r in fol_a] == ["r2_a_1"]
+
+            rh_u = await resolve_episode_handle("episode:r2_u_c1", viewer_user_id="100000001", is_private=True)
+            assert rh_u is not None and rh_u.payload_inline is not None
+            assert "问题前半段\n问题后半段" in rh_u.payload_inline
+            assert "紧邻助手回复" in rh_u.payload_inline and "AbortController" in rh_u.payload_inline
+            assert "10:00:00" in rh_u.summary
+
+            rh_a = await resolve_episode_handle("episode:r2_a_1", viewer_user_id="100000001", is_private=True)
+            assert rh_a is not None and rh_a.payload_inline is not None
+            assert rh_a.payload_inline.startswith("【助手旧回复")
+
+            rh_grp = await resolve_episode_handle("episode:r2_grp_u", viewer_user_id="100000001", is_private=True)
+            assert rh_grp is not None and rh_grp.payload_inline is not None
+            assert "紧邻助手回复" not in rh_grp.payload_inline
+
+            rh_cut = await resolve_episode_handle(
+                "episode:r2_u_c1",
+                viewer_user_id="100000001",
+                is_private=True,
+                max_valid_at=u_dt,
+            )
+            assert rh_cut is not None and rh_cut.payload_inline is not None
+            assert "紧邻助手回复" not in rh_cut.payload_inline
+
+            rh_future = await resolve_episode_handle(
+                "episode:r2_u_c1",
+                viewer_user_id="100000001",
+                is_private=True,
+                max_valid_at=datetime(2025, 1, 31, 23, 59, 59),
+            )
+            assert rh_future is None
+
+            async with maker() as s_uig:
+                s_uig.add_all(
+                    [
+                        AIMemEpisode(
+                            id="r2_uig_u",
+                            scope_key="user_in_group:100000001@200000001",
+                            content="100000001: 群内个人档案消息",
+                            speaker_ids=["100000001"],
+                            valid_at=u_dt,
+                            session_id="sess_uig",
+                            qdrant_id="r2_uig_u",
+                        ),
+                        AIMemEpisode(
+                            id="r2_uig_a",
+                            scope_key="user_in_group:100000001@200000001",
+                            content="assistant: 不应配对的助手回复",
+                            speaker_ids=["assistant"],
+                            valid_at=a_dt,
+                            session_id="sess_uig",
+                            qdrant_id="r2_uig_a",
+                        ),
+                    ]
+                )
+                await s_uig.commit()
+            rh_uig = await resolve_episode_handle("episode:r2_uig_u", viewer_user_id="100000001", is_private=True)
+            assert rh_uig is not None and rh_uig.payload_inline is not None
+            assert "紧邻助手回复" not in rh_uig.payload_inline
+
+            tk = _compact_assistant_takeaway("assistant: ### 关键结论\n**方案对比**：使用 `AbortController` 控制。")
+            assert "关键结论" in tk and "AbortController" in tk
+
+            cat_r2 = _HitBagR1()
+            await _append_compact_catalog_hits(
+                cat_r2,
+                scope=_CS(user_id="100000001", group_id=None),
+                kinds=frozenset({_CK.EPISODE}),
+                entity_kind="",
+                search_q="",
+            )
+            assert any("全期时间线概览" in h.title and "2025-02-01" in h.title for h in cat_r2.hits.values())
+            assert any("↳ 助手要点:" in h.summary and "AbortController" in h.summary for h in cat_r2.hits.values())
+
+            # 14) Round-3 无正则 IDF 锚点补召、跨人隔离、统一 clock_at 截断与日期时钟归一化
+            from eval.BEAM_official.run_official import _fallback_clock_from_chat
+            from gsuid_core.ai_core.cognition.nodes import AICogNode
+            from gsuid_core.ai_core.cognition.facade import _search_nodes, _search_fileos
+            from gsuid_core.ai_core.database.outbound import OutboundAudit as _OB3
+            from gsuid_core.ai_core.cognition.extra_backends import search_outbound as _search_ob
+            from gsuid_core.ai_core.cognition.memory_backend import _inject_recent_matching_episodes
+            from gsuid_core.ai_core.planning.tool_output_store import AIToolOutputRecord
+            from gsuid_core.ai_core.memory.retrieval.prompt_render import MemoryContext as _MC3
+
+            assert (
+                _fallback_clock_from_chat(
+                    [{"batch_number": 0, "time_anchor": "2024-05-05", "turns": [{"role": "user", "content": "hi"}]}]
+                )
+                == "2024-05-05T23:59:59+00:00"
+            )
+            assert (
+                _fallback_clock_from_chat(
+                    [
+                        {
+                            "batch_number": 0,
+                            "time_anchor": "2024-05-05 00:00:00",
+                            "turns": [{"role": "user", "content": "hi"}],
+                        }
+                    ]
+                )
+                == "2024-05-05T00:00:00+00:00"
+            )
+
+            async with maker() as s_r3:
+                await s_r3.execute(_sa_delete(AIMemEpisode))
+                await s_r3.execute(_sa_delete(AIToolOutputRecord))
+                await s_r3.execute(_sa_delete(AICogNode))
+                await s_r3.execute(_sa_delete(_OB3))
+                # 4 条泛词消息 + 1 条稀缺词较早消息（靠 IDF 特异性胜出）+ 1 条跨群他人发言（不可串扰）
+                s_r3.add_all(
+                    [
+                        AIMemEpisode(
+                            id="r3_gen_1",
+                            scope_key="user_global:100000001",
+                            content="100000001: sample portfolio website layout note one",
+                            speaker_ids=["100000001"],
+                            valid_at=datetime(2024, 5, 1, 0, 0, 10),
+                            session_id="s_r3_a",
+                            qdrant_id="r3_gen_1",
+                        ),
+                        AIMemEpisode(
+                            id="r3_gen_2",
+                            scope_key="user_global:100000001",
+                            content="100000001: sample portfolio website layout note two",
+                            speaker_ids=["100000001"],
+                            valid_at=datetime(2024, 5, 1, 0, 0, 20),
+                            session_id="s_r3_a",
+                            qdrant_id="r3_gen_2",
+                        ),
+                        AIMemEpisode(
+                            id="r3_gen_3",
+                            scope_key="user_global:100000001",
+                            content="100000001: sample portfolio website layout note three",
+                            speaker_ids=["100000001"],
+                            valid_at=datetime(2024, 5, 1, 0, 0, 30),
+                            session_id="s_r3_a",
+                            qdrant_id="r3_gen_3",
+                        ),
+                        AIMemEpisode(
+                            id="r3_gen_4",
+                            scope_key="user_global:100000001",
+                            content="100000001: sample portfolio website layout note four",
+                            speaker_ids=["100000001"],
+                            valid_at=datetime(2024, 5, 1, 0, 0, 40),
+                            session_id="s_r3_a",
+                            qdrant_id="r3_gen_4",
+                        ),
+                        AIMemEpisode(
+                            id="r3_rare_upd",
+                            scope_key="user_global:100000001",
+                            content="100000001: update sprint deadline to May 9 for the project",
+                            speaker_ids=["100000001"],
+                            valid_at=datetime(2024, 3, 15, 0, 0, 52),
+                            session_id="s_r3_b",
+                            qdrant_id="r3_rare_upd",
+                        ),
+                        AIMemEpisode(
+                            id="r3_neg_rare",
+                            scope_key="user_global:100000001",
+                            content="100000001: I have never implemented authlib plugin in this app",
+                            speaker_ids=["100000001"],
+                            valid_at=datetime(2024, 3, 15, 0, 0, 56),
+                            session_id="s_r3_c",
+                            qdrant_id="r3_neg_rare",
+                        ),
+                        AIMemEpisode(
+                            id="r3_pos_rare",
+                            scope_key="user_global:100000001",
+                            content="100000001: Using authlib plugin v1.0 for token checks",
+                            speaker_ids=["100000001"],
+                            valid_at=datetime(2024, 4, 10, 0, 0, 10),
+                            session_id="s_r3_c",
+                            qdrant_id="r3_pos_rare",
+                        ),
+                        AIMemEpisode(
+                            id="r3_grp_other",
+                            scope_key="group:200000001",
+                            content="测试用户A(100000001): hello group\n测试用户B(100000002): zephyrtool note",
+                            speaker_ids=["100000001", "100000002"],
+                            valid_at=datetime(2024, 4, 11, 0, 0, 10),
+                            session_id="s_r3_g",
+                            qdrant_id="r3_grp_other",
+                        ),
+                        AIToolOutputRecord(
+                            id="r3_fo_past",
+                            root_task_id="t1",
+                            task_id="t1",
+                            session_id="sf1",
+                            owner_user_id="100000001",
+                            scope_key="",
+                            tool_name="search_turns",
+                            profile="test",
+                            summary="alpha archive note",
+                            date_str="2024-03-10",
+                            payload_inline="alpha archive note",
+                            size_bytes=18,
+                            content_hash="h_r3_past",
+                        ),
+                        AIToolOutputRecord(
+                            id="r3_fo_future",
+                            root_task_id="t2",
+                            task_id="t2",
+                            session_id="sf2",
+                            owner_user_id="100000001",
+                            scope_key="",
+                            tool_name="search_turns",
+                            profile="test",
+                            summary="alpha future leak",
+                            date_str="2026-12-24",
+                            payload_inline="alpha future leak",
+                            size_bytes=17,
+                            content_hash="h_r3_future",
+                        ),
+                    ]
+                )
+                await s_r3.commit()
+
+            await AICogNode.upsert(
+                kind=_CK.KNOWLEDGE,
+                ref="r3_node_past",
+                scope_key="user_global:100000001",
+                owner_user_id="100000001",
+                title="alpha past node",
+                summary="alpha past summary",
+                as_of="2024-03-10",
+            )
+            await AICogNode.upsert(
+                kind=_CK.KNOWLEDGE,
+                ref="r3_node_future",
+                scope_key="user_global:100000001",
+                owner_user_id="100000001",
+                title="alpha future node",
+                summary="alpha future summary",
+                as_of="2026-12-24",
+            )
+            await _OB3.record(
+                session_id="test:bot:100000999:private:100000001",
+                group_id="direct:100000001",
+                text="alpha past outbound",
+                image_handles="",
+                topic="alpha",
+                target_user="100000001",
+                target_name="",
+                owner_user_id="100000001",
+                ts=int(datetime(2024, 3, 10, 12, 0, 0, tzinfo=timezone.utc).timestamp()),
+            )
+            await _OB3.record(
+                session_id="test:bot:100000999:private:100000001",
+                group_id="direct:100000001",
+                text="alpha future outbound",
+                image_handles="",
+                topic="alpha",
+                target_user="100000001",
+                target_name="",
+                owner_user_id="100000001",
+                ts=int(datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc).timestamp()),
+            )
+
+            r3_scope = _CS(user_id="100000001", group_id=None, clock_at=datetime(2024, 5, 5, 23, 59, 59))
+            r3_ctx_ku = _MC3()
+            ku_ids = await _inject_recent_matching_episodes(
+                r3_ctx_ku,
+                search_q="sprint deadline portfolio website layout",
+                scope=r3_scope,
+            )
+            assert "r3_rare_upd" in ku_ids
+
+            r3_ctx_cr = _MC3(
+                episodes=[
+                    {
+                        "id": "r3_pos_rare",
+                        "content": "100000001: Using authlib plugin v1.0 for token checks",
+                        "valid_at": "2024-04-10 00:00:10",
+                        "scope_key": "user_global:100000001",
+                        "embedding": [],
+                        "speaker_role": "human",
+                    }
+                ]
+            )
+            cr_ids = await _inject_recent_matching_episodes(
+                r3_ctx_cr,
+                search_q="authlib plugin implemented",
+                scope=r3_scope,
+            )
+            assert "r3_neg_rare" in cr_ids
+
+            # 私聊跨群他人发言不得进入 IDF 候选与匹配结果。
+            r3_ctx_priv = _MC3()
+            priv_ids = await _inject_recent_matching_episodes(
+                r3_ctx_priv,
+                search_q="zephyrtool",
+                scope=r3_scope,
+            )
+            assert "r3_grp_other" not in priv_ids
+
+            fo_ids, _fo_hits = await _search_fileos("alpha", scope=r3_scope, limit=10)
+            assert "r3_fo_past" in fo_ids
+            assert "r3_fo_future" not in fo_ids
+
+            node_ids, node_hits = await _search_nodes(
+                "alpha",
+                kinds=frozenset({_CK.KNOWLEDGE}),
+                scope=r3_scope,
+                limit=10,
+            )
+            assert any("past" in node_hits[nid].title for nid in node_ids)
+            assert not any("future" in node_hits[nid].title for nid in node_ids)
+
+            ob_ids, ob_hits = await _search_ob("alpha", scope=r3_scope, limit=10)
+            assert any("past" in ob_hits[oid].summary for oid in ob_ids)
+            assert not any("future" in ob_hits[oid].summary for oid in ob_ids)
+
+            # 15) Round-4 紧凑目录展开上限与日期区间升序 user_only 配对助手要点断言
+            from gsuid_core.ai_core.cognition.render import render_cognition_block as _rcb
+            from gsuid_core.ai_core.cognition.memory_backend import _append_date_range_hits as _adrh
+
+            r4_hits = [
+                _CH(
+                    kind=_CK.EPISODE,
+                    id=f"r4_h_{k}",
+                    title="",
+                    summary=f"turn {k}",
+                    score=0.9,
+                    as_of=f"2024-05-01 00:00:{k:02d}",
+                    handle=f"episode:r4_{k}",
+                )
+                for k in range(20)
+            ]
+            assert "episode:r4_19" not in _rcb("idx", r4_hits)
+            assert "episode:r4_19" in _rcb("idx", r4_hits, episode_expand_cap=60)
+
+            async with maker() as s_r4:
+                s_r4.add_all(
+                    [
+                        AIMemEpisode(
+                            id="r4_d_u1",
+                            scope_key="user_global:100000001",
+                            content="100000001: first step on geometry task",
+                            speaker_ids=["100000001"],
+                            valid_at=datetime(2024, 6, 1, 0, 0, 2),
+                            session_id="s_r4_d",
+                            qdrant_id="r4_d_u1",
+                        ),
+                        AIMemEpisode(
+                            id="r4_d_a1",
+                            scope_key="user_global:100000001",
+                            content="assistant: ### Step One\nUse `RuleAlpha` here.",
+                            speaker_ids=["assistant"],
+                            valid_at=datetime(2024, 6, 1, 0, 0, 3),
+                            session_id="s_r4_d",
+                            qdrant_id="r4_d_a1",
+                        ),
+                        AIMemEpisode(
+                            id="r4_d_u2",
+                            scope_key="user_global:100000001",
+                            content="100000001: second step on geometry task",
+                            speaker_ids=["100000001"],
+                            valid_at=datetime(2024, 6, 1, 0, 0, 10),
+                            session_id="s_r4_d",
+                            qdrant_id="r4_d_u2",
+                        ),
+                    ]
+                )
+                await s_r4.commit()
+
+            r4_only_users = await AIMemEpisode.search_by_valid_at_range_scopes(
+                ["user_global:100000001"],
+                datetime(2024, 6, 1, 0, 0, 0),
+                datetime(2024, 6, 2, 0, 0, 0),
+                ascending=True,
+                user_only=True,
+            )
+            assert [e.id for e in r4_only_users] == ["r4_d_u1", "r4_d_u2"]
+
+            r4_bag = _HitBagR1()
+            await _adrh(
+                r4_bag,
+                scope=_CS(user_id="100000001", group_id=None, clock_at=datetime(2024, 6, 2, 23, 59, 59)),
+                kinds=frozenset({_CK.EPISODE}),
+                date_from="2024-06-01",
+                date_to="2024-06-01",
+                search_q="",
+                compact_index=True,
+            )
+            assert r4_bag.ids == ["range_ep_r4_d_u1", "range_ep_r4_d_u2"]
+            assert "RuleAlpha" in r4_bag.hits["range_ep_r4_d_u1"].summary
 
     asyncio.run(scenario())

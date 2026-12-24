@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import json
 from typing import Dict, List, Tuple
+from datetime import timezone
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
@@ -17,6 +18,13 @@ from gsuid_core.ai_core.cognition.types import CogKind, CogScope, CognitiveHit
 _BackendResult = Tuple[List[str], Dict[str, CognitiveHit]]
 _EMPTY: _BackendResult = ([], {})
 _TOKEN_RE = re.compile(r"[^\s，。！？、；：,.!?;:]{2,}")
+
+
+def _clock_unix_ts(scope: CogScope) -> float | None:
+    if scope.clock_at is None:
+        return None
+    clk = scope.clock_at if scope.clock_at.tzinfo is not None else scope.clock_at.replace(tzinfo=timezone.utc)
+    return clk.astimezone(timezone.utc).timestamp()
 
 
 def _score_text(query: str, text: str) -> float:
@@ -49,7 +57,10 @@ async def search_history(query: str, *, scope: CogScope, limit: int) -> _Backend
         return _EMPTY
     ids: List[str] = []
     hits: Dict[str, CognitiveHit] = {}
+    clk_ts = _clock_unix_ts(scope)
     for rec, score in scored:
+        if clk_ts is not None and rec.timestamp > clk_ts:
+            continue
         hid = f"hist_{rec.user_id}_{int(rec.timestamp)}"
         if hid in hits:
             continue
@@ -235,13 +246,19 @@ async def search_outbound(
         return _EMPTY
     from sqlalchemy.exc import OperationalError, ProgrammingError
 
+    has_date_range = since_ts is not None or until_ts is not None
+    eff_until_ts = until_ts
+    clk_ts = _clock_unix_ts(scope)
+    if clk_ts is not None:
+        clk_excl = int(clk_ts) + 1
+        eff_until_ts = min(eff_until_ts, clk_excl) if eff_until_ts is not None else clk_excl
     try:
         rows = await OutboundAudit.search_recent_scored(
             group_id=gid,
             query=query,
             limit=limit,
             since_ts=since_ts,
-            until_ts=until_ts,
+            until_ts=eff_until_ts,
             bot_self_id=(scope.bot_self_id or "").strip(),
         )
     except (OperationalError, ProgrammingError) as e:
@@ -249,11 +266,12 @@ async def search_outbound(
         return _EMPTY
     from gsuid_core.ai_core.memory.retrieval.prompt_render import is_safe_near_duplicate
 
-    has_date_range = since_ts is not None or until_ts is not None
     ids: List[str] = []
     hits: Dict[str, CognitiveHit] = {}
     seen_bodies: List[Tuple[str, str]] = []
     for row, score in rows:
+        if clk_ts is not None and row.ts and row.ts > int(clk_ts):
+            continue
         hid = f"ob_{row.id}"
         as_of = to_display(row.ts).strftime("%Y-%m-%d %H:%M") if row.ts else ""
         day_key = as_of[:10]

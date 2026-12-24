@@ -613,7 +613,7 @@ def _fallback_clock_from_chat(chat: object) -> str | None:
     """探针缺 time_anchor 时，用对话最后一条有时间戳的 turn 当 clock_at。"""
     last: str | None = None
     for t in extract_turns_from_plan(chat_to_plan(chat)):
-        iso = parse_time_anchor(str(t["time_anchor"] if "time_anchor" in t else ""))
+        iso = parse_time_anchor(str(t["time_anchor"] if "time_anchor" in t else ""), end_of_day_for_date=True)
         if iso:
             last = iso
     return last

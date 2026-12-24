@@ -536,7 +536,8 @@ class ToolCircuitBreaker:
             fileos_folded = False
             raw_tr = part.content if isinstance(part.content, str) else None
             record_run_tool_output(st.run_tool_outputs, eff_name, raw_tr)
-            if type(part) is ToolReturnPart and raw_tr is not None:
+            skip_obs = "skip_observe" in st.run_extra and bool(st.run_extra["skip_observe"])
+            if type(part) is ToolReturnPart and raw_tr is not None and not skip_obs:
                 from gsuid_core.ai_core.planning.runtime import get_plan_context
                 from gsuid_core.ai_core.planning.tool_output_helper import (
                     is_searchish_tool,

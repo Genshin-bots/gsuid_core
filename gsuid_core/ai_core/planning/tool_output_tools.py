@@ -242,11 +242,20 @@ async def _read_single_handle(
             return _extract_query_snippets(formatted, query)
         return formatted
     if hid.startswith(("thread:", "episode:")):
+        from gsuid_core.ai_core.turn_pipeline import turn_clock_naive_utc
+
         ev = ctx.deps.ev
         viewer_uid = str(ev.user_id).strip() if ev is not None and ev.user_id else ""
         is_priv = ev is not None and not ev.group_id
-        resolver = resolve_thread_handle if hid.startswith("thread:") else resolve_episode_handle
-        resolved = await resolver(hid, viewer_user_id=viewer_uid, is_private=is_priv)
+        if hid.startswith("thread:"):
+            resolved = await resolve_thread_handle(hid, viewer_user_id=viewer_uid, is_private=is_priv)
+        else:
+            resolved = await resolve_episode_handle(
+                hid,
+                viewer_user_id=viewer_uid,
+                is_private=is_priv,
+                max_valid_at=turn_clock_naive_utc(ctx.deps.extra),
+            )
     else:
         resolved = await resolve_handle(hid)
     if resolved is None:

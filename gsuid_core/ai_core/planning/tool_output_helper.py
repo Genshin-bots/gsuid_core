@@ -574,7 +574,9 @@ async def _write_record(
     if existing is not None:
         return _card_for_record(existing, long_structured=long_structured)
 
-    date_str = datetime.now().strftime("%Y-%m-%d")
+    from gsuid_core.ai_core.time_display import display_now
+
+    date_str = display_now().strftime("%Y-%m-%d")
     summary = extract_info_summary(clean, max_len=512)
     rid = f"{rid_prefix}_{uuid.uuid4().hex[:12]}"
     payload_inline: Optional[str] = clean if len(clean) <= _INLINE_MAX else None

@@ -134,7 +134,12 @@ _TIMELINE_CUE_RE = re.compile(
     r"年度总结|年报|年度报告|月报|季报|周报|阶段总结|发言总结|群总结|活动统计|回顾|历史记录|"
     r"聊过什么|聊了什么|谈过什么|说过什么|"
     r"(?:今年|去年|上个月|这半年|前阵子).{0,8}(?:聊|记录|回顾|总结|发生)|"
-    r"(?:总结|汇总|翻翻).{0,6}(?:群聊|聊天|记录))"
+    r"(?:总结|汇总|翻翻).{0,6}(?:群聊|聊天|记录)|"
+    r"\b(?:chronolog\w*|timeline|in\s+(?:chronological\s+)?order|chat\s+history|conversation\s+history|"
+    r"(?:across|all|previous|past|earlier)\s+(?:our\s+|my\s+|the\s+)?(?:chats?|sessions?|conversations?|discussions?)|"
+    r"(?:summarize|recap|review)\s+(?:our\s+|my\s+|the\s+)?(?:chats?|sessions?|conversations?|discussions?)|"
+    r"what\s+(?:did|have)\s+we\s+(?:talk|chat|discuss)\w*)\b)",
+    re.IGNORECASE,
 )
 
 

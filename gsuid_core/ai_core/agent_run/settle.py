@@ -666,7 +666,7 @@ def _record_settle_journal_for(host: RunOnceHost, st: RunOnceState, final_msg: s
         "AutoPlanner",
         "EvalJudge",
     )
-    if skip_role:
+    if skip_role or ("skip_observe" in st.run_extra and bool(st.run_extra["skip_observe"])):
         return
 
     from gsuid_core.message_history import get_history_manager

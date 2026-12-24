@@ -478,7 +478,7 @@ class MemoryKit(AgentKit):
         from gsuid_core.ai_core.configs.ai_config import ai_config
 
         ev = ctx.ev
-        if ev is None or not ai_config.get_config("enable_memory").data:
+        if ctx.skip_observe or ev is None or not ai_config.get_config("enable_memory").data:
             return
         if not memory_config.observer_enabled or "被动感知" not in memory_config.memory_mode:
             return
@@ -530,7 +530,7 @@ class MemoryKit(AgentKit):
         from gsuid_core.ai_core.configs.ai_config import ai_config
 
         ev = ctx.ev
-        if ev is None or not ai_config.get_config("enable_memory").data:
+        if ctx.skip_observe or ev is None or not ai_config.get_config("enable_memory").data:
             return
         modes = memory_config.memory_mode
         if "主动会话" not in modes or "被动感知" in modes:
@@ -560,7 +560,7 @@ class MemoryKit(AgentKit):
         from gsuid_core.ai_core.configs.ai_config import ai_config
 
         ev = ctx.ev
-        if ev is None or not ai_config.get_config("enable_memory").data:
+        if ctx.skip_observe or ev is None or not ai_config.get_config("enable_memory").data:
             return
         modes = memory_config.memory_mode
         if "被动感知" in modes:

@@ -48,6 +48,7 @@ class RunOnceHost(Protocol):
     capability_node_id: str
     thinking: ThinkingLevel | None
     turn_clock: datetime | None
+    skip_observe: bool
     _session_logger: AISessionLogger
     _prefix_snapshot: Optional["PrefixSnapshot"]
     _run_sent_texts: set[str]

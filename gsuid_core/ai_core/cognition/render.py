@@ -104,6 +104,7 @@ def render_cognition_block(
     header: str = "认知检索",
     hint_query: str = "",
     coverage_note: bool = False,
+    episode_expand_cap: int = _EPISODE_EXPAND_CAP,
 ) -> str:
     """把命中渲染成注入块。**空结果只回一行**。
 
@@ -117,7 +118,7 @@ def render_cognition_block(
         # 空结果只给简洁停搜提示，避免诱导模型反复换词刷 search_cognition。
         return (
             f"【{header}】{query[:30]!r}：库里没有相关记录。"
-            "不要反复换词重搜；实时事实改查外网，专域信息改用对应能力，无记录就直接说明。"
+            "不要反复换词重搜；仅外部实时事实改查外网，专域信息改用对应能力，过往对话无此记录请直接说明未提及。"
         )
     lines = [f"【{header}】query={(hint_query or query)[:30]!r} 命中 {len(hits)}"]
     weak_n = 0
@@ -129,7 +130,7 @@ def render_cognition_block(
     has_any_strong = any(h.high_confidence for h in hits)
     for hit in hits:
         show = hit.high_confidence or (hit.kind is CogKind.EPISODE and not has_strong_ep) or (not has_any_strong)
-        if hit.kind is CogKind.EPISODE and show and ep_shown >= _EPISODE_EXPAND_CAP:
+        if hit.kind is CogKind.EPISODE and show and ep_shown >= episode_expand_cap:
             weak_n += 1
             continue
         if show:

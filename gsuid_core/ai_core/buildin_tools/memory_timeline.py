@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Protocol
-from datetime import datetime, timedelta
+from datetime import datetime, timezone, timedelta
 from collections.abc import Sequence
 
 from pydantic_ai import RunContext
@@ -43,6 +43,34 @@ def _parse_day(raw: str | None) -> datetime | None:
         return None
 
 
+def _naive_utc(at: datetime) -> datetime:
+    return at.astimezone(timezone.utc).replace(tzinfo=None) if at.tzinfo is not None else at
+
+
+def _parse_day_bounds(start: str | None, end: str | None) -> tuple[datetime | None, datetime | None]:
+    """按显示时区将 ``YYYY-MM-DD`` 转为半开 naive UTC 区间 ``[lo_utc, hi_excl_utc)``。"""
+    from gsuid_core.ai_core.time_display import display_tz
+
+    tz = display_tz()
+    lo_local = _parse_day(start)
+    hi_local = _parse_day(end)
+    lo_utc = lo_local.replace(tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None) if lo_local is not None else None
+    hi_excl_utc = (
+        (hi_local + timedelta(days=1)).replace(tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
+        if hi_local is not None
+        else None
+    )
+    return lo_utc, hi_excl_utc
+
+
+def _fmt_turn_time(at: datetime | None) -> str:
+    from gsuid_core.ai_core.time_display import to_display
+
+    if at is None:
+        return ""
+    return to_display(at).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _mark_for(eid: str) -> str:
     return "#" + eid[:8]
 
@@ -72,6 +100,7 @@ def _locate_turn(rows: Sequence[_MarkedTurn], target: str) -> tuple[int, str]:
     covers=["按关键词搜索历史发言原文", "翻查过往聊天时间线与原话", "跨月或年度历史对话检索"],
     visible_when=visible_when_timeline_query,
     code_callable=True,
+    skip_persist=True,
 )
 async def search_turns(
     ctx: RunContext[ToolContext],
@@ -101,9 +130,13 @@ async def search_turns(
         toks = query_tokens(" ".join(keywords))
     if not keys or not toks:
         return "没有可检索的范围或关键词为空。"
-    lo = _parse_day(start)
-    hi = _parse_day(end)
-    hi_ex = (hi + timedelta(days=1)) if hi is not None else None
+    from gsuid_core.ai_core.turn_pipeline import turn_clock_naive_utc
+
+    lo, hi_ex = _parse_day_bounds(start, end)
+    clock_naive = turn_clock_naive_utc(ctx.deps.extra)
+    if clock_naive is not None:
+        clk_ex = clock_naive + timedelta(seconds=1)
+        hi_ex = min(hi_ex, clk_ex) if hi_ex is not None else clk_ex
     scored: dict[str, tuple[float, AIMemEpisode]] = {}
     sid_hits: dict[str, int] = {}
     for sk in keys:
@@ -133,14 +166,13 @@ async def search_turns(
 
     def _at(row: AIMemEpisode) -> datetime:
         at = row.valid_at
-        if at is None:
-            return datetime(1970, 1, 1)
-        return at.replace(tzinfo=None) if at.tzinfo is not None else at
+        return _naive_utc(at) if at is not None else datetime(1970, 1, 1)
 
-    ranked = sorted(scored.values(), key=lambda p: (-p[0], _at(p[1])))
+    top_rows = sorted(scored.values(), key=lambda p: (-p[0], _at(p[1])))[: max(1, min(k, 40))]
+    ranked = sorted(top_rows, key=lambda p: _at(p[1]))
     lines: list[str] = []
-    for _sc, row in ranked[: max(1, min(k, 40))]:
-        day = row.valid_at.strftime("%Y-%m-%d") if row.valid_at else ""
+    for _sc, row in ranked:
+        day = _fmt_turn_time(row.valid_at)
         raw_body = _speaker_stripped(row.content or "").replace("\n", " ").strip()
         gist = raw_body[:160]
         sid = row.session_id or "-"
@@ -157,6 +189,7 @@ async def search_turns(
     covers=["按会话ID展开历史对话逐轮摘要与原文", "回看某段历史会话上下文"],
     visible_when=visible_when_timeline_query,
     code_callable=True,
+    skip_persist=True,
 )
 async def read_session(
     ctx: RunContext[ToolContext],
@@ -186,7 +219,12 @@ async def read_session(
     is_private = ev is None or not ev.group_id
     current_uid = str(ev.user_id).strip() if ev is not None and ev.user_id else ""
 
+    from gsuid_core.ai_core.turn_pipeline import turn_clock_naive_utc
+
     raw_rows = [r for r in await AIMemEpisode.get_session(sid) if r.scope_key in keys]
+    clock_naive = turn_clock_naive_utc(ctx.deps.extra)
+    if clock_naive is not None:
+        raw_rows = [r for r in raw_rows if r.valid_at is None or _naive_utc(r.valid_at) <= clock_naive]
     if not raw_rows:
         return f"找不到 session {sid}。"
 
@@ -207,7 +245,7 @@ async def read_session(
     lines: list[str] = [f"【session {sid}】"]
     user_rows = [pair[0] for pair in safe_rows]
     for row, content in safe_rows:
-        day = row.valid_at.strftime("%Y-%m-%d") if row.valid_at else ""
+        day = _fmt_turn_time(row.valid_at)
         mark = _mark_for(row.id)
         body = _speaker_stripped(content)[:160]
         lines.append(f"{mark} · {day} · {body.replace(chr(10), ' ').strip()}")
@@ -222,7 +260,7 @@ async def read_session(
             lines.append("【原文】")
             for pos in range(lo, hi):
                 row, content = safe_rows[pos]
-                day = row.valid_at.strftime("%Y-%m-%d") if row.valid_at else ""
+                day = _fmt_turn_time(row.valid_at)
                 flat = _speaker_stripped(content).replace("\n", " ").strip()
                 cap = 1600 if pos == idx else 500
                 body = flat[:cap]
@@ -232,7 +270,7 @@ async def read_session(
     return "\n".join(lines) if len(lines) > 1 else f"session {sid} 没有可展示的用户发言。"
 
 
-@ai_tools(category="buildin", visible_when=visible_when_timeline_query)
+@ai_tools(category="buildin", visible_when=visible_when_timeline_query, skip_persist=True)
 async def recall_session(ctx: RunContext[ToolContext], session_id: str) -> str:
     """兼容旧名：等价 ``read_session``。
 

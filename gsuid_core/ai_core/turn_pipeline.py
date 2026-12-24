@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import TYPE_CHECKING, Tuple, Optional, Sequence
+from typing import TYPE_CHECKING, Tuple, Mapping, Optional, Sequence
 from datetime import datetime, timezone
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -163,6 +163,16 @@ def parse_clock_at(raw: str | None) -> datetime | None:
     if dt.tzinfo is not None:
         dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt
+
+
+def turn_clock_naive_utc(extra: Mapping[str, object]) -> datetime | None:
+    """从工具上下文 extra 读取 ``turn_clock`` 并规范化为 naive UTC。"""
+    if "turn_clock" not in extra or not isinstance(extra["turn_clock"], str):
+        return None
+    parsed = parse_clock_at(extra["turn_clock"])
+    if parsed is None:
+        return None
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None) if parsed.tzinfo is not None else parsed
 
 
 def injected_clock_date_label(clock: datetime) -> str:

@@ -289,6 +289,7 @@ async def chatWithHistory(
     if reused_agent is not None:
         agent = reused_agent
         agent.turn_clock = clock
+        agent.skip_observe = not _enable_observer
     else:
         sid = (
             f"judge_{user_id}"
@@ -307,6 +308,7 @@ async def chatWithHistory(
             wall_clock_budget=60.0 if req.as_judge else None,
         )
         agent.turn_clock = clock
+        agent.skip_observe = not _enable_observer
         if not req.as_judge:
             _load_request_history(agent, req.history, _guard_on)
             if reuse_sid.startswith("eval_sess_"):
@@ -323,6 +325,7 @@ async def chatWithHistory(
         query=req.message,
         persona_name=persona_name,
         skip_memory=bool(req.skip_memory),
+        skip_observe=not _enable_observer,
         clock_at=clock,
     )
     if req.enable_system2 is not None:

@@ -35,6 +35,7 @@ COMPACT_PAGE = 60
 THREAD_PER_PAGE = 3
 KNOWLEDGE_CATALOG = 5
 _COGNITION_PAGE_MAX_CHARS = 5200
+_COMPACT_PAGE_MAX_CHARS = 12500
 PREVIEW_LINES = 3
 PREVIEW_LINE_CHARS = 80
 POOL_LIMIT = 96
@@ -211,13 +212,13 @@ def _paginate_hits(source: list[CognitiveHit]) -> list[list[CognitiveHit]]:
 
 
 def _paginate_compact_hits(source: list[CognitiveHit]) -> list[list[CognitiveHit]]:
-    """高密度紧凑目录分页：单页最多 COMPACT_PAGE 条，严格受字符预算约束。"""
+    """高密度紧凑目录分页：单页最多 COMPACT_PAGE 条，严格受目录字符预算约束。"""
     pages: list[list[CognitiveHit]] = []
     cur: list[CognitiveHit] = []
     used_chars = 0
     for cand in source:
         cost = len(cand.render_line(len(cur) + 1)) + 1
-        if cur and (len(cur) >= COMPACT_PAGE or used_chars + cost > _COGNITION_PAGE_MAX_CHARS):
+        if cur and (len(cur) >= COMPACT_PAGE or used_chars + cost > _COMPACT_PAGE_MAX_CHARS):
             pages.append(cur)
             cur = []
             used_chars = 0
@@ -485,8 +486,9 @@ async def search_cognition(
     - 检索词严格与用户提问/过往对话同语种（英文问句必须纯英文，中文问句用中文，勿翻译或塞入猜测列表），
       写 2~5 个用户原问核心词，勿只顺着单条已有线索窄化查询；
     - 查特定日期/月份/时间段（如上周、某月、某天发生的事）直接传 date_from/date_to（YYYY-MM-DD）；
-    - 需跨类盘点、计数、查全貌或个性化推荐摸清用户全部兴趣/偏好时，传 detail="index"
-      （可配 entity_kind 或 kinds="fact,entity"），一次浏览高密度单行目录再点名深查；
+    - 需跨类盘点、计数、查全貌、排序梳理或个性化推荐摸清用户全部兴趣/偏好时，传 detail="index"
+      （可配 entity_kind 或 kinds="fact,entity"；留空 query 可看跨全期时间升序人类发言目录，含完整时分秒），
+      一次浏览高密度单行目录再点名深查；
     - 跨月或阶段话题回顾填 intent="broad_summary"，返回的 ``thread:...`` / ``episode:...`` 句柄用 ``read_handle`` 展开；
     - 需跨时间段活跃统计、排行或宏观总览请用 ``find_tools`` 调 ``get_period_overview``。
 
@@ -604,7 +606,7 @@ async def search_cognition(
                 same = f"结果同上：{prev}" if prev != _NO_MATERIAL else "仍无可用材料"
                 return f"（本轮已展示过该查询首页，{same}。请换新关键词或调整筛选条件。）"
             reset_offset_note = "（查询条件已更新，已自动从第 1 条开始展示。）"
-        lim = POOL_LIMIT if limit <= POOL_LIMIT else min(limit, 96)
+        lim = 240 if compact_index else (POOL_LIMIT if limit <= POOL_LIMIT else min(limit, 96))
         hits = await federated_search(
             search_q,
             kinds=selected,
@@ -670,6 +672,7 @@ async def search_cognition(
         others,
         hint_query=search_q or display_q,
         coverage_note=bool(search_q) and not compact_index,
+        episode_expand_cap=COMPACT_PAGE if compact_index else 12,
     )
     card = render_expand_result(query, expansion) if expansion is not None else ""
     catalog = await _render_catalog(rows)
@@ -702,10 +705,20 @@ async def search_cognition(
         parts.append(catalog)
     if next_offset is not None:
         remaining = max(0, sum(len(p) for p in all_pages) - next_offset)
-        parts.append(
-            f"（另有 {remaining} 条匹配结果未展示；"
-            f"若需计数、盘点全部记录或未找全，请将 offset 设为 {next_offset} 翻页。）"
-        )
+        cur_dates = sorted({h.as_of[:10] for h in page if h.as_of and len(h.as_of) >= 10})
+        rest_hits = [h for p in all_pages for h in p][next_offset:]
+        rest_dates = sorted({h.as_of[:10] for h in rest_hits if h.as_of and len(h.as_of) >= 10})
+        if compact_index and cur_dates and rest_dates:
+            cur_span = cur_dates[0] if cur_dates[0] == cur_dates[-1] else f"{cur_dates[0]}~{cur_dates[-1]}"
+            parts.append(
+                f"（当前页日期 {cur_span}；另有 {remaining} 条匹配结果延续至 {rest_dates[-1]}，"
+                f"请将 offset 设为 {next_offset} 翻页看全再总结或排序。）"
+            )
+        else:
+            parts.append(
+                f"（另有 {remaining} 条匹配结果未展示；"
+                f"若需计数、盘点全部记录或未找全，请将 offset 设为 {next_offset} 翻页。）"
+            )
     return "\n\n".join(parts) if parts else hits_block
 
 

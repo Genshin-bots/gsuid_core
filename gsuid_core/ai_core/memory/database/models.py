@@ -283,8 +283,36 @@ def _naive_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo is not None else dt
 
 
-def _user_only_like_conds(content: ColumnElement[str]) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
-    return (_as_bool_expr(~content.like("assistant:%")), _as_bool_expr(~content.like("[我此前说过]%")))
+def _user_only_like_conds(content: ColumnElement[str]) -> tuple[ColumnElement[bool], ...]:
+    return (_exclude_assistant_turns(content),)
+
+
+def stitch_episode_chunks(parts: Sequence[str]) -> str:
+    """拼接同时间戳长发言分块，去除续块重复的说话人或助手前缀。"""
+    cleaned: list[str] = []
+    first_prefix = ""
+    for idx, raw in enumerate(parts):
+        text = raw.strip()
+        if not text:
+            continue
+        if idx == 0:
+            head, sep, _tail = text.partition(":")
+            if sep and 0 < len(head) <= 48 and "\n" not in head:
+                first_prefix = head + ":"
+            cleaned.append(text)
+            continue
+        if first_prefix and text.startswith(first_prefix):
+            text = text[len(first_prefix) :].strip()
+        elif text.startswith("[我此前说过]"):
+            text = text[len("[我此前说过]") :].strip()
+        elif ":" in text[:48]:
+            head, sep, tail = text.partition(":")
+            h = head.strip()
+            if sep and (h.lower() == "assistant" or h.startswith("__assistant_")):
+                text = tail.strip()
+        if text:
+            cleaned.append(text)
+    return "\n".join(cleaned)
 
 
 _TCol = TypeVar("_TCol")
@@ -657,6 +685,7 @@ class AIMemEpisode(SQLModel, table=True):
         end: Optional[datetime] = None,
         limit: int = 80,
         ascending: bool = False,
+        user_only: bool = False,
     ) -> list["AIMemEpisode"]:
         keys = [sk for sk in scope_keys if sk]
         if not keys or limit <= 0 or (start is None and end is None):
@@ -667,6 +696,8 @@ class AIMemEpisode(SQLModel, table=True):
             conds.append(_as_bool_expr(c.valid_at >= _naive_utc(start)))
         if end is not None:
             conds.append(_as_bool_expr(c.valid_at < _naive_utc(end)))
+        if user_only:
+            conds.extend(_user_only_like_conds(_as_str_col(c.content)))
         order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=ascending)
         stmt = select(cls).where(*conds).order_by(*order).limit(limit)
         result = await session.execute(stmt)
@@ -693,6 +724,172 @@ class AIMemEpisode(SQLModel, table=True):
         stmt = select(cls).where(*conds).order_by(*order).limit(limit)
         result = await session.execute(stmt)
         return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def list_timeline_by_scopes(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        *,
+        limit: int = 1200,
+        max_valid_at: Optional[datetime] = None,
+        user_only: bool = True,
+    ) -> list["AIMemEpisode"]:
+        """按时间升序拉取片段时间线，供目录模式跨全期均匀浏览与排序核对。"""
+        keys = [sk for sk in scope_keys if sk]
+        if not keys or limit <= 0:
+            return []
+        c = _model_table(cls).c
+        conds: list[ColumnElement[bool]] = [_as_bool_expr(c.scope_key.in_(keys))]
+        if max_valid_at is not None:
+            conds.append(_as_bool_expr(c.valid_at <= _naive_utc(max_valid_at)))
+        if user_only:
+            conds.extend(_user_only_like_conds(_as_str_col(c.content)))
+        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=True)
+        stmt = select(cls).where(*conds).order_by(*order).limit(limit)
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def list_turn_context_for_episode(
+        cls,
+        session: AsyncSession,
+        ep: "AIMemEpisode",
+        *,
+        assistant_window_sec: int = 5,
+        max_valid_at: Optional[datetime] = None,
+    ) -> tuple[list["AIMemEpisode"], list["AIMemEpisode"]]:
+        """取同时间戳分块与紧邻的首条助手回复分块，还原完整一问一答上下文。"""
+        from datetime import timedelta
+
+        from gsuid_core.ai_core.memory.privacy import is_assistant_episode
+
+        if ep.valid_at is None or not ep.scope_key:
+            return [ep], []
+        base_dt = _naive_utc(ep.valid_at)
+        end_dt = base_dt + timedelta(seconds=max(1, assistant_window_sec))
+        if max_valid_at is not None:
+            clk = _naive_utc(max_valid_at)
+            if base_dt > clk:
+                return [], []
+            if clk < end_dt:
+                end_dt = clk
+        c = _model_table(cls).c
+        conds: list[ColumnElement[bool]] = [
+            _as_bool_expr(c.scope_key == ep.scope_key),
+            _as_bool_expr(c.valid_at >= base_dt),
+            _as_bool_expr(c.valid_at <= end_dt),
+        ]
+        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=True)
+        stmt = select(cls).where(*conds).order_by(*order).limit(24)
+        rows = list((await session.execute(stmt)).scalars().all())
+        if not rows:
+            return [ep], []
+        target_is_asst = is_assistant_episode(ep.content or "")
+        same_chunks: list[AIMemEpisode] = [
+            r
+            for r in rows
+            if r.valid_at is not None
+            and _naive_utc(r.valid_at) == base_dt
+            and is_assistant_episode(r.content or "") == target_is_asst
+        ]
+        if not same_chunks:
+            same_chunks = [ep]
+        follow_asst: list[AIMemEpisode] = []
+        if not target_is_asst:
+            first_asst_dt: datetime | None = None
+            for r in rows:
+                if r.valid_at is None:
+                    continue
+                r_dt = _naive_utc(r.valid_at)
+                if r_dt <= base_dt:
+                    continue
+                if ep.session_id and r.session_id and r.session_id != ep.session_id:
+                    continue
+                if not is_assistant_episode(r.content or ""):
+                    continue
+                if first_asst_dt is None:
+                    first_asst_dt = r_dt
+                if r_dt == first_asst_dt:
+                    follow_asst.append(r)
+                else:
+                    break
+        return same_chunks, follow_asst
+
+    @classmethod
+    @with_read_session
+    async def list_following_assistant_map(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        user_episodes: Sequence["AIMemEpisode"],
+        *,
+        window_sec: int = 5,
+        max_valid_at: Optional[datetime] = None,
+    ) -> dict[str, str]:
+        """单次查询为一批人类片段配对紧邻助手回复原文（返回 {user_ep.id: stitched_text}）。"""
+        from datetime import timedelta
+
+        keys = [sk for sk in scope_keys if sk]
+        valid_users = [u for u in user_episodes if u.valid_at is not None and u.scope_key]
+        if not keys or not valid_users:
+            return {}
+        min_dt = min(_naive_utc(u.valid_at) for u in valid_users if u.valid_at is not None)
+        max_dt = max(_naive_utc(u.valid_at) for u in valid_users if u.valid_at is not None) + timedelta(
+            seconds=max(1, window_sec)
+        )
+        if max_valid_at is not None:
+            clk = _naive_utc(max_valid_at)
+            if clk < max_dt:
+                max_dt = clk
+        c = _model_table(cls).c
+        content_col = _as_str_col(c.content)
+        asst_cond = _as_bool_expr(
+            content_col.like("assistant:%") | content_col.like("[我此前说过]%") | content_col.like("__assistant_%")
+        )
+        conds: list[ColumnElement[bool]] = [
+            _as_bool_expr(c.scope_key.in_(keys)),
+            asst_cond,
+            _as_bool_expr(c.valid_at >= min_dt),
+            _as_bool_expr(c.valid_at <= max_dt),
+        ]
+        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=True)
+        stmt = select(cls).where(*conds).order_by(*order).limit(2400)
+        asst_rows = list((await session.execute(stmt)).scalars().all())
+        if not asst_rows:
+            return {}
+        grouped: dict[str, list[tuple[datetime, str, list[str]]]] = {}
+        by_key: dict[tuple[str, datetime], tuple[str, list[str]]] = {}
+        for row in asst_rows:
+            if row.valid_at is None:
+                continue
+            r_dt = _naive_utc(row.valid_at)
+            pair_key = (row.scope_key, r_dt)
+            if pair_key not in by_key:
+                by_key[pair_key] = (row.session_id or "", [row.content or ""])
+                grouped.setdefault(row.scope_key, []).append((r_dt, *by_key[pair_key]))
+            else:
+                by_key[pair_key][1].append(row.content or "")
+        out: dict[str, str] = {}
+        for u in valid_users:
+            if u.valid_at is None or u.scope_key not in grouped:
+                continue
+            u_dt = _naive_utc(u.valid_at)
+            for a_dt, a_sid, parts in grouped[u.scope_key]:
+                delta = (a_dt - u_dt).total_seconds()
+                if delta <= 0:
+                    continue
+                if delta > window_sec:
+                    break
+                if u.session_id and a_sid and a_sid != u.session_id:
+                    continue
+                stitched = stitch_episode_chunks(parts)
+                if stitched:
+                    out[u.id] = stitched
+                break
+        return out
 
     @classmethod
     @with_read_session

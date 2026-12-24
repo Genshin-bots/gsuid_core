@@ -217,6 +217,8 @@ class PreparePhase:
             st.run_extra["user_turn_id"] = st.user_turn_id
         if self.turn_clock is not None:
             st.run_extra["turn_clock"] = self.turn_clock.isoformat(sep=" ", timespec="seconds")
+        if self.skip_observe:
+            st.run_extra["skip_observe"] = True
         # 框架身份由**类型**判定（is_framework_injection / <control> 信封），
         # 前缀嗅探只作遗留兼容：靠前缀曾漏掉 `（系统校验·内部轮）` 导致控制面穿数据面。
         st.fw_msg = isinstance(st.user_message, str) and (

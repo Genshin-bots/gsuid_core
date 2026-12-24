@@ -283,6 +283,9 @@ async def _expand_episode_recall(
         memory_intent=memory_intent,
         bot_id=scope.bot_id,
     )
+    if memory_intent in ("point_latest", "version_diff") and search_q.strip():
+        recent_ids = await _inject_recent_matching_episodes(ctx, search_q=search_q, scope=scope)
+        seed_ep_ids.update(recent_ids)
     # 邻条与词法扩展之后再过统一隐私裁决，防 ±8 邻条拉回水位线前的混群 self:*
     from gsuid_core.ai_core.memory.privacy import enforce_memory_privacy
     from gsuid_core.ai_core.memory.retrieval.lexical_pack import (
@@ -308,6 +311,212 @@ async def _expand_episode_recall(
     if memory_intent == "broad_summary":
         ctx.episodes = collapse_document_episodes(ctx.episodes)
     return seed_ep_ids, neighbor_ep_ids
+
+
+async def _inject_recent_matching_episodes(
+    ctx: MemoryContext,
+    *,
+    search_q: str,
+    scope: CogScope,
+) -> set[str]:
+    """点查/更新题按 IDF 特异性与最早/最新锚点配对补注至多 5 条隐私裁剪后人类片段。"""
+    from gsuid_core.ai_core.memory.privacy import utc_timestamp
+    from gsuid_core.utils.database.base_models import async_maker
+    from gsuid_core.ai_core.memory.database.models import AIMemEpisode
+    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens
+    from gsuid_core.ai_core.migrations.cross_group_isolation_v1 import ensure_isolation_watermark_ts
+
+    if async_maker is None:
+        return set()
+    raw_toks = [t.lower() for t in query_tokens(search_q) if len(t) >= 2]
+    single_toks = [t for t in raw_toks if " " not in t]
+    phrase_toks = [t for t in raw_toks if " " in t]
+    toks = list(dict.fromkeys([*single_toks, *phrase_toks]))[:10]
+    if not toks:
+        return set()
+    scope_keys = await _resolve_memory_scope_keys(scope)
+    if not scope_keys:
+        return set()
+    clock_naive = _naive_utc_dt(scope.clock_at)
+    end_excl = (clock_naive + timedelta(seconds=1)) if clock_naive is not None else None
+    watermark_ts = await ensure_isolation_watermark_ts()
+    seen_ids = {str(ep["id"]) for ep in ctx.episodes if "id" in ep}
+    candidates: list[AIMemEpisode] = []
+    seen_cand: set[str] = set()
+    for sk in scope_keys:
+        rows = await AIMemEpisode.search_by_tokens(sk, toks, limit=36, end=end_excl, user_only=True)
+        for row in rows:
+            if row.id in seen_ids or row.id in seen_cand:
+                continue
+            seen_cand.add(row.id)
+            candidates.append(row)
+    if not candidates:
+        return set()
+    safe_rows = await _filter_sql_episodes_for_scope(
+        candidates, scope=scope, clock_naive=clock_naive, watermark_ts=watermark_ts
+    )
+    if not safe_rows:
+        return set()
+    doc_freq: dict[str, int] = {tok: 0 for tok in toks}
+    row_meta: list[tuple[AIMemEpisode, list[str], float]] = []
+    for row, scoped_c in safe_rows:
+        low_c = scoped_c.lower()
+        matched_toks = [tok for tok in toks if tok in low_c]
+        if not matched_toks:
+            continue
+        for tok in matched_toks:
+            doc_freq[tok] += 1
+        ts_val = utc_timestamp(row.valid_at) or 0.0
+        row_meta.append((row, matched_toks, ts_val))
+    if not row_meta:
+        return set()
+    idf: dict[str, float] = {tok: 1.0 / (1.0 + doc_freq[tok]) for tok in toks}
+    scored_meta: list[tuple[float, int, float, AIMemEpisode, list[str]]] = []
+    for row, matched_toks, ts_val in row_meta:
+        idf_sum = sum(idf[t] for t in matched_toks)
+        scored_meta.append((idf_sum, len(matched_toks), ts_val, row, matched_toks))
+    max_idf = max(item[0] for item in scored_meta)
+    top_tier = [item for item in scored_meta if item[0] >= 0.65 * max_idf and (item[1] >= 2 or item[0] == max_idf)]
+    rest_tier = [item for item in scored_meta if item not in top_tier]
+    top_tier.sort(key=lambda item: (item[2], item[0]), reverse=True)
+    rest_tier.sort(key=lambda item: (item[0], item[2]), reverse=True)
+    picked: list[AIMemEpisode] = []
+    picked_ids: set[str] = set()
+    for item in (*top_tier, *rest_tier):
+        row = item[3]
+        if row.id in picked_ids:
+            continue
+        picked.append(row)
+        picked_ids.add(row.id)
+        if len(picked) >= 3:
+            break
+
+    # 时间锚点跨度配对：在最稀缺查询词上同时补入最早基线与最新陈述，零正则依赖。
+    present_toks = sorted([tok for tok in toks if doc_freq[tok] > 0], key=lambda tok: doc_freq[tok])
+    anchor_toks = present_toks[:2]
+    if anchor_toks and len(picked) < 5:
+        anchor_cands = [
+            item for item in scored_meta if item[3].id not in picked_ids and any(tok in anchor_toks for tok in item[4])
+        ]
+        if anchor_cands:
+            anchor_cands.sort(key=lambda item: (item[0] >= 0.5 * max_idf, round(item[0], 3), -item[2]), reverse=True)
+            earliest = anchor_cands[0][3]
+            picked.append(earliest)
+            picked_ids.add(earliest.id)
+        anchor_cands = [
+            item for item in scored_meta if item[3].id not in picked_ids and any(tok in anchor_toks for tok in item[4])
+        ]
+        if anchor_cands and len(picked) < 5:
+            anchor_cands.sort(key=lambda item: (item[0], item[2]), reverse=True)
+            newest = anchor_cands[0][3]
+            picked.append(newest)
+            picked_ids.add(newest.id)
+
+    added_ids: set[str] = set()
+    injected: list[Episode] = []
+    for row in picked[:5]:
+        va = row.valid_at
+        injected.append(
+            Episode(
+                id=row.id,
+                content=row.content,
+                valid_at=va.strftime("%Y-%m-%d %H:%M:%S") if va else "",
+                scope_key=row.scope_key,
+                embedding=[],
+                speaker_ids=list(row.speaker_ids) if isinstance(row.speaker_ids, list) else [],
+                session_id=row.session_id or "",
+                turn_index=row.turn_index or 0,
+                speaker_role="human",
+                dense_score=0.86,
+            )
+        )
+        added_ids.add(row.id)
+    if injected:
+        ctx.episodes = injected + list(ctx.episodes)
+    return added_ids
+
+
+def _compact_assistant_takeaway(text: str, max_chars: int = 150) -> str:
+    """提炼助手旧回复的标题、加粗要点与反引号标识，零业务词表压成单行线索。"""
+    body = (text or "").strip()
+    if body.lower().startswith("assistant:"):
+        body = body[len("assistant:") :].strip()
+    elif body.startswith("[我此前说过]"):
+        body = body[len("[我此前说过]") :].strip()
+    if not body:
+        return ""
+    tokens: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        item = re.sub(r"\s+", " ", raw).strip(" -*#:,;.")
+        if len(item) < 2:
+            return
+        key = item.casefold()
+        if key in seen:
+            return
+        seen.add(key)
+        tokens.append(item[:48])
+
+    for m in re.finditer(r"^#{1,6}\s+(.+)$", body, flags=re.MULTILINE):
+        _add(m.group(1).replace("**", ""))
+    for m in re.finditer(r"\*\*([^*\n]{2,60})\*\*", body):
+        _add(m.group(1))
+    for m in re.finditer(r"`([^`\n]{2,48})`", body):
+        _add(m.group(1))
+    if tokens:
+        out = " | ".join(tokens)
+        return out[:max_chars].rstrip(" |") + ("…" if len(out) > max_chars else "")
+    flat = re.sub(r"\s+", " ", body).strip()
+    return flat[:max_chars].rstrip() + ("…" if len(flat) > max_chars else "")
+
+
+def _stratified_sample_episodes(
+    items: Sequence[tuple["AIMemEpisode", str]],
+    max_items: int,
+) -> list[tuple["AIMemEpisode", str]]:
+    """按会话分层等距抽样并保持严格时间升序，保证长对话首尾与每个会话均可见。"""
+    if len(items) <= max_items or max_items <= 0:
+        return list(items)
+    groups: list[list[tuple[AIMemEpisode, str]]] = []
+    group_pos: dict[str, int] = {}
+    for pair in items:
+        row = pair[0]
+        gkey = row.session_id or (row.valid_at.strftime("%Y-%m-%d") if row.valid_at is not None else "unknown")
+        if gkey not in group_pos:
+            group_pos[gkey] = len(groups)
+            groups.append([])
+        groups[group_pos[gkey]].append(pair)
+    total = len(items)
+    quotas: list[int] = []
+    for grp in groups:
+        floor_q = min(2, len(grp))
+        prop_q = max(floor_q, round(max_items * len(grp) / total))
+        quotas.append(min(len(grp), prop_q))
+    while sum(quotas) > max_items:
+        idx_max = max(range(len(quotas)), key=lambda i: quotas[i])
+        if quotas[idx_max] <= 1:
+            break
+        quotas[idx_max] -= 1
+    while sum(quotas) < max_items:
+        candidates = [i for i, grp in enumerate(groups) if quotas[i] < len(grp)]
+        if not candidates:
+            break
+        idx_pick = max(candidates, key=lambda i: len(groups[i]) - quotas[i])
+        quotas[idx_pick] += 1
+    sampled: list[tuple[AIMemEpisode, str]] = []
+    for grp, q in zip(groups, quotas):
+        if q <= 0:
+            continue
+        if q >= len(grp):
+            sampled.extend(grp)
+        elif q == 1:
+            sampled.append(grp[0])
+        else:
+            step = (len(grp) - 1) / (q - 1)
+            picked = sorted({round(step * j) for j in range(q)})
+            sampled.extend(grp[idx] for idx in picked)
+    return sampled
 
 
 def _append_preference_hits(bag: _HitBag, preferences: Sequence[PreferencePrompt], search_q: str) -> None:
@@ -557,12 +766,13 @@ def _append_episode_hits(
     page0_head: list[Episode] = []
     deferred_asst: list[Episode] = []
     asst_in_head = 0
+    asst_head_cap = 4 if memory_intent == "broad_summary" else 3
     for item in ep_list:
         if is_fact_sheet(item):
             sheet_eps.append(item)
             continue
         is_asst = _is_assistant_ep(item)
-        if len(page0_head) < 8 and is_asst and asst_in_head >= 3:
+        if len(page0_head) < 8 and is_asst and asst_in_head >= asst_head_cap:
             deferred_asst.append(item)
             continue
         page0_head.append(item)
@@ -595,6 +805,8 @@ def _append_episode_hits(
             cal_sem = None
         if is_fact_sheet(ep):
             ep_score = _EPISODE_SEED_SCORE
+        elif raw_id and raw_id in seed_ep_ids and rerank_sc is None and dense_sc is not None and dense_sc >= 0.85:
+            ep_score = round(dense_sc, 4)
         elif raw_id and raw_id in neighbor_ep_ids and raw_id not in seed_ep_ids:
             ep_score = _EPISODE_NEIGHBOR_SCORE
         elif memory_intent in ("timeline_order", "broad_summary"):
@@ -614,7 +826,7 @@ def _append_episode_hits(
         ep_sk = ep["scope_key"] if "scope_key" in ep else ""
         retract_prefix = ep["retraction_note"] if "retraction_note" in ep and ep["retraction_note"] else ""
         ep_as_of = (
-            format_episode_display_time(str(ep["valid_at"]), now=scope.clock_at)[0][:16] if "valid_at" in ep else ""
+            format_episode_display_time(str(ep["valid_at"]), now=scope.clock_at)[0][:19] if "valid_at" in ep else ""
         )
         scoped_content = _render_scoped_text(scope, ep_sk, content)
         ep_is_sheet = is_fact_sheet(ep)
@@ -623,6 +835,13 @@ def _append_episode_hits(
         ep_role = str(ep["speaker_role"]) if "speaker_role" in ep and isinstance(ep["speaker_role"], str) else "human"
         ep_spks = (
             [str(s) for s in ep["speaker_ids"]] if "speaker_ids" in ep and isinstance(ep["speaker_ids"], list) else ()
+        )
+        from gsuid_core.ai_core.memory.privacy import is_assistant_episode
+
+        ep_title = (
+            "助手旧回复（非用户确认事实）"
+            if (not ep_is_sheet and (ep_role == "assistant" or is_assistant_episode(scoped_content)))
+            else ""
         )
         preview_text, was_truncated = _excerpt_episode_for_hit(
             scoped_content,
@@ -638,7 +857,7 @@ def _append_episode_hits(
             CognitiveHit(
                 kind=CogKind.EPISODE,
                 id=f"ep_{ep['id']}" if "id" in ep else f"ep_{i}",
-                title="",
+                title=ep_title,
                 summary=f"{retract_prefix}{preview_text}",
                 score=ep_score,
                 as_of=ep_as_of,
@@ -2111,73 +2330,137 @@ async def _append_date_range_hits(
     if CogKind.EPISODE in kinds and not entity_kind and (start_utc is not None or end_utc is not None):
         if scope.is_private and ctx_b.dm_group_scopes:
             personal_eps = await AIMemEpisode.search_by_valid_at_range_scopes(
-                [user_scope], start_utc, end_utc, limit=120
+                [user_scope],
+                start_utc,
+                end_utc,
+                limit=360 if compact_index else 120,
+                ascending=compact_index,
+                user_only=compact_index,
             )
             group_eps = await AIMemEpisode.search_by_valid_at_range_scopes(
-                list(ctx_b.dm_group_scopes), start_utc, end_utc, limit=360
+                list(ctx_b.dm_group_scopes),
+                start_utc,
+                end_utc,
+                limit=360,
+                ascending=compact_index,
+                user_only=compact_index,
             )
             seen_ep_ids: set[str] = {e.id for e in personal_eps}
             ep_rows = personal_eps + [e for e in group_eps if e.id not in seen_ep_ids]
         else:
-            ep_rows = await AIMemEpisode.search_by_valid_at_range_scopes(scope_keys, start_utc, end_utc, limit=120)
+            ep_rows = await AIMemEpisode.search_by_valid_at_range_scopes(
+                scope_keys,
+                start_utc,
+                end_utc,
+                limit=360 if compact_index else 120,
+                ascending=compact_index,
+                user_only=compact_index,
+            )
+            if compact_index and not ep_rows:
+                ep_rows = await AIMemEpisode.search_by_valid_at_range_scopes(
+                    scope_keys, start_utc, end_utc, limit=360, ascending=True, user_only=False
+                )
         safe_eps = await _filter_sql_episodes_for_scope(
             ep_rows, scope=scope, clock_naive=clock_naive, watermark_ts=watermark_ts
         )
-        scored_eps: list[tuple[int, int, float, AIMemEpisode, str]] = []
-        for ep_row, scoped_c in safe_eps:
-            ep_spks = [str(s) for s in ep_row.speaker_ids] if isinstance(ep_row.speaker_ids, list) else ()
-            human_lines = extract_human_lines(scoped_c, speaker_ids=ep_spks)
-            human_low = "\n".join(human_lines).lower() if human_lines else ""
-            full_low = scoped_c.lower()
-            h_hits = sum(1 for tok in q_toks if tok in human_low) if q_toks else 0
-            f_hits = sum(1 for tok in q_toks if tok in full_low) if q_toks else 0
-            ts_val = utc_timestamp(ep_row.valid_at) or 0.0
-            scored_eps.append((f_hits, h_hits, ts_val, ep_row, scoped_c))
-        if q_toks:
-            scored_eps.sort(key=lambda item: (item[0] > 0, item[0], item[1], item[2]), reverse=True)
-        for f_hits, h_hits, _ts, ep_row, scoped_c in scored_eps[:80]:
-            preview_cap = 150 if compact_index else EPISODE_BODY_BUDGET
-            prefer_human = h_hits > 0 or f_hits == 0
-            ep_spks = [str(s) for s in ep_row.speaker_ids] if isinstance(ep_row.speaker_ids, list) else ()
-            preview, was_trunc = _excerpt_episode_for_hit(
-                scoped_c,
-                query=search_q,
-                max_chars=preview_cap,
-                speaker_names=(),
-                speaker_ids=ep_spks,
-                prefer_human=prefer_human,
-            )
-            ep_as_of = format_episode_display_time(str(ep_row.valid_at), now=scope.clock_at)[0][:16]
-            if split_unmatched and f_hits == 0 and fallback_bag is not None:
-                fallback_bag.add(
+        if compact_index:
+            safe_eps.sort(key=lambda pair: utc_timestamp(pair[0].valid_at) or 0.0)
+            chosen_eps = _stratified_sample_episodes(safe_eps, 240)
+            pair_scopes = [sk for sk in scope_keys if not sk.startswith("group:") and not sk.startswith("self:")]
+            asst_map: dict[str, str] = {}
+            if pair_scopes and chosen_eps:
+                asst_map = await AIMemEpisode.list_following_assistant_map(
+                    pair_scopes,
+                    [row for row, _sc in chosen_eps],
+                    window_sec=5,
+                    max_valid_at=clock_naive,
+                )
+            for ep_row, scoped_c in chosen_eps:
+                ep_spks = [str(s) for s in ep_row.speaker_ids] if isinstance(ep_row.speaker_ids, list) else ()
+                preview, _ = _excerpt_episode_for_hit(
+                    scoped_c,
+                    query=search_q,
+                    max_chars=145,
+                    speaker_names=(),
+                    speaker_ids=ep_spks,
+                    prefer_human=True,
+                )
+                budget = 155
+                if ep_row.id in asst_map:
+                    takeaway = _compact_assistant_takeaway(asst_map[ep_row.id], max_chars=80)
+                    if takeaway:
+                        preview = f"{preview} ↳ 助手要点: {takeaway}"
+                        budget = 245
+                ep_as_of = format_episode_display_time(str(ep_row.valid_at), now=scope.clock_at)[0][:19]
+                bag.add(
                     CognitiveHit(
                         kind=CogKind.EPISODE,
                         id=f"range_ep_{ep_row.id}",
                         title="",
                         summary=preview,
-                        score=0.46,
+                        score=0.86,
                         as_of=ep_as_of,
-                        handle=f"episode:{ep_row.id}" if (was_trunc or compact_index) else "",
-                        source="date_range_tail",
-                        body_budget=160 if compact_index else 0,
+                        handle=f"episode:{ep_row.id}",
+                        source="date_range",
+                        body_budget=budget,
                     ),
                     dedup_key=f"ep:{ep_row.id}",
                 )
-                continue
-            bag.add(
-                CognitiveHit(
-                    kind=CogKind.EPISODE,
-                    id=f"range_ep_{ep_row.id}",
-                    title="",
-                    summary=preview,
-                    score=round(0.78 + min(0.16, f_hits * 0.05), 4),
-                    as_of=ep_as_of,
-                    handle=f"episode:{ep_row.id}" if (was_trunc or compact_index) else "",
-                    source="date_range",
-                    body_budget=160 if compact_index else 0,
-                ),
-                dedup_key=f"ep:{ep_row.id}",
-            )
+        else:
+            scored_eps: list[tuple[int, int, float, AIMemEpisode, str]] = []
+            for ep_row, scoped_c in safe_eps:
+                ep_spks = [str(s) for s in ep_row.speaker_ids] if isinstance(ep_row.speaker_ids, list) else ()
+                human_lines = extract_human_lines(scoped_c, speaker_ids=ep_spks)
+                human_low = "\n".join(human_lines).lower() if human_lines else ""
+                full_low = scoped_c.lower()
+                h_hits = sum(1 for tok in q_toks if tok in human_low) if q_toks else 0
+                f_hits = sum(1 for tok in q_toks if tok in full_low) if q_toks else 0
+                ts_val = utc_timestamp(ep_row.valid_at) or 0.0
+                scored_eps.append((f_hits, h_hits, ts_val, ep_row, scoped_c))
+            if q_toks:
+                scored_eps.sort(key=lambda item: (item[0] > 0, item[0], item[1], item[2]), reverse=True)
+            for f_hits, h_hits, _ts, ep_row, scoped_c in scored_eps[:80]:
+                prefer_human = h_hits > 0 or f_hits == 0
+                ep_spks = [str(s) for s in ep_row.speaker_ids] if isinstance(ep_row.speaker_ids, list) else ()
+                preview, was_trunc = _excerpt_episode_for_hit(
+                    scoped_c,
+                    query=search_q,
+                    max_chars=EPISODE_BODY_BUDGET,
+                    speaker_names=(),
+                    speaker_ids=ep_spks,
+                    prefer_human=prefer_human,
+                )
+                ep_as_of = format_episode_display_time(str(ep_row.valid_at), now=scope.clock_at)[0][:19]
+                if split_unmatched and f_hits == 0 and fallback_bag is not None:
+                    fallback_bag.add(
+                        CognitiveHit(
+                            kind=CogKind.EPISODE,
+                            id=f"range_ep_{ep_row.id}",
+                            title="",
+                            summary=preview,
+                            score=0.46,
+                            as_of=ep_as_of,
+                            handle=f"episode:{ep_row.id}" if was_trunc else "",
+                            source="date_range_tail",
+                            body_budget=0,
+                        ),
+                        dedup_key=f"ep:{ep_row.id}",
+                    )
+                    continue
+                bag.add(
+                    CognitiveHit(
+                        kind=CogKind.EPISODE,
+                        id=f"range_ep_{ep_row.id}",
+                        title="",
+                        summary=preview,
+                        score=round(0.78 + min(0.16, f_hits * 0.05), 4),
+                        as_of=ep_as_of,
+                        handle=f"episode:{ep_row.id}" if was_trunc else "",
+                        source="date_range",
+                        body_budget=0,
+                    ),
+                    dedup_key=f"ep:{ep_row.id}",
+                )
     return set(range_edge_ent_counts.keys())
 
 
@@ -2188,6 +2471,7 @@ async def _append_compact_catalog_hits(
     kinds: FrozenSet[CogKind],
     entity_kind: str,
     search_q: str,
+    memory_intent: str = "point_latest",
 ) -> None:
     """高密度紧凑目录视图：1 页展示最多 60 条单行事实/实体/片段索引，绕开上位词断层。"""
     from gsuid_core.ai_core.memory.privacy import utc_timestamp
@@ -2361,35 +2645,118 @@ async def _append_compact_catalog_hits(
     )
     if need_episodes:
         if scope.is_private and dm_group_scopes:
-            personal_eps = await AIMemEpisode.list_recent_by_scopes([user_scope], limit=160, max_valid_at=clock_naive)
-            group_eps = await AIMemEpisode.list_recent_by_scopes(
-                list(dm_group_scopes), limit=360, max_valid_at=clock_naive
+            personal_eps = await AIMemEpisode.list_timeline_by_scopes(
+                [user_scope], limit=1200, max_valid_at=clock_naive, user_only=True
+            )
+            group_eps = await AIMemEpisode.list_timeline_by_scopes(
+                list(dm_group_scopes), limit=1200, max_valid_at=clock_naive, user_only=True
             )
             seen_ep_ids: set[str] = {e.id for e in personal_eps}
             ep_rows = personal_eps + [e for e in group_eps if e.id not in seen_ep_ids]
+            if not ep_rows:
+                personal_eps = await AIMemEpisode.list_timeline_by_scopes(
+                    [user_scope], limit=1200, max_valid_at=clock_naive, user_only=False
+                )
+                group_eps = await AIMemEpisode.list_timeline_by_scopes(
+                    list(dm_group_scopes), limit=1200, max_valid_at=clock_naive, user_only=False
+                )
+                seen_ep_ids = {e.id for e in personal_eps}
+                ep_rows = personal_eps + [e for e in group_eps if e.id not in seen_ep_ids]
         else:
-            ep_rows = await AIMemEpisode.list_recent_by_scopes(scope_keys, limit=160, max_valid_at=clock_naive)
+            ep_rows = await AIMemEpisode.list_timeline_by_scopes(
+                scope_keys, limit=1200, max_valid_at=clock_naive, user_only=True
+            )
+            if not ep_rows:
+                ep_rows = await AIMemEpisode.list_timeline_by_scopes(
+                    scope_keys, limit=1200, max_valid_at=clock_naive, user_only=False
+                )
         safe_eps = await _filter_sql_episodes_for_scope(
             ep_rows, scope=scope, clock_naive=clock_naive, watermark_ts=watermark_ts
         )
-        scored_eps: list[tuple[int, float, AIMemEpisode, str]] = []
-        for ep_row, scoped_c in safe_eps:
-            hits = sum(1 for tok in q_toks if tok in scoped_c.lower()) if q_toks else 0
-            ts_val = utc_timestamp(ep_row.valid_at) or 0.0
-            scored_eps.append((hits, ts_val, ep_row, scoped_c))
+        safe_eps.sort(key=lambda pair: utc_timestamp(pair[0].valid_at) or 0.0)
+        if safe_eps:
+            from collections import Counter as _Counter
+
+            day_counts: _Counter[str] = _Counter()
+            for ep_row, _sc in safe_eps:
+                d_str = format_episode_display_time(str(ep_row.valid_at), now=scope.clock_at)[0][:10]
+                if d_str:
+                    day_counts[d_str] += 1
+            if day_counts and (len(day_counts) >= 2 or len(safe_eps) > 10):
+                span_parts = [f"{d}({day_counts[d]}条)" for d in sorted(day_counts)]
+                span_title = (
+                    f"全期时间线概览：共 {len(safe_eps)} 条用户发言，"
+                    f"覆盖 {len(day_counts)} 个日期：{'、'.join(span_parts)}"
+                )
+                bag.add(
+                    CognitiveHit(
+                        kind=CogKind.THREAD,
+                        id="cat_timeline_span",
+                        title=span_title,
+                        summary="",
+                        score=0.99,
+                        source="catalog",
+                        body_budget=260,
+                    ),
+                    dedup_key="cat:timeline_span",
+                )
+        ordered_catalog: list[tuple[int, AIMemEpisode, str]] = []
         if q_toks:
-            scored_eps.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        for hits, _ts, ep_row, scoped_c in scored_eps[:80]:
+            matched_pairs: list[tuple[int, float, AIMemEpisode, str]] = []
+            unmatched_pairs: list[tuple[AIMemEpisode, str]] = []
+            for ep_row, scoped_c in safe_eps:
+                hits = sum(1 for tok in q_toks if tok in scoped_c.lower())
+                if hits > 0:
+                    matched_pairs.append((hits, utc_timestamp(ep_row.valid_at) or 0.0, ep_row, scoped_c))
+                else:
+                    unmatched_pairs.append((ep_row, scoped_c))
+            if len(matched_pairs) > 120:
+                matched_pairs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                matched_pairs = matched_pairs[:120]
+            broad_chronological = memory_intent in ("timeline_order", "broad_summary") or len(matched_pairs) >= max(
+                20, len(safe_eps) // 3
+            )
+            if broad_chronological:
+                merged_cat: list[tuple[AIMemEpisode, str]] = [(ep_row, sc) for _h, _ts, ep_row, sc in matched_pairs]
+                if len(merged_cat) < 240 and unmatched_pairs:
+                    merged_cat.extend(_stratified_sample_episodes(unmatched_pairs, 240 - len(merged_cat)))
+                merged_cat.sort(key=lambda pair: utc_timestamp(pair[0].valid_at) or 0.0)
+                ordered_catalog.extend((0, ep_row, sc) for ep_row, sc in merged_cat)
+            else:
+                matched_pairs.sort(key=lambda item: item[1])
+                ordered_catalog.extend((hits, ep_row, scoped_c) for hits, _ts, ep_row, scoped_c in matched_pairs)
+                if len(ordered_catalog) < 160 and unmatched_pairs:
+                    fill = _stratified_sample_episodes(unmatched_pairs, max(0, 240 - len(ordered_catalog)))
+                    ordered_catalog.extend((0, ep_row, scoped_c) for ep_row, scoped_c in fill)
+        else:
+            for ep_row, scoped_c in _stratified_sample_episodes(safe_eps, 240):
+                ordered_catalog.append((0, ep_row, scoped_c))
+        pair_scopes = [sk for sk in scope_keys if not sk.startswith("group:") and not sk.startswith("self:")]
+        asst_map: dict[str, str] = {}
+        if pair_scopes and ordered_catalog:
+            asst_map = await AIMemEpisode.list_following_assistant_map(
+                pair_scopes,
+                [row for _hits, row, _sc in ordered_catalog],
+                window_sec=5,
+                max_valid_at=clock_naive,
+            )
+        for hits, ep_row, scoped_c in ordered_catalog:
             ep_spks = [str(s) for s in ep_row.speaker_ids] if isinstance(ep_row.speaker_ids, list) else ()
             preview, _ = _excerpt_episode_for_hit(
                 scoped_c,
                 query=search_q,
-                max_chars=150,
+                max_chars=145,
                 speaker_names=(),
                 speaker_ids=ep_spks,
-                prefer_human=(hits == 0),
+                prefer_human=True,
             )
-            ep_as_of = format_episode_display_time(str(ep_row.valid_at), now=scope.clock_at)[0][:16]
+            budget = 155
+            if ep_row.id in asst_map:
+                takeaway = _compact_assistant_takeaway(asst_map[ep_row.id], max_chars=80)
+                if takeaway:
+                    preview = f"{preview} ↳ 助手要点: {takeaway}"
+                    budget = 245
+            ep_as_of = format_episode_display_time(str(ep_row.valid_at), now=scope.clock_at)[0][:19]
             ep_hits.append(
                 (
                     hits,
@@ -2398,11 +2765,11 @@ async def _append_compact_catalog_hits(
                         id=f"cat_ep_{ep_row.id}",
                         title="",
                         summary=preview,
-                        score=round(0.78 + min(0.16, hits * 0.05), 4),
+                        score=0.86,
                         as_of=ep_as_of,
                         handle=f"episode:{ep_row.id}",
                         source="catalog",
-                        body_budget=160,
+                        body_budget=budget,
                     ),
                     f"ep:{ep_row.id}",
                 )
@@ -2505,7 +2872,7 @@ async def _search_memory(
                     start_utc=start_utc,
                     end_utc=end_utc,
                 )
-            return bag.result(max(limit * 2, 160))
+            return bag.result(max(limit * 2, 240))
     if compact_index:
         await _append_compact_catalog_hits(
             bag,
@@ -2513,8 +2880,9 @@ async def _search_memory(
             kinds=kinds,
             entity_kind=entity_kind,
             search_q=search_q,
+            memory_intent=memory_intent,
         )
-        return bag.result(max(limit * 2, 160))
+        return bag.result(max(limit * 2, 240))
     if not search_q:
         if entity_kind and (CogKind.ENTITY in kinds or CogKind.FACT in kinds):
             await _append_entity_kind_hits(bag, scope=scope, entity_kind=entity_kind, search_q="", kinds=kinds)
