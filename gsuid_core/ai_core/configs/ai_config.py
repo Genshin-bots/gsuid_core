@@ -109,6 +109,8 @@ AI_CONFIG: Dict[str, GSC] = {
         "SpecStream 需在「框架配置 → GsCore AI SpecStream搜索配置」（specstream_config.json）填写 API Key。"
         "TinyFish 需在「框架配置 → GsCore AI TinyFish搜索配置」（tinyfish_config.json）填写 API Key，"
         "选用后会将搜索词发送给 TinyFish。"
+        "SearchApi 需在「框架配置 → GsCore AI SearchApi搜索配置」（searchapi_config.json）填写 API Key，"
+        "选用后会将搜索词发送给 SearchApi。"
         "多源策略非「无」时，失败会按备用顺序切换到其它已配置源",
         "AnySearch",
         options=[
@@ -123,6 +125,7 @@ AI_CONFIG: Dict[str, GSC] = {
             "Parallel",
             "SpecStream",
             "TinyFish",
+            "SearchApi",
         ],
     ),
     "websearch_lb_strategy": GsStrConfig(
@@ -135,7 +138,7 @@ AI_CONFIG: Dict[str, GSC] = {
         "网络搜索备用源顺序",
         "错误切换/自动分流时的候选顺序（不含主用源）。留空则自动收集已配置源"
         "（顺序：AnySearch → Firecrawl → DeepSeek → Tavily → Exa → Jina → MCP；"
-        "Keenable、Parallel、SpecStream 和 TinyFish 需手动加入备用顺序或设为主用）",
+        "Keenable、Parallel、SpecStream、TinyFish 和 SearchApi 需手动加入备用顺序或设为主用）",
         [],
         options=[
             "AnySearch",
@@ -149,6 +152,7 @@ AI_CONFIG: Dict[str, GSC] = {
             "Parallel",
             "SpecStream",
             "TinyFish",
+            "SearchApi",
         ],
     ),
     "webfetch_provider": GsStrConfig(
@@ -598,6 +602,31 @@ TINYFISH_CONFIG: Dict[str, GSC] = {
     "timeout": GsIntConfig(
         "请求超时(秒)",
         "调用 TinySearch / TinyFetch API 的超时时间，默认 30 秒，范围 5–60 秒",
+        30,
+        max_value=60,
+        options=[10, 15, 20, 30, 45, 60],
+    ),
+}
+
+SEARCHAPI_CONFIG: Dict[str, GSC] = {
+    "api_key": GsListStrConfig(
+        "SearchApi API密钥",
+        "指定 SearchApi Google 搜索 API 的密钥（Bearer），仅读取本配置（不读环境变量）。"
+        "接口文档：https://www.searchapi.io/docs/google 。支持多 Key 池轮询",
+        [],
+        options=[],
+        secret=True,
+    ),
+    "max_results": GsIntConfig(
+        "最大搜索结果数",
+        "接口无条数参数，单页结果在本地截断，默认 10，范围 1–10",
+        10,
+        max_value=10,
+        options=[3, 5, 8, 10],
+    ),
+    "timeout": GsIntConfig(
+        "请求超时(秒)",
+        "调用 SearchApi 的超时时间，默认 30 秒，范围 5–60 秒",
         30,
         max_value=60,
         options=[10, 15, 20, 30, 45, 60],
@@ -1197,6 +1226,12 @@ tinyfish_config = StringConfig(
     "GsCore AI TinyFish搜索配置",
     get_res_path("ai_core") / "tinyfish_config.json",
     TINYFISH_CONFIG,
+)
+
+searchapi_config = StringConfig(
+    "GsCore AI SearchApi搜索配置",
+    get_res_path("ai_core") / "searchapi_config.json",
+    SEARCHAPI_CONFIG,
 )
 
 keenable_config = StringConfig(
