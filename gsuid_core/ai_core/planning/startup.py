@@ -102,6 +102,20 @@ async def init_planning() -> None:
     except Exception as e:
         logger.exception(t("log.ai.kanban_register_artifact_ttl_fail", e=e))
 
+    # 产物与工具落盘独立 FTS5 侧库：登记备份提示并后台异步双向对账（零阻塞启动）
+    try:
+        import asyncio
+
+        from gsuid_core.ai_core.planning.outputs_fts import (
+            init_outputs_fts_storage,
+            spawn_outputs_fts_reconcile,
+        )
+
+        await asyncio.to_thread(init_outputs_fts_storage)
+        spawn_outputs_fts_reconcile()
+    except Exception as e:
+        logger.warning(t("log.ai.outputs_fts_reconcile_fail", e=e))
+
     # Qdrant 混合索引同步对齐并按需后台回填（避免指纹更新竞态，回填纳入关机收敛）
     try:
         from gsuid_core.ai_core.planning.tool_output_store import (
@@ -174,8 +188,8 @@ def _schedule_artifact_ttl_cleanup() -> None:
     """注册每日 04:00 的 artifact TTL 清理 APScheduler job。
 
     幂等：``replace_existing=True``——多次启动 / 热重载只会保留最后一次。
-    job 内部调 ``AIAgentArtifact.delete_expired()`` 走 ``@with_session`` 的事务，
-    异常会被 APScheduler 吞掉并日志告警，不阻塞主循环。
+    job 内部调 ``AIAgentArtifact.delete_expired()``（事务走内部 ``@with_session`` 辅助方法，
+    提交后同步清理 FTS5 侧库），异常会被 APScheduler 吞掉并日志告警，不阻塞主循环。
     """
     from gsuid_core.aps import scheduler
 
@@ -204,6 +218,7 @@ def _schedule_artifact_ttl_cleanup() -> None:
 def _schedule_tool_output_ttl_cleanup() -> None:
     from gsuid_core.aps import scheduler
 
+    from .outputs_fts import sync_delete_docs
     from .tool_output_store import AIToolOutputRecord, delete_tool_output_index
 
     async def _job2() -> None:
@@ -211,6 +226,7 @@ def _schedule_tool_output_ttl_cleanup() -> None:
             n, rids = await AIToolOutputRecord.delete_expired()
             if rids:
                 await delete_tool_output_index(rids)
+                await sync_delete_docs("tool_output", rids)
             if n:
                 logger.info(t("log.ai.kanban_daily_ttl_cleanup_deleted", n=n))
         except Exception as e:

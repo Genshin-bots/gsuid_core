@@ -675,5 +675,8 @@
   "log.ai.peer_bot_dyadic_cooldown": "[PeerBot] Dyadic ping-pong ({exchanges} turns) with {user_id} in group {group_id}; cooling down non-mention wakes for 5m",
   "log.ai.websearch_tavily_search_query": "[WebSearch][Tavily] Search: {query}, returned {p0} results",
   "log.ai.timedisplay_invalid_timezone": "[TimeDisplay] Display timezone {name} is invalid; falling back to {fallback}",
-  "log.ai.hybrid_collection_backfill_done": "[Planning] Backfilled {count} vectors into collection {collection} from SQL source"
+  "log.ai.hybrid_collection_backfill_done": "[Planning] Backfilled {count} vectors into collection {collection} from SQL source",
+  "log.ai.outputs_fts_reconcile_done": "[OutputsFTS] Index reconciled: upserted {upserted}, pruned {pruned} (artifacts={artifacts}, tool_outputs={tool_outputs})",
+  "log.ai.outputs_fts_reconcile_fail": "[OutputsFTS] Background index reconciliation failed: {e}",
+  "log.ai.outputs_fts_op_fail": "[OutputsFTS] Index sync failed: {e}"
 }

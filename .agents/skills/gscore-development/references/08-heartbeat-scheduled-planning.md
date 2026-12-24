@@ -235,7 +235,8 @@ artifact 原文查回来，再用角色口吻转告主人。**严禁**自行 `we
 ### WebConsole 管理
 
 - `/api/ai/kanban/*`：5 列看板 / 详情 / 暂停 / 恢复 / 终止 / 审批 / 重派 / 评估触发（`webconsole/docs/35-kanban.md`）。
-- `/api/ai/artifacts/*` + `/api/ai/kanban/tasks/{id}/workspace/*`：Artifact Hub 与 Workspace 文件管理。
+- `/api/ai/artifacts/*` + `/api/ai/kanban/tasks/{id}/workspace/*`：Artifact Hub 与 Workspace 文件管理；支持按生成时间 / `artifact_kind` / `keyword` 与 `search_body=true` 检索。
+- `/api/ai/outputs/index-status`（纯内存进度轮询）+ `/api/ai/outputs/index-reconcile`（手动触发后台对账）：对应独立 FTS5 侧库 `data/ai_core/outputs_fts.db`（`planning/outputs_fts.py`，不占主库写闸门且兼容 MySQL/PG，通过 `register_live_sqlite_path` 接入活库热备与延迟还原）。
 - `/api/ai/capability-agents/*`：AgentNode CRUD（builtin/plugin/user/persona 四态，字段已 v2 化，`webconsole/docs/34-capability-agents.md`）。
 
 ## 8.4 自主行动（`ai_core/autonomy/`）

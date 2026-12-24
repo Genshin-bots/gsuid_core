@@ -124,7 +124,7 @@ def test_apply_default_hints_replaces(data_root: Path) -> None:
     assert "test_plugin_r/new" in applied4
 
 
-def test_list_backup_dir_hint_sort(data_root: Path) -> None:
+def test_list_backup_dir_hint_sort(data_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     players = data_root / "test_plugin_x" / "players"
     players.mkdir(parents=True)
     (players / "u_1.json").write_text("{}", encoding="utf-8")
@@ -151,3 +151,14 @@ def test_list_backup_dir_hint_sort(data_root: Path) -> None:
     parent_node = root_listing["children"][0]
     assert parent_node["hint"] is None
     assert parent_node["hint_count"] == 3
+
+    # 产物落盘与 FTS 侧库建议备份路径注册契约（默认不勾选，保留在建议清单中）
+    import gsuid_core.ai_core.planning.outputs_fts as outputs_fts_mod
+
+    monkeypatch.setattr(outputs_fts_mod, "ARTIFACT_ROOT", data_root / "ai_core" / "artifacts")
+    monkeypatch.setattr(outputs_fts_mod, "OUTPUTS_FTS_DB_PATH", data_root / "ai_core" / "outputs_fts.db")
+    outputs_fts_mod.register_outputs_backup_hints()
+    art_hint = hint_for("ai_core/artifacts")
+    fts_hint = hint_for("ai_core/outputs_fts.db")
+    assert art_hint is not None and art_hint.kind == "user_data" and art_hint.default_selected is False
+    assert fts_hint is not None and fts_hint.kind == "regenerable" and fts_hint.default_selected is False

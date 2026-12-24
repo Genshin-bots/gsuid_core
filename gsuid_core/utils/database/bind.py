@@ -827,6 +827,7 @@ class _CoreDatabaseBind(DatabaseBind):
 
 core_db: DatabaseBind = _CoreDatabaseBind()
 _PLUGIN_BINDS: dict[str, DatabaseBind] = {}
+_AUX_LIVE_SQLITE_PATHS: dict[str, Path] = {}
 
 
 def _resolve_sqlite_path_from_dsn(clean_name: str, clean_dsn: str) -> Path:
@@ -871,6 +872,12 @@ def _validate_sqlite_path_exclusive(clean_name: str, resolved_path: Path) -> Non
                     f"register_plugin_database({clean_name!r}) 的 SQLite 路径已被 {other_name!r} 占用，"
                     "禁止多绑定共享同一物理文件"
                 )
+    for aux_name, aux_path in _AUX_LIVE_SQLITE_PATHS.items():
+        if paths_equal(aux_path, resolved_path):
+            raise ValueError(
+                f"register_plugin_database({clean_name!r}) 的 SQLite 路径已被核心索引库 {aux_name!r} 占用，"
+                "禁止多绑定共享同一物理文件"
+            )
 
 
 def _ensure_backup_hint(
@@ -1018,12 +1025,28 @@ def iter_database_binds(*, include_core: bool = True) -> tuple[DatabaseBind, ...
     return tuple(_PLUGIN_BINDS.values())
 
 
+def register_live_sqlite_path(name: str, db_path: Path) -> None:
+    """登记非 SQLModel 的活跃 SQLite 文件（如 FTS 侧库），纳入热备快照与延迟还原。"""
+    clean = name.strip()
+    if not clean:
+        raise ValueError("live sqlite 名称不能为空")
+    _AUX_LIVE_SQLITE_PATHS[clean] = db_path.resolve()
+
+
+def unregister_live_sqlite_path(name: str) -> None:
+    """注销已登记的辅助活跃 SQLite 路径。"""
+    _AUX_LIVE_SQLITE_PATHS.pop(name.strip(), None)
+
+
 def iter_live_sqlite_paths() -> tuple[Path, ...]:
-    """返回所有当前处于 SQLite 模式的活跃数据库路径（主库及已初始化的插件独立库）。"""
+    """返回所有当前处于 SQLite 模式的活跃数据库路径（主库、插件独立库及登记侧库）。"""
     paths: list[Path] = []
     for bind in iter_database_binds(include_core=True):
         if bind.db_type == "sqlite" and bind.db_path is not None and (bind.is_core or bind.initialized):
             paths.append(bind.db_path)
+    for aux_path in _AUX_LIVE_SQLITE_PATHS.values():
+        if not any(paths_equal(existing, aux_path) for existing in paths):
+            paths.append(aux_path)
     return tuple(paths)
 
 

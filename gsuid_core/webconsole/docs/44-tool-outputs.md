@@ -22,7 +22,10 @@ GET /api/ai/tool-outputs
 | `owner_user_id` | 所有者 |
 | `scope_key` | 群/会话 scope |
 | `session_id` | 会话 id |
-| `keyword` | 模糊匹配 summary / id / tool_name / session_id |
+| `root_task_id` | 精确根任务 id |
+| `keyword` | 关键词搜索。默认（`search_body=false`）走 SQL `LIKE`（转义 `%`/`_`，匹配 `summary` / `id` / `tool_name` / `session_id` / `root_task_id`） |
+| `search_body` | 默认 `false`。设为 `true` 且 `data/ai_core/outputs_fts.db` 就绪时走 FTS5 检索元字段与落盘文本正文；未就绪自动回退 SQL |
+| `created_from` / `created_to` | 按生成时间筛选（`YYYY-MM-DD` 或 ISO 时间串） |
 | `include_expired` | 是否含过期，默认 false |
 | `limit` | 1–500，默认 50 |
 | `offset` | 分页偏移 |
@@ -51,7 +54,17 @@ GET /api/ai/tool-outputs
     "total": 120,
     "limit": 50,
     "offset": 0,
-    "has_more": true
+    "has_more": true,
+    "search_engine": "sql",
+    "index_status": {
+      "ready": true,
+      "indexing": false,
+      "failed": false,
+      "indexed_artifacts": 120,
+      "indexed_tool_outputs": 80,
+      "total_artifacts": 120,
+      "total_tool_outputs": 80
+    }
   }
 }
 ```
@@ -73,10 +86,10 @@ GET /api/ai/tool-outputs/meta/tool-names
 ## 3. 详情 + 预览
 
 ```
-GET /api/ai/tool-outputs/{id}?preview_chars=12000
+GET /api/ai/tool-outputs/{id}?preview_chars=12000&keyword=...
 ```
 
-返回元数据 + `payload_preview` / `payload_truncated` / `payload_full_chars`。
+返回元数据 + `payload_preview` / `payload_truncated` / `payload_full_chars` / `match_snippets`（传 `keyword` 时的正文命中片段）。
 
 ---
 
@@ -115,3 +128,9 @@ Content-Type: application/json
 ```jsonc
 { "data": { "deleted": 2, "ids": ["to_xxx", "to_yyy"] } }
 ```
+
+---
+
+## 7. 全文索引状态与重试
+
+与产出物共用 `GET /api/ai/outputs/index-status`（进度轮询）和 `POST /api/ai/outputs/index-reconcile`（失败后手动对账重试），详见 [36-artifacts.md](./36-artifacts.md#51-全文索引状态与手动对账)。

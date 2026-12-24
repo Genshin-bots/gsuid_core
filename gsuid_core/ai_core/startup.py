@@ -459,3 +459,9 @@ async def drain_artifact_index_tasks_on_shutdown() -> None:
         await drain_pending_index_tasks()
     except Exception as e:  # noqa: BLE001
         logger.debug(t("log.ai.artifact_index_drain_fail", e=e))
+    try:
+        from gsuid_core.ai_core.planning.outputs_fts import shutdown_outputs_fts
+
+        await shutdown_outputs_fts()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(t("log.ai.outputs_fts_op_fail", e=e))

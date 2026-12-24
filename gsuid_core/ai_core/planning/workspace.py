@@ -506,6 +506,9 @@ async def register_workspace_artifacts(
         rows.append(art)
     if rows:
         await AIAgentArtifact.batch_insert_data(rows)
+        from .outputs_fts import snapshot_from_artifact, schedule_artifact_upsert
+
+        schedule_artifact_upsert([snapshot_from_artifact(item) for item in rows])
     return rows
 
 
@@ -629,6 +632,9 @@ async def put_artifact(
             expires_at=datetime.now() + timedelta(days=DEFAULT_TTL_DAYS),
         )
         await AIAgentArtifact.batch_insert_data([art])
+        from .outputs_fts import snapshot_from_artifact, schedule_artifact_upsert
+
+        schedule_artifact_upsert([snapshot_from_artifact(art)])
         await _remember_and_index_artifact(art, plan_ctx, payload="")
         return art
 
@@ -660,6 +666,9 @@ async def put_artifact(
         art.payload_path = str(target)
         art.size_bytes = target.stat().st_size
     await AIAgentArtifact.batch_insert_data([art])
+    from .outputs_fts import snapshot_from_artifact, schedule_artifact_upsert
+
+    schedule_artifact_upsert([snapshot_from_artifact(art, body_text_hint=payload)])
     await _remember_and_index_artifact(art, plan_ctx, payload=payload)
     return art
 

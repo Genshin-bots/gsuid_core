@@ -5,13 +5,14 @@ from __future__ import annotations
 import re
 import asyncio
 import weakref
-from typing import List, Mapping, Optional, Sequence
+from typing import List, Mapping, Optional, Sequence, TypedDict
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass
 
 from sqlmodel import Field, SQLModel, UniqueConstraint, col, select
-from sqlalchemy import Text, Column, or_, and_, func, not_
+from sqlalchemy import Text, Index, Column, or_, and_, func, not_
+from sqlalchemy.orm import defer
 from sqlalchemy.sql import ColumnElement
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,7 +29,7 @@ from gsuid_core.ai_core.rag.qmodels import (
     FieldCondition,
     SparseVectorParams,
 )
-from gsuid_core.utils.database.base_models import with_session, with_read_session
+from gsuid_core.utils.database.base_models import escape_like, with_session, _mapped_column, with_read_session
 
 # ── 1. SQL 真身（FileOS 表）──
 
@@ -64,6 +65,27 @@ class _ToolOutputCRUD:
             session.add_all(rows)
 
 
+class ToolOutputListItemDict(TypedDict):
+    id: str
+    tool_name: str
+    profile: str
+    summary: str
+    owner_user_id: str
+    scope_key: str
+    session_id: str
+    task_id: str
+    root_task_id: str
+    date_str: str
+    res_handle: str
+    size_bytes: int
+    has_inline: bool
+    has_payload_path: bool
+    payload_path: str
+    content_hash: str
+    created_at: Optional[str]
+    expires_at: Optional[str]
+
+
 class AIToolOutputRecord(_ToolOutputCRUD, SQLModel, table=True):
     """全量落盘：达标 ToolReturn / 子代理终态原文。"""
 
@@ -75,6 +97,8 @@ class AIToolOutputRecord(_ToolOutputCRUD, SQLModel, table=True):
             "tool_name",
             name="uq_tool_output_owner_scope_hash_tool",
         ),
+        Index("ix_aitooloutputrecord_created_id", "created_at", "id"),
+        Index("ix_aitooloutputrecord_tool_created", "tool_name", "created_at"),
     )
 
     id: str = Field(primary_key=True, max_length=64)
@@ -241,21 +265,19 @@ class AIToolOutputRecord(_ToolOutputCRUD, SQLModel, table=True):
         return len(rids), rids
 
     @classmethod
-    @with_read_session
-    async def list_admin(
+    def _build_admin_filters(
         cls,
-        session: AsyncSession,
         *,
         tool_name: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         scope_key: Optional[str] = None,
         session_id: Optional[str] = None,
+        root_task_id: Optional[str] = None,
         keyword: Optional[str] = None,
+        created_from: Optional[datetime] = None,
+        created_to: Optional[datetime] = None,
         include_expired: bool = False,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> tuple[List["AIToolOutputRecord"], int]:
-        """控制台列表：过滤 + 分页，返回 (rows, total)。"""
+    ) -> list[ColumnElement[bool]]:
         now = datetime.now()
         filters: list[ColumnElement[bool]] = []
         if tool_name:
@@ -266,28 +288,165 @@ class AIToolOutputRecord(_ToolOutputCRUD, SQLModel, table=True):
             filters.append(col(cls.scope_key) == scope_key)
         if session_id:
             filters.append(col(cls.session_id) == session_id)
-        if keyword:
-            like = f"%{keyword}%"
-            filters.append(
-                or_(
-                    col(cls.summary).like(like),
-                    col(cls.id).like(like),
-                    col(cls.tool_name).like(like),
-                    col(cls.session_id).like(like),
+        if root_task_id:
+            filters.append(col(cls.root_task_id) == root_task_id)
+        if created_from is not None:
+            filters.append(col(cls.created_at) >= created_from)
+        if created_to is not None:
+            filters.append(col(cls.created_at) <= created_to)
+        if keyword and keyword.strip():
+            for term in keyword.strip().split()[:6]:
+                like = f"%{escape_like(term)}%"
+                filters.append(
+                    or_(
+                        col(cls.summary).like(like, escape="\\"),
+                        col(cls.id).like(like, escape="\\"),
+                        col(cls.tool_name).like(like, escape="\\"),
+                        col(cls.session_id).like(like, escape="\\"),
+                        col(cls.root_task_id).like(like, escape="\\"),
+                    )
                 )
-            )
         if not include_expired:
             filters.append(or_(col(cls.expires_at).is_(None), col(cls.expires_at) >= now))
+        return filters
 
+    @classmethod
+    @with_read_session
+    async def list_admin(
+        cls,
+        session: AsyncSession,
+        *,
+        tool_name: Optional[str] = None,
+        owner_user_id: Optional[str] = None,
+        scope_key: Optional[str] = None,
+        session_id: Optional[str] = None,
+        root_task_id: Optional[str] = None,
+        keyword: Optional[str] = None,
+        created_from: Optional[datetime] = None,
+        created_to: Optional[datetime] = None,
+        include_expired: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[List["AIToolOutputRecord"], int]:
+        """控制台列表：过滤 + 分页，返回 (rows, total)。"""
+        filters = cls._build_admin_filters(
+            tool_name=tool_name,
+            owner_user_id=owner_user_id,
+            scope_key=scope_key,
+            session_id=session_id,
+            root_task_id=root_task_id,
+            keyword=keyword,
+            created_from=created_from,
+            created_to=created_to,
+            include_expired=include_expired,
+        )
         count_stmt = select(func.count()).select_from(cls)
         list_stmt = select(cls)
         for f in filters:
             count_stmt = count_stmt.where(f)
             list_stmt = list_stmt.where(f)
         total = int((await session.execute(count_stmt)).scalar_one() or 0)
-        list_stmt = list_stmt.order_by(col(cls.created_at).desc()).offset(max(0, offset)).limit(limit)
+        list_stmt = (
+            list_stmt.order_by(col(cls.created_at).desc(), col(cls.id).desc()).offset(max(0, offset)).limit(limit)
+        )
         result = await session.execute(list_stmt)
         return list(result.scalars().all()), total
+
+    def to_list_dict(self, *, has_inline: bool | None = None) -> ToolOutputListItemDict:
+        """单源 DTO 构造，供列表（defer 大字段）与详情接口复用。"""
+        inline_flag = bool(self.payload_inline) if has_inline is None else bool(has_inline)
+        return {
+            "id": self.id,
+            "tool_name": self.tool_name,
+            "profile": self.profile,
+            "summary": self.summary,
+            "owner_user_id": self.owner_user_id,
+            "scope_key": self.scope_key,
+            "session_id": self.session_id,
+            "task_id": self.task_id,
+            "root_task_id": self.root_task_id,
+            "date_str": self.date_str,
+            "res_handle": self.res_handle,
+            "size_bytes": int(self.size_bytes or 0),
+            "has_inline": inline_flag,
+            "has_payload_path": bool(self.payload_path),
+            "payload_path": self.payload_path or "",
+            "content_hash": self.content_hash or "",
+            "created_at": self.created_at.isoformat() if isinstance(self.created_at, datetime) else None,
+            "expires_at": self.expires_at.isoformat() if isinstance(self.expires_at, datetime) else None,
+        }
+
+    @classmethod
+    @with_read_session
+    async def list_admin_dicts(
+        cls,
+        session: AsyncSession,
+        *,
+        tool_name: Optional[str] = None,
+        owner_user_id: Optional[str] = None,
+        scope_key: Optional[str] = None,
+        session_id: Optional[str] = None,
+        root_task_id: Optional[str] = None,
+        keyword: Optional[str] = None,
+        created_from: Optional[datetime] = None,
+        created_to: Optional[datetime] = None,
+        include_expired: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[ToolOutputListItemDict], int]:
+        """跳过 payload_inline 大字段的控制台分页查询，降低万级扫描 I/O。"""
+        filters = cls._build_admin_filters(
+            tool_name=tool_name,
+            owner_user_id=owner_user_id,
+            scope_key=scope_key,
+            session_id=session_id,
+            root_task_id=root_task_id,
+            keyword=keyword,
+            created_from=created_from,
+            created_to=created_to,
+            include_expired=include_expired,
+        )
+        count_stmt = select(func.count()).select_from(cls)
+        has_inline_expr = and_(col(cls.payload_inline).is_not(None), col(cls.payload_inline) != "")
+        list_stmt = select(cls, has_inline_expr).options(defer(_mapped_column(cls, "payload_inline")))
+        for cond in filters:
+            count_stmt = count_stmt.where(cond)
+            list_stmt = list_stmt.where(cond)
+        total = int((await session.execute(count_stmt)).scalar_one() or 0)
+        if total == 0:
+            return [], 0
+        list_stmt = (
+            list_stmt.order_by(col(cls.created_at).desc(), col(cls.id).desc()).offset(max(0, offset)).limit(limit)
+        )
+        rows = (await session.execute(list_stmt)).all()
+        items: list[ToolOutputListItemDict] = [
+            rec.to_list_dict(has_inline=bool(has_inline)) for rec, has_inline in rows
+        ]
+        return items, total
+
+    @classmethod
+    @with_read_session
+    async def list_dicts_by_ids(
+        cls,
+        session: AsyncSession,
+        doc_ids: Sequence[str],
+    ) -> list[ToolOutputListItemDict]:
+        """按给定主键顺序批量回读工具落盘列表字典（不读 payload_inline）。"""
+        ids = [d for d in doc_ids if d]
+        if not ids:
+            return []
+        has_inline_expr = and_(col(cls.payload_inline).is_not(None), col(cls.payload_inline) != "")
+        stmt = (
+            select(cls, has_inline_expr)
+            .options(defer(_mapped_column(cls, "payload_inline")))
+            .where(col(cls.id).in_(ids))
+        )
+        rows = (await session.execute(stmt)).all()
+        by_id: dict[str, ToolOutputListItemDict] = {}
+        for rec, has_inline in rows:
+            item = rec.to_list_dict(has_inline=bool(has_inline))
+            by_id[item["id"]] = item
+        return [by_id[doc_id] for doc_id in ids if doc_id in by_id]
 
     @classmethod
     @with_read_session

@@ -175,6 +175,7 @@
 | `resolver.py` / `handle_resolver.py` | 工件 ID（`res_xxx`）解析与 RM 资源桥接。 |
 | `context.py` | 每轮注入「正在推进的事项」摘要（**脱敏**：不注入 agent_profile，附对外人话提示）。 |
 | `tool_output_store.py` | FileOS + Artifact 统一层：SQL 真身、句柄卡与分页读协议、Qdrant dense+sparse 混合索引。 |
+| `outputs_fts.py` | 产出物与工具落盘独立 SQLite FTS5 侧库（`data/ai_core/outputs_fts.db`）：无正文副本全文检索、后台双向对账、二进制魔数拦截与活库热备登记。 |
 | `tool_output_helper.py` / `tool_output_tools.py` | FileOS 落盘脱敏折叠与 agent 检索 / `read_handle` 工具。 |
 | `startup.py` | 启动期把数据库里 `armed` 的周期模板重新挂回 APScheduler。 |
 

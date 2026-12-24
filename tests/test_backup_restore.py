@@ -414,3 +414,61 @@ def test_plugin_sqlite_live_backup_restore_and_hint(
         assert hints.hint_for("sample_plugin/sample.db") is None
         hints._HINTS.clear()
         hints._HINTS.update(saved_hints)
+
+    # 6) 独立 FTS 侧库通过 register_live_sqlite_path 纳入活库热备快照与延迟还原
+    from gsuid_core.utils.database.bind import register_live_sqlite_path, unregister_live_sqlite_path
+    from gsuid_core.ai_core.planning.outputs_fts import OutputsFtsStore, build_artifact_entry
+
+    fts_dir = data / "ai_core"
+    fts_path = fts_dir / "outputs_fts.db"
+    fts_store = OutputsFtsStore(fts_path)
+    register_live_sqlite_path("test_outputs_fts", fts_path)
+    try:
+        fts_store.upsert_batch(
+            [
+                build_artifact_entry(
+                    doc_id="res_backup_001",
+                    root_task_id="root_backup_1",
+                    task_id="task_backup_1",
+                    from_profile="report_agent",
+                    artifact_kind="report",
+                    mime="text/markdown",
+                    summary="测试备份快照摘要",
+                    payload_inline="测试正文关键词 alpha99",
+                    payload_path="",
+                    size_bytes=32,
+                    created_at=datetime(2026, 12, 24, 10, 0, 0),
+                    expires_at=None,
+                )
+            ]
+        )
+        assert base_models.is_live_sqlite(fts_path) is True
+        assert base_models.is_live_sqlite_sidecar(fts_dir / "outputs_fts.db-wal") is True
+        assert backup_core.copy_and_rebase_paths([fts_dir], file_id="FTS") == 0
+        fts_zip = backup / f"FTS-{_today()}.zip"
+        with zipfile.ZipFile(fts_zip) as zf:
+            names = zf.namelist()
+            assert "ai_core/outputs_fts.db" in names
+            assert "ai_core/outputs_fts.db-wal" not in names
+            assert "ai_core/outputs_fts.db-shm" not in names
+            snap_bytes = zf.read("ai_core/outputs_fts.db")
+
+        # 活库状态下还原写入 .restore-pending；关库后 apply_pending_db_restore 原子换回
+        fts_store.delete_docs("artifact", ["res_backup_001"])
+        restore_fts_zip = _make_zip(backup / "restore_fts.zip", {"ai_core/outputs_fts.db": snap_bytes})
+        preview_fts = restore.preview_restore(restore_fts_zip)
+        assert preview_fts["pending_db"] is True
+        res_fts = restore.apply_restore(restore_fts_zip, "overwrite", preview_fts["digest"])
+        assert res_fts["pending_db"] is True
+        assert (fts_dir / "outputs_fts.db.restore-pending").is_file()
+        fts_store.close()
+        base_models.apply_pending_db_restore(fts_path, archive_tag="test_outputs_fts")
+        reopened = OutputsFtsStore(fts_path)
+        try:
+            hit = reopened.search(kind="artifact", keyword="alpha99", include_body=True)
+            assert hit is not None and hit["doc_ids"] == ["res_backup_001"]
+        finally:
+            reopened.close()
+    finally:
+        fts_store.close()
+        unregister_live_sqlite_path("test_outputs_fts")

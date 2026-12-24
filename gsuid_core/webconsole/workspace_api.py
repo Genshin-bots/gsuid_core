@@ -174,6 +174,9 @@ async def submit_workspace_patch(
         expires_at=datetime.now() + timedelta(days=DEFAULT_TTL_DAYS),
     )
     await AIAgentArtifact.batch_insert_data([art])
+    from gsuid_core.ai_core.planning.outputs_fts import snapshot_from_artifact, schedule_artifact_upsert
+
+    schedule_artifact_upsert([snapshot_from_artifact(art)])
     await AIAgentTaskLog.add_log(
         task_id,
         "decision",

@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import asyncio
+from typing import Any, Dict, List, Optional, Annotated
 from pathlib import Path
 
 from fastapi import Body, Query, Depends
@@ -18,6 +19,13 @@ from gsuid_core.utils.path_safety import PathEscapeError, ensure_under_any
 from gsuid_core.webconsole.app_app import app
 from gsuid_core.webconsole.web_api import require_auth
 from gsuid_core.ai_core.planning.workspace import ARTIFACT_ROOT
+from gsuid_core.ai_core.planning.outputs_fts import (
+    sync_delete_docs,
+    search_outputs_fts,
+    parse_created_bound,
+    get_outputs_fts_store,
+    extract_match_snippets,
+)
 from gsuid_core.ai_core.planning.tool_output_store import (
     AIToolOutputRecord,
     load_payload_text,
@@ -27,29 +35,6 @@ from gsuid_core.ai_core.planning.tool_output_store import (
 from ._api_tags import TOOL_OUTPUTS
 
 
-def _record_dict(rec: AIToolOutputRecord) -> Dict[str, Any]:
-    return {
-        "id": rec.id,
-        "tool_name": rec.tool_name,
-        "profile": rec.profile,
-        "summary": rec.summary,
-        "owner_user_id": rec.owner_user_id,
-        "scope_key": rec.scope_key,
-        "session_id": rec.session_id,
-        "task_id": rec.task_id,
-        "root_task_id": rec.root_task_id,
-        "date_str": rec.date_str,
-        "res_handle": rec.res_handle,
-        "size_bytes": rec.size_bytes,
-        "has_inline": bool(rec.payload_inline),
-        "has_payload_path": bool(rec.payload_path),
-        "payload_path": rec.payload_path or "",
-        "content_hash": rec.content_hash or "",
-        "created_at": rec.created_at.isoformat() if rec.created_at else None,
-        "expires_at": rec.expires_at.isoformat() if rec.expires_at else None,
-    }
-
-
 class BatchDeleteBody(BaseModel):
     ids: List[str] = Field(default_factory=list, description="FileOS 记录 id 列表（to_/sa_…）")
 
@@ -57,35 +42,88 @@ class BatchDeleteBody(BaseModel):
 @app.get("/api/ai/tool-outputs", summary="列表（筛选+分页）", tags=TOOL_OUTPUTS)
 async def list_tool_outputs(
     _: Dict[str, Any] = Depends(require_auth),
-    tool_name: Optional[str] = Query(None),
-    owner_user_id: Optional[str] = Query(None),
-    scope_key: Optional[str] = Query(None),
-    session_id: Optional[str] = Query(None),
-    keyword: Optional[str] = Query(None, description="匹配 summary / id / tool_name / session_id"),
-    include_expired: bool = Query(False),
-    limit: int = Query(50, ge=1, le=500),
-    offset: int = Query(0, ge=0),
+    tool_name: Annotated[Optional[str], Query()] = None,
+    owner_user_id: Annotated[Optional[str], Query()] = None,
+    scope_key: Annotated[Optional[str], Query()] = None,
+    session_id: Annotated[Optional[str], Query()] = None,
+    root_task_id: Annotated[Optional[str], Query()] = None,
+    keyword: Annotated[
+        Optional[str], Query(description="匹配 summary / id / tool_name / session_id / root_task_id")
+    ] = None,
+    search_body: Annotated[bool, Query(description="同时检索落盘正文全文（FTS5）")] = False,
+    created_from: Annotated[Optional[str], Query(description="生成起始日期或时间（YYYY-MM-DD 或 ISO）")] = None,
+    created_to: Annotated[Optional[str], Query(description="生成截止日期或时间（YYYY-MM-DD 或 ISO）")] = None,
+    include_expired: Annotated[bool, Query()] = False,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> Dict[str, Any]:
-    rows, total = await AIToolOutputRecord.list_admin(
-        tool_name=tool_name,
-        owner_user_id=owner_user_id,
-        scope_key=scope_key,
-        session_id=session_id,
-        keyword=keyword,
-        include_expired=include_expired,
-        limit=limit,
-        offset=offset,
-    )
+    eff_tool = (tool_name or "").strip() or None
+    eff_owner = (owner_user_id or "").strip() or None
+    eff_scope = (scope_key or "").strip() or None
+    eff_session = (session_id or "").strip() or None
+    eff_root = (root_task_id or "").strip() or None
+    eff_kw = (keyword or "").strip() or None
+    dt_from = parse_created_bound(created_from, end_of_day=False)
+    dt_to = parse_created_bound(created_to, end_of_day=True)
+
+    fts_store = get_outputs_fts_store()
+    index_status = fts_store.status()
+    search_engine = "sql"
+
+    # 仅「搜正文」走 FTS5，避免默认元字段检索丢失精确子串与 %/_ 字面量语义
+    use_fts = bool(eff_kw) and search_body and index_status["ready"]
+    items = []
+    total = 0
+    fts_done = False
+    if use_fts and eff_kw is not None:
+        fts_res = await search_outputs_fts(
+            kind="tool_output",
+            keyword=eff_kw,
+            include_body=search_body,
+            root_task_id=eff_root,
+            source_name=eff_tool,
+            owner_user_id=eff_owner,
+            scope_key=eff_scope,
+            session_id=eff_session,
+            created_from=dt_from,
+            created_to=dt_to,
+            include_expired=include_expired,
+            limit=limit,
+            offset=offset,
+        )
+        if fts_res is not None:
+            items = await AIToolOutputRecord.list_dicts_by_ids(fts_res["doc_ids"])
+            total = fts_res["total"]
+            search_engine = "fts"
+            fts_done = True
+
+    if not fts_done:
+        items, total = await AIToolOutputRecord.list_admin_dicts(
+            tool_name=eff_tool,
+            owner_user_id=eff_owner,
+            scope_key=eff_scope,
+            session_id=eff_session,
+            root_task_id=eff_root,
+            keyword=eff_kw,
+            created_from=dt_from,
+            created_to=dt_to,
+            include_expired=include_expired,
+            limit=limit,
+            offset=offset,
+        )
+
     return {
         "status": 0,
         "msg": "ok",
         "data": {
-            "items": [_record_dict(r) for r in rows],
-            "count": len(rows),
+            "items": items,
+            "count": len(items),
             "total": total,
             "limit": limit,
             "offset": offset,
-            "has_more": offset + len(rows) < total,
+            "has_more": offset + len(items) < total,
+            "search_engine": search_engine,
+            "index_status": index_status,
         },
     }
 
@@ -102,7 +140,8 @@ async def list_tool_output_tool_names(
 async def get_tool_output_detail(
     record_id: str,
     _: Dict[str, Any] = Depends(require_auth),
-    preview_chars: int = Query(12000, ge=500, le=100000),
+    preview_chars: Annotated[int, Query(ge=500, le=100000)] = 12000,
+    keyword: Annotated[Optional[str], Query(description="可选检索关键词，用于返回正文命中片段")] = None,
 ) -> Dict[str, Any]:
     rec = await AIToolOutputRecord.get_by_id(record_id)
     if rec is None:
@@ -111,23 +150,26 @@ async def get_tool_output_detail(
             "msg": t("msg.webconsole.tool_output.not_found", record_id=record_id),
             "data": None,
         }
-    detail = _record_dict(rec)
+    detail: Dict[str, Any] = dict(rec.to_list_dict())
     payload_path = rec.payload_path or ""
     if payload_path:
         try:
             payload_path = str(ensure_under_any(Path(payload_path), (ARTIFACT_ROOT,)))
         except PathEscapeError:
             payload_path = ""
-    body, err = load_payload_text(
+    body, err = await asyncio.to_thread(
+        load_payload_text,
         payload_inline=rec.payload_inline,
         payload_path=payload_path,
     )
     if err:
         body = ""
     preview = body[:preview_chars] if body else None
+    kw = (keyword or "").strip()
     detail["payload_preview"] = preview
     detail["payload_truncated"] = bool(body and len(body) > preview_chars)
     detail["payload_full_chars"] = len(body) if body else 0
+    detail["match_snippets"] = extract_match_snippets(body, kw) if kw else []
     return {"status": 0, "msg": "ok", "data": detail}
 
 
@@ -189,6 +231,7 @@ async def delete_tool_output(
             "data": None,
         }
     await delete_tool_output_index(rids)
+    await sync_delete_docs("tool_output", rids)
     return {"status": 0, "msg": "ok", "data": {"id": record_id, "deleted": n}}
 
 
@@ -214,6 +257,7 @@ async def batch_delete_tool_outputs(
     n, rids = await AIToolOutputRecord.delete_by_ids(ids)
     if rids:
         await delete_tool_output_index(rids)
+        await sync_delete_docs("tool_output", rids)
     return {
         "status": 0,
         "msg": "ok",

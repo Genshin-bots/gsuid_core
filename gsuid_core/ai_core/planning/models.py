@@ -16,19 +16,19 @@ UUID 主键，不复用 BaseIDModel 的自增 int 主键，因此通过下方 ``
 import uuid
 import asyncio
 from enum import StrEnum
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, TypedDict
 from pathlib import Path
 from datetime import datetime
 
 from sqlmodel import Field, SQLModel, col, select, update
-from sqlalchemy import Text, Column, or_, func
-from sqlalchemy.engine import CursorResult
+from sqlalchemy import Text, Index, Column, or_, and_, func
+from sqlalchemy.orm import defer
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.dialects.postgresql import JSON
 
 from gsuid_core.i18n import t
-from gsuid_core.utils.database.base_models import with_session, with_read_session
+from gsuid_core.utils.database.base_models import escape_like, with_session, _mapped_column, with_read_session
 
 
 class TaskStatus(StrEnum):
@@ -528,6 +528,23 @@ class AIAgentTaskLog(_PlanCRUD, SQLModel, table=True):
 ARTIFACT_KINDS = ("output", "workspace_file", "log", "report", "patch", "draft")
 
 
+class ArtifactListItemDict(TypedDict):
+    id: str
+    root_task_id: str
+    task_id: str
+    parent_task_id: Optional[str]
+    from_profile: str
+    artifact_kind: str
+    mime: str
+    summary: str
+    size_bytes: int
+    has_inline: bool
+    has_payload_path: bool
+    payload_path: str
+    created_at: Optional[str]
+    expires_at: Optional[str]
+
+
 class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
     """Kanban 任务节点产出登记表（表名 aiagentartifact）。
 
@@ -539,6 +556,12 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
     scope）且/或当前任务 goal、``input_artifact_ids`` 显式引用该 ``res_``——
     防止泄漏给其它用户，同时允许 ``create_subagent`` 叶子根之间的调研→渲染接力。
     """
+
+    __table_args__ = (
+        Index("ix_aiagentartifact_created_id", "created_at", "id"),
+        Index("ix_aiagentartifact_from_created", "from_profile", "created_at"),
+        Index("ix_aiagentartifact_kind_created", "artifact_kind", "created_at"),
+    )
 
     id: str = Field(
         default_factory=lambda: f"res_{uuid.uuid4().hex[:12]}",
@@ -597,22 +620,74 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
 
     @classmethod
     @with_session
-    async def demote_prior_image_outputs(cls, session: AsyncSession, task_id: str, keep_id: str) -> int:
+    async def _demote_prior_image_outputs_tx(cls, session: AsyncSession, task_id: str, keep_id: str) -> list[str]:
+        match_stmt = select(col(cls.id)).where(
+            col(cls.task_id) == task_id,
+            col(cls.id) != keep_id,
+            col(cls.artifact_kind) == "output",
+            col(cls.mime).like("image/%"),
+        )
+        matched_ids = [str(row[0]) for row in (await session.execute(match_stmt)).all() if row[0]]
+        if not matched_ids:
+            return []
+        stmt = update(cls).where(col(cls.id).in_(matched_ids)).values(artifact_kind="draft")
+        await session.execute(stmt)
+        return matched_ids
+
+    @classmethod
+    async def demote_prior_image_outputs(cls, task_id: str, keep_id: str) -> int:
         """同任务重渲出图时，把先前 output 图片降级为 draft（保留落盘供复核，不参与交付）。"""
         if not task_id or not keep_id:
             return 0
-        stmt = (
-            update(cls)
-            .where(
-                col(cls.task_id) == task_id,
-                col(cls.id) != keep_id,
-                col(cls.artifact_kind) == "output",
-                col(cls.mime).like("image/%"),
-            )
-            .values(artifact_kind="draft")
-        )
-        result = await session.execute(stmt)
-        return result.rowcount if isinstance(result, CursorResult) else 0
+        matched_ids = await cls._demote_prior_image_outputs_tx(task_id, keep_id)
+        if matched_ids:
+            from gsuid_core.ai_core.planning.outputs_fts import sync_refresh_artifact_ids
+
+            await sync_refresh_artifact_ids(matched_ids)
+        return len(matched_ids)
+
+    @classmethod
+    def _build_list_filters(
+        cls,
+        *,
+        task_id: str | None = None,
+        root_task_id: str | None = None,
+        from_profile: str | None = None,
+        artifact_kind: str | None = None,
+        keyword: str | None = None,
+        created_from: datetime | None = None,
+        created_to: datetime | None = None,
+        include_expired: bool = False,
+    ) -> list[ColumnElement[bool]]:
+        now = datetime.now()
+        filters: list[ColumnElement[bool]] = []
+        if task_id:
+            filters.append(col(cls.task_id) == task_id)
+        elif root_task_id:
+            filters.append(col(cls.root_task_id) == root_task_id)
+        if from_profile:
+            filters.append(col(cls.from_profile) == from_profile)
+        if artifact_kind:
+            filters.append(col(cls.artifact_kind) == artifact_kind)
+        if created_from is not None:
+            filters.append(col(cls.created_at) >= created_from)
+        if created_to is not None:
+            filters.append(col(cls.created_at) <= created_to)
+        if keyword and keyword.strip():
+            for term in keyword.strip().split()[:6]:
+                like = f"%{escape_like(term)}%"
+                filters.append(
+                    or_(
+                        col(cls.summary).like(like, escape="\\"),
+                        col(cls.id).like(like, escape="\\"),
+                        col(cls.root_task_id).like(like, escape="\\"),
+                        col(cls.task_id).like(like, escape="\\"),
+                        col(cls.from_profile).like(like, escape="\\"),
+                    )
+                )
+        if not include_expired:
+            filters.append(or_(col(cls.expires_at).is_(None), col(cls.expires_at) >= now))
+        return filters
 
     @classmethod
     @with_read_session
@@ -623,23 +698,25 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
         task_id: str | None = None,
         root_task_id: str | None = None,
         from_profile: str | None = None,
+        artifact_kind: str | None = None,
+        keyword: str | None = None,
+        created_from: datetime | None = None,
+        created_to: datetime | None = None,
         include_expired: bool = False,
         limit: int = 500,
         offset: int = 0,
     ) -> tuple[list["AIAgentArtifact"], int]:
         """控制台列表。按 created_at 倒序分页，返回 (本页, 匹配总数)。"""
-        # 过期条件放进 SQL。先截断再丢行会让页长和 total 对不上。
-        now = datetime.now()
-        filters: list[ColumnElement[bool]] = []
-        if task_id:
-            filters.append(col(cls.task_id) == task_id)
-        elif root_task_id:
-            filters.append(col(cls.root_task_id) == root_task_id)
-        if from_profile:
-            filters.append(col(cls.from_profile) == from_profile)
-        if not include_expired:
-            filters.append(or_(col(cls.expires_at).is_(None), col(cls.expires_at) >= now))
-
+        filters = cls._build_list_filters(
+            task_id=task_id,
+            root_task_id=root_task_id,
+            from_profile=from_profile,
+            artifact_kind=artifact_kind,
+            keyword=keyword,
+            created_from=created_from,
+            created_to=created_to,
+            include_expired=include_expired,
+        )
         count_stmt = select(func.count()).select_from(cls)
         list_stmt = select(cls)
         for cond in filters:
@@ -651,6 +728,114 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
         )
         result = await session.execute(list_stmt)
         return list(result.scalars().all()), total
+
+    def to_list_dict(self, *, has_inline: bool | None = None) -> ArtifactListItemDict:
+        """单源 DTO 构造，供列表（defer 大字段）与详情接口复用。"""
+        inline_flag = bool(self.payload_inline) if has_inline is None else bool(has_inline)
+        return {
+            "id": self.id,
+            "root_task_id": self.root_task_id,
+            "task_id": self.task_id,
+            "parent_task_id": self.parent_task_id,
+            "from_profile": self.from_profile,
+            "artifact_kind": self.artifact_kind,
+            "mime": self.mime,
+            "summary": self.summary,
+            "size_bytes": int(self.size_bytes or 0),
+            "has_inline": inline_flag,
+            "has_payload_path": bool(self.payload_path),
+            "payload_path": self.payload_path or "",
+            "created_at": self.created_at.isoformat() if isinstance(self.created_at, datetime) else None,
+            "expires_at": self.expires_at.isoformat() if isinstance(self.expires_at, datetime) else None,
+        }
+
+    @classmethod
+    @with_read_session
+    async def list_page_dicts(
+        cls,
+        session: AsyncSession,
+        *,
+        task_id: str | None = None,
+        root_task_id: str | None = None,
+        from_profile: str | None = None,
+        artifact_kind: str | None = None,
+        keyword: str | None = None,
+        created_from: datetime | None = None,
+        created_to: datetime | None = None,
+        include_expired: bool = False,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> tuple[list[ArtifactListItemDict], int]:
+        """跳过 payload_inline 大字段的列表分页查询，降低万级扫描 I/O。"""
+        filters = cls._build_list_filters(
+            task_id=task_id,
+            root_task_id=root_task_id,
+            from_profile=from_profile,
+            artifact_kind=artifact_kind,
+            keyword=keyword,
+            created_from=created_from,
+            created_to=created_to,
+            include_expired=include_expired,
+        )
+        count_stmt = select(func.count()).select_from(cls)
+        has_inline_expr = and_(col(cls.payload_inline).is_not(None), col(cls.payload_inline) != "")
+        list_stmt = select(cls, has_inline_expr).options(defer(_mapped_column(cls, "payload_inline")))
+        for cond in filters:
+            count_stmt = count_stmt.where(cond)
+            list_stmt = list_stmt.where(cond)
+        total = int((await session.execute(count_stmt)).scalar_one() or 0)
+        if total == 0:
+            return [], 0
+        list_stmt = (
+            list_stmt.order_by(col(cls.created_at).desc(), col(cls.id).desc()).offset(max(0, offset)).limit(limit)
+        )
+        rows = (await session.execute(list_stmt)).all()
+        items: list[ArtifactListItemDict] = [art.to_list_dict(has_inline=bool(has_inline)) for art, has_inline in rows]
+        return items, total
+
+    @classmethod
+    @with_read_session
+    async def list_dicts_by_ids(
+        cls,
+        session: AsyncSession,
+        doc_ids: Sequence[str],
+    ) -> list[ArtifactListItemDict]:
+        """按给定主键顺序批量回读列表字典（不读 payload_inline 大字段）。"""
+        ids = [d for d in doc_ids if d]
+        if not ids:
+            return []
+        has_inline_expr = and_(col(cls.payload_inline).is_not(None), col(cls.payload_inline) != "")
+        stmt = (
+            select(cls, has_inline_expr)
+            .options(defer(_mapped_column(cls, "payload_inline")))
+            .where(col(cls.id).in_(ids))
+        )
+        rows = (await session.execute(stmt)).all()
+        by_id: dict[str, ArtifactListItemDict] = {}
+        for art, has_inline in rows:
+            item = art.to_list_dict(has_inline=bool(has_inline))
+            by_id[item["id"]] = item
+        return [by_id[doc_id] for doc_id in ids if doc_id in by_id]
+
+    @classmethod
+    @with_read_session
+    async def list_artifact_kinds(
+        cls,
+        session: AsyncSession,
+        *,
+        include_expired: bool = False,
+    ) -> List[str]:
+        """返回出现过的 artifact_kind（含内置顺序优先），供控制台类型筛选。"""
+        now = datetime.now()
+        stmt = select(col(cls.artifact_kind)).where(col(cls.artifact_kind) != "")
+        if not include_expired:
+            stmt = stmt.where(or_(col(cls.expires_at).is_(None), col(cls.expires_at) >= now))
+        stmt = stmt.distinct()
+        rows = await session.execute(stmt)
+        found = {str(r[0]) for r in rows.all() if r[0]}
+        ordered = [k for k in ARTIFACT_KINDS if k in found]
+        extras = sorted(k for k in found if k not in ARTIFACT_KINDS)
+        return ordered + extras
 
     @classmethod
     @with_read_session
@@ -719,9 +904,34 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
 
     @classmethod
     @with_session
-    async def delete_expired(
+    async def _delete_expired_tx(
         cls,
         session: AsyncSession,
+        now: Optional[datetime] = None,
+    ) -> list[str]:
+        cut = now or datetime.now()
+        stmt = select(cls).where(col(cls.expires_at).is_not(None)).where(col(cls.expires_at) < cut)
+        result = await session.execute(stmt)
+        expired = list(result.scalars().all())
+        if not expired:
+            return []
+
+        seen_paths: set[str] = set()
+        for art in expired:
+            if not art.payload_path or art.payload_path in seen_paths:
+                continue
+            seen_paths.add(art.payload_path)
+            await asyncio.to_thread(_purge_artifact_payload, art.payload_path)
+
+        from sqlmodel import delete as sql_delete
+
+        del_stmt = sql_delete(cls).where(col(cls.expires_at).is_not(None)).where(col(cls.expires_at) < cut)
+        await session.execute(del_stmt)
+        return [art.id for art in expired]
+
+    @classmethod
+    async def delete_expired(
+        cls,
         now: Optional[datetime] = None,
     ) -> int:
         """删除所有已过期（``expires_at < now``）的 artifact 行 + 它们的落盘文件。
@@ -733,30 +943,12 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
         Returns:
             实际删除的 artifact 行数（不含静默忽略的落盘清理错误）。
         """
-        cut = now or datetime.now()
-        stmt = select(cls).where(col(cls.expires_at).is_not(None)).where(col(cls.expires_at) < cut)
-        result = await session.execute(stmt)
-        expired = list(result.scalars().all())
-        if not expired:
+        deleted_ids = await cls._delete_expired_tx(now=now)
+        if not deleted_ids:
             return 0
-
-        # 先清理落盘 payload；删失败时记日志但不阻塞行删除——arifact 在 webconsole
-        # 上看到行被删了但磁盘还留着，比"DB 删一半"风险更可控。
         from gsuid_core.logger import logger as _logger
+        from gsuid_core.ai_core.planning.outputs_fts import sync_delete_docs
 
-        seen_paths: set = set()
-        for art in expired:
-            if not art.payload_path:
-                continue
-            if art.payload_path in seen_paths:
-                continue
-            seen_paths.add(art.payload_path)
-            await asyncio.to_thread(_purge_artifact_payload, art.payload_path)
-
-        # 批量 DELETE
-        from sqlmodel import delete as sql_delete
-
-        del_stmt = sql_delete(cls).where(col(cls.expires_at).is_not(None)).where(col(cls.expires_at) < cut)
-        await session.execute(del_stmt)
-        _logger.info(t("log.ai.kanban_artifact_ttl_cleanup_delete", p0=len(expired)))
-        return len(expired)
+        await sync_delete_docs("artifact", deleted_ids)
+        _logger.info(t("log.ai.kanban_artifact_ttl_cleanup_delete", p0=len(deleted_ids)))
+        return len(deleted_ids)

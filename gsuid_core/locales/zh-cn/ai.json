@@ -675,5 +675,8 @@
   "log.ai.peer_bot_dyadic_cooldown": "[PeerBot] 群 {group_id} 与 {user_id} 连续二人乒乓 {exchanges} 轮，非 @ 唤醒进入 5 分钟冷却",
   "log.ai.websearch_tavily_search_query": "[WebSearch][Tavily] 搜索: {query}, 返回 {p0} 条结果",
   "log.ai.timedisplay_invalid_timezone": "[TimeDisplay] 显示时区 {name} 无效，已回落到 {fallback}",
-  "log.ai.hybrid_collection_backfill_done": "[Planning] 集合 {collection} 已按 SQL 真值回填 {count} 条向量"
+  "log.ai.hybrid_collection_backfill_done": "[Planning] 集合 {collection} 已按 SQL 真值回填 {count} 条向量",
+  "log.ai.outputs_fts_reconcile_done": "[OutputsFTS] 全文索引对账完成：新增/更新 {upserted} 条，清理孤儿 {pruned} 条（产物 {artifacts} / 工具落盘 {tool_outputs}）",
+  "log.ai.outputs_fts_reconcile_fail": "[OutputsFTS] 后台全文索引对账失败: {e}",
+  "log.ai.outputs_fts_op_fail": "[OutputsFTS] 全文索引同步失败: {e}"
 }

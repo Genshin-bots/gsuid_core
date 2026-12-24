@@ -624,6 +624,9 @@ async def _write_record(
         if existing2 is not None:
             return _card_for_record(existing2, long_structured=long_structured)
         raise
+    from gsuid_core.ai_core.planning.outputs_fts import snapshot_from_tool_output, schedule_tool_output_upsert
+
+    schedule_tool_output_upsert([snapshot_from_tool_output(rec, body_text_hint=clean)])
     asyncio.create_task(
         _index_chunks_safe(rid, clean, scope_key, cog_scope_key, owner_user_id, tool_name or profile, date_str)
     )

@@ -39,6 +39,10 @@ GET /api/ai/artifacts?scope=all&from_profile=stock_agent&limit=50&offset=0
 - `root_task_id`：该任务树下的产出物。
 - `scope=all`：全部产出物。网页 `/ai-artifacts` 用这个。
 - `from_profile`：按产出代理（From）过滤，可与上述任一分支叠加。留空表示不限。
+- `artifact_kind`：按产出类型（`output` / `workspace_file` / `log` / `report` / `patch` / `draft`）过滤。
+- `keyword`：关键词搜索。默认（`search_body=false`）走 SQL `LIKE`（转义 `%`/`_`，支持精确子串匹配 `summary` / `id` / `root_task_id` / `task_id` / `from_profile`）。
+- `search_body`：默认 `false`。设为 `true` 且独立 FTS5 索引（`data/ai_core/outputs_fts.db`）就绪时，走全文索引检索元数据与文本正文（自动跳过图片/二进制）；索引未就绪时自动回退 SQL。
+- `created_from` / `created_to`：按生成时间过滤（支持 `YYYY-MM-DD` 或 ISO 时间串，`created_to` 仅日期时包含当日结束）。
 
 分页参数：
 
@@ -54,6 +58,16 @@ GET /api/ai/artifacts?scope=all&from_profile=stock_agent&limit=50&offset=0
     "limit": 50,
     "offset": 0,
     "has_more": true,
+    "search_engine": "sql",
+    "index_status": {
+      "ready": true,
+      "indexing": false,
+      "failed": false,
+      "indexed_artifacts": 120,
+      "indexed_tool_outputs": 80,
+      "total_artifacts": 120,
+      "total_tool_outputs": 80
+    },
     "items": [
       {
         "id": "res_a1b2c3d4e5f6",
@@ -79,7 +93,7 @@ GET /api/ai/artifacts?scope=all&from_profile=stock_agent&limit=50&offset=0
 ### 1.1 From 去重列表
 
 `GET /api/ai/artifacts/from-profiles?include_expired=false` 返回当前出现过的
-`from_profile` 与条数（按条数倒序），供网页 `/ai-artifacts` 的 From 下拉补全：
+`from_profile` 与条数（按条数倒序），以及 `artifact_kinds` 类型候选列表，供网页 `/ai-artifacts` 下拉补全：
 
 ```jsonc
 {
@@ -88,7 +102,8 @@ GET /api/ai/artifacts?scope=all&from_profile=stock_agent&limit=50&offset=0
     "items": [
       { "from_profile": "stock_agent", "count": 42 },
       { "from_profile": "research_agent", "count": 7 }
-    ]
+    ],
+    "artifact_kinds": ["output", "report"]
   }
 }
 ```
@@ -98,10 +113,10 @@ GET /api/ai/artifacts?scope=all&from_profile=stock_agent&limit=50&offset=0
 ## 2. 详情 + 预览
 
 ```
-GET /api/ai/artifacts/{res_id}
+GET /api/ai/artifacts/{res_id}?keyword=...
 ```
 
-返回元数据 + `payload_preview`（inline 整段；或落盘前 8000 字预览）：
+返回元数据 + `payload_preview`（inline 整段；或落盘前 8000 字预览）+ `payload_kind`（`text` / `image` / `binary`，图片与二进制不产出文本预览）+ `match_snippets`（传 `keyword` 时的正文命中片段，最多 5 段）：
 
 ```jsonc
 {
@@ -152,8 +167,14 @@ DELETE /api/ai/artifacts/{res_id}
 POST /api/ai/artifacts/{res_id}/extend-ttl?days=30
 ```
 
-把 `expires_at` 重设为"now + days"。当前框架**没有自动清理任务**——TTL 字段
-预留给未来的周期清理（设计稿 §5.2）。
+把 `expires_at` 重设为"now + days"。每日 04:00 由定时任务自动清理过期行、落盘文件与 FTS5 侧库索引。
+
+---
+
+## 5.1 全文索引状态与手动对账
+
+- `GET /api/ai/outputs/index-status`（`require_auth`）：纯内存读取 `index_status`（`ready` / `indexing` / `failed` / 已索引与总数），供控制台低开销轮询进度，不触发 SQL 查询。
+- `POST /api/ai/outputs/index-reconcile`（`require_admin`）：后台异步启动 FTS5 双向对账，供启动对账失败后重试；接口在返回前同步置 `indexing: true`、`failed: false`，便于前端立即进入轮询态。
 
 ---
 

@@ -1,4 +1,5 @@
 import time
+import asyncio
 import importlib
 from shutil import move
 from typing import List
@@ -241,6 +242,17 @@ exec_list = [
     "ALTER TABLE aimemthread ADD COLUMN episode_count INTEGER DEFAULT 0;",
     "CREATE INDEX IF NOT EXISTS ix_mem_thread_scope_status_last ON aimemthread (scope_key, status, last_at);",
     "CREATE INDEX ix_mem_thread_scope_status_last ON aimemthread (scope_key, status, last_at);",
+    # 产出物与工具落盘按生成时间倒序分页与来源/类型筛选复合索引（双语句兼容 SQLite/PG 与 MySQL）
+    "CREATE INDEX IF NOT EXISTS ix_aiagentartifact_created_id ON aiagentartifact (created_at, id);",
+    "CREATE INDEX ix_aiagentartifact_created_id ON aiagentartifact (created_at, id);",
+    "CREATE INDEX IF NOT EXISTS ix_aiagentartifact_from_created ON aiagentartifact (from_profile, created_at);",
+    "CREATE INDEX ix_aiagentartifact_from_created ON aiagentartifact (from_profile, created_at);",
+    "CREATE INDEX IF NOT EXISTS ix_aiagentartifact_kind_created ON aiagentartifact (artifact_kind, created_at);",
+    "CREATE INDEX ix_aiagentartifact_kind_created ON aiagentartifact (artifact_kind, created_at);",
+    "CREATE INDEX IF NOT EXISTS ix_aitooloutputrecord_created_id ON aitooloutputrecord (created_at, id);",
+    "CREATE INDEX ix_aitooloutputrecord_created_id ON aitooloutputrecord (created_at, id);",
+    "CREATE INDEX IF NOT EXISTS ix_aitooloutputrecord_tool_created ON aitooloutputrecord (tool_name, created_at);",
+    "CREATE INDEX ix_aitooloutputrecord_tool_created ON aitooloutputrecord (tool_name, created_at);",
 ]
 
 
@@ -282,6 +294,15 @@ async def ensure_core_database_tables() -> None:
             await bind.create_tables()
         except Exception as exc:
             logger.error(t("log.database.plugin_db_create_fail", name=bind.name, e=exc))
+    try:
+        from gsuid_core.ai_core.configs.ai_config import ai_config
+
+        if ai_config.get_config("enable").data:
+            from gsuid_core.ai_core.planning.outputs_fts import init_outputs_fts_storage
+
+            await asyncio.to_thread(init_outputs_fts_storage)
+    except Exception as exc:
+        logger.warning(t("log.ai.outputs_fts_op_fail", e=exc))
     logger.info(t("log.database.create_ok"))
 
 
