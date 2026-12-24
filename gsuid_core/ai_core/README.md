@@ -374,9 +374,10 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 | `web_search/parallel_search.py` | Parallel 搜索（无需 API Key，选用后通过公开 MCP 端点发送搜索词）。 |
 | `web_search/specstream_search.py` | SpecStream `GET /v1/web-search`（仅读 `specstream_config`，需 Key，支持 Key 池）。 |
 | `web_search/tinyfish_search.py` | TinyFish（TinySearch）`GET https://api.search.tinyfish.ai`（仅读 `tinyfish_config`，需 Key，支持 Key 池；无条数参数，本地截断）。 |
+| `web_search/searchapi_search.py` | SearchApi（Google 网页结果）`GET https://www.searchapi.io/api/v1/search`（仅读 `searchapi_config`，需 Key，支持 Key 池；无条数参数，本地截断）。 |
 | `web_fetch/__init__.py` | URL 抓取：默认 **Jina** `r.jina.ai`（Key 可选）。可选 DeepSeek、Exa Contents、AnySearch Extract（可匿名）、Keenable Fetch（可无 Key）、**local** 直连。空正文或错误换源。 |
 
-配置：`ai_config` 的 `websearch_*` / `webfetch_*`；`tavily_config.json` / `jina_config.json` / `exa_config.json` / `anysearch_config.json` / `firecrawl_config.json` / `keenable_config.json` / `specstream_config.json` / `tinyfish_config.json` / `web_fetch_config.json`。**热读，改配置无需重启。**
+配置：`ai_config` 的 `websearch_*` / `webfetch_*`；`tavily_config.json` / `jina_config.json` / `exa_config.json` / `anysearch_config.json` / `firecrawl_config.json` / `keenable_config.json` / `specstream_config.json` / `tinyfish_config.json` / `searchapi_config.json` / `web_fetch_config.json`。**热读，改配置无需重启。**
 内置工具：`web_search_tool` / `web_fetch_tool` 外层 `timeout=100`。控制台：`/ai-config` → 网络搜索服务 / 网页抓取服务。
 
 ---
