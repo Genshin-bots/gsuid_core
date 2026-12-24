@@ -1959,8 +1959,8 @@ def _assert_web_http_and_optional_key_contracts(monkeypatch: pytest.MonkeyPatch)
     ]
 
 
-def test_keyed_opt_in_search_providers_specstream_tinyfish(monkeypatch: pytest.MonkeyPatch) -> None:
-    """SpecStream & TinyFish：共用 web_http 契约（opt-in、坏 Key、轮换、脱敏、向导）及各自特有参数。"""
+def test_keyed_opt_in_search_providers_specstream_tinyfish_searchapi(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SpecStream、TinyFish 与 SearchApi：共用 web_http 契约（opt-in、坏 Key、轮换、脱敏、向导）及各自特有参数。"""
     from dataclasses import dataclass
     from collections.abc import Coroutine
 
@@ -1968,13 +1968,24 @@ def test_keyed_opt_in_search_providers_specstream_tinyfish(monkeypatch: pytest.M
 
     from gsuid_core.ai_core.web_search import search
     from gsuid_core.webconsole.ai_wizard_api import _check_websearch_config
-    from gsuid_core.ai_core.configs.ai_config import ai_config, tinyfish_config, specstream_config
+    from gsuid_core.ai_core.configs.ai_config import (
+        ai_config,
+        tinyfish_config,
+        searchapi_config,
+        specstream_config,
+    )
     from gsuid_core.utils.plugins_config.gs_config import StringConfig
     from gsuid_core.ai_core.web_search.tinyfish_search import (
         SEARCH_URL as TINYFISH_URL,
         TinyFishSearchError,
         TinyFishRequestError,
         tinyfish_search,
+    )
+    from gsuid_core.ai_core.web_search.searchapi_search import (
+        SEARCH_URL as SEARCHAPI_URL,
+        SearchApiSearchError,
+        SearchApiRequestError,
+        searchapi_search,
     )
     from gsuid_core.ai_core.web_search.specstream_search import (
         SEARCH_URL as SPECSTREAM_URL,
@@ -2117,6 +2128,59 @@ def test_keyed_opt_in_search_providers_specstream_tinyfish(monkeypatch: pytest.M
             bad_list_match="results",
             empty_payload={"results": []},
         ),
+        _ProviderSpec(
+            name="SearchApi",
+            config=searchapi_config,
+            env_var="SEARCHAPI_API_KEY",
+            search_url=SEARCHAPI_URL,
+            auth_header="Authorization",
+            auth_prefix="Bearer ",
+            ua_prefix="gsuid-core-searchapi-search/",
+            search_fn=searchapi_search,
+            search_err=SearchApiSearchError,
+            request_err=SearchApiRequestError,
+            body={
+                "search_metadata": {"status": "Success"},
+                "organic_results": [
+                    "ignored",
+                    {"title": "无效协议", "link": "ftp://b.example.test/", "snippet": "ignored"},
+                    {
+                        "title": " A ",
+                        "link": " https://a.example.test/post ",
+                        "domain": "a.example.test",
+                        "snippet": " 片段 A ",
+                        "date": "Jan 8, 2024",
+                    },
+                    {
+                        "title": "B",
+                        "link": "https://www.google.com/goto?url=abc",
+                        "domain": "www.b.example.test",
+                        "snippet": None,
+                        "date": "2 days ago",
+                    },
+                    {"title": "C", "link": "https://www.google.com/goto?url=def"},
+                ],
+            },
+            expected_hits=[
+                {
+                    "title": "A",
+                    "url": "https://a.example.test/post",
+                    "content": "片段 A",
+                    "published_date": "2024-01-08",
+                    "score": 0.0,
+                },
+                {
+                    "title": "B (b.example.test)",
+                    "url": "https://www.google.com/goto?url=abc",
+                    "content": "",
+                    "published_date": "",
+                    "score": 0.0,
+                },
+            ],
+            bad_list_payload={"search_metadata": {"status": "Success"}, "organic_results": None},
+            bad_list_match="organic_results",
+            empty_payload={"search_metadata": {"status": "Success"}, "organic_results": []},
+        ),
     )
 
     real_async_client = httpx2.AsyncClient
@@ -2174,14 +2238,17 @@ def test_keyed_opt_in_search_providers_specstream_tinyfish(monkeypatch: pytest.M
         if spec.name == "SpecStream":
             monkeypatch.setattr(specstream_config.get_config("speed"), "data", "default")
             monkeypatch.setattr(specstream_config.get_config("max_results"), "data", 7)
-        else:
+        elif spec.name == "TinyFish":
             monkeypatch.setattr(tinyfish_config.get_config("max_results"), "data", 3)
+        else:
+            monkeypatch.setattr(searchapi_config.get_config("max_results"), "data", 3)
 
         # 未配置、空白与含换行坏 Key：向导报问题，不入链，不发请求
         monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", spec.name)
         monkeypatch.setattr(spec.config.get_config("api_key"), "data", [])
         wiz_empty = _check_websearch_config()
         assert wiz_empty["configured"] is False and wiz_empty["issues"] == [f"{spec.name} API Key 未配置"]
+        assert spec.name not in search._build_provider_chain()
         assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://fallback.example.test/"}]
         with pytest.raises(spec.search_err):
             asyncio.run(spec.search_fn(query, 2))
@@ -2245,6 +2312,36 @@ def test_keyed_opt_in_search_providers_specstream_tinyfish(monkeypatch: pytest.M
             replies.append(httpx2.Response(200, json=spec.body))
             ctx = asyncio.run(search.web_search_with_context(query, 1))
             assert ctx["answer"] is None and [r["url"] for r in ctx["results"]] == ["https://a.example.test/post"]
+        elif spec.name == "SearchApi":
+            assert params == {"engine": "google", "q": query}
+            monkeypatch.setattr(searchapi_config.get_config("timeout"), "data", 1)
+            replies.append(httpx2.Response(200, json=spec.body))
+            assert [r["title"] for r in asyncio.run(searchapi_search(query))] == ["A", "B (b.example.test)", "C"]
+            assert client_opts[-1] == (httpx2.Timeout(5.0), False)
+
+            ok = {"status": "Success"}
+            rows = [{"link": f"https://r{i}.example.test/"} for i in range(12)]
+            monkeypatch.setattr(searchapi_config.get_config("timeout"), "data", 999)
+            replies.append(httpx2.Response(200, json={"search_metadata": ok, "organic_results": rows}))
+            assert len(asyncio.run(searchapi_search("x" * 2500, 99))) == 10
+            assert len(seen[-1][2]["q"]) == 2000
+            assert client_opts[-1] == (httpx2.Timeout(60.0), False)
+
+            # 只有状态为 Success 的「无结果」算空，其余 HTTP 200 错误按失败处理
+            no_results = "Google didn't return any results."
+            for payload in ({"search_metadata": ok, "error": no_results}, {"search_metadata": ok}):
+                replies.append(httpx2.Response(200, json=payload))
+                assert asyncio.run(searchapi_search(query)) == []
+            for payload, match_pat in (
+                ({"error": no_results}, "未完成"),
+                ({"search_metadata": {"status": "Processing"}, "organic_results": rows}, "未完成"),
+                ({"search_metadata": ok, "error": "boom", "organic_results": rows}, "包含错误"),
+                ({"search_metadata": ok, "organic_results": [{"link": "ftp://x.example.test/"}]}, "没有可用结果"),
+                ({"search_metadata": ok, "organic_results": ["ignored"]}, "没有可用结果"),
+            ):
+                replies.append(httpx2.Response(200, json=payload))
+                with pytest.raises(SearchApiSearchError, match=match_pat):
+                    asyncio.run(searchapi_search(query))
         else:
             assert params == {"query": query} and headers["x-tf-client-name"] == "gsuid-core"
             monkeypatch.setattr(tinyfish_config.get_config("timeout"), "data", 1)

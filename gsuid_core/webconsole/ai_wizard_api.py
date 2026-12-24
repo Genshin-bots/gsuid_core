@@ -162,6 +162,7 @@ def _check_websearch_config() -> Dict[str, Any]:
         tinyfish_config,
         anysearch_config,
         firecrawl_config,
+        searchapi_config,
         specstream_config,
     )
 
@@ -172,6 +173,7 @@ def _check_websearch_config() -> Dict[str, Any]:
         "DeepSeek": (deepseek_config, "DeepSeek API Key 未配置"),
         "SpecStream": (specstream_config, "SpecStream API Key 未配置"),
         "TinyFish": (tinyfish_config, "TinyFish API Key 未配置"),
+        "SearchApi": (searchapi_config, "SearchApi API Key 未配置"),
     }
     optional_key_providers = {
         "AnySearch": (anysearch_config, "AnySearch 可用匿名额度（未配置 API Key）"),

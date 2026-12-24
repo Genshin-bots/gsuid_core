@@ -51,6 +51,7 @@ from .keenable_search import keenable_search, keenable_search_configured
 from .tinyfish_search import tinyfish_search, tinyfish_search_configured
 from .anysearch_search import anysearch_search, anysearch_search_configured
 from .firecrawl_search import firecrawl_search, firecrawl_search_configured
+from .searchapi_search import searchapi_search, searchapi_search_configured
 from .specstream_search import specstream_search, specstream_search_configured
 
 # 单条 MCP 原始返回兜底透传时的最大字符数，避免一次搜索把上下文吃满
@@ -161,6 +162,8 @@ def _provider_configured(provider: str) -> bool:
         return specstream_search_configured()
     if name == "TinyFish":
         return tinyfish_search_configured()
+    if name == "SearchApi":
+        return searchapi_search_configured()
     if is_mcp_provider(name) or name.upper() == "MCP":
         return bool(get_mcp_tool_id_optional("websearch_mcp_tool_id"))
     return False
@@ -333,6 +336,10 @@ async def _invoke_provider(
 
     if name == "TinyFish":
         results = await tinyfish_search(query=query, max_results=max_results)
+        return {"results": results, "answer": None} if with_context else results
+
+    if name == "SearchApi":
+        results = await searchapi_search(query=query, max_results=max_results)
         return {"results": results, "answer": None} if with_context else results
 
     if is_mcp_provider(name) or name.upper() == "MCP":

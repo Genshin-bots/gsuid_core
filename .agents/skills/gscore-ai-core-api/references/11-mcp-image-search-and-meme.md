@@ -275,6 +275,7 @@ answer = await understand_image(
 | `parallel_search.py` | Parallel（可选用，无需 Key，走公开 MCP 端点） |
 | `specstream_search.py` | SpecStream（可选用，需 API Key） |
 | `tinyfish_search.py` | TinyFish / TinySearch（可选用，需 API Key） |
+| `searchapi_search.py` | SearchApi / Google 网页结果（可选用，需 API Key） |
 | MCP 分支 | `websearch_mcp_tool_id` 指向的 MCP 工具 |
 
 调用方（插件 / 内置 `web_search_tool`）**只应** `from gsuid_core.ai_core.web_search import web_search`，不要直接绑死某一家 SDK。
