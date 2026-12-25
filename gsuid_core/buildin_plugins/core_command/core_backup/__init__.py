@@ -18,7 +18,7 @@ from gsuid_core.utils.backup.backup_core import (
 )
 from gsuid_core.utils.backup.backup_files import clean_log, backup_file
 from gsuid_core.utils.database.base_models import DB_PATH
-from gsuid_core.utils.plugins_config.gs_config import log_config, backup_config
+from gsuid_core.utils.plugins_config.gs_config import log_config, backup_config, dashboard_config
 from gsuid_core.utils.database.global_val_models import (
     CoreDataSummary,
     CoreDataAnalysis,
@@ -99,8 +99,9 @@ async def clear_cache():
         from gsuid_core.utils.database._legacy_mihoyo_models import GsUser, GsCache
 
         await GsCache.delete_all_cache(GsUser)
-    await CoreDataSummary.delete_outdate()
-    await CoreDataAnalysis.delete_outdate()
+    retention_days: int = dashboard_config.get_config("DataRetentionDays").data
+    await CoreDataSummary.delete_outdate(retention_days)
+    await CoreDataAnalysis.delete_outdate(retention_days)
     logger.success(t("log.core.gscore_cache_cleanup"))
 
 

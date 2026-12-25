@@ -3097,6 +3097,59 @@ def test_global_val_restart_persistence_and_load_gate(
                 assert len(cap_bot.sent) == 1
                 assert cap_bot.sent[0].endswith(f"当前会话调用：{expected_session_calls}")
 
+            # 9. 数据看板保留期：默认 300 天，days<=0 永久保留不删，更早的汇总与明细才清
+            from gsuid_core.utils.plugins_config.dashboard_config import DASHBOARD_CONFIG
+
+            assert DASHBOARD_CONFIG["DataRetentionDays"].data == 300
+            old_day = today - datetime.timedelta(days=400)
+            keep_day = today - datetime.timedelta(days=100)
+            await CoreDataSummary.batch_insert_data_with_update(
+                [
+                    CoreDataSummary(receive=1, date=old_day, bot_id="onebot", bot_self_id="900000003"),
+                    CoreDataSummary(receive=1, date=keep_day, bot_id="onebot", bot_self_id="900000003"),
+                ],
+                ["receive"],
+                ["date", "bot_id", "bot_self_id"],
+            )
+            await CoreDataAnalysis.batch_insert_data_with_update(
+                [
+                    CoreDataAnalysis(
+                        data_type=DataType.USER,
+                        target_id="100000001",
+                        command_name="测试命令",
+                        command_count=1,
+                        date=old_day,
+                        bot_id="onebot",
+                        bot_self_id="900000003",
+                    ),
+                    CoreDataAnalysis(
+                        data_type=DataType.USER,
+                        target_id="100000001",
+                        command_name="测试命令",
+                        command_count=1,
+                        date=keep_day,
+                        bot_id="onebot",
+                        bot_self_id="900000003",
+                    ),
+                ],
+                ["command_count"],
+                ["date", "data_type", "target_id", "command_name", "bot_id", "bot_self_id"],
+            )
+            for model in (CoreDataSummary, CoreDataAnalysis):
+                await model.delete_outdate(0)
+
+            async def _summary_row(day: datetime.date) -> CoreDataSummary | None:
+                return await CoreDataSummary.base_select_data(date=day, bot_id="onebot", bot_self_id="900000003")
+
+            assert await _summary_row(old_day) is not None
+            assert len(await CoreDataAnalysis.get_sp_data(old_day, "onebot", "900000003")) == 1
+            await CoreDataSummary.delete_outdate()
+            await CoreDataAnalysis.delete_outdate()
+            assert await _summary_row(old_day) is None
+            assert len(await CoreDataAnalysis.get_sp_data(old_day, "onebot", "900000003")) == 0
+            assert await _summary_row(keep_day) is not None
+            assert len(await CoreDataAnalysis.get_sp_data(keep_day, "onebot", "900000003")) == 1
+
         _reset_gv_state()
 
     asyncio.run(_scenario())

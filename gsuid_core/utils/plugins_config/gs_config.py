@@ -39,6 +39,7 @@ from .config_default import CONIFG_DEFAULT
 from .pic_gen_config import PIC_GEN_CONIFG
 from .database_config import DATABASE_CONIFG
 from .send_pic_config import SEND_PIC_CONIFG
+from .dashboard_config import DASHBOARD_CONFIG
 from .pic_server_config import PIC_UPLOAD_CONIFG
 from .message_cache_config import MESSAGE_CACHE_CONIFG
 from .buttons_and_markdown_config import BM_CONIFG_DEFAULT
@@ -631,6 +632,16 @@ bm_config = StringConfig(
     "GsCore按钮和MD配置",
     CONFIGS_PATH / "bm_config.json",
     BM_CONIFG_DEFAULT,
+)
+
+# 组名在 GsCore 后保留空格：显示名带前导空格，框架配置页按 zh-CN 排序才能排在 HTTP Agent API 上面
+dashboard_config = StringConfig(
+    "GsCore 数据看板配置",
+    [
+        RES / "dashboard_config.json",
+        CONFIGS_PATH / "dashboard_config.json",
+    ],
+    DASHBOARD_CONFIG,
 )
 
 

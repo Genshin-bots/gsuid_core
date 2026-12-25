@@ -261,9 +261,9 @@ class CoreDataSummary(BaseIDModel, table=True):
         session: AsyncSession,
         days: int = 300,
     ):
-        """
-        删除过期数据。
-        """
+        """删除配置天数前的统计数据；days <= 0 表示永久保留。"""
+        if days <= 0:
+            return
         today = datetime.now().date()
         days_ago = today - timedelta(days=days)
         query = delete(cls).where(cls.date < days_ago)  # type: ignore
@@ -491,9 +491,9 @@ class CoreDataAnalysis(BaseIDModel, table=True):
         session: AsyncSession,
         days: int = 300,
     ):
-        """
-        删除过期数据。
-        """
+        """删除 days 天前的统计数据；days <= 0 表示永久保留，不删除。"""
+        if days <= 0:
+            return
         today = datetime.now().date()
         days_ago = today - timedelta(days=days)
         query = delete(cls).where(cls.date < days_ago)  # type: ignore
