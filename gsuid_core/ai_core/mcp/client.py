@@ -26,6 +26,7 @@ from fastmcp.client.transports import SSETransport, StdioTransport, StreamableHt
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.data_store import get_res_path
+from gsuid_core.ai_core.gate import require_ai_enabled
 from gsuid_core.ai_core.mcp.transport import (
     MCP_TRANSPORT_SSE,
     MCP_TRANSPORT_STDIO,
@@ -475,6 +476,7 @@ class MCPClient:
         Raises:
             连接或调用失败时抛出异常
         """
+        require_ai_enabled("mcp_tool")
         transport = self._create_transport()
         client = Client(transport, init_timeout=_CONNECT_TIMEOUT_S)
 

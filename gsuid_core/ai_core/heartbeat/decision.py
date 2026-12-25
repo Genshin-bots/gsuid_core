@@ -7,6 +7,7 @@ from datetime import datetime
 from gsuid_core.i18n import t
 from gsuid_core.config import core_config
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import AIDisabledError
 from gsuid_core.ai_core.utils import extract_json_from_text
 from gsuid_core.ai_core.models import Event
 from gsuid_core.ai_core.gs_agent import GsCoreAIAgent, create_agent
@@ -463,6 +464,12 @@ async def run_heartbeat(
     decision_logger = decision_agent._session_logger
     try:
         result: str = await decision_agent.run(user_message=decision_user, budget_gate=True)
+    except AIDisabledError as e:
+        logger.info(t("log.ai.gate_disabled_capability", capability=e.capability or "agent_run"))
+        if decision_logger is not None:
+            generator_log_files.append(str(decision_logger._file_path))
+            decision_logger.close()
+        return None
     except Exception as e:
         logger.exception(t("log.ai.heartbeat_fail_decision_stage", e=e))
         if decision_logger is not None:

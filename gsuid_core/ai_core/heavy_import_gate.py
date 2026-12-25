@@ -89,9 +89,9 @@ def install_ai_off_heavy_gate(*, force: bool = False) -> bool:
     if _installed:
         return True
     if not force:
-        from gsuid_core.ai_core.configs.ai_config import ai_config
+        from gsuid_core.ai_core.gate import is_ai_enabled
 
-        if ai_config.get_config("enable").data:
+        if is_ai_enabled():
             return False
     sys.meta_path.insert(0, _HeavyGate())
     _installed = True

@@ -9,6 +9,7 @@ from typing import Any
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import require_ai_enabled
 from gsuid_core.ai_core.mcp.client import MCPClient, MCPToolResult
 from gsuid_core.ai_core.mcp.config_manager import parse_mcp_tool_id, mcp_config_manager
 
@@ -31,6 +32,8 @@ async def call_mcp_tool(
         ValueError: MCP 工具 ID 格式错误
         RuntimeError: MCP 配置或工具不存在
     """
+    require_ai_enabled("mcp_tool")
+
     # 解析 MCP 工具 ID
     try:
         mcp_id, tool_name = parse_mcp_tool_id(mcp_tool_id)

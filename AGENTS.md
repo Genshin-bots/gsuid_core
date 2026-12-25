@@ -26,7 +26,7 @@ GsCore（早柚核心 / `gsuid-core`）是 **FastAPI + WebSocket + APScheduler**
 │   ├── utils/                # database / image / plugins_config / …
 │   ├── webconsole/           # 网页控制台 API + dist（禁止编译覆盖 dist，见 §1.12）
 │   ├── plugins/ / buildin_plugins/
-│   └── ai_core/              # startup / handle_ai / ai_router / gs_agent / agent_run /
+│   └── ai_core/              # gate / startup / handle_ai / ai_router / gs_agent / agent_run /
 │                             # register / output_gate / context_assembly / control/lines.py /
 │                             # memory / rag / persona / heartbeat / planning
 ├── tests/                    # pytest（离线、无 LLM、总数 ≤ 200）
@@ -134,6 +134,12 @@ ruff check / ruff format / pytest / basedpyright（含 i18n 守门）全绿前�
 2. **因果不变量优先于正则补丁**：优先用状态机因果不变量、工具契约和模块边界解耦根治缺陷，禁止堆砌脆弱语义正则、业务特判或单模型补丁；架构须随基座模型强化而自然受益。
 3. **呈现层不越权代劳编排**：呈现层只做确定性气泡分片与超硬上限长图兜底，禁止在出站阶段暗中拉起子代理或覆盖 Agent 自主工具决策。
 
+### 1.15 AI 总开关硬闸与懒导入红线（零误扣费 / 零多余驻留）
+1. **统一门控入口**：新增/改动总开关判定统一走零重依赖叶子模块 `gsuid_core/ai_core/gate.py`（`is_ai_enabled` / `require_ai_enabled` / `is_module_loaded`），禁止在模块顶层缓存 `enable`（存量动态读取 `ai_config.get_config("enable")` 逐步迁移）。
+2. **底层出站硬闸**：所有会消耗外部额度或触发模型推理的底层入口与出站边界（LLM 模型构造与共享 HTTP 客户端请求钩子 `_shared_model_http*_client`、`GsCoreAIAgent.run` / `_execute_run` / `OrchestratorPhase._execute_run_once` / `_lightweight_text_rewrite`、`understand_image`、`web_search`、`fetch_webpage_as_markdown`、`get_embedding_provider` 与 `OpenAIEmbeddingProvider` / `LocalEmbeddingProvider`、`RemoteRerankerProvider.rerank` / `LocalRerankerProvider.rerank`、`call_mcp_tool` 与 `MCPClient.call_tool`）必须调用 `require_ai_enabled("<capability>")`，不能只在路由或命令层拦截；新增收费能力须同步接入。
+3. **零穿透懒导入**：非 AI 启动链路与运行热路径（`app_life`、`handler`、`bot`、`http_trace_middleware`、`core_backup`、`reload_plugin`、`webconsole` 核心路由）在 `is_ai_enabled()` 为假时不得导入 `handle_ai`、`gs_agent`、`mcp.server`、`command_aside.runner` 等重模块；`SQLModel.metadata` 在建表前不得混入 AI 表模型，也不得注册 AI 定时任务。
+4. **清理只看是否已加载**：`@on_core_shutdown`、插件热重载与会话清空/重置（如 `coreclear` / `corepersona`）统一先查 `is_module_loaded(...)` 而非 `is_ai_enabled()`，既防止未加载时反向导入 AI 模块，也避免热关后漏清已驻留会话。
+
 ---
 
 ## 二、类型提示规范
@@ -196,7 +202,7 @@ ruff check / ruff format / pytest / basedpyright（含 i18n 守门）全绿前�
 
 ## 九、总结（编码优先级）
 
-1. **红线先行**：无兜底（§1.1–§1.4）、无 `Any`（§1.8）、无人格/能力锁定（§1.9）、**不编译覆盖 `webconsole/dist`（§1.12）**、测试全脱敏（§1.13）。
+1. **红线先行**：无兜底（§1.1–§1.4）、无 `Any`（§1.8）、无人格/能力锁定（§1.9）、**不编译覆盖 `webconsole/dist`（§1.12）**、测试全脱敏（§1.13）、AI 关闸零扣费零重依赖穿透（§1.15）。
 2. **缓存与控制句**：不改 `system_prompt`、不砍 history 头（§1.7），当轮控制句只写 `control/lines.py`（§1.11）。
 3. **数据库与异步**：无 `__tablename__`、`@with_session` / `@with_read_session`、`col()` + `CursorResult`（§3），全链路 `async def`（§4）。
 4. **注释与文档**：`#` 注释 ≤ 2 行 × 88 字（§1.6）；新设计写 `plans/`；按标准更新 `changelogs/`。

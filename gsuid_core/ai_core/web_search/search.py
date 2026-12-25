@@ -21,6 +21,7 @@ import httpx2
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import AIDisabledError, require_ai_enabled
 from gsuid_core.ai_core.mcp.utils import (
     is_mcp_provider,
     sanitize_mcp_text,
@@ -375,6 +376,8 @@ async def web_search(
     按 ``websearch_lb_strategy`` 在多源间切换/分流；配置热读，无需重启。
     异常或空结果在 error_switch/auto_balance 下会尝试下一源。
     """
+    require_ai_enabled("web_search")
+
     strategy = _get_lb_strategy()
     chain = _build_provider_chain()
     if strategy == "auto_balance":
@@ -385,6 +388,7 @@ async def web_search(
 
     errors: list[str] = []
     for idx, provider in enumerate(chain):
+        require_ai_enabled("web_search")
         try:
             raw = await _invoke_provider(provider, query, max_results, with_context=False)
             if not isinstance(raw, list):
@@ -401,6 +405,8 @@ async def web_search(
                     )
                 )
             return results
+        except AIDisabledError:
+            raise
         except _FAILOVER_ERRORS as e:
             if not isinstance(e, ProviderEmptyResultError):
                 _note_provider_err(provider)
@@ -434,6 +440,8 @@ async def web_search_with_context(
     """
     统一的带上下文 web 搜索接口（Tavily 可返回 answer；其它源 answer=None）。
     """
+    require_ai_enabled("web_search")
+
     strategy = _get_lb_strategy()
     chain = _build_provider_chain()
     if strategy == "auto_balance":
@@ -444,6 +452,7 @@ async def web_search_with_context(
 
     errors: list[str] = []
     for idx, provider in enumerate(chain):
+        require_ai_enabled("web_search")
         try:
             raw = await _invoke_provider(provider, query, max_results, with_context=True)
             if not isinstance(raw, dict):
@@ -461,6 +470,8 @@ async def web_search_with_context(
                     )
                 )
             return result
+        except AIDisabledError:
+            raise
         except _FAILOVER_ERRORS as e:
             if not isinstance(e, ProviderEmptyResultError):
                 _note_provider_err(provider)

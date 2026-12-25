@@ -256,30 +256,41 @@ def _clean_plugin_agent_state(plugin_name: str) -> None:
     这是先于套件化存在的缺陷；套件槽引入后不清就会留下旧占用者的空壳工具。
     """
     try:
-        from gsuid_core.ai_core.kits import KIT_SLOTS, get_kit, enable_kit, disable_kit, occupants_of
-        from gsuid_core.ai_core.hooks import drop_hooks_for_module
-        from gsuid_core.ai_core.register import (
-            unregister_tools_of_plugin,
-            unregister_entities_of_plugin,
-            unregister_ai_register_hooks_of_plugin,
-        )
-        from gsuid_core.ai_core.agent_node import unregister_nodes_of_plugin
+        from gsuid_core.ai_core.gate import is_module_loaded
 
-        # 槽位回落：插件套件被卸掉后按配置重新装默认占用者，否则该槽静默变 off
-        for slot in KIT_SLOTS:
-            for kit_id in occupants_of(slot.name):
-                kit = get_kit(kit_id)
-                if kit is None or not kit_id.startswith(f"{plugin_name}."):
-                    continue
-                disable_kit(kit_id)
-                if get_kit(slot.default_kit_id) is not None:
-                    enable_kit(slot.default_kit_id)
+        dropped = 0
+        tools = 0
+        if is_module_loaded("gsuid_core.ai_core.kits"):
+            from gsuid_core.ai_core.kits import KIT_SLOTS, get_kit, enable_kit, disable_kit, occupants_of
 
-        dropped = drop_hooks_for_module(plugin_name)
-        tools = unregister_tools_of_plugin(plugin_name)
-        unregister_nodes_of_plugin(plugin_name)
-        unregister_entities_of_plugin(plugin_name)
-        unregister_ai_register_hooks_of_plugin(plugin_name)
+            # 槽位回落：插件套件被卸掉后按配置重新装默认占用者，否则该槽静默变 off
+            for slot in KIT_SLOTS:
+                for kit_id in occupants_of(slot.name):
+                    kit = get_kit(kit_id)
+                    if kit is None or not kit_id.startswith(f"{plugin_name}."):
+                        continue
+                    disable_kit(kit_id)
+                    if get_kit(slot.default_kit_id) is not None:
+                        enable_kit(slot.default_kit_id)
+
+        if is_module_loaded("gsuid_core.ai_core.hooks"):
+            from gsuid_core.ai_core.hooks import drop_hooks_for_module
+
+            dropped = drop_hooks_for_module(plugin_name)
+        if is_module_loaded("gsuid_core.ai_core.register"):
+            from gsuid_core.ai_core.register import (
+                unregister_tools_of_plugin,
+                unregister_entities_of_plugin,
+                unregister_ai_register_hooks_of_plugin,
+            )
+
+            tools = unregister_tools_of_plugin(plugin_name)
+            unregister_entities_of_plugin(plugin_name)
+            unregister_ai_register_hooks_of_plugin(plugin_name)
+        if is_module_loaded("gsuid_core.ai_core.agent_node"):
+            from gsuid_core.ai_core.agent_node import unregister_nodes_of_plugin
+
+            unregister_nodes_of_plugin(plugin_name)
         if dropped or tools:
             logger.info(
                 i18n_t(
@@ -687,7 +698,7 @@ def _schedule_plugin_start_hooks(
     """后台调度新插件的 @on_ai_register 与 @on_core_start 钩子。"""
     try:
         from gsuid_core.server import core_start_def
-        from gsuid_core.ai_core.register import run_ai_register_hooks, has_pending_ai_register_hooks
+        from gsuid_core.ai_core.gate import is_ai_enabled, is_module_loaded
         from gsuid_core.utils.database.startup import (
             has_pending_plugin_databases,
             prepare_registered_plugin_databases,
@@ -696,7 +707,11 @@ def _schedule_plugin_start_hooks(
         plugin_hooks = sorted(
             h for h in core_start_def if _belongs_to_plugin(_resolve_func_module(h.func), plugin_name)
         )
-        has_ai_hooks = has_pending_ai_register_hooks(plugin_name)
+        has_ai_hooks = False
+        if is_ai_enabled() and is_module_loaded("gsuid_core.ai_core.register"):
+            from gsuid_core.ai_core.register import has_pending_ai_register_hooks
+
+            has_ai_hooks = has_pending_ai_register_hooks(plugin_name)
         has_db_work = prepare_db and has_pending_plugin_databases(plugin_name)
         if not plugin_hooks and not has_ai_hooks and not has_db_work:
             logger.debug(i18n_t("log.plugin.gscore_name_core_start", plugin_name=plugin_name))
@@ -718,6 +733,8 @@ def _schedule_plugin_start_hooks(
             if prepare_db and has_pending_plugin_databases(plugin_name):
                 await prepare_registered_plugin_databases(plugin_name)
             if has_ai_hooks:
+                from gsuid_core.ai_core.register import run_ai_register_hooks
+
                 await run_ai_register_hooks(plugin_name)
             if not plugin_hooks:
                 return

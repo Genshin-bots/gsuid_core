@@ -60,7 +60,11 @@ from gsuid_core.server import on_core_shutdown
 from gsuid_core.ai_core.models import ToolBase, ToolContext
 from gsuid_core.utils.path_safety import reject_outbound_http_url
 from gsuid_core.utils.image.image_io import unwrap_image_url
-from gsuid_core.ai_core.mcp.transport import McpAuthMode as McpAuthMode, McpServerStatus as McpServerStatus
+from gsuid_core.ai_core.mcp.transport import (
+    McpAuthMode as McpAuthMode,
+    McpServerStatus as McpServerStatus,
+    normalize_mcp_path as _normalize_mcp_path,
+)
 from gsuid_core.utils.resource_manager import RM
 from gsuid_core.ai_core.mcp.server_http import (
     _ASGICallable,
@@ -87,7 +91,6 @@ _JSON_TYPE_MAP: Dict[str, type] = {
     "object": dict,
 }
 
-_DEFAULT_MCP_PATH = "/api/mcp"
 # 与 Event.user_pm 字段默认一致：6=最低权限；升权须 claims 显式给出
 _DEFAULT_USER_PM = 6
 
@@ -1127,16 +1130,6 @@ def _normalize_transport(raw: str) -> str:
         logger.warning(t("log.mcp.mcp_server_sse_deprecated_use_http"))
         return "http"
     return raw
-
-
-def _normalize_mcp_path(raw: str) -> str:
-    path = (raw or _DEFAULT_MCP_PATH).strip() or _DEFAULT_MCP_PATH
-    if not path.startswith("/"):
-        path = "/" + path
-    # 去掉尾斜杠，避免 // 与路由重复
-    if len(path) > 1 and path.endswith("/"):
-        path = path.rstrip("/")
-    return path
 
 
 # ─── HTTP 子应用护栏：隔离取消 + 未写出响应时同请求重试 ─────────────────────

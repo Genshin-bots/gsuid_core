@@ -678,5 +678,7 @@
   "log.ai.hybrid_collection_backfill_done": "[Planning] コレクション {collection} に SQL から {count} 件のベクトルを再埋込しました",
   "log.ai.outputs_fts_reconcile_done": "[OutputsFTS] 全文索引の整合完了：更新 {upserted} 件、孤立削除 {pruned} 件（成果物 {artifacts} / ツール落盤 {tool_outputs}）",
   "log.ai.outputs_fts_reconcile_fail": "[OutputsFTS] バックグラウンド全文索引の整合に失敗: {e}",
-  "log.ai.outputs_fts_op_fail": "[OutputsFTS] 全文索引の同期に失敗: {e}"
+  "log.ai.outputs_fts_op_fail": "[OutputsFTS] 全文索引の同期に失敗: {e}",
+  "log.ai.gate_disabled": "AI マスタースイッチは無効です",
+  "log.ai.gate_disabled_capability": "AI マスタースイッチが無効のため {capability} の呼び出しをブロックしました"
 }

@@ -114,7 +114,6 @@
   "log.rag.migration_collection_name_succeeded": "[Migration] Collection {collection_name} migration succeeded, backup deleted: {backup_path}",
   "log.rag.migration_payload_point_id_skip": "[Migration] payload for point_id={p0} in Collection {collection_name} is None, skipped",
   "log.rag.migration_read_backup_ignore": "[Migration] Failed to read migration backup, ignored: {backup_path}, {e}",
-  "log.rag.model_ai": "AI feature not enabled, unable to get embedding model provider",
   "log.rag.name_th_retrying_delay": "[RAG] {name} {i}th failure ({p0}), retrying in {delay}s",
   "log.rag.openai_api_key": "OpenAI embedding model API key cannot be empty, please set at least one api_key in config",
   "log.rag.pre_download_attempt_load": "[RAG] Model pre-download failed, will attempt to load when used: {e}",

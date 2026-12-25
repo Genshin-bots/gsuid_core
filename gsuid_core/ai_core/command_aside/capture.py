@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
-from typing import Literal
+import inspect
+from types import MethodType, FunctionType
+from typing import TYPE_CHECKING, Literal, TypeVar
 from contextvars import Token, ContextVar
 from dataclasses import dataclass
+from collections.abc import Awaitable
 
 from gsuid_core.models import Message
 from gsuid_core.utils.image.image_io import sniff_image_mime
+
+if TYPE_CHECKING:
+    from gsuid_core.trigger import Trigger
+
+_T = TypeVar("_T")
 
 _KIND_LABELS: dict[str, str] = {
     "file": "[文件]",
@@ -39,6 +47,27 @@ def reset_command_key(token: Token[str]) -> None:
 
 def current_command_key() -> str:
     return _command_key.get()
+
+
+async def run_with_command_key(coro: Awaitable[_T], command_key: str) -> _T:
+    """无 AI 伴随路径下仅绑定命令键，确保命令回复历史保留 command_key。"""
+    token = bind_command_key(command_key)
+    try:
+        return await coro
+    finally:
+        reset_command_key(token)
+
+
+def trigger_command_key(trigger: Trigger) -> str:
+    """触发器处理函数对应的稳定命令键，用于跨别名与正则判定重跑。"""
+    fn = inspect.unwrap(trigger.func)
+    plugin = trigger.sv.self_plugin_name if trigger.sv is not None else ""
+    if isinstance(fn, (FunctionType, MethodType)):
+        qual = f"{fn.__module__}.{fn.__qualname__}"
+    else:
+        cls = type(fn)
+        qual = f"{cls.__module__}.{cls.__qualname__}"
+    return f"{plugin}:{qual}#{id(fn)}"
 
 
 def begin_capture() -> Token[list[SentPiece] | None]:

@@ -21,6 +21,7 @@ from pydantic_ai.messages import ImageUrl
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import require_ai_enabled
 from gsuid_core.ai_core.mcp.utils import (
     get_mcp_tool_id,
     is_mcp_provider,
@@ -197,6 +198,8 @@ async def understand_image(
         >>> print(description)
         "这是一张风景照片，画面中有一座山..."
     """
+    require_ai_enabled("image_understand")
+
     if not prompt:
         prompt = "请详细描述这张图片的内容，包括主要对象、场景、文字、颜色等信息。"
         if persona_name:

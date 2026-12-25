@@ -5,8 +5,6 @@ from __future__ import annotations
 import re
 import time
 import random
-import inspect
-from types import MethodType, FunctionType
 from typing import Literal
 from pathlib import Path
 from collections.abc import Awaitable
@@ -36,6 +34,7 @@ from .capture import (
     note_outbound,
     bind_command_key,
     reset_command_key,
+    trigger_command_key as trigger_command_key,
 )
 from .plugin_read import plugin_anchor
 
@@ -112,18 +111,6 @@ def _is_failure_or_usage_receipt(receipt: str, *, failed: bool = False) -> bool:
     if any(m in text for m in _SUCCESS_MARKERS):
         return False
     return any(m in cleaned for m in _USAGE_HINT_MARKERS) or any(m in folded for m in _USAGE_HINT_MARKERS_EN)
-
-
-def trigger_command_key(trigger: Trigger) -> str:
-    """触发器处理函数对应的稳定命令键，用于跨别名与正则判定重跑。"""
-    fn = inspect.unwrap(trigger.func)
-    plugin = trigger.sv.self_plugin_name if trigger.sv is not None else ""
-    if isinstance(fn, (FunctionType, MethodType)):
-        qual = f"{fn.__module__}.{fn.__qualname__}"
-    else:
-        cls = type(fn)
-        qual = f"{cls.__module__}.{cls.__qualname__}"
-    return f"{plugin}:{qual}#{id(fn)}"
 
 
 class AsideSettings:

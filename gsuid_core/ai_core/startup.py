@@ -23,6 +23,7 @@ import gsuid_core.ai_core.relationship.migration  # noqa: F401
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.server import on_core_start, on_core_shutdown
+from gsuid_core.ai_core.gate import is_ai_enabled, is_module_loaded
 
 
 def _import_ai_heavy_deps():
@@ -123,9 +124,7 @@ async def _init_autonomy() -> None:
 
 
 async def _init_journal() -> None:
-    from gsuid_core.ai_core.configs.ai_config import ai_config
-
-    if not ai_config.get_config("enable").data:
+    if not is_ai_enabled():
         return
     from gsuid_core.ai_core.journal.dream import init_journal_scheduler
 
@@ -133,10 +132,10 @@ async def _init_journal() -> None:
 
 
 async def _init_mcp_server():
-    from gsuid_core.ai_core.configs.ai_config import ai_config, mcp_server_config
-
-    if not ai_config.get_config("enable").data:
+    if not is_ai_enabled():
         return
+    from gsuid_core.ai_core.configs.ai_config import mcp_server_config
+
     if not mcp_server_config.get_config("enable_mcp_server").data:
         return
     from gsuid_core.ai_core.mcp.server import init_mcp_server
@@ -154,11 +153,10 @@ async def _init_favor_decay():
 
     from gsuid_core.aps import scheduler
     from gsuid_core.ai_core.database import UserFavorability
-    from gsuid_core.ai_core.configs.ai_config import ai_config
     from gsuid_core.ai_core.relationship.engine import FAVOR_IDLE_DAYS, FAVOR_DAILY_DECAY
 
     async def _job() -> None:
-        if not ai_config.get_config("enable").data:
+        if not is_ai_enabled():
             return
         step = FAVOR_DAILY_DECAY
         if step <= 0:
@@ -283,10 +281,7 @@ async def init_ai_core():
         logger.debug(t("log.ai.ai_core_init_running_skipping_ok"))
         return
 
-    from gsuid_core.ai_core.configs.ai_config import ai_config
-
-    enable_ai = ai_config.get_config("enable").data
-    if not enable_ai:
+    if not is_ai_enabled():
         _AI_CORE_READY = True
         _AI_CORE_INITIALIZING = False
         _get_ready_event().set()
@@ -374,6 +369,8 @@ async def close_qdrant_client_on_shutdown() -> None:
     迁移/初始化失败的窗口。用最大优先级(最后执行)，确保 Memory/MCP 等仍可能写
     Qdrant 的关机钩子先完成。
     """
+    if not is_module_loaded("gsuid_core.ai_core.rag.base"):
+        return
     try:
         from gsuid_core.ai_core.rag import base as rag_base
 
@@ -390,9 +387,7 @@ async def close_qdrant_client_on_shutdown() -> None:
 @on_core_shutdown
 async def close_monty_pool_on_shutdown() -> None:
     """关掉代码沙箱的 worker 进程。没人用过 ``run_code`` 时池子不存在。"""
-    import sys
-
-    if "gsuid_core.ai_core.monty_exec" not in sys.modules:
+    if not is_module_loaded("gsuid_core.ai_core.monty_exec"):
         return
     from gsuid_core.ai_core.monty_exec import close_monty_pool
 
@@ -402,13 +397,11 @@ async def close_monty_pool_on_shutdown() -> None:
 @on_core_shutdown(priority=-10)
 async def cancel_background_tools_on_shutdown() -> None:
     """框架关闭时先于会话落盘取消在途后台长耗时工具与审批续作，避免关机挂起或孤儿协程。"""
-    import sys
-
-    if "gsuid_core.ai_core.background_tools" in sys.modules:
+    if is_module_loaded("gsuid_core.ai_core.background_tools"):
         from gsuid_core.ai_core.background_tools import shutdown_background_tools
 
         await shutdown_background_tools()
-    if "gsuid_core.ai_core.approval.center" in sys.modules:
+    if is_module_loaded("gsuid_core.ai_core.approval.center"):
         from gsuid_core.ai_core.approval.center import shutdown_approval_tasks
 
         await shutdown_approval_tasks()
@@ -421,6 +414,8 @@ async def flush_ai_sessions_on_shutdown() -> None:
     依赖 `AISessionRegistry.shutdown_all()` 逐个调用 logger.close()，
     确保未达到 10 分钟兜底间隔的会话也能保留完整日志。
     """
+    if not is_module_loaded("gsuid_core.ai_core.session_registry"):
+        return
     try:
         from gsuid_core.ai_core.session_registry import get_ai_session_registry
 
@@ -436,6 +431,8 @@ async def flush_ai_sessions_on_shutdown() -> None:
 @on_core_shutdown
 async def stop_journal_scheduler_on_shutdown() -> None:
     """框架关闭时停止生活手账每小时定时整理任务。"""
+    if not is_module_loaded("gsuid_core.ai_core.journal.dream"):
+        return
     try:
         from gsuid_core.ai_core.journal.dream import stop_journal_scheduler
 
@@ -447,21 +444,24 @@ async def stop_journal_scheduler_on_shutdown() -> None:
 @on_core_shutdown
 async def drain_artifact_index_tasks_on_shutdown() -> None:
     """关闭前收敛在途产物索引与混合集合回填任务；须在 priority=100 的 Qdrant close 之前跑完。"""
-    try:
-        from gsuid_core.ai_core.planning.tool_output_store import stop_hybrid_collection_tasks
+    if is_module_loaded("gsuid_core.ai_core.planning.tool_output_store"):
+        try:
+            from gsuid_core.ai_core.planning.tool_output_store import stop_hybrid_collection_tasks
 
-        await stop_hybrid_collection_tasks()
-    except Exception as e:  # noqa: BLE001
-        logger.debug(t("log.ai.artifact_index_drain_fail", e=e))
-    try:
-        from gsuid_core.ai_core.planning.workspace import drain_pending_index_tasks
+            await stop_hybrid_collection_tasks()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(t("log.ai.artifact_index_drain_fail", e=e))
+    if is_module_loaded("gsuid_core.ai_core.planning.workspace"):
+        try:
+            from gsuid_core.ai_core.planning.workspace import drain_pending_index_tasks
 
-        await drain_pending_index_tasks()
-    except Exception as e:  # noqa: BLE001
-        logger.debug(t("log.ai.artifact_index_drain_fail", e=e))
-    try:
-        from gsuid_core.ai_core.planning.outputs_fts import shutdown_outputs_fts
+            await drain_pending_index_tasks()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(t("log.ai.artifact_index_drain_fail", e=e))
+    if is_module_loaded("gsuid_core.ai_core.planning.outputs_fts"):
+        try:
+            from gsuid_core.ai_core.planning.outputs_fts import shutdown_outputs_fts
 
-        await shutdown_outputs_fts()
-    except Exception as e:  # noqa: BLE001
-        logger.debug(t("log.ai.outputs_fts_op_fail", e=e))
+            await shutdown_outputs_fts()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(t("log.ai.outputs_fts_op_fail", e=e))

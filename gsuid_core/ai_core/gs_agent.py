@@ -30,6 +30,7 @@ from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.ai_core import output_gate
+from gsuid_core.ai_core.gate import AIDisabledError, require_ai_enabled
 from gsuid_core.ai_core.const import (
     ERROR_QUOTA_EXHAUSTED,
     STALE_CHAT_REQUEST_TTL,
@@ -853,6 +854,7 @@ class GsCoreAIAgent(RunOnceMixin):
         ``_execute_run_once`` 内走专属兜底总结、不会传到这里，故不会被重试。
         每次重试都复用未被改写的 ``self.history``（成功后才追加），从干净状态重跑。
         """
+        require_ai_enabled("agent_run")
         from gsuid_core.ai_core.statistics import statistics_manager
 
         # 跨重试共享、按用户轮次重置：重试重跑 _execute_run_once 不会重发已送达的段；
@@ -915,6 +917,9 @@ class GsCoreAIAgent(RunOnceMixin):
                         turn_graph=turn_graph,
                         is_framework_injection=is_framework_injection,
                     )
+                except AIDisabledError:
+                    self._session_logger.log_run_end()
+                    raise
                 except Exception as e:
                     err_str = str(e)
                     # 自愈：图片下载失败或 base64/格式被上游 400 拒绝时，剥离历史图片并在重试时降级走文字转述
@@ -1023,6 +1028,7 @@ class GsCoreAIAgent(RunOnceMixin):
         max_tokens: Optional[int] = None,
     ) -> str:
         """无工具单轮 Agent 重写；失败或 SILENCE 返回空串。"""
+        require_ai_enabled("agent_run")
         cap = max_tokens if max_tokens is not None else self.max_tokens
         if cap is None:
             cap = 1024
@@ -1520,6 +1526,7 @@ class GsCoreAIAgent(RunOnceMixin):
         Returns:
             Agent 执行结果。默认返回 str，当 output_type 指定时返回对应模型实例
         """
+        require_ai_enabled("agent_run")
         self._outbound_stream = outbound_stream
         self._stats_chat_type = stats_chat_type if stats_chat_type else ""
         async with self._run_lock:
@@ -1645,6 +1652,8 @@ class GsCoreAIAgent(RunOnceMixin):
 
                     temp_model = get_model_by_full_name(routed_name, fast=is_fast_task_kind(self.task_kind))
                     self.model = temp_model
+                except AIDisabledError:
+                    raise
                 except Exception as e:
                     logger.warning(
                         i18n_t(

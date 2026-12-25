@@ -91,15 +91,12 @@ def is_api_http_path(path: str) -> bool:
 
 
 def _runtime_mcp_path() -> str:
-    try:
-        from gsuid_core.ai_core.mcp.server import _DEFAULT_MCP_PATH, _normalize_mcp_path
-        from gsuid_core.ai_core.configs.ai_config import mcp_server_config
-    except ImportError:
-        return "/mcp"
+    from gsuid_core.ai_core.mcp.transport import DEFAULT_MCP_PATH, normalize_mcp_path
+    from gsuid_core.ai_core.configs.ai_config import mcp_server_config
 
     raw = mcp_server_config.get_config("mcp_server_path").data
-    text = str(raw) if raw else _DEFAULT_MCP_PATH
-    return _normalize_mcp_path(text)
+    text = str(raw) if raw else DEFAULT_MCP_PATH
+    return normalize_mcp_path(text)
 
 
 def _matches_prefix(path: str, prefix: str) -> bool:

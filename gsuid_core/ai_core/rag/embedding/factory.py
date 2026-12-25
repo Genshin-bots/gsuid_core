@@ -8,6 +8,7 @@ from typing import Union
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import require_ai_enabled
 from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider
 from gsuid_core.ai_core.rag.embedding.local import LocalEmbeddingProvider
 from gsuid_core.ai_core.rag.embedding.openai import OpenAIEmbeddingProvider
@@ -64,6 +65,8 @@ def get_embedding_provider() -> EmbeddingProvider:
     """
     global _provider
 
+    require_ai_enabled("embedding")
+
     if _provider is not None:
         return _provider
 
@@ -71,9 +74,6 @@ def get_embedding_provider() -> EmbeddingProvider:
         ai_config,
         openai_embedding_config,
     )
-
-    if not ai_config.get_config("enable").data:
-        raise RuntimeError(t("log.rag.model_ai"))
 
     provider_name = ai_config.get_config("embedding_provider").data
 

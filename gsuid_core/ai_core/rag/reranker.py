@@ -11,6 +11,7 @@ import httpx2
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import require_ai_enabled
 from gsuid_core.ai_core.rag.qmodels import ScoredPoint
 from gsuid_core.ai_core.configs.ai_config import rerank_model_config
 
@@ -64,6 +65,7 @@ class LocalRerankerProvider:
         logger.info(t("log.rag.reranker_local"))
 
     def rerank(self, query: str, documents: list[str]) -> list[float]:
+        require_ai_enabled("rerank")
         # 序列化本地 ONNX 跨编码器推理并控长，防止并发抢核导致 60s 超时熔断。
         trimmed = [doc[:_LOCAL_RERANK_MAX_CHARS] for doc in documents]
         with self._lock:
@@ -86,6 +88,7 @@ class RemoteRerankerProvider:
         return f"{self._base_url}/rerank"
 
     def rerank(self, query: str, documents: list[str]) -> list[float]:
+        require_ai_enabled("rerank")
         if not documents:
             return []
 

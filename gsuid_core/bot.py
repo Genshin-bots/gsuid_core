@@ -672,18 +672,21 @@ class _Bot:
                     and _hist_group_id
                     and out_image_ids
                 ):
-                    from gsuid_core.ai_core.memory.ingestion.multimodal import enqueue_read_image_digest
+                    from gsuid_core.ai_core.gate import is_ai_enabled
 
-                    for idx, iid in enumerate(out_image_ids):
-                        uri = out_images[idx] if idx < len(out_images) else ""
-                        enqueue_read_image_digest(
-                            session_id=_hist_ev.session_id,
-                            group_id=_hist_group_id,
-                            speaker_id=str(bot_self_id or bot_id or "AI"),
-                            bot_self_id=str(bot_self_id or ""),
-                            image_id=iid,
-                            image_url=uri,
-                        )
+                    if is_ai_enabled():
+                        from gsuid_core.ai_core.memory.ingestion.multimodal import enqueue_read_image_digest
+
+                        for idx, iid in enumerate(out_image_ids):
+                            uri = out_images[idx] if idx < len(out_images) else ""
+                            enqueue_read_image_digest(
+                                session_id=_hist_ev.session_id,
+                                group_id=_hist_group_id,
+                                speaker_id=str(bot_self_id or bot_id or "AI"),
+                                bot_self_id=str(bot_self_id or ""),
+                                image_id=iid,
+                                image_url=uri,
+                            )
             except Exception as e:
                 logger.debug(t("log.bot.record_history_fail", error=e))
 

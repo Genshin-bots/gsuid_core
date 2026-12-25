@@ -32,6 +32,7 @@ from gsuid_core.bot import Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.ai_core.gate import AIDisabledError
 from gsuid_core.ai_core.proactive import emit_proactive_message
 from gsuid_core.ai_core.control.lines import MEDIA_HANDLE_RE, extract_rm_image_ids_from_hint
 from gsuid_core.ai_core.journal.sanitizer import NO_BROADCAST_TOKEN, is_silent_payload
@@ -966,6 +967,9 @@ async def _wake_main_agent_for_delivery_now(task: AIAgentTask, raw_result: str) 
                 has_active_task=not is_failed,
                 is_framework_injection=True,
             )
+    except AIDisabledError as e:
+        logger.info(t("log.ai.gate_disabled_capability", capability=e.capability or "agent_run"))
+        return
     finally:
         _rt.active_delivery_wakes.discard(root_id)
         reset_delivery_wake_payload(wake_token)

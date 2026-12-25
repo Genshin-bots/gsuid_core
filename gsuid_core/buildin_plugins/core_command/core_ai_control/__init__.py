@@ -12,6 +12,7 @@ from gsuid_core.bot import Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.ai_core.gate import AIDisabledError, is_ai_enabled, is_module_loaded
 from gsuid_core.message_history import get_history_manager
 from gsuid_core.ai_core.configs.task_kinds import TASK_TEMP_ASSISTANT
 
@@ -109,6 +110,8 @@ def _reset_target_ai_sessions(
     persona_name: str,
 ) -> None:
     """移除同群/同私聊用户的活跃 AI 会话，确保下次对话以新人格重建。"""
+    if not is_module_loaded("gsuid_core.ai_core.session_registry"):
+        return
     from gsuid_core.ai_core.session_registry import get_ai_session_registry
 
     registry = get_ai_session_registry()
@@ -151,17 +154,20 @@ def _resolve_persona_name(text: str) -> Optional[str]:
 @sv_core_ai_control.on_command(("clear", "清空会话"), block=True)
 async def clear_ai_session(bot: Bot, ev: Event):
     """清空当前 session 的消息历史与 AI 会话对象。"""
-    from gsuid_core.ai_core.session_registry import get_ai_session_registry
-
     session_id = ev.session_id
-    registry = get_ai_session_registry()
-    # 在移除会话（会 close logger、写 session_ended）之前，先往当前会话日志打一个
-    # history_reset(user_clear) 标记，供 webconsole 时间线画独立色块区分「用户清空」。
-    session = registry.get_ai_session(session_id)
-    if session is not None:
-        session._session_logger.log_history_reset("user_clear")
+    ai_deleted = False
+    registry_loaded = is_module_loaded("gsuid_core.ai_core.session_registry")
+    if registry_loaded:
+        from gsuid_core.ai_core.session_registry import get_ai_session_registry
+
+        registry = get_ai_session_registry()
+        # 在移除会话（会 close logger、写 session_ended）之前，先往当前会话日志打一个
+        # history_reset(user_clear) 标记，供 webconsole 时间线画独立色块区分「用户清空」。
+        session = registry.get_ai_session(session_id)
+        if session is not None:
+            session._session_logger.log_history_reset("user_clear")
+        ai_deleted = registry.remove_ai_session(session_id)
     history_deleted = get_history_manager().clear_history(ev)
-    ai_deleted = registry.remove_ai_session(session_id)
     logger.info(
         t(
             "log.core.core_ai_control_session_id_history_delete",
@@ -170,7 +176,10 @@ async def clear_ai_session(bot: Bot, ev: Event):
             ai_deleted=ai_deleted,
         )
     )
-    await bot.send(await bot.t("✅ [Core AI控制] 已清空当前会话历史，并重置当前 AI Session。"))
+    if registry_loaded:
+        await bot.send(await bot.t("✅ [Core AI控制] 已清空当前会话历史，并重置当前 AI Session。"))
+    else:
+        await bot.send(await bot.t("✅ [Core AI控制] 已清空当前会话历史。"))
 
 
 @sv_core_persona_control.on_command(("persona", "人格切换"), block=True)
@@ -236,6 +245,10 @@ async def switch_persona(bot: Bot, ev: Event):
 @sv_core_ai_control.on_command(("btw", "顺便一提"), block=True)
 async def run_ephemeral_agent(bot: Bot, ev: Event):
     """创建无人格、无历史的新 Agent 完成本次请求。"""
+    if not is_ai_enabled():
+        await bot.send(await bot.t("❌ [Core AI控制] AI 总开关已关闭，无法执行临时 Agent 请求。"))
+        return
+
     task = ev.text.strip()
     if not task:
         await bot.send(await bot.t("❌ [Core AI控制] 请在 btw / 顺便一提 后填写要让新 Agent 完成的内容。"))
@@ -245,17 +258,21 @@ async def run_ephemeral_agent(bot: Bot, ev: Event):
     from gsuid_core.ai_core.session_registry import get_ai_session_registry
 
     session_id = f"btw:{ev.session_id}:{uuid4().hex[:8]}"
-    agent = create_agent(
-        system_prompt=(
-            "你是一个临时任务助手。你没有预设人格，不继承任何历史对话。"
-            "只基于用户本次输入完成任务，回答应清晰、准确、直接。"
-        ),
-        create_by="CoreAIControlBTW",
-        task_kind=TASK_TEMP_ASSISTANT,
-        task_level="high",
-        session_id=session_id,
-        is_subagent=True,
-    )
+    try:
+        agent = create_agent(
+            system_prompt=(
+                "你是一个临时任务助手。你没有预设人格，不继承任何历史对话。"
+                "只基于用户本次输入完成任务，回答应清晰、准确、直接。"
+            ),
+            create_by="CoreAIControlBTW",
+            task_kind=TASK_TEMP_ASSISTANT,
+            task_level="high",
+            session_id=session_id,
+            is_subagent=True,
+        )
+    except AIDisabledError:
+        await bot.send(await bot.t("❌ [Core AI控制] AI 总开关已关闭，无法执行临时 Agent 请求。"))
+        return
     registry = get_ai_session_registry()
     registry.set_ai_session(session_id, agent)
     logger.info(t("log.core.core_ai_control_btw_temporary_agent_start", session_id=session_id))
@@ -269,6 +286,8 @@ async def run_ephemeral_agent(bot: Bot, ev: Event):
         )
         if result:
             await bot.send(str(result))
+    except AIDisabledError:
+        await bot.send(await bot.t("❌ [Core AI控制] AI 总开关已关闭，无法执行临时 Agent 请求。"))
     finally:
         if agent._session_logger is not None:
             agent._session_logger.close()

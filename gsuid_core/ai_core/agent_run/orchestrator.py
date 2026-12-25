@@ -11,6 +11,7 @@ from pydantic_ai.exceptions import UsageLimitExceeded
 
 from gsuid_core.bot import Bot
 from gsuid_core.models import Event
+from gsuid_core.ai_core.gate import require_ai_enabled
 from gsuid_core.ai_core.rag.tools import (
     ToolList,
 )
@@ -66,6 +67,8 @@ class OrchestratorPhase:
                 避免共享 session 并发 run 间互相压制闸门 / 复位遗漏）。
         """
         from gsuid_core.ai_core.statistics import statistics_manager
+
+        require_ai_enabled("agent_run")
 
         # 形参默认 False；配置默认 True。任一为 True 则抑制（控制台可改配置）。
         _suppress = suppress_intermediate_text or bool(ai_config.get_config("suppress_intermediate_text").data)

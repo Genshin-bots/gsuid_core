@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Dict, List, Optional, Protocol
+from typing import TYPE_CHECKING, Dict, List, Optional, Protocol
 from dataclasses import dataclass
 
 from fastapi import FastAPI
@@ -12,7 +12,7 @@ from gsuid_core.bot import _Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
-from gsuid_core.ai_core.handle_ai import PassiveChatResult, run_passive_interactive_chat
+from gsuid_core.ai_core.gate import is_ai_enabled
 from gsuid_core.ai_core.http_agent.config import load_http_agent_settings
 from gsuid_core.ai_core.http_agent.protocol import (
     HTTP_AGENT_WS_BOT_ID,
@@ -20,6 +20,9 @@ from gsuid_core.ai_core.http_agent.protocol import (
     HttpAgentKeyRecord,
 )
 from gsuid_core.ai_core.http_agent.capture_bot import CaptureBot, CaptureItem
+
+if TYPE_CHECKING:
+    from gsuid_core.ai_core.handle_ai import PassiveChatResult
 
 # ── 进行中的 HTTP Agent run（cancel / reset / 断连）─────────────
 
@@ -233,6 +236,7 @@ async def run_http_agent_turn(
     run_id: str,
 ) -> PassiveChatResult:
     from gsuid_core.ai_core.ai_router import get_ai_session
+    from gsuid_core.ai_core.handle_ai import run_passive_interactive_chat
 
     await attach_inbound_tracks(bot, event)
     # 首轮 registry 里还没有 session；先创建再 bind，cancel 才能 set _cancel_generation
@@ -255,9 +259,7 @@ async def run_http_agent_turn(
 
 
 def register_http_agent_routes(app: FastAPI) -> None:
-    from gsuid_core.ai_core.configs.ai_config import ai_config
-
-    if not ai_config.get_config("enable").data:
+    if not is_ai_enabled():
         logger.info(t("log.ai.http_agent_skip_ai_disabled"))
         return
     from gsuid_core.ai_core.http_agent.routes import agent_router

@@ -31,6 +31,7 @@ from markdownify import markdownify as md
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import require_ai_enabled
 from gsuid_core.ai_core.web_http import (
     as_int,
     key_pool,
@@ -572,6 +573,7 @@ async def fetch_webpage_as_markdown(
     Raises:
         ValueError: URL 无效、响应异常、网络/超时失败
     """
+    require_ai_enabled("web_fetch")
     validate_public_url_syntax(url)
 
     _, max_md, _, _, _, _ = _resolve_runtime_settings(timeout, max_length)
@@ -583,6 +585,7 @@ async def fetch_webpage_as_markdown(
 
     errors: list[str] = []
     for idx, provider in enumerate(chain):
+        require_ai_enabled("web_fetch")
         try:
             result = await _invoke_fetch_provider(provider, url, timeout, max_length, max_md)
             if not result.strip():

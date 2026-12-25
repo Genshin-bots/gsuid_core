@@ -101,8 +101,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Literal, Optional, Typ
 from pathlib import Path
 from datetime import datetime
 
-from pydantic_ai.messages import FileUrl, BinaryContent
-
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.models import SessionUsageModelUnit
@@ -276,6 +274,8 @@ def normalize_user_message_to_text(user_message: object) -> str:
     if isinstance(user_message, str):
         text = user_message
     elif isinstance(user_message, (list, tuple)):
+        from pydantic_ai.messages import FileUrl, BinaryContent
+
         parts: List[str] = []
         for item in user_message:
             if isinstance(item, str):
@@ -484,6 +484,7 @@ class AISessionLogger:
         self.ended_at: Optional[float] = None
         self._persist_task: Optional[asyncio.Task] = None
         self._closed: bool = False
+        self._run_open: bool = False
 
         # 关联 Agent 列表（持久化 + 活跃状态），元素结构见 LinkedAgentRecord
         self.linked_agents: List[LinkedAgentRecord] = []
@@ -1060,13 +1061,17 @@ class AISessionLogger:
         _mark_interaction_mode 会在 run_start 之前插一条 mode_change（前端据此画「进入被动聊天」tag）。
         """
         self._mark_interaction_mode("reactive")
+        self._run_open = True
         self._add_entry("run_start", {})
 
     def log_run_end(self) -> None:
-        """记录一次 run 的结束（纯时间线标记）。
+        """记录一次 run 的结束（纯时间线标记，未配对 run_start 时幂等跳过）。
 
         最终输出由 result entry 记录（output + tool_calls），**不在此重复**。
         """
+        if not self._run_open:
+            return
+        self._run_open = False
         self._add_entry("run_end", {})
 
     def log_tools_list(self, tools: List[str]) -> None:

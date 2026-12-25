@@ -114,7 +114,6 @@
   "log.rag.migration_collection_name_succeeded": "[Migration] Collection {collection_name} 迁移成功，已删除备份: {backup_path}",
   "log.rag.migration_payload_point_id_skip": "[Migration] Collection {collection_name} 中 point_id={p0} 的 payload 为 None，已跳过",
   "log.rag.migration_read_backup_ignore": "[Migration] 读取迁移备份失败，已忽略: {backup_path}, {e}",
-  "log.rag.model_ai": "AI 功能未启用，无法获取嵌入模型提供方",
   "log.rag.name_th_retrying_delay": "[RAG] {name} 第{i}次失败({p0})，{delay}s 后重试",
   "log.rag.openai_api_key": "OpenAI 嵌入模型 API 密钥不能为空，请在配置中至少设置一个 api_key",
   "log.rag.pre_download_attempt_load": "[RAG] 模型预下载失败，将在使用时尝试加载: {e}",

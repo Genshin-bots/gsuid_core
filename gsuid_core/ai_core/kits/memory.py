@@ -236,7 +236,7 @@ async def _h05_high_precision_human_episodes(
         selected.sort(key=lambda ep: (-_cand_score(ep), orig_pos[id(ep)]))
     else:
         selected = sorted(candidates, key=_cand_score, reverse=True)[:8]
-    reranked = await _rerank_episodes(search_q, selected, cap=8)
+    reranked = await _rerank_episodes(search_q, selected, cap=8, reranker_factory=get_reranker)
     lines: list[str] = []
     for ep in reranked:
         rr = ep["rerank_score"] if "rerank_score" in ep and isinstance(ep["rerank_score"], (int, float)) else None

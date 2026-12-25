@@ -115,10 +115,12 @@ def test_init_steps_and_master_switch_gating(monkeypatch: pytest.MonkeyPatch, tm
     lazy_import_probes: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         (
             (
+                "gsuid_core.ai_core.gate",
                 "gsuid_core.ai_core.configs.ai_config",
                 "gsuid_core.utils.image.image_io",
                 "gsuid_core.ai_core.register",
                 "gsuid_core.ai_core.mcp.transport",
+                "gsuid_core.ai_core.session_logger",
                 "gsuid_core.ai_core.web_search.date_utils",
                 "gsuid_core.ai_core.rag.sparse",
                 "gsuid_core.ai_core.control.directive",
@@ -167,6 +169,8 @@ def test_init_steps_and_master_switch_gating(monkeypatch: pytest.MonkeyPatch, tm
         )
         proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, proc.stderr or proc.stdout
+
+    _assert_ai_off_subprocess_lifecycle()
 
     # 插件兼容公共重导出契约：外部插件依赖且未被其他单测直接覆盖的 ai_core 公开入口符号
     plugin_compat_exports: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -478,15 +482,536 @@ def test_init_steps_and_master_switch_gating(monkeypatch: pytest.MonkeyPatch, tm
             _acc.append(name)
             return object()
 
-        monkeypatch.setattr(ai_config, "get_config", _fake_flag)
-        monkeypatch.setattr(importlib, "import_module", _fake_import)
-        import_database_models()
+        with monkeypatch.context() as mp_db:
+            mp_db.setattr(ai_config, "get_config", _fake_flag)
+            mp_db.setattr(importlib, "import_module", _fake_import)
+            import_database_models()
         assert imported[: len(CORE_DATABASE_MODEL_MODULES)] == list(CORE_DATABASE_MODEL_MODULES)
         if ai_enabled:
             assert set(AI_DATABASE_MODEL_MODULES).issubset(imported)
         else:
             assert imported == list(CORE_DATABASE_MODEL_MODULES)
             assert not any(m in imported for m in AI_DATABASE_MODEL_MODULES)
+
+    _assert_ai_off_hard_gates(monkeypatch, tmp_path)
+
+
+def _assert_ai_off_subprocess_lifecycle() -> None:
+    """子进程契约：AI 关闸冷启（含 init_ai_core）+ 热路径 + 关机零重依赖、零 AI 表、零 AI 任务。"""
+    ai_off_lifecycle_probe = """
+import asyncio, base64, sys
+from gsuid_core.ai_core.configs.ai_config import ai_config
+orig_get = ai_config.get_config
+class _Off:
+    data = False
+ai_config.get_config = lambda k, *a, **kw: _Off() if k == "enable" else orig_get(k, *a, **kw)
+from gsuid_core.ai_core.heavy_import_gate import install_ai_off_heavy_gate
+install_ai_off_heavy_gate()
+from gsuid_core.bot import Bot, _Bot
+from gsuid_core.server import GsServer, core_shutdown_execute
+from gsuid_core.ai_core.startup import init_ai_core
+from gsuid_core.ai_core.relationship.migration import migrate_user_favorability
+from gsuid_core.handler import handle_event
+from gsuid_core.utils.database.startup import trans_adapter, import_database_models
+from gsuid_core.app_life import app
+from gsuid_core.webconsole.setup_frontend import _import_webconsole_apis
+_import_webconsole_apis()
+gss = GsServer()
+for name in ("core_command", "gs_test"):
+    p = gss.resolve_plugin_path(name)
+    if p is not None:
+        mods = gss.load_plugin(p, False)
+        if isinstance(mods, list):
+            gss._import_module_list(mods)
+from gsuid_core.http_trace_middleware import is_http_trace_excluded
+assert is_http_trace_excluded("/api/auth/me", "GET") is True
+assert is_http_trace_excluded("/api/mcp", "POST") is True
+from gsuid_core.ai_core.command_aside.capture import (
+    current_command_key,
+    run_with_command_key,
+    trigger_command_key,
+)
+from gsuid_core.ai_core.history_format import outbound_history_fields
+from gsuid_core.ai_core.persona.speaking_ctx import get_speaking_persona
+from gsuid_core.ai_core.proactive.dm_lease import revoke_dm_lease
+from gsuid_core.ai_core.session_logger import clean_old_session_logs
+assert clean_old_session_logs(0) == 0
+from gsuid_core.models import Event, MessageReceive
+from gsuid_core.segment import MessageSegment
+from gsuid_core.sv import SV
+from gsuid_core.utils.plugins_update.reload_plugin import _clean_plugin_agent_state
+from gsuid_core.buildin_plugins.core_command.core_ai_control import (
+    _reset_target_ai_sessions,
+    clear_ai_session,
+)
+ev_off = Event(
+    bot_id="onebot", bot_self_id="100000000", user_id="100000001",
+    group_id="group_1", user_type="group", WS_BOT_ID="ws_off",
+)
+off_sent: list[str] = []
+class _OffBot(Bot):
+    async def send(self, message: object, *args: object, **kwargs: object) -> None:
+        _ = args, kwargs
+        off_sent.append(str(message))
+    async def t(self, text: str, **kwargs: object) -> str:
+        return text.format(**kwargs) if kwargs else text
+seen_cmd_keys: list[str] = []
+sv_off = SV("AiOffCmdProbe")
+@sv_off.on_fullmatch("ai_off_probe_cmd", block=True)
+async def _probe_cmd(bot: Bot, ev: Event) -> None:
+    _ = bot, ev
+    seen_cmd_keys.append(current_command_key())
+_png_1x1 = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgAAAAAgAB4iG8MwAAAABJRU5ErkJggg=="
+)
+async def _check_cmd_key() -> str:
+    return current_command_key()
+async def _main() -> None:
+    await migrate_user_favorability()
+    await init_ai_core()
+    assert await run_with_command_key(_check_cmd_key(), "demo:cmd#1") == "demo:cmd#1"
+    assert current_command_key() == ""
+    await clear_ai_session(_OffBot(_Bot("ws_off"), ev_off), ev_off)
+    assert off_sent == ["✅ [Core AI控制] 已清空当前会话历史。"]
+    _reset_target_ai_sessions(ev_off.session_id, "group_1", is_private=False, persona_name="DemoPersona")
+    ws_off = _Bot("ws_off")
+    msg = MessageReceive(
+        bot_id="onebot", bot_self_id="100000000", msg_id="m_off_1",
+        user_type="group", group_id="group_1", user_id="100000001",
+        content=[MessageSegment.text("ai_off_probe_cmd")],
+    )
+    await handle_event(ws_off, msg)
+    task_ctx = ws_off.queue.get_nowait()
+    await task_ctx.coro
+    assert len(seen_cmd_keys) == 1 and "_probe_cmd#" in seen_cmd_keys[0]
+    assert current_command_key() == ""
+    await ws_off.target_send(
+        MessageSegment.image(_png_1x1), "group", "group_1", "onebot", "100000000", "",
+        extra_metadata={"speech_channel": "plugin_broadcast"},
+    )
+    while not ws_off.queue.empty():
+        ws_off.queue.get_nowait().coro.close()
+    _clean_plugin_agent_state("DemoReloadOff")
+    await core_shutdown_execute()
+asyncio.run(_main())
+from sqlmodel import SQLModel
+import_database_models()
+forbidden_3rd = (
+    "pydantic_ai", "openai", "anthropic", "google.genai", "fastembed", "onnxruntime",
+    "qdrant_client", "sklearn", "jieba", "fastmcp", "mcp", "tavily", "exa_py",
+    "firecrawl", "genai_prices", "pydantic_monty", "json_repair", "markdownify", "httpx",
+)
+leaked_3rd = [m for m in forbidden_3rd if m in sys.modules]
+assert not leaked_3rd, f"leaked_3rd: {leaked_3rd}"
+forbidden_ai = (
+    "gsuid_core.ai_core.handle_ai", "gsuid_core.ai_core.gs_agent",
+    "gsuid_core.ai_core.buildin_tools", "gsuid_core.ai_core.mcp.server",
+    "gsuid_core.ai_core.command_aside.runner", "gsuid_core.ai_core.http_agent.runtime",
+    "gsuid_core.ai_core.session_registry", "gsuid_core.ai_core.rag.base",
+    "gsuid_core.ai_core.memory.ingestion.multimodal",
+)
+leaked_ai = [m for m in forbidden_ai if m in sys.modules]
+assert not leaked_ai, f"leaked_ai: {leaked_ai}"
+ai_tables = sorted(t for t in SQLModel.metadata.tables if t.startswith("ai") or t == "userfavorability")
+assert not ai_tables, f"leaked_ai_tables: {ai_tables}"
+from gsuid_core.aps import scheduler
+ai_jobs = [f"{j.func.__module__}.{j.func.__qualname__}" for j in scheduler.get_jobs() if "ai_core" in j.func.__module__]
+assert not ai_jobs, f"leaked_ai_jobs: {ai_jobs}"
+"""
+    off_proc = subprocess.run(
+        [sys.executable, "-c", ai_off_lifecycle_probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert off_proc.returncode == 0, f"{off_proc.stdout}\n{off_proc.stderr}"
+
+
+def _assert_ai_off_hard_gates(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """AI 总开关硬闸与热关防逃逸回归：出站钩子、重试透传、故障切换、多模态与 Vertex 探测分离。"""
+    from dataclasses import dataclass
+
+    import httpx2
+    import pydantic_ai.providers.google_cloud as gc_mod
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    from gsuid_core.bot import Bot, _Bot
+    from gsuid_core.models import Event
+    from gsuid_core.ai_core import (
+        gs_agent as gs_agent_mod2,
+        web_fetch as web_fetch_mod,
+        session_logger as session_logger_mod,
+        image_understand as img_understand_pkg,
+        session_registry as session_registry_mod,
+    )
+    from gsuid_core.ai_core.gate import AIDisabledError, is_ai_enabled, is_module_loaded, require_ai_enabled
+    from gsuid_core.ai_core.configs import models as models_mod
+    from gsuid_core.ai_core.web_fetch import fetch_webpage_as_markdown
+    from gsuid_core.ai_core.mcp.client import MCPClient
+    from gsuid_core.ai_core.statistics import statistics_manager
+    from gsuid_core.ai_core.web_search import search as web_search_mod
+    from gsuid_core.ai_core.rag.reranker import RemoteRerankerProvider, get_reranker
+    from gsuid_core.ai_core.rag.embedding import factory as emb_factory
+    from gsuid_core.utils.resource_manager import RM
+    from gsuid_core.ai_core.mcp.bind_command import _verify_and_store
+    from gsuid_core.ai_core.memory.ingestion import multimodal as mm_mod
+    from gsuid_core.ai_core.web_search.search import web_search, web_search_with_context
+    from gsuid_core.ai_core.mcp.config_manager import MCPConfig
+    from gsuid_core.ai_core.mcp.mcp_tool_caller import call_mcp_tool
+    from gsuid_core.ai_core.rag.embedding.openai import OpenAIEmbeddingProvider
+    from gsuid_core.ai_core.image_understand.understand import understand_image
+    from gsuid_core.buildin_plugins.core_command.core_ai_control import (
+        clear_ai_session,
+        run_ephemeral_agent,
+    )
+
+    assert is_module_loaded("gsuid_core.ai_core.gate") is True
+    assert is_module_loaded("gsuid_core.ai_core._definitely_missing_mod") is False
+
+    with monkeypatch.context() as mp_off:
+        mp_off.setitem(sys.modules, "gsuid_core.ai_core._neg_cache_mod", None)
+        assert is_module_loaded("gsuid_core.ai_core._neg_cache_mod") is False
+        mp_off.setattr(ai_config, "get_config", lambda _key: _Flag(False))
+        assert is_ai_enabled() is False
+        with pytest.raises(AIDisabledError) as cap_exc:
+            require_ai_enabled("demo_cap")
+        assert cap_exc.value.capability == "demo_cap" and isinstance(cap_exc.value, RuntimeError)
+
+        for model_call in (
+            lambda: models_mod.get_model_by_full_name("openai++DemoCfg"),
+            lambda: models_mod.get_model_for_task("high"),
+            lambda: models_mod.get_openai_model_by_name("DemoCfg"),
+            lambda: models_mod.get_anthropic_chat_model_by_name("DemoCfg"),
+            lambda: models_mod.get_gemini_model_by_name("DemoCfg"),
+            lambda: models_mod.get_vertex_model_by_name("DemoCfg"),
+        ):
+            with pytest.raises(AIDisabledError):
+                model_call()
+
+        # Vertex 模型探测走一次性客户端，在 AI 关闭时可用且不污染全局推理池
+        @dataclass
+        class _VtxItem:
+            name: str
+
+        class _VtxPager:
+            page: list[_VtxItem] = [_VtxItem(name="publishers/google/models/gemini-2.5-flash")]
+
+            async def next_page(self) -> None:
+                raise IndexError
+
+        class _VtxModels:
+            async def list(self, **_kw: object) -> _VtxPager:
+                return _VtxPager()
+
+        class _VtxAio:
+            models: _VtxModels = _VtxModels()
+
+        class _VtxClient:
+            aio: _VtxAio = _VtxAio()
+
+        probe_clients: list[object] = []
+
+        class _StubGCProvider:
+            def __init__(self, **kwargs: object) -> None:
+                probe_clients.append(kwargs["http_client"] if "http_client" in kwargs else None)
+                self.client: _VtxClient = _VtxClient()
+
+        mp_off.setattr(gc_mod, "GoogleCloudProvider", _StubGCProvider)
+        models_mod.reset_shared_model_http_client("vertex", "__probe__")
+        assert asyncio.run(models_mod.list_vertex_models(auth_mode="api_key", api_key="vx-off")) == ["gemini-2.5-flash"]
+        assert ("vertex", "__probe__") not in models_mod._MODEL_HTTPX2_CLIENTS
+        assert isinstance(probe_clients[-1], httpx2.AsyncClient)
+
+        # 共享 LLM HTTP 连接池请求钩子必须在发包前拦截（即使已持有旧模型实例）
+        llm_v2_client = models_mod._shared_model_httpx2_client("openai", "_off_hook_probe")
+        llm_v1_client = models_mod._shared_model_http_client("gemini", "_off_hook_probe")
+        try:
+            with pytest.raises(AIDisabledError):
+                models_mod.make_anthropic_model(
+                    "claude-test",
+                    None,
+                    api_key="ak-off",
+                    base_url="https://api.example.invalid",
+                    http_client=llm_v2_client,
+                )
+            with pytest.raises(AIDisabledError):
+                asyncio.run(
+                    llm_v2_client.post("https://api.example.invalid/v1/chat/completions", json={"messages": []})
+                )
+            with pytest.raises(AIDisabledError):
+                asyncio.run(llm_v1_client.post("https://api.example.invalid/v1beta/models", json={"contents": []}))
+        finally:
+            models_mod.reset_shared_model_http_client("openai", "_off_hook_probe")
+            models_mod.reset_shared_model_http_client("gemini", "_off_hook_probe")
+
+        mp_off.setattr(emb_factory, "_provider", object())
+        with pytest.raises(AIDisabledError):
+            emb_factory.get_embedding_provider()
+        cached_oai_emb = OpenAIEmbeddingProvider("https://api.example.invalid/v1", "sk-off", "text-embedding-3-small")
+        with pytest.raises(AIDisabledError):
+            cached_oai_emb.embed_sync(["测试文本"])
+        with pytest.raises(AIDisabledError):
+            asyncio.run(cached_oai_emb.embed(["测试文本"]))
+        with pytest.raises(AIDisabledError):
+            cached_oai_emb.embed_image_sync([b"img"])
+        with pytest.raises(AIDisabledError):
+            asyncio.run(cached_oai_emb.embed_image([b"img"]))
+
+        assert get_reranker() is None
+        cached_rr = RemoteRerankerProvider("https://api.example.invalid/v1", "sk-off", "rerank-v1")
+        with pytest.raises(AIDisabledError):
+            cached_rr.rerank("测试查询", ["文档1"])
+
+        with pytest.raises(AIDisabledError):
+            asyncio.run(understand_image("https://example.com/demo.png"))
+        with pytest.raises(AIDisabledError):
+            asyncio.run(web_search("测试查询"))
+        with pytest.raises(AIDisabledError):
+            asyncio.run(web_search_with_context("测试查询"))
+        with pytest.raises(AIDisabledError):
+            asyncio.run(fetch_webpage_as_markdown("https://example.com/page"))
+        with pytest.raises(AIDisabledError):
+            asyncio.run(call_mcp_tool("demo - tool", {}))
+        cached_mcp = MCPClient(name="demo", transport="streamable_http", url="https://mcp.example.invalid/mcp")
+        with pytest.raises(AIDisabledError):
+            asyncio.run(cached_mcp.call_tool("demo_tool", {}))
+
+        # 已存在的 Agent 在热关总开关后不得发起推理、单次重试或重写调用
+        mp_off.setattr(session_logger_mod, "AI_SESSION_LOGS_PATH", tmp_path / "off_sess")
+        mp_off.setattr(session_logger_mod, "AI_SUBAGENT_LOGS_PATH", tmp_path / "off_sub")
+        existing_agent = gs_agent_mod2.GsCoreAIAgent(
+            openai_chat_model=OpenAIChatModel("test-offline", provider=OpenAIProvider(api_key="test")),
+            session_id="ws:onebot:100000000:group:group_1",
+            create_by="Chat",
+        )
+        try:
+            with pytest.raises(AIDisabledError):
+                asyncio.run(existing_agent.run("测试消息"))
+            with pytest.raises(AIDisabledError):
+                asyncio.run(existing_agent._execute_run_once("测试单次消息"))
+            with pytest.raises(AIDisabledError):
+                asyncio.run(existing_agent._lightweight_text_rewrite("重写请求"))
+        finally:
+            existing_agent._session_logger.close()
+
+        # 广播读图与多模态 Worker 在 AI 关闭时不得启动，且 _process 首行拦截（含 known_desc）
+        mp_off.setattr(mm_mod, "_worker", None)
+        mm_mod.start_multimodal_worker()
+        assert mm_mod.get_multimodal_worker() is None
+        assert (
+            mm_mod.enqueue_read_image_digest(
+                session_id="ws:onebot:100000000:group:group_1",
+                group_id="group_1",
+                speaker_id="100000000",
+                bot_self_id="100000000",
+                image_id="img_abcdef01",
+                image_url="https://example.com/broadcast.png",
+            )
+            is False
+        )
+        assert mm_mod.get_multimodal_worker() is None
+        assert (
+            mm_mod.submit_image_observation(
+                ["https://example.com/msg.png"],
+                speaker_id="100000001",
+                group_id="group_1",
+                bot_self_id="100000000",
+                observer_blacklist=[],
+            )
+            == 0
+        )
+        understand_calls = 0
+        pin_calls = 0
+
+        async def _spy_understand(*_args: object, **_kwargs: object) -> str:
+            nonlocal understand_calls
+            understand_calls += 1
+            return "should_not_be_called"
+
+        async def _spy_pin(*_args: object, **_kwargs: object) -> bool:
+            nonlocal pin_calls
+            pin_calls += 1
+            return True
+
+        mp_off.setattr(img_understand_pkg, "understand_image", _spy_understand)
+        mp_off.setattr(RM, "pin_group_image", _spy_pin)
+        mm_worker = mm_mod.ImageUnderstandWorker()
+        asyncio.run(
+            mm_worker._process(
+                mm_mod.MultimodalRecord(
+                    image_url="https://example.com/queued.png",
+                    speaker_id="100000001",
+                    group_id="group_1",
+                    bot_self_id="100000000",
+                    message_type="group_msg",
+                    observer_blacklist=[],
+                    session_id="ws:onebot:100000000:group:group_1",
+                    image_id="img_abcdef01",
+                    raw_bytes=b"png-bytes",
+                    known_desc="一段足够长的已知图片摘要用于验证不会绕过关闸落盘或入记忆",
+                )
+            )
+        )
+        assert understand_calls == 0 and pin_calls == 0
+
+        # 热关后 corebtw 拒绝临时 Agent、mcp绑定 拒绝验活，coreclear 仍能清掉已驻留会话
+        sent_msgs: list[str] = []
+
+        class _StubControlBot(Bot):
+            async def send(self, message: object, *args: object, **kwargs: object) -> None:
+                _ = args, kwargs
+                sent_msgs.append(str(message))
+
+            async def t(self, text: str, **kwargs: object) -> str:
+                return text.format(**kwargs) if kwargs else text
+
+        ev_ctrl = Event(
+            bot_id="onebot",
+            bot_self_id="100000000",
+            user_id="100000001",
+            group_id="group_1",
+            user_type="group",
+            WS_BOT_ID="ws_test",
+            text="帮我总结一下",
+        )
+        ctrl_bot = _StubControlBot(_Bot("ws_test"), ev_ctrl)
+        asyncio.run(run_ephemeral_agent(ctrl_bot, ev_ctrl))
+        assert len(sent_msgs) == 1 and "AI 总开关已关闭" in sent_msgs[0]
+
+        reset_reasons: list[str] = []
+        reg = session_registry_mod.get_ai_session_registry()
+        hot_agent = gs_agent_mod2.GsCoreAIAgent(
+            openai_chat_model=OpenAIChatModel("test-offline", provider=OpenAIProvider(api_key="test")),
+            session_id=ev_ctrl.session_id,
+            create_by="Chat",
+        )
+        orig_reset = hot_agent._session_logger.log_history_reset
+
+        def _spy_reset(
+            reason: session_logger_mod.HistoryResetReason,
+            extra: dict[str, object] | None = None,
+        ) -> None:
+            reset_reasons.append(reason)
+            orig_reset(reason, extra)
+
+        mp_off.setattr(hot_agent._session_logger, "log_history_reset", _spy_reset)
+        reg.set_ai_session(ev_ctrl.session_id, hot_agent)
+        try:
+            asyncio.run(clear_ai_session(ctrl_bot, ev_ctrl))
+            assert reset_reasons == ["user_clear"]
+            assert reg.get_ai_session(ev_ctrl.session_id) is None
+            assert len(sent_msgs) == 2 and "并重置当前 AI Session" in sent_msgs[1]
+        finally:
+            reg.remove_ai_session(ev_ctrl.session_id)
+
+        mcp_list_calls = 0
+
+        async def _spy_list_tools(self: MCPClient) -> list[object]:
+            _ = self
+            nonlocal mcp_list_calls
+            mcp_list_calls += 1
+            return []
+
+        mp_off.setattr(MCPClient, "list_tools", _spy_list_tools)
+        asyncio.run(
+            _verify_and_store(
+                ctrl_bot,
+                ev_ctrl,
+                MCPConfig(name="DemoMCP", transport="streamable_http", url="https://mcp.example.invalid/mcp"),
+                "demo_mcp",
+                {"TOKEN": "dummy"},
+            )
+        )
+        assert mcp_list_calls == 0 and len(sent_msgs) == 3 and "AI 总开关已关闭" in sent_msgs[2]
+
+    # 回合中途热关：_execute_run 不得吞异常重试/记错；web_search/web_fetch 不得切下一付费源
+    @dataclass
+    class _LiveFlag:
+        data: bool
+
+    with monkeypatch.context() as mp_hot:
+        live_flag = _LiveFlag(True)
+        orig_ai_get = ai_config.get_config
+        mp_hot.setattr(ai_config, "get_config", lambda k: live_flag if k == "enable" else orig_ai_get(k))
+        mp_hot.setattr(session_logger_mod, "AI_SESSION_LOGS_PATH", tmp_path / "hot_sess")
+        mp_hot.setattr(session_logger_mod, "AI_SUBAGENT_LOGS_PATH", tmp_path / "hot_sub")
+
+        mid_agent = gs_agent_mod2.GsCoreAIAgent(
+            openai_chat_model=OpenAIChatModel("test-offline", provider=OpenAIProvider(api_key="test")),
+            session_id="ws:onebot:100000000:group:group_hot",
+            create_by="Chat",
+        )
+        run_attempts = 0
+        err_records: list[str] = []
+        emit_start = False
+
+        async def _raise_disabled_mid_run(*_args: object, **_kwargs: object) -> object:
+            nonlocal run_attempts
+            run_attempts += 1
+            if emit_start:
+                mid_agent._session_logger.log_run_start()
+            live_flag.data = False
+            raise AIDisabledError("llm_request")
+
+        def _spy_record_err(*_args: object, **kwargs: object) -> None:
+            err_records.append(str(kwargs["error_type"] if "error_type" in kwargs else "err"))
+
+        def _run_end_entries() -> int:
+            return sum(1 for entry in mid_agent._session_logger.entries if entry["type"] == "run_end")
+
+        mp_hot.setattr(mid_agent, "_execute_run_once", _raise_disabled_mid_run)
+        mp_hot.setattr(statistics_manager, "record_error", _spy_record_err)
+        try:
+            # 未写 run_start 前即被热关（如重试间隔内关闭）：不得写孤立 run_end
+            with pytest.raises(AIDisabledError):
+                asyncio.run(mid_agent._execute_run("开跑前热关测试"))
+            assert run_attempts == 1 and not err_records and _run_end_entries() == 0
+
+            # 已写 run_start 后中途热关：仅闭合一次 run_end 且不重试/不记错
+            live_flag.data = True
+            emit_start = True
+            with pytest.raises(AIDisabledError):
+                asyncio.run(mid_agent._execute_run("中途热关测试"))
+            assert run_attempts == 2 and not err_records and _run_end_entries() == 1
+            mid_agent._session_logger.log_run_end()
+            assert _run_end_entries() == 1
+        finally:
+            mid_agent._session_logger.close()
+
+        # web_search / web_search_with_context / web_fetch 源 1 失败后热关，绝不切到源 2
+        for search_fn in (web_search, web_search_with_context):
+            live_flag.data = True
+            seen_search_providers: list[str] = []
+
+            async def _fail_first_then_off(provider: str, _q: str, _mr: int | None, *, with_context: bool) -> object:
+                _ = with_context
+                seen_search_providers.append(provider)
+                live_flag.data = False
+                raise RuntimeError("provider1 failed")
+
+            mp_hot.setattr(web_search_mod, "_get_lb_strategy", lambda: "error_switch")
+            mp_hot.setattr(web_search_mod, "_build_provider_chain", lambda: ["AnySearch", "Tavily"])
+            mp_hot.setattr(web_search_mod, "_prioritize_healthy", lambda c: list(c))
+            mp_hot.setattr(web_search_mod, "_invoke_provider", _fail_first_then_off)
+            with pytest.raises(AIDisabledError):
+                asyncio.run(search_fn("热关切换测试"))
+            assert seen_search_providers == ["AnySearch"]
+
+        live_flag.data = True
+        seen_fetch_providers: list[str] = []
+
+        async def _fail_fetch_then_off(provider: str, _url: str, _to: object, _ml: object, _mmd: object) -> str:
+            seen_fetch_providers.append(provider)
+            live_flag.data = False
+            raise ValueError("provider1 fetch failed")
+
+        mp_hot.setattr(web_fetch_mod, "_webfetch_lb_strategy", lambda: "error_switch")
+        mp_hot.setattr(web_fetch_mod, "_build_fetch_chain", lambda: ["Jina", "local"])
+        mp_hot.setattr(web_fetch_mod, "_invoke_fetch_provider", _fail_fetch_then_off)
+        with pytest.raises(AIDisabledError):
+            asyncio.run(fetch_webpage_as_markdown("https://example.com/hot-off"))
+        assert seen_fetch_providers == ["Jina"]
 
 
 def test_state_machine_contracts(monkeypatch: pytest.MonkeyPatch) -> None:

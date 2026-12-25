@@ -114,7 +114,6 @@
   "log.rag.migration_collection_name_succeeded": "[Migration] Collection {collection_name} 移行成功、バックアップを削除しました: {backup_path}",
   "log.rag.migration_payload_point_id_skip": "[Migration] Collection {collection_name} の point_id={p0} の payload が None のためスキップ",
   "log.rag.migration_read_backup_ignore": "[Migration] 移行バックアップの読み込みに失敗、無視: {backup_path}, {e}",
-  "log.rag.model_ai": "AI 機能が有効化されていないため、埋め込みモデルのプロバイダーを取得できない",
   "log.rag.name_th_retrying_delay": "[RAG] {name} {i} 回目の失敗 ({p0})、{delay}s 後にリトライ",
   "log.rag.openai_api_key": "OpenAI 埋め込みモデルの API キーは空にできません、設定に少なくとも 1 つの api_key を設定してください",
   "log.rag.pre_download_attempt_load": "[RAG] モデル事前ダウンロード失敗、使用時にロードを試行します: {e}",

@@ -14,6 +14,19 @@ MCP_TRANSPORT_STDIO = "stdio"
 MCP_TRANSPORT_SSE = "sse"
 MCP_TRANSPORT_STREAMABLE_HTTP = "streamable_http"
 
+DEFAULT_MCP_PATH = "/api/mcp"
+
+
+def normalize_mcp_path(raw: str) -> str:
+    """规范化 MCP HTTP 挂载路径（纯字符串处理，不触发 fastmcp 导入）。"""
+    path = (raw or DEFAULT_MCP_PATH).strip() or DEFAULT_MCP_PATH
+    if not path.startswith("/"):
+        path = "/" + path
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/")
+    return path
+
+
 MCP_HTTP_TRANSPORTS = frozenset({MCP_TRANSPORT_SSE, MCP_TRANSPORT_STREAMABLE_HTTP})
 MCP_CANONICAL_TRANSPORTS = frozenset(
     {

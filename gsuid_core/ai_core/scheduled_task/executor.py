@@ -28,6 +28,7 @@ from gsuid_core.bot import Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.ai_core.gate import AIDisabledError
 from gsuid_core.ai_core.time_display import display_tz
 from gsuid_core.ai_core.configs.task_kinds import TASK_SCHEDULED
 from gsuid_core.ai_core.persona_reset.guard import is_persona_frozen
@@ -625,6 +626,10 @@ async def execute_scheduled_task(task_id: str) -> None:
                 logger.warning(t("log.scheduler.sched_task_result_suppressed_bot", task_id=task_id))
         else:
             logger.warning(t("log.scheduler.sched_task_result_empty_pushed", task_id=task_id))
+
+    except AIDisabledError as e:
+        logger.info(t("log.ai.gate_disabled_capability", capability=e.capability or "agent_run"))
+        return
 
     except Exception as e:
         logger.error(t("log.scheduler.sched_task_id_fail", task_id=task_id, e=e))

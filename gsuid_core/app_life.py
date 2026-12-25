@@ -78,6 +78,11 @@ from gsuid_core.web_cors_middleware import WebCorsMiddleware  # noqa: E402
 # 最外层：预检在进 gzip / trace 之前应答。名单为空时请求原样放行。
 app.add_middleware(WebCorsMiddleware)
 
-from gsuid_core.ai_core.http_agent.runtime import register_http_agent_routes  # noqa: E402
+from gsuid_core.ai_core.gate import is_ai_enabled  # noqa: E402
 
-register_http_agent_routes(app)
+if is_ai_enabled():
+    from gsuid_core.ai_core.http_agent.runtime import register_http_agent_routes
+
+    register_http_agent_routes(app)
+else:
+    logger.info(t("log.ai.http_agent_skip_ai_disabled"))

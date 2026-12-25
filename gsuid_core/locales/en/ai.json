@@ -678,5 +678,7 @@
   "log.ai.hybrid_collection_backfill_done": "[Planning] Backfilled {count} vectors into collection {collection} from SQL source",
   "log.ai.outputs_fts_reconcile_done": "[OutputsFTS] Index reconciled: upserted {upserted}, pruned {pruned} (artifacts={artifacts}, tool_outputs={tool_outputs})",
   "log.ai.outputs_fts_reconcile_fail": "[OutputsFTS] Background index reconciliation failed: {e}",
-  "log.ai.outputs_fts_op_fail": "[OutputsFTS] Index sync failed: {e}"
+  "log.ai.outputs_fts_op_fail": "[OutputsFTS] Index sync failed: {e}",
+  "log.ai.gate_disabled": "AI master switch is disabled",
+  "log.ai.gate_disabled_capability": "AI master switch is disabled; blocked {capability}"
 }

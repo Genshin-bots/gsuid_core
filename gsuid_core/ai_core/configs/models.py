@@ -40,6 +40,7 @@ from pydantic_ai.profiles.openai import OpenAIModelProfile
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import require_ai_enabled
 from gsuid_core.utils.path_safety import is_safe_filename
 from gsuid_core.ai_core.request_effort import capture_model_request_effort
 from gsuid_core.utils.plugins_config.gs_config import StringConfig
@@ -195,6 +196,11 @@ _MODEL_HTTPX2_CLIENTS: dict[tuple[str, str], httpx2.AsyncClient] = {}
 _MODEL_CLIENT_GENERATIONS: dict[tuple[str, str], int] = {}
 
 
+async def _enforce_ai_enabled_on_request(_request: httpx.Request | httpx2.Request) -> None:
+    """共享 LLM HTTP 池请求前硬闸：即使持有旧模型实例也在发包前拦截。"""
+    require_ai_enabled("llm_request")
+
+
 def _shared_model_http_client(provider: str, config_name: str = "") -> httpx.AsyncClient:
     """进程级共享 httpx 客户端（仅 google-genai 需要，懒导入 httpx 避免非 Gemini 场景常驻）。"""
     import httpx
@@ -204,7 +210,7 @@ def _shared_model_http_client(provider: str, config_name: str = "") -> httpx.Asy
     if client is None or client.is_closed:
         client = httpx.AsyncClient(
             timeout=httpx.Timeout(connect=15.0, read=180.0, write=60.0, pool=30.0),
-            event_hooks={"request": [capture_model_request_effort]},
+            event_hooks={"request": [_enforce_ai_enabled_on_request, capture_model_request_effort]},
         )
         _MODEL_HTTP_CLIENTS[key] = client
     return client
@@ -219,7 +225,7 @@ def _shared_model_httpx2_client(provider: str, config_name: str = "") -> httpx2.
         client = _SafeProxyAsyncClient(
             timeout=MODEL_REQUEST_TIMEOUT_HTTPX2,
             limits=_MODEL_HTTPX2_LIMITS,
-            event_hooks={"request": [capture_model_request_effort]},
+            event_hooks={"request": [_enforce_ai_enabled_on_request, capture_model_request_effort]},
         )
         _MODEL_HTTPX2_CLIENTS[key] = client
     return client
@@ -506,6 +512,7 @@ def get_openai_model_by_name(config_name: str, *, fast: bool = False) -> OpenAIM
     Args:
         config_name: 配置文件名（不含扩展名）
     """
+    require_ai_enabled("llm_model")
     from openai import AsyncOpenAI
     from pydantic_ai.models.openai import OpenAIChatModelSettings
     from pydantic_ai.profiles.openai import openai_model_profile
@@ -611,6 +618,7 @@ def make_anthropic_model(
     use_explicit_profile_effort: bool = False,
 ) -> AnthropicModel:
     """构造 Anthropic 模型。思考形状用本进程从 400 正文里学到的事实。"""
+    require_ai_enabled("llm_model")
     from anthropic import AsyncAnthropic
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
@@ -648,6 +656,7 @@ def get_anthropic_chat_model_by_name(config_name: str, *, fast: bool = False) ->
     Args:
         config_name: 配置文件名（不含扩展名）
     """
+    require_ai_enabled("llm_model")
     from pydantic_ai.profiles.anthropic import anthropic_model_profile
 
     base_url, api_key, model_name, configured_effort = get_anthropic_config_by_name(config_name)
@@ -744,6 +753,7 @@ def get_gemini_model_by_name(config_name: str, *, fast: bool = False) -> "Google
     Raises:
         RuntimeError: 未安装 ``google-genai`` 依赖。
     """
+    require_ai_enabled("llm_model")
     try:
         from pydantic_ai.models.google import GoogleModel
         from pydantic_ai.providers.google import GoogleProvider
@@ -913,28 +923,29 @@ def _build_vertex_provider(
     credentials: "GoogleCredentials | None",
     base_url: str,
     pool_name: str,
+    http_client: httpx2.AsyncClient | None = None,
 ) -> "GoogleCloudProvider":
-    """统一构造 GoogleCloudProvider（复用 httpx2 防代理泄漏连接池）。"""
+    """统一构造 GoogleCloudProvider（默认复用 httpx2 共享推理池；探测可传入独立客户端）。"""
     try:
         from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     except ImportError as e:
         raise RuntimeError(t("log.ai.gscore_gemini_google_genai_pip", e=e)) from e
 
     normalized = normalize_vertex_base_url(base_url)
-    http_client = _shared_model_httpx2_client("vertex", pool_name)
+    client = http_client if http_client is not None else _shared_model_httpx2_client("vertex", pool_name)
     if auth_mode == "api_key":
         # 勿传 project/location/credentials，否则 GoogleCloudProvider 会丢弃 api_key
         return GoogleCloudProvider(
             api_key=api_key,
             base_url=normalized or None,
-            http_client=http_client,
+            http_client=client,
         )
     return GoogleCloudProvider(
         credentials=credentials,
         project=project or None,
         location=location or "global",
         base_url=normalized or None,
-        http_client=http_client,
+        http_client=client,
     )
 
 
@@ -981,6 +992,7 @@ def get_vertex_config_by_name(config_name: str) -> VertexConfig:
 
 def get_vertex_model_by_name(config_name: str, *, fast: bool = False) -> "GoogleModel":
     """根据配置名获取 Google Cloud Vertex AI 模型（返回 GoogleModel）。"""
+    require_ai_enabled("llm_model")
     try:
         from pydantic_ai.models.google import GoogleModel
     except ImportError as e:
@@ -1053,39 +1065,42 @@ async def list_vertex_models(
         )
         effective_project = effective_project or json_project
 
-    provider = _build_vertex_provider(
-        auth_mode=mode,
-        api_key=cleaned_key,
-        project=effective_project,
-        location=location.strip() or "global",
-        credentials=credentials,
-        base_url=base_url,
-        pool_name="__probe__",
-    )
-
-    async def _collect_raw_names() -> list[str]:
-        pager = await provider.client.aio.models.list(
-            config=ListModelsConfig(
-                query_base=True,
-                page_size=100,
-                http_options=HttpOptions(headers={"user-agent": CLIENT_USER_AGENT}),
-            )
+    # 探测用一次性客户端：与 openai/anthropic/gemini 探测同构，不占全局推理池也不受推理关闸误拦
+    async with _SafeProxyAsyncClient(timeout=timeout, follow_redirects=False) as probe_client:
+        provider = _build_vertex_provider(
+            auth_mode=mode,
+            api_key=cleaned_key,
+            project=effective_project,
+            location=location.strip() or "global",
+            credentials=credentials,
+            base_url=base_url,
+            pool_name="__probe__",
+            http_client=probe_client,
         )
-        names: list[str] = []
-        for page_idx in range(_VERTEX_MODEL_LIST_MAX_PAGES):
-            for item in pager.page:
-                raw_name = item.name
-                if isinstance(raw_name, str) and raw_name:
-                    names.append(raw_name)
-            if page_idx + 1 >= _VERTEX_MODEL_LIST_MAX_PAGES:
-                break
-            try:
-                await pager.next_page()
-            except IndexError:
-                break
-        return names
 
-    raw_names = await asyncio.wait_for(_collect_raw_names(), timeout=timeout)
+        async def _collect_raw_names() -> list[str]:
+            pager = await provider.client.aio.models.list(
+                config=ListModelsConfig(
+                    query_base=True,
+                    page_size=100,
+                    http_options=HttpOptions(headers={"user-agent": CLIENT_USER_AGENT}),
+                )
+            )
+            names: list[str] = []
+            for page_idx in range(_VERTEX_MODEL_LIST_MAX_PAGES):
+                for item in pager.page:
+                    raw_name = item.name
+                    if isinstance(raw_name, str) and raw_name:
+                        names.append(raw_name)
+                if page_idx + 1 >= _VERTEX_MODEL_LIST_MAX_PAGES:
+                    break
+                try:
+                    await pager.next_page()
+                except IndexError:
+                    break
+            return names
+
+        raw_names = await asyncio.wait_for(_collect_raw_names(), timeout=timeout)
     seen: set[str] = set()
     gemini_models: list[str] = []
     other_models: list[str] = []
@@ -1592,6 +1607,7 @@ _MODEL_BUILDERS: dict[ProviderType, _ModelBuilder] = {
 
 
 def _build_model_by_full_name(full_name: str, *, fast: bool) -> AnyModel:
+    require_ai_enabled("llm_model")
     provider, config_name = parse_provider_config_name(full_name)
     if not is_provider_type(provider):
         raise ValueError(t("不支持的 provider 类型: {provider}", provider=provider))
@@ -1643,6 +1659,7 @@ def get_model_for_task(
     Returns:
         对应的ChatModel实例
     """
+    require_ai_enabled("llm_model")
     full_name = get_config_name_for_task(task_level, task_kind)
 
     if not full_name:

@@ -99,6 +99,6 @@ def install_rag_shell_finder() -> None:
 
 
 def ai_enabled() -> bool:
-    from gsuid_core.ai_core.configs.ai_config import ai_config
+    from gsuid_core.ai_core.gate import is_ai_enabled
 
-    return bool(ai_config.get_config("enable").data)
+    return is_ai_enabled()

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import is_ai_enabled
 
 # 独立的多模态摄入队列（与文本 observation_queue 物理隔离）
 _MM_QUEUE_MAX = 2000
@@ -93,7 +94,7 @@ def submit_image_observation(
     image_ids: Optional[list[str]] = None,
 ) -> int:
     """把消息中的图片提交到多模态摄入队列（handler 关键路径调用，不阻塞）。"""
-    if not image_urls or (group_id and group_id in observer_blacklist):
+    if not is_ai_enabled() or not image_urls or (group_id and group_id in observer_blacklist):
         return 0
     from gsuid_core.ai_core.memory.observer import (
         is_ai_list_allowed,
@@ -140,6 +141,8 @@ def enqueue_read_image_digest(
     known_desc: str = "",
 ) -> bool:
     """read_image 读图成功后非阻塞入队：回写 HistoryManager 视觉摘要并将群图片落盘。"""
+    if not is_ai_enabled():
+        return False
     iid = image_id.strip()
     if not iid.startswith("img_"):
         return False
@@ -211,7 +214,11 @@ class ImageUnderstandWorker:
 
     async def _process(self, record: MultimodalRecord) -> None:
         """单通道完成：群媒体压缩落盘 + 视觉摘要写回 HistoryManager + 被动观察兜底。"""
+        if not is_ai_enabled():
+            return
         async with self._sem:
+            if not is_ai_enabled():
+                return
             from gsuid_core.message_history import get_history_manager
             from gsuid_core.utils.resource_manager import RM
 
@@ -242,6 +249,8 @@ class ImageUnderstandWorker:
                     uri, _, _ = bytes_to_data_uri(pin_bytes, flatten_animation=True)
                     src_url = uri or ""
                 if not src_url:
+                    return
+                if not is_ai_enabled():
                     return
                 try:
                     from gsuid_core.ai_core.image_understand import understand_image
@@ -306,6 +315,8 @@ def get_multimodal_worker() -> Optional[ImageUnderstandWorker]:
 
 def start_multimodal_worker() -> None:
     """启动多模态摄入 Worker（由记忆系统初始化调用）。"""
+    if not is_ai_enabled():
+        return
     global _worker
     if _worker is None:
         _worker = ImageUnderstandWorker()

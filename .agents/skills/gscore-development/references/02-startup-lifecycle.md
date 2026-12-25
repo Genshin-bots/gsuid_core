@@ -142,25 +142,15 @@ AI 子系统**不再各自** `@on_core_start`，而是由 `ai_core/startup.py` �
 > 实机评测：Windows 必须 `NO_PROXY=localhost,127.0.0.1`，否则系统代理把本机
 > Qdrant / `/api/chat_with_history` 打成 502。不要 `--dev`。
 
-## 2.4 AI 总开关贯穿初始化
+## 2.4 AI 总开关贯穿初始化与底层硬闸
 
-每个 `_init_*` 函数都先读 `ai_config.get_config("enable")`，关闭时直接 `return`；
-`create_core_tables` 同样跳过 AI 表创建。**因此关闭 AI 时不会建任何 AI SQLite 表，也不起
-任何 AI 后台任务**。
+AI 总开关由零重依赖叶子模块 `gsuid_core/ai_core/gate.py`（`is_ai_enabled` / `require_ai_enabled` / `is_module_loaded`）统一门控：
 
-`load_plugins` 在 import 插件前会装 `heavy_import_gate`：AI 关闭时 `onnxruntime` /
-`fastembed` 变成占位模块（真正调用才报 `HeavyImportBlocked`）。**`playwright` 不进闸**——
-插件命令出图（浏览器渲染）与 AI 总开关无关。
-
-`handle_ai.py` 里 `enable_ai` 改为**函数内动态读取**（`ai_config.get_config("enable").data`），
-不是模块级常量——用户在 WebConsole 切总开关后**无需重启**即生效。
-
-`handler.py` 顶层只读 `ai_config` 与轻量 `followup_window`。`persona.config` / `hooks` /
-`approval` 都在 `enable_ai` 为真之后再导入，避免关 AI 时 `import handler` 间接加载
-`buildin_tools`。`persona` 包初始化同样不得 import `processor`。
-
-HTTP Agent 路由在 `app_life` 构造 app 时按总开关决定是否 `include_router`（关则不挂；
-再开需重启）。已挂上后关掉总开关，请求仍 404。Admin 建钥走 webconsole 核心篮，不查总开关。
+- 每个 `_init_*` 函数和 `create_core_tables` 均通过总开关跳过初始化与 AI 建表；所有外部/计费底层入口与出站边界（LLM 模型构造与共享 HTTP 客户端请求钩子、`GsCoreAIAgent.run` / `_execute_run` / `OrchestratorPhase._execute_run_once` / `_lightweight_text_rewrite`、`understand_image`、`web_search`、`fetch_webpage_as_markdown`、`get_embedding_provider` 与 `OpenAIEmbeddingProvider` / `LocalEmbeddingProvider`、`RemoteRerankerProvider.rerank` / `LocalRerankerProvider.rerank`、`call_mcp_tool` 与 `MCPClient.call_tool`）在关闸时统一抛 `AIDisabledError`。
+- `load_plugins` 在 import 插件前安装 `heavy_import_gate`：AI 关闭时 `onnxruntime` / `fastembed` 变成占位模块（真正调用才报 `HeavyImportBlocked`）。**`playwright` 不进闸**——插件命令出图（浏览器渲染）与 AI 总开关无关。
+- `handle_ai.py` 里 `enable_ai` 为**函数内动态读取**（非模块级常量）——用户在 WebConsole 切总开关后**无需重启**即生效。
+- `app_life`、`handler`、`bot`、`http_trace_middleware`、`core_backup`、`reload_plugin` 及 `ai_core/startup.py` 关机钩子均保证关 AI 时不导入 `handle_ai` / `gs_agent` / `mcp.server` / `command_aside.runner` 等重栈；`persona` 包初始化同样不得 import `processor`。关机、重载与会话清空/重置（如 `coreclear` / `corepersona`）统一查 `is_module_loaded(...)` 而非 `is_ai_enabled()`，兼顾零反向导入与热关清理。
+- HTTP Agent 路由在 `app_life` 构造 app 时先查 `is_ai_enabled()`，关闸时连 `http_agent.runtime` 也不导入（再开需重启）；已挂上后热关总开关，请求仍返回 404。Admin 建钥走 webconsole 核心篮，不查总开关。
 
 > ⚠️ 改任何 AI 模块的启动钩子 / 定时任务 / 执行器时，**务必保留**这个总开关检查。历史缺陷
 > D-21 就是"AI 关了但启动钩子/定时任务仍跑 AI 逻辑"。详见 [§12](./12-developer-pitfalls.md)。

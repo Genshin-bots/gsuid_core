@@ -12,6 +12,7 @@ from gsuid_core.bot import Bot, _Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.ai_core.gate import AIDisabledError
 from gsuid_core.ai_core.hooks import HookDecision, AgentHookPoint, AgentHookContext, fire_hooks
 from gsuid_core.ai_core.startup import is_ai_core_ready, wait_ai_core_ready
 from gsuid_core.message_history import MessageRecord, get_history_manager
@@ -270,6 +271,13 @@ async def handle_inbox_turn(turn: InboxTurn, ws: _Bot) -> TurnOutcome:
             return TurnOutcome(
                 reached_model=turn.reached_model,
                 error=bool(inner.is_error) if inner is not None else False,
+                answered=frozenset(turn.answered),
+            )
+        except AIDisabledError as e:
+            logger.info(t("log.ai.gate_disabled_capability", capability=e.capability or "agent_run"))
+            return TurnOutcome(
+                reached_model=turn.reached_model,
+                error=False,
                 answered=frozenset(turn.answered),
             )
         except Exception as e:

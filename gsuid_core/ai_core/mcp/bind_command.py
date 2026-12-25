@@ -18,6 +18,7 @@ from gsuid_core.sv import SV
 from gsuid_core.bot import Bot
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.models import Event
+from gsuid_core.ai_core.gate import is_ai_enabled
 
 from .client import MCPClient
 from .config_manager import MCPConfig, mcp_config_manager
@@ -126,6 +127,9 @@ async def _verify_and_store(
     creds: dict[str, str],
 ) -> None:
     """验活（临时 client list_tools）→ 落库 → 掩码回执 → 清 @user: 缓存。"""
+    if not is_ai_enabled():
+        await bot.send(i18n_t("log.ai.gate_disabled"))
+        return
     from gsuid_core.ai_core.mcp.client import ensure_checkout_for_config
 
     await ensure_checkout_for_config(config)

@@ -74,7 +74,9 @@ RERANKER_HF_REPO: Final[str] = RERANKER_MODEL_NAME  # BAAI/bge-reranker-base
 
 # ============== 配置开关（动态读取，避免模块加载时配置文件不存在导致默认值错误） ==============
 def is_enable_ai() -> bool:
-    return ai_config.get_config("enable").data
+    from gsuid_core.ai_core.gate import is_ai_enabled
+
+    return is_ai_enabled()
 
 
 def is_enable_rerank() -> bool:

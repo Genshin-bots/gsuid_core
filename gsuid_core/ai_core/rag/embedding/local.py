@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import require_ai_enabled
 from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider
 from gsuid_core.ai_core.rag.embedding.static_mmap import (
     StaticMmapEmbedding,
@@ -249,10 +250,12 @@ class LocalEmbeddingProvider(EmbeddingProvider):
         return self._model_identifier
 
     def embed_sync(self, texts: list[str]) -> list[list[float]]:
+        require_ai_enabled("embedding")
         # 显式限制 batch_size 控制驻留内存峰值（2C2G 关键）；fastembed 内部按此分批。
         return [[float(x) for x in v] for v in self._model.embed(texts, batch_size=self._batch_size)]
 
     def embed_single_sync(self, text: str) -> list[float]:
+        require_ai_enabled("embedding")
         return [float(x) for x in next(iter(self._model.embed([text])))]
 
     def close(self) -> None:

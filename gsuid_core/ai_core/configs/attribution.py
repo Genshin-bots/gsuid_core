@@ -31,7 +31,6 @@ from typing import Tuple, Mapping, Callable, Optional
 from dataclasses import dataclass
 
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.models.openai import OpenAIChatModelSettings
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
@@ -267,6 +266,8 @@ def resolve_attribution_settings(
     headers = dict(attribution.extra_headers) if attribution.extra_headers else {}
     settings: ModelSettings
     if provider == ATTRIBUTION_PROVIDER:
+        from pydantic_ai.models.openai import OpenAIChatModelSettings
+
         oai_settings = OpenAIChatModelSettings()
         if attribution.end_user_id:
             oai_settings["openai_user"] = attribution.end_user_id
