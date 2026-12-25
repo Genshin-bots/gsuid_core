@@ -1,5 +1,6 @@
 import re
 import enum
+import asyncio
 from typing import Any, Dict, List, Tuple, Optional, Sequence, TypedDict
 from datetime import date as ymddate, datetime, timedelta
 from dataclasses import dataclass
@@ -9,6 +10,8 @@ from sqlalchemy import UniqueConstraint, tuple_, distinct
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import Select
+
+from gsuid_core.utils.plugins_config.dashboard_config import DEFAULT_DATA_RETENTION_DAYS
 
 from . import base_models as _base_models
 from .base_models import BaseIDModel, with_session, with_read_session, with_session_budget
@@ -58,6 +61,7 @@ _UUID4_COMMAND_RE = re.compile(
 )
 UUID4_COMMAND_LIKE = "________-____-____-____-____________"
 _UUID4_DELETE_ID_CHUNK = 400
+_OUTDATE_DELETE_CHUNK = 400
 _UUID4_KEY_CHUNK = 100
 _ANALYSIS_SNAPSHOT_BUDGET_S = 60.0
 _ANALYSIS_CONFLICT_COLS = [
@@ -213,6 +217,54 @@ def _parse_data_type(value: object) -> DataType | None:
     return None
 
 
+def _outdate_cutoff(days: int) -> ymddate | None:
+    """计算过期清理的独占截止日；<=0 或超出 date.min 范围返回 None。"""
+    if isinstance(days, bool) or days <= 0:
+        return None
+    today = datetime.now().date()
+    if days >= (today - ymddate.min).days:
+        return None
+    return today - timedelta(days=days)
+
+
+_DatedStatModel = type["CoreDataSummary"] | type["CoreDataAnalysis"]
+
+
+@with_read_session
+async def _select_outdate_id_batch(
+    model: _DatedStatModel,
+    session: AsyncSession,
+    cutoff: ymddate,
+    limit: int,
+) -> list[int]:
+    stmt = select(col(model.id)).where(col(model.date) < cutoff).limit(limit)
+    raw_ids = (await session.execute(stmt)).scalars().all()
+    return [row_id for row_id in raw_ids if isinstance(row_id, int) and not isinstance(row_id, bool)]
+
+
+@with_session
+async def _delete_outdate_id_batch(
+    model: _DatedStatModel,
+    session: AsyncSession,
+    ids: Sequence[int],
+) -> None:
+    await session.execute(delete(model).where(col(model.id).in_(ids)))
+
+
+async def _delete_outdate_rows(model: _DatedStatModel, days: int) -> None:
+    cutoff = _outdate_cutoff(days)
+    if cutoff is None:
+        return
+    while True:
+        ids = await _select_outdate_id_batch(model, cutoff, _OUTDATE_DELETE_CHUNK)
+        if not ids:
+            break
+        await _delete_outdate_id_batch(model, ids)
+        if len(ids) < _OUTDATE_DELETE_CHUNK:
+            break
+        await asyncio.sleep(0)
+
+
 class CoreTraffic(BaseIDModel, table=True):
     __table_args__ = (
         UniqueConstraint(
@@ -255,20 +307,12 @@ class CoreDataSummary(BaseIDModel, table=True):
     date: ymddate = Field(title="日期")
 
     @classmethod
-    @with_session
     async def delete_outdate(
         cls,
-        session: AsyncSession,
-        days: int = 300,
-    ):
-        """删除配置天数前的统计数据；days <= 0 表示永久保留。"""
-        if days <= 0:
-            return
-        today = datetime.now().date()
-        days_ago = today - timedelta(days=days)
-        query = delete(cls).where(cls.date < days_ago)  # type: ignore
-        await session.execute(query)
-        await session.commit()
+        days: int = DEFAULT_DATA_RETENTION_DAYS,
+    ) -> None:
+        """按批删除早于 days 天前的统计数据；days <= 0 永久保留。"""
+        await _delete_outdate_rows(cls, days)
 
     @classmethod
     @with_read_session
@@ -485,20 +529,12 @@ class CoreDataAnalysis(BaseIDModel, table=True):
             )
 
     @classmethod
-    @with_session
     async def delete_outdate(
         cls,
-        session: AsyncSession,
-        days: int = 300,
-    ):
-        """删除 days 天前的统计数据；days <= 0 表示永久保留，不删除。"""
-        if days <= 0:
-            return
-        today = datetime.now().date()
-        days_ago = today - timedelta(days=days)
-        query = delete(cls).where(cls.date < days_ago)  # type: ignore
-        await session.execute(query)
-        await session.commit()
+        days: int = DEFAULT_DATA_RETENTION_DAYS,
+    ) -> None:
+        """按批删除早于 days 天前的统计数据；days <= 0 永久保留。"""
+        await _delete_outdate_rows(cls, days)
 
     @classmethod
     @with_read_session

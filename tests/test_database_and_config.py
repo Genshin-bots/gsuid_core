@@ -2798,21 +2798,31 @@ def test_global_val_restart_persistence_and_load_gate(
     """核心统计重启回载：无明细 Summary 不归零、三态加载闸门与自愈合并、并发快照、日切与旧文件归档。"""
     import logging
     import datetime
+    from copy import deepcopy
 
     import gsuid_core.global_val as gv
     import gsuid_core.utils.database.startup as db_startup
+    import gsuid_core.buildin_plugins.core_command.core_backup as core_backup_mod
     import gsuid_core.buildin_plugins.core_command.core_status as core_status_mod
     from gsuid_core.aps import scheduler
     from gsuid_core.bot import Bot, _Bot
     from gsuid_core.models import Event, Message
     from gsuid_core.handler import count_data
     from gsuid_core.trigger import Trigger
+    from gsuid_core.utils.plugins_config.models import GsIntConfig
+    from gsuid_core.utils.plugins_config.gs_config import StringConfig, all_config_list, dashboard_config
     from gsuid_core.utils.database.global_val_models import (
         DataType,
         CoreTraffic,
         CoreDataSummary,
         CoreDataAnalysis,
     )
+    from gsuid_core.utils.plugins_config.dashboard_config import (
+        DASHBOARD_CONFIG,
+        MAX_DATA_RETENTION_DAYS,
+        DEFAULT_DATA_RETENTION_DAYS,
+    )
+    from gsuid_core.buildin_plugins.core_command.core_config_cmd._setter import parse_val
 
     class _CaptureBot(Bot):
         def __init__(self, ev: Event) -> None:
@@ -3097,58 +3107,97 @@ def test_global_val_restart_persistence_and_load_gate(
                 assert len(cap_bot.sent) == 1
                 assert cap_bot.sent[0].endswith(f"当前会话调用：{expected_session_calls}")
 
-            # 9. 数据看板保留期：默认 300 天，days<=0 永久保留不删，更早的汇总与明细才清
-            from gsuid_core.utils.plugins_config.dashboard_config import DASHBOARD_CONFIG
+            # 9. 数据看板保留期：默认 1000 天、边界日保留、<=0/超大值不删不溢出、跨批删除及 clear_cache 接线
+            retention_item = DASHBOARD_CONFIG["DataRetentionDays"]
+            assert dashboard_config.config_name == "GsCore数据看板配置"
+            assert isinstance(retention_item, GsIntConfig)
+            assert retention_item.data == DEFAULT_DATA_RETENTION_DAYS == 1000
+            assert retention_item.max_value == MAX_DATA_RETENTION_DAYS == 36500
+            assert retention_item.options == []
+            assert parse_val(retention_item, "730") == 730
+            assert parse_val(retention_item, str(MAX_DATA_RETENTION_DAYS + 1)) is None
 
-            assert DASHBOARD_CONFIG["DataRetentionDays"].data == 300
-            old_day = today - datetime.timedelta(days=400)
-            keep_day = today - datetime.timedelta(days=100)
+            expired_day = today - datetime.timedelta(days=1200)
+            boundary_day = today - datetime.timedelta(days=1000)
+            mid_day = today - datetime.timedelta(days=100)
+            recent_day = today - datetime.timedelta(days=30)
             await CoreDataSummary.batch_insert_data_with_update(
                 [
-                    CoreDataSummary(receive=1, date=old_day, bot_id="onebot", bot_self_id="900000003"),
-                    CoreDataSummary(receive=1, date=keep_day, bot_id="onebot", bot_self_id="900000003"),
+                    CoreDataSummary(receive=1, date=day, bot_id="onebot", bot_self_id="900000003")
+                    for day in (expired_day, boundary_day, mid_day, recent_day)
                 ],
                 ["receive"],
                 ["date", "bot_id", "bot_self_id"],
             )
+            # 写入 405 条过期明细覆盖跨 400 行分块删除循环，另留边界/近期明细验证精确截断
+            batch_expired_rows = [
+                CoreDataAnalysis(
+                    data_type=DataType.USER,
+                    target_id=f"10000{idx:04d}",
+                    command_name="测试命令",
+                    command_count=1,
+                    date=expired_day,
+                    bot_id="onebot",
+                    bot_self_id="900000003",
+                )
+                for idx in range(405)
+            ]
+            retained_rows = [
+                CoreDataAnalysis(
+                    data_type=DataType.USER,
+                    target_id="100000001",
+                    command_name="测试命令",
+                    command_count=1,
+                    date=day,
+                    bot_id="onebot",
+                    bot_self_id="900000003",
+                )
+                for day in (boundary_day, mid_day, recent_day)
+            ]
             await CoreDataAnalysis.batch_insert_data_with_update(
-                [
-                    CoreDataAnalysis(
-                        data_type=DataType.USER,
-                        target_id="100000001",
-                        command_name="测试命令",
-                        command_count=1,
-                        date=old_day,
-                        bot_id="onebot",
-                        bot_self_id="900000003",
-                    ),
-                    CoreDataAnalysis(
-                        data_type=DataType.USER,
-                        target_id="100000001",
-                        command_name="测试命令",
-                        command_count=1,
-                        date=keep_day,
-                        bot_id="onebot",
-                        bot_self_id="900000003",
-                    ),
-                ],
+                [*batch_expired_rows, *retained_rows],
                 ["command_count"],
                 ["date", "data_type", "target_id", "command_name", "bot_id", "bot_self_id"],
             )
-            for model in (CoreDataSummary, CoreDataAnalysis):
-                await model.delete_outdate(0)
 
             async def _summary_row(day: datetime.date) -> CoreDataSummary | None:
                 return await CoreDataSummary.base_select_data(date=day, bot_id="onebot", bot_self_id="900000003")
 
-            assert await _summary_row(old_day) is not None
-            assert len(await CoreDataAnalysis.get_sp_data(old_day, "onebot", "900000003")) == 1
+            for safe_days in (0, -5, 10**9):
+                await CoreDataSummary.delete_outdate(safe_days)
+                await CoreDataAnalysis.delete_outdate(safe_days)
+            assert await _summary_row(expired_day) is not None
+            assert len(await CoreDataAnalysis.get_sp_data(expired_day, "onebot", "900000003")) == 405
+
             await CoreDataSummary.delete_outdate()
             await CoreDataAnalysis.delete_outdate()
-            assert await _summary_row(old_day) is None
-            assert len(await CoreDataAnalysis.get_sp_data(old_day, "onebot", "900000003")) == 0
-            assert await _summary_row(keep_day) is not None
-            assert len(await CoreDataAnalysis.get_sp_data(keep_day, "onebot", "900000003")) == 1
+            assert await _summary_row(expired_day) is None
+            assert len(await CoreDataAnalysis.get_sp_data(expired_day, "onebot", "900000003")) == 0
+            assert await _summary_row(boundary_day) is not None
+            assert len(await CoreDataAnalysis.get_sp_data(boundary_day, "onebot", "900000003")) == 1
+
+            tmp_cfg_name = "GsCore数据看板配置测试临时"
+            tmp_dashboard_cfg = StringConfig(
+                tmp_cfg_name,
+                tmp_path / "dashboard_config.json",
+                deepcopy(DASHBOARD_CONFIG),
+            )
+            try:
+                monkeypatch.setattr(core_backup_mod, "dashboard_config", tmp_dashboard_cfg)
+                assert tmp_dashboard_cfg.set_config("DataRetentionDays", 0) is True
+                await core_backup_mod.clear_cache()
+                assert await _summary_row(boundary_day) is not None
+                assert await _summary_row(mid_day) is not None
+
+                assert tmp_dashboard_cfg.set_config("DataRetentionDays", 60) is True
+                await core_backup_mod.clear_cache()
+                assert await _summary_row(boundary_day) is None
+                assert await _summary_row(mid_day) is None
+                assert len(await CoreDataAnalysis.get_sp_data(mid_day, "onebot", "900000003")) == 0
+                assert await _summary_row(recent_day) is not None
+                assert len(await CoreDataAnalysis.get_sp_data(recent_day, "onebot", "900000003")) == 1
+            finally:
+                all_config_list.pop(tmp_cfg_name, None)
 
         _reset_gv_state()
 

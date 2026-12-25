@@ -634,13 +634,9 @@ bm_config = StringConfig(
     BM_CONIFG_DEFAULT,
 )
 
-# 组名在 GsCore 后保留空格：显示名带前导空格，框架配置页按 zh-CN 排序才能排在 HTTP Agent API 上面
 dashboard_config = StringConfig(
-    "GsCore 数据看板配置",
-    [
-        RES / "dashboard_config.json",
-        CONFIGS_PATH / "dashboard_config.json",
-    ],
+    "GsCore数据看板配置",
+    CONFIGS_PATH / "dashboard_config.json",
     DASHBOARD_CONFIG,
 )
 

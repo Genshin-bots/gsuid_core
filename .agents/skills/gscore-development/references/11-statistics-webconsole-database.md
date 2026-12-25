@@ -49,6 +49,21 @@ active-users / trigger-distribution / intent-distribution / errors / heartbeat /
 其中 `token-by-range?start_date&end_date` 对闭区间逐日聚合 Token（今日取内存、历史取 DB、缺日补 0），
 一次返回 total / daily 趋势 / by_model 分布，供时间段维度看板使用。
 
+### 11.1.1 核心数据看板统计与保留期（`utils/database/global_val_models.py`）
+
+三张框架级统计表：`CoreDataSummary`（按日 × Bot 汇总）、`CoreDataAnalysis`（按日 × 用户/群 × 命令明细）
+与 `CoreTraffic`（按日请求/耗时指标）。
+
+- **保留期配置**：`dashboard_config`（`GsCore数据看板配置`，`data/configs/dashboard_config.json`，键
+  `DataRetentionDays`，定义在 `utils/plugins_config/dashboard_config.py`），默认 `1000` 天，上限 `36500` 天，
+  填 `0` 永久保留；不设 `options` 白名单，保证 WebConsole 与聊天命令均可填任意合法天数。
+- **定时清理与热生效**：`core_backup/__init__.py::clear_cache`（每日 `00:02`）动态读取 `DataRetentionDays`
+  （修改免重启生效），`<= 0` 直接跳过；仅清理 `CoreDataSummary` 与 `CoreDataAnalysis`，不清理 `CoreTraffic`。
+- **分批清理与防溢出**：`delete_outdate` 统一走 `_delete_outdate_rows`，先用 `_outdate_cutoff` 拦住 `<= 0`
+  及超出 `date.min` 范围的超大值（防 `OverflowError`），再以「`@with_read_session` 查 400 条主键 →
+  `@with_session` 按主键删 → 批间 `asyncio.sleep(0)`」循环执行。无过期数据时零写锁开销；从永久保留改回有限
+  天数时也不会因单条大 `DELETE` 触发 SQLite 10s 写预算超时。
+
 ## 11.2 网页控制台（`gsuid_core/webconsole/`）
 
 Hub 静态资源由 `webconsole/static_serve.py::build_frontend_router` 挂在 `/app/`。
