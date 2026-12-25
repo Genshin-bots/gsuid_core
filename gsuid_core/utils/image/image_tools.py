@@ -199,7 +199,11 @@ async def change_ev_image_to_bytes(
                     image_bytes = await sget(url)
                     result_list.append(image_bytes.content)
                     continue
-            decoded, err = decode_local_or_inline_image_bytes(item, allow_raw_base64=True)
+            decoded, err = await asyncio.to_thread(
+                decode_local_or_inline_image_bytes,
+                item,
+                allow_raw_base64=True,
+            )
             if decoded is not None:
                 result_list.append(decoded)
             elif isinstance(item, str):
@@ -252,9 +256,11 @@ def get_div():
 def draw_color_badge(
     text: str,
     color: Union[Tuple[int, int, int], str] = (252, 69, 69),
-    font: ImageFont.FreeTypeFont = core_font(30),
+    font: Optional[ImageFont.FreeTypeFont] = None,
     font_color: Tuple[int, int, int] = (255, 255, 255),
 ):
+    if font is None:
+        font = core_font(30)
     x1, y1, x2, y2 = font.getbbox(text)
     offset_x = int((x2 - x1) * 0.3)
     offset_y = int((y2 - y1) * 0.5)
@@ -319,9 +325,91 @@ def get_v4_bg(w: int, h: int, is_dark: bool = False, is_blur: bool = False):
     return img
 
 
-def _list_dir(path: Path) -> List[Path]:
-    """同步列目录内容；调用点须用 asyncio.to_thread，避免阻塞事件循环。"""
-    return list(path.iterdir())
+def _open_rgba_bytes(content: bytes) -> Image.Image:
+    with Image.open(BytesIO(content)) as raw:
+        return raw.convert("RGBA")
+
+
+def _open_rgba_path(path: Path) -> Image.Image:
+    with Image.open(path) as raw:
+        return raw.convert("RGBA")
+
+
+def _pick_random_avatar_sync(avatar_path: Path) -> Optional[Image.Image]:
+    pic_path_list = list(avatar_path.iterdir())
+    if not pic_path_list:
+        return None
+    return _open_rgba_path(random.choice(pic_path_list))
+
+
+def _decode_pic_sync(content: bytes, size: Optional[Tuple[int, int]]) -> Image.Image:
+    pic = _open_rgba_bytes(content)
+    if size is not None:
+        pic = pic.resize(size)
+    return pic
+
+
+def _shift_image_hue_sync(img: Image.Image, angle: float) -> Image.Image:
+    alpha = img.getchannel("A")
+    h_ch, s_ch, v_ch = img.convert("HSV").split()
+    # 保留历史逐像素 %360 后写入 8-bit hue 的截顶行为，避免色相输出漂移。
+    lut = [min(255, int((p + angle) % 360)) for p in range(256)]
+    out = Image.merge("HSV", (h_ch.point(lut), s_ch, v_ch)).convert("RGBA")
+    out.putalpha(alpha)
+    return out
+
+
+def _draw_pic_with_ring_sync(
+    pic: Image.Image,
+    size: int,
+    bg_color: Optional[Tuple[int, int, int]],
+    is_ring: bool,
+) -> Image.Image:
+    with Image.open(TEXT_PATH / "mask.png") as raw_mask:
+        img = Image.new("RGBA", (size, size))
+        resize_pic = crop_center_img(pic, size, size).convert("RGBA")
+        mask = raw_mask.resize((size, size))
+        if bg_color:
+            img_color = Image.new("RGBA", (size, size), bg_color)
+            img_color.paste(resize_pic, (0, 0), resize_pic)
+            img.paste(img_color, (0, 0), mask)
+        else:
+            img.paste(resize_pic, (0, 0), mask)
+
+    if is_ring:
+        with Image.open(TEXT_PATH / "ring.png") as raw_ring:
+            ring = raw_ring.resize((size, size))
+            img.paste(ring, (0, 0), ring)
+
+    return img
+
+
+def get_color_bg_sync(
+    based_w: int,
+    based_h: int,
+    bg_path: Optional[Path] = None,
+    without_mask: bool = False,
+    is_full: bool = False,
+    color: Optional[Tuple[int, int, int]] = None,
+    full_opacity: int = 200,
+) -> Image.Image:
+    """get_color_bg 的同步版本，供工作线程内部调用。"""
+    if bg_path is None:
+        bg_path = get_res_path(["GsCore", "bg"])
+    ci_img = CustomizeImage(bg_path)
+    img = ci_img.get_image(None, based_w, based_h)
+    if color is None:
+        color = ci_img.get_bg_color(img)
+    if is_full:
+        color_img = Image.new("RGBA", (based_w, based_h), color)
+        mask = Image.new("RGBA", (based_w, based_h), (255, 255, 255, full_opacity))
+        img.paste(color_img, (0, 0), mask)
+    elif not without_mask:
+        color_mask = Image.new("RGBA", (based_w, based_h), color)
+        with Image.open(TEXT_PATH / "bg_mask.png") as raw_mask:
+            enka_mask = raw_mask.resize((based_w, based_h))
+        img.paste(color_mask, (0, 0), enka_mask)
+    return img
 
 
 async def get_event_avatar(ev: Event, avatar_path: Optional[Path] = None) -> Image.Image:
@@ -334,7 +422,7 @@ async def get_event_avatar(ev: Event, avatar_path: Optional[Path] = None) -> Ima
         if avatar_url.startswith(("http", "https")):
             try:
                 content = (await sget(avatar_url, use_cache=True)).content
-                img = Image.open(BytesIO(content)).convert("RGBA")
+                img = await asyncio.to_thread(_open_rgba_bytes, content)
             except (httpx2.HTTPError, OSError, TimeoutError):
                 img = None
 
@@ -344,13 +432,10 @@ async def get_event_avatar(ev: Event, avatar_path: Optional[Path] = None) -> Ima
         img = await get_qqgroup_avatar(ev.bot_self_id, ev.user_id)
 
     if img is None and avatar_path:
-        pic_path_list = await asyncio.to_thread(_list_dir, avatar_path)
-        if pic_path_list:
-            path = random.choice(pic_path_list)
-            img = Image.open(path).convert("RGBA")
+        img = await asyncio.to_thread(_pick_random_avatar_sync, avatar_path)
 
     if img is None:
-        img = Image.open(TEXT_PATH / "icon.jpg").convert("RGBA")
+        img = await asyncio.to_thread(_open_rgba_path, TEXT_PATH / "icon.jpg")
 
     return img
 
@@ -367,22 +452,7 @@ async def get_avatar_with_ring(
 
 
 async def shift_image_hue(img: Image.Image, angle: float = 30) -> Image.Image:
-    alpha = img.getchannel("A")
-    img = img.convert("HSV")
-
-    pixels = img.load()
-    assert pixels is not None
-    hue_shift = angle
-
-    for y in range(img.height):
-        for x in range(img.width):
-            h, s, v = pixels[x, y]  # type: ignore
-            h = (h + hue_shift) % 360
-            pixels[x, y] = (h, s, v)  # type: ignore
-
-    img = img.convert("RGBA")
-    img.putalpha(alpha)
-    return img
+    return await asyncio.to_thread(_shift_image_hue_sync, img, angle)
 
 
 async def get_pic(url, size: Optional[Tuple[int, int]] = None) -> Image.Image:
@@ -395,11 +465,7 @@ async def get_pic(url, size: Optional[Tuple[int, int]] = None) -> Image.Image:
             if size is None:
                 size = (960, 600)
             return Image.new("RGBA", size)
-        pic = Image.open(BytesIO(resp.read()))
-        pic = pic.convert("RGBA")
-        if size is not None:
-            pic = pic.resize(size)
-        return pic
+        return await asyncio.to_thread(_decode_pic_sync, resp.read(), size)
 
 
 def draw_center_text_by_line(
@@ -552,8 +618,7 @@ async def get_qq_avatar(
         avatar_url = "https://q1.qlogo.cn/g?b=qq&nk=3399214199&s=640"
     try:
         resp = await sget(avatar_url, use_cache=True)
-        char_pic = Image.open(BytesIO(resp.content)).convert("RGBA")
-        return char_pic
+        return await asyncio.to_thread(_open_rgba_bytes, resp.content)
     except (httpx2.HTTPError, OSError, TimeoutError) as e:
         logger.warning(t("log.image.url_error_download_fail", url=avatar_url, error=e))
         return None
@@ -569,8 +634,7 @@ async def get_qqgroup_avatar(
     avatar_url = f"https://q.qlogo.cn/qqapp/{bot_id}/{qid}/100"
     try:
         resp = await sget(avatar_url, use_cache=True)
-        char_pic = Image.open(BytesIO(resp.content)).convert("RGBA")
-        return char_pic
+        return await asyncio.to_thread(_open_rgba_bytes, resp.content)
     except (httpx2.HTTPError, OSError, TimeoutError) as e:
         logger.warning(t("log.image.url_error_download_fail_2", url=avatar_url, error=e))
         return None
@@ -581,7 +645,7 @@ async def draw_pic_with_ring(
     size: int,
     bg_color: Optional[Tuple[int, int, int]] = None,
     is_ring: bool = True,
-):
+) -> Image.Image:
     """
     :说明:
       绘制一张带白色圆环的1:1比例图片。
@@ -594,24 +658,7 @@ async def draw_pic_with_ring(
     :返回:
       * img: `Image.Image`: 图片对象
     """
-    ring_pic = Image.open(TEXT_PATH / "ring.png")
-    mask_pic = Image.open(TEXT_PATH / "mask.png")
-    img = Image.new("RGBA", (size, size))
-    resize_pic = crop_center_img(pic, size, size)
-    resize_pic = resize_pic.convert("RGBA")
-    mask = mask_pic.resize((size, size))
-    if bg_color:
-        img_color = Image.new("RGBA", (size, size), bg_color)
-        img_color.paste(resize_pic, (0, 0), resize_pic)
-        img.paste(img_color, (0, 0), mask)
-    else:
-        img.paste(resize_pic, (0, 0), mask)
-
-    if is_ring:
-        ring = ring_pic.resize((size, size))
-        img.paste(ring, (0, 0), ring)
-
-    return img
+    return await asyncio.to_thread(_draw_pic_with_ring_sync, pic, size, bg_color, is_ring)
 
 
 def crop_center_img(img: Image.Image, based_w: int, based_h: int) -> Image.Image:
@@ -646,21 +693,16 @@ async def get_color_bg(
     color: Optional[Tuple[int, int, int]] = None,
     full_opacity: int = 200,
 ) -> Image.Image:
-    if bg_path is None:
-        bg_path = get_res_path(["GsCore", "bg"])
-    CI_img = CustomizeImage(bg_path)
-    img = CI_img.get_image(None, based_w, based_h)
-    if color is None:
-        color = CI_img.get_bg_color(img)
-    if is_full:
-        color_img = Image.new("RGBA", (based_w, based_h), color)
-        mask = Image.new("RGBA", (based_w, based_h), (255, 255, 255, full_opacity))
-        img.paste(color_img, (0, 0), mask)
-    elif not without_mask:
-        color_mask = Image.new("RGBA", (based_w, based_h), color)
-        enka_mask = Image.open(TEXT_PATH / "bg_mask.png").resize((based_w, based_h))
-        img.paste(color_mask, (0, 0), enka_mask)
-    return img
+    return await asyncio.to_thread(
+        get_color_bg_sync,
+        based_w,
+        based_h,
+        bg_path,
+        without_mask,
+        is_full,
+        color,
+        full_opacity,
+    )
 
 
 class CustomizeImage:
@@ -672,14 +714,14 @@ class CustomizeImage:
         if isinstance(image, Image.Image):
             edit_bg = image
         elif image:
-            edit_bg = Image.open(BytesIO(get(image).content)).convert("RGBA")
+            edit_bg = _open_rgba_bytes(get(image).content)
         else:
             _lst = list(self.bg_path.iterdir())
             if _lst:
-                path = random.choice(list(self.bg_path.iterdir()))
+                path = random.choice(_lst)
             else:
                 path = random.choice(list(BG_PATH.iterdir()))
-            edit_bg = Image.open(path).convert("RGBA")
+            edit_bg = _open_rgba_path(path)
 
         # 确定图片的长宽
         bg_img = crop_center_img(edit_bg, based_w, based_h)

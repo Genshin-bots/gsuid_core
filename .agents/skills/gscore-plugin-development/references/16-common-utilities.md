@@ -143,6 +143,8 @@ draw.text((10, 10), "雷电将军", font=font, fill="white")
 
 **不要 hardcode 字体路径**，`core_font` 内部用框架自带的 `MiSansVF.ttf`。
 
+`core_font` 每次返回新的 `FreeTypeFont` 实例（避免跨线程共享 `FT_Face` 及可变字体对象驻留内存；Windows 非 ASCII 路径在卷启用 8.3 短名时自动走短路径）。要换字重请传 `weight`。
+
 ## 16.8 同步代码异步桥接：`to_thread`
 
 GsCore 是全异步项目，但偶尔需要跑 CPU 密集型同步函数：
@@ -160,6 +162,8 @@ result = await heavy_calc(my_list)
 
 适合：图片合成、数据分析、`requests` / `PIL.Image.thumbnail` 等无法异步化的库。
 **不适合**：网络 I/O（应该用 `httpx.AsyncClient`）、数据库 I/O（应该用 `@with_session` / `@with_read_session`）。
+
+`@to_thread` 会把调用方的 `contextvars`（含 structlog 绑定的 `http_trace_id`）带进工作线程，线程内日志可以关联到原请求。纯同步渲染函数也可以直接 `await asyncio.to_thread(fn, ...)`；框架内置图片任务（`convert_img`、`get_color_bg`、`draw_pic_with_ring`、`shift_image_hue`、`text2pic`、`draw_error_img`、`change_ev_image_to_bytes`、`download_pic_to_image`、`/api/image` 本地图读取及发图转码/落盘）统一通过 `asyncio.to_thread` 走事件循环默认线程池，与 `pool.to_thread` 的固定线程池隔离，调用方照常 `await`。在工作线程内部要同步处理图片时用 `convert_img_sync` / `get_color_bg_sync`。
 
 ## 16.9 第三方 API 缓存：`@cache_data`
 

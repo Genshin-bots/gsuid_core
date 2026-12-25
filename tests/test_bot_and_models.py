@@ -498,8 +498,8 @@ def test_inbound_image_link_conversion_and_video_guard(monkeypatch: pytest.Monke
     assert isinstance(v_multi[1], str) and "无法读取该视频内容" in v_multi[1]
 
 
-def test_image_normalization_animation_and_model_adaptation() -> None:
-    """图片转码、动图合成与分帧拼图、跨模型图片互转不原地改写及失效图剥除。"""
+def test_image_normalization_animation_and_model_adaptation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """图片转码、动图合成与分帧拼图、跨模型图片互转不原地改写及异步卸载/字体/转链契约。"""
     from pydantic_ai.messages import ImageUrl, ModelRequest, BinaryContent, ToolReturnPart, UserPromptPart
 
     from gsuid_core.utils.image.image_io import (
@@ -674,6 +674,182 @@ def test_image_normalization_animation_and_model_adaptation() -> None:
     assert _strip_remote_images_from_history([history_req], include_inline=True) == 1
     assert isinstance(history_req.parts[0], UserPromptPart)
     assert list(history_req.parts[0].content) == ["用户提问", "[图片已失效，无法再显示]"]
+
+    # ── pool.to_thread 上下文透传 + core_font 契约 + Core 图片异步接口行为契约 ──
+    import threading
+    import contextvars
+    from io import BytesIO as _BytesIO
+
+    import structlog
+
+    from gsuid_core import segment as seg_mod
+    from gsuid_core.pool import to_thread
+    from gsuid_core.models import Message
+    from gsuid_core.webconsole import message_api as msg_api_mod
+    from gsuid_core.utils.fonts import fonts as fonts_mod
+    from gsuid_core.utils.image import utils as img_utils_mod
+    from gsuid_core.utils.error_reply import draw_error_img
+    from gsuid_core.utils.fonts.fonts import core_font
+    from gsuid_core.utils.image.convert import text2pic, convert_img
+    from gsuid_core.utils.image.image_tools import (
+        get_color_bg,
+        shift_image_hue,
+        draw_color_badge,
+        draw_pic_with_ring,
+    )
+
+    async def _exercise_offload_and_cache() -> None:
+        loop_tid = threading.get_ident()
+        cv: contextvars.ContextVar[str] = contextvars.ContextVar("test_pool_cv", default="")
+        cv_tok = cv.set("ctx-ok")
+        structlog.contextvars.bind_contextvars(trace_id="trace-pool-ctx", http_trace_id="http-pool-ctx")
+        try:
+
+            @to_thread
+            def _probe_worker() -> tuple[int, str, str, str]:
+                merged = structlog.contextvars.get_contextvars()
+                tid_val = str(merged["trace_id"]) if "trace_id" in merged else ""
+                htid_val = str(merged["http_trace_id"]) if "http_trace_id" in merged else ""
+                return threading.get_ident(), cv.get(), tid_val, htid_val
+
+            @to_thread
+            async def _probe_async_worker() -> tuple[int, str, str, str]:
+                merged = structlog.contextvars.get_contextvars()
+                tid_val = str(merged["trace_id"]) if "trace_id" in merged else ""
+                htid_val = str(merged["http_trace_id"]) if "http_trace_id" in merged else ""
+                return threading.get_ident(), cv.get(), tid_val, htid_val
+
+            for worker_tid, seen_cv, seen_trace, seen_http_trace in (
+                await _probe_worker(),
+                await _probe_async_worker(),
+            ):
+                assert worker_tid != loop_tid
+                assert seen_cv == "ctx-ok"
+                assert seen_trace == "trace-pool-ctx"
+                assert seen_http_trace == "http-pool-ctx"
+        finally:
+            structlog.contextvars.unbind_contextvars("trace_id", "http_trace_id")
+            cv.reset(cv_tok)
+
+        assert core_font(28, 630) is not core_font(28, 630)
+        assert fonts_mod._windows_short_path("E:/ascii/MiSansVF.ttf") == "E:/ascii/MiSansVF.ttf"
+        missing_non_ascii = "C:/不存在的中文路径/MiSansVF.ttf"
+        assert fonts_mod._windows_short_path(missing_non_ascii) == missing_non_ascii
+        assert core_font(28, 999).getbbox("测试") == core_font(28, 700).getbbox("测试")
+        badge = draw_color_badge("测试")
+        assert isinstance(badge, Image.Image) and badge.mode == "RGBA" and badge.size[0] > 0
+
+        src_rgba = Image.new("RGBA", (48, 48), (40, 120, 200, 255))
+        ring_out = await draw_pic_with_ring(src_rgba, 64, (10, 20, 30))
+        ring_no_border = await draw_pic_with_ring(src_rgba, 64, None, is_ring=False)
+        assert isinstance(ring_out, Image.Image) and ring_out.size == (64, 64)
+        assert isinstance(ring_no_border, Image.Image) and ring_no_border.size == (64, 64)
+
+        hue_out = await shift_image_hue(src_rgba, 45.5)
+        assert isinstance(hue_out, Image.Image) and hue_out.size == (48, 48) and hue_out.mode == "RGBA"
+
+        def _head_hue_reference(source: Image.Image, angle: int) -> Image.Image:
+            alpha = source.getchannel("A")
+            hsv_img = source.convert("HSV")
+            pixels = hsv_img.load()
+            assert pixels is not None
+            for y in range(hsv_img.height):
+                for x in range(hsv_img.width):
+                    pixel = pixels[x, y]
+                    assert isinstance(pixel, tuple) and len(pixel) == 3
+                    h, s, v = pixel
+                    pixels[x, y] = ((h + angle) % 360, s, v)
+            shifted = hsv_img.convert("RGBA")
+            shifted.putalpha(alpha)
+            return shifted
+
+        hue_hsv = Image.new("HSV", (4, 1))
+        hue_hsv.putdata([(10, 220, 220), (200, 220, 220), (240, 220, 220), (250, 220, 220)])
+        hue_src = hue_hsv.convert("RGBA")
+        for angle in (30, -30):
+            hue_actual = await shift_image_hue(hue_src, angle)
+            assert hue_actual.tobytes() == _head_hue_reference(hue_src, angle).tobytes()
+
+        bg_dir = tmp_path / "bg"
+        bg_dir.mkdir()
+        Image.new("RGB", (64, 64), (80, 90, 100)).save(bg_dir / "sample.png", format="PNG")
+        bg_out = await get_color_bg(64, 64, bg_path=bg_dir, is_full=True, color=(20, 30, 40))
+        assert isinstance(bg_out, Image.Image) and bg_out.size == (64, 64)
+
+        for rendered in (
+            await text2pic("测试异步文本转图", max_size=320, font_size=24),
+            await convert_img(src_rgba, is_base64=False),
+            await draw_error_img(500, "测试错误渲染", "测试类型"),
+        ):
+            assert isinstance(rendered, bytes) and sniff_image_mime(rendered) == "image/jpeg"
+
+        ev_bytes = await change_ev_image_to_bytes(png_data_uri)
+        assert isinstance(ev_bytes, bytes) and sniff_image_mime(ev_bytes) == "image/png"
+
+        # segment 本地转链兼容 bytes/bytearray/memoryview、无双点、远端回退原样复用 base64:// 且显式校验入参
+        raw_png = png_buf.getvalue()
+        monkeypatch.setattr(seg_mod, "image_res", tmp_path)
+        for sample in (raw_png, bytearray(raw_png), memoryview(raw_png)):
+            local_msgs = await seg_mod._image_to_local_url(sample)
+            assert isinstance(local_msgs, list) and len(local_msgs) == 2
+            assert isinstance(local_msgs[0], Message)
+            local_data = str(local_msgs[0].data)
+            assert local_data.startswith("link://") and ".." not in local_data
+            assert isinstance(local_msgs[1], Message) and local_msgs[1].data == (8, 8)
+
+        link_passthrough = await seg_mod._image_to_local_url("link://https://example.com/a.png")
+        assert len(link_passthrough) == 1 and link_passthrough[0].data == "https://example.com/a.png"
+
+        monkeypatch.setitem(seg_mod.send_pic_config.config, "_test_b64", GsStrConfig("test", "test", "base64"))
+        with pytest.raises(TypeError, match="不支持的图片数据类型"):
+            await seg_mod._convert_message_to_image(Message(type="image", data=123), "_test_b64", "bot_self_1")
+
+        class _NullUploadClient:
+            async def upload(self, name: str, bio: _BytesIO) -> None:
+                _ = (name, bio.read())
+                return None
+
+        monkeypatch.setattr(seg_mod, "pclient", _NullUploadClient())
+        with pytest.raises(ValueError, match="base64://"):
+            await seg_mod._image_to_remote_url("not-base64")
+        # 带前导空格的 base64:// 经解码再重编码会丢失空格；相等即证明原样回退复用。
+        remote_b64 = "base64:// " + base64.b64encode(raw_png).decode("ascii")
+        remote_fallback = await seg_mod._image_to_remote_url(remote_b64)
+        assert len(remote_fallback) == 2 and remote_fallback[0].data == remote_b64
+
+        passthrough = await seg_mod._convert_message_to_image(
+            Message(type="image", data="base64://a"),
+            "_test_b64",
+            "bot_self_1",
+        )
+        assert len(passthrough) == 1 and passthrough[0].data == "base64://a"
+
+        # image.utils 磁盘缓存读写 + 线程内预解码 + /api/image 同步核（JPG 转换 / GIF 直出 / 无后缀回退）
+        cache_dir = tmp_path / "url_cache"
+        cache_dir.mkdir()
+        monkeypatch.setattr(img_utils_mod, "_URL_CACHE_DIR", cache_dir)
+        await img_utils_mod._write_cache("https://example.com/cache.png", raw_png)
+        cached_resp = await img_utils_mod._read_cached("https://example.com/cache.png")
+        assert cached_resp is not None and cached_resp.content == raw_png
+        decoded_img = img_utils_mod._open_loaded_image(raw_png)
+        assert decoded_img.size == (8, 8) and decoded_img.format == "PNG"
+
+        gif_buf = _BytesIO()
+        Image.new("P", (4, 4)).save(gif_buf, format="GIF")
+        raw_gif = gif_buf.getvalue()
+        img_dir = tmp_path / "res_img"
+        img_dir.mkdir()
+        (img_dir / "sample.jpg").write_bytes(raw_png)
+        (img_dir / "anim.gif").write_bytes(raw_gif)
+        loaded_fb = msg_api_mod._load_resource_image_sync(img_dir / "sample", img_dir / "sample.jpg")
+        assert loaded_fb is not None
+        assert loaded_fb[0] == img_dir / "sample.jpg"
+        assert loaded_fb[2] == "image/jpeg" and sniff_image_mime(loaded_fb[1]) == "image/jpeg"
+        loaded_gif = msg_api_mod._load_resource_image_sync(img_dir / "anim.gif")
+        assert loaded_gif is not None and loaded_gif[1] == raw_gif and loaded_gif[2] == "image/gif"
+        assert msg_api_mod._load_resource_image_sync(img_dir / "missing") is None
+
+    asyncio.run(_exercise_offload_and_cache())
 
 
 def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.MonkeyPatch) -> None:

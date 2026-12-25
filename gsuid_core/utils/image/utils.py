@@ -1,5 +1,6 @@
 import os
 import time
+import uuid
 import asyncio
 import hashlib
 from io import BytesIO
@@ -27,22 +28,39 @@ def _url_cache_path(url: str) -> Path:
     return _URL_CACHE_DIR / f"{key}.bin"
 
 
-async def _read_cached(url: str) -> httpx2.Response | None:
-    path = _url_cache_path(url)
+def _read_cached_bytes(path: Path, ttl: float) -> bytes | None:
     if not path.exists():
         return None
-    if time.time() - path.stat().st_mtime > _SGET_CACHE_TTL:
+    if time.time() - path.stat().st_mtime > ttl:
         return None
-    content = await asyncio.to_thread(path.read_bytes)
+    return path.read_bytes()
+
+
+def _open_loaded_image(content: bytes) -> Image.Image:
+    # 在工作线程完成像素解码，避免延迟解码回到事件循环执行。
+    img = Image.open(BytesIO(content))
+    img.load()
+    return img
+
+
+async def _read_cached(url: str) -> httpx2.Response | None:
+    path = _url_cache_path(url)
+    content = await asyncio.to_thread(_read_cached_bytes, path, _SGET_CACHE_TTL)
+    if content is None:
+        return None
     request = httpx2.Request("GET", url)
     return httpx2.Response(200, content=content, request=request)
 
 
+def _write_cached_bytes(path: Path, content: bytes) -> None:
+    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    tmp_path.write_bytes(content)
+    os.replace(tmp_path, path)
+
+
 async def _write_cache(url: str, content: bytes) -> None:
     path = _url_cache_path(url)
-    tmp_path = path.with_suffix(".tmp")
-    _ = await asyncio.to_thread(tmp_path.write_bytes, content)
-    await asyncio.to_thread(os.replace, tmp_path, path)
+    await asyncio.to_thread(_write_cached_bytes, path, content)
 
 
 async def sget(url: str, use_cache: bool = False) -> httpx2.Response:
@@ -72,4 +90,4 @@ async def sget(url: str, use_cache: bool = False) -> httpx2.Response:
 
 async def download_pic_to_image(url: str) -> Image.Image:
     resp = await sget(url)
-    return Image.open(BytesIO(resp.content))
+    return await asyncio.to_thread(_open_loaded_image, resp.content)

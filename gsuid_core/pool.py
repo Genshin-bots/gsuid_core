@@ -6,6 +6,7 @@ import inspect
 import logging
 import functools
 import importlib
+import contextvars
 from typing import Any, TypeVar, Callable, Awaitable, Coroutine, ParamSpec, cast, overload
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
 
@@ -64,6 +65,7 @@ def to_thread(func: Callable[..., Any]) -> Callable[..., Awaitable[Any]]:
     @functools.wraps(func)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         loop = asyncio.get_running_loop()
+        ctx = contextvars.copy_context()
 
         def sync_worker():
             # 运行时判断
@@ -73,11 +75,12 @@ def to_thread(func: Callable[..., Any]) -> Callable[..., Awaitable[Any]]:
                     asyncio.set_event_loop(new_loop)
                     return new_loop.run_until_complete(func(*args, **kwargs))
                 finally:
+                    asyncio.set_event_loop(None)
                     new_loop.close()
             else:
                 return func(*args, **kwargs)
 
-        return await loop.run_in_executor(_executor, sync_worker)
+        return await loop.run_in_executor(_executor, functools.partial(ctx.run, sync_worker))
 
     return cast(Callable[..., Awaitable[Any]], wrapper)
 

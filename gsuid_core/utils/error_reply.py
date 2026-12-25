@@ -1,3 +1,4 @@
+import asyncio
 from copy import deepcopy
 from typing import Dict, Union, Optional
 from pathlib import Path
@@ -6,9 +7,9 @@ from PIL import Image, ImageDraw
 
 from gsuid_core.handler import command_start
 from gsuid_core.utils.fonts.fonts import core_font
-from gsuid_core.utils.image.convert import convert_img
+from gsuid_core.utils.image.convert import convert_img_sync
 from gsuid_core.utils.image.image_tools import (
-    get_color_bg,
+    get_color_bg_sync,
     draw_center_text_by_line,
 )
 
@@ -114,6 +115,21 @@ async def get_error_img(
         return error_message
 
 
+def _draw_error_img_sync(
+    retcode: Union[int, str],
+    error_message: str,
+    error_type: str,
+) -> bytes:
+    with Image.open(TEXT_PATH / "error_img.png") as raw_err:
+        img = get_color_bg_sync(*raw_err.size, is_full=True, color=(228, 222, 210))
+        img.paste(raw_err, (0, 0), raw_err)
+    img_draw = ImageDraw.Draw(img)
+    img_draw.text((350, 646), error_type, "white", core_font(26), "mm")
+    img_draw.text((350, 695), f"错误码 {retcode}", "white", core_font(36), "mm")
+    draw_center_text_by_line(img_draw, (350, 750), error_message, core_font(30), "black", 440)
+    return convert_img_sync(img, is_base64=False)
+
+
 async def draw_error_img(
     retcode: Union[int, str] = 51233,
     error_message: Optional[str] = None,
@@ -124,11 +140,4 @@ async def draw_error_img(
     if error_message is None:
         error_message = "未知错误, 请检查控制台输出..."
 
-    error_img = Image.open(TEXT_PATH / "error_img.png")
-    img = await get_color_bg(*error_img.size, is_full=True, color=(228, 222, 210))
-    img.paste(error_img, (0, 0), error_img)
-    img_draw = ImageDraw.Draw(img)
-    img_draw.text((350, 646), error_type, "white", core_font(26), "mm")
-    img_draw.text((350, 695), f"错误码 {retcode}", "white", core_font(36), "mm")
-    draw_center_text_by_line(img_draw, (350, 750), error_message, core_font(30), "black", 440)
-    return await convert_img(img)
+    return await asyncio.to_thread(_draw_error_img_sync, retcode, error_message, error_type)

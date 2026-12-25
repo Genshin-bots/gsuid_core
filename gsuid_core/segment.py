@@ -1,8 +1,8 @@
 import re
 import uuid
 import base64
+import asyncio
 from io import BytesIO
-from venv import logger
 from base64 import b64decode, b64encode
 from typing import Any, Dict, List, Tuple, Union, Literal, Optional, cast
 from pathlib import Path
@@ -11,6 +11,7 @@ import msgspec
 from PIL import Image
 
 from gsuid_core.i18n import t
+from gsuid_core.logger import logger
 from gsuid_core.models import Message
 from gsuid_core.data_store import image_res
 from gsuid_core.global_val import get_global_val
@@ -268,55 +269,76 @@ class MessageSegment:
         return Message(type=f"log_{type}", data=content)
 
 
-async def _image_to_remote_url(image: Union[bytes, str]) -> List[Message]:
-    if pclient is not None:
-        if isinstance(image, str) and image.startswith("base64://"):
-            image_bytes = b64decode(image[9:])
-        else:
-            image_bytes = image
-        assert isinstance(image_bytes, bytes)
+def _to_image_bytes(image: bytes | bytearray | memoryview | str) -> bytes:
+    if isinstance(image, str):
+        if not image.startswith("base64://"):
+            raise ValueError("仅支持 base64:// 图片字符串或字节数据")
+        return b64decode(image[9:])
+    if isinstance(image, bytes):
+        return image
+    if isinstance(image, (bytearray, memoryview)):
+        return bytes(image)
+    raise TypeError(f"不支持的图片数据类型: {type(image).__name__}")
 
+
+def _encode_image_b64_sync(data: bytes) -> str:
+    return f"base64://{b64encode(data).decode('utf-8')}"
+
+
+def _prepare_remote_image_sync(image: bytes | bytearray | memoryview | str) -> tuple[bytes, tuple[int, int]]:
+    image_bytes = _to_image_bytes(image)
+    with Image.open(BytesIO(image_bytes)) as img:
+        size = img.size
+    return image_bytes, size
+
+
+def _save_local_image_sync(image: bytes | bytearray | memoryview | str) -> tuple[str, tuple[int, int]]:
+    image_bytes = _to_image_bytes(image)
+    with Image.open(BytesIO(image_bytes)) as opened:
+        suffix = ".gif" if opened.format == "GIF" else ".jpg"
+        size = opened.size
+    name = f"{uuid.uuid1()}{suffix}"
+    path = image_res / name
+    path.write_bytes(image_bytes)
+    return name, size
+
+
+async def _image_to_remote_url(image: Union[bytes, bytearray, memoryview, str]) -> List[Message]:
+    if pclient is not None:
+        image_bytes, size = await asyncio.to_thread(_prepare_remote_image_sync, image)
         bio = BytesIO(image_bytes)
-        img = Image.open(bio)
-        bio.seek(0)
         img_url = await pclient.upload(f"{uuid.uuid4()}.jpg", bio)
-        _message = [
-            MessageSegment.image(img_url if img_url else image_bytes),
-            MessageSegment.image_size(img.size),
+        if img_url:
+            img_msg = MessageSegment.image(img_url)
+        elif isinstance(image, str) and image.startswith("base64://"):
+            img_msg = Message(type="image", data=image)
+        else:
+            img_msg = Message(type="image", data=await asyncio.to_thread(_encode_image_b64_sync, image_bytes))
+        return [
+            img_msg,
+            MessageSegment.image_size(size),
         ]
-        return _message
 
     return []
 
 
-async def _image_to_local_url(image: Union[bytes, str]) -> List[Message]:
-    if isinstance(image, str):
-        if image.startswith("base64://"):
-            image_bytes = b64decode(image[9:])
-        else:
-            return [Message(type="image", data=image.replace("link://", ""))]
-    elif isinstance(image, (memoryview, bytearray)):
-        image_bytes = bytes(image)
-    else:
-        image_bytes = image
+async def _image_to_local_url(image: Union[bytes, bytearray, memoryview, str]) -> List[Message]:
+    if isinstance(image, str) and not image.startswith("base64://"):
+        return [Message(type="image", data=image.replace("link://", ""))]
 
-    bio = BytesIO(image_bytes)
-    _image = Image.open(bio)
-    if _image.format == "GIF":
-        suffix = ".gif"
-    else:
-        suffix = ".jpg"
-    name = f"{uuid.uuid1()}.{suffix}"
-    path = image_res / name
-    path.write_bytes(image_bytes)
+    name, size = await asyncio.to_thread(_save_local_image_sync, image)
     data = f"link://{pic_srv}/api/image/{name}"
     return [
         Message(type="image", data=data),
-        MessageSegment.image_size(_image.size),
+        MessageSegment.image_size(size),
     ]
 
 
-async def _image_to_url(image: Union[str, bytes], send_type: str, message: Message):
+async def _image_to_url(
+    image: Union[bytes, bytearray, memoryview, str],
+    send_type: str,
+    message: Message,
+) -> List[Message]:
     if send_type == "link_remote":
         return await _image_to_remote_url(image)
     elif (send_type == "link_local") or (IS_UPLOAD and SERVER == "local"):
@@ -332,7 +354,6 @@ async def _convert_message_to_image(message: Message, bot_id: str, bot_self_id: 
         return []
 
     send_type = send_pic_config.get_config(bot_id, "base64").data
-    image_b64 = None
 
     if message.type == "text" and is_text2pic:
         image_bytes = await text2pic(message.data)
@@ -341,33 +362,35 @@ async def _convert_message_to_image(message: Message, bot_id: str, bot_self_id: 
     if message.type == "image":
         local_val = await get_global_val(bot_id, bot_self_id)
         local_val["image"] += 1
-        img: Union[bytes, str] = message.data  # type: ignore
+        img = message.data
         if isinstance(img, str) and img.startswith("file://"):
             return [message]
         if isinstance(img, str) and img.startswith("base64://"):
-            image_b64 = img
-            image_bytes = b64decode(img[9:])
-        elif isinstance(img, str) and img.startswith("link://"):
+            if send_type == "base64":
+                return [Message(type="image", data=img)]
+            return await _image_to_url(img, send_type, message)
+        if isinstance(img, str) and img.startswith("link://"):
             if send_type == "base64":
                 url = img.replace("link://", "")
                 if url in URL_MAP:
                     image_b64 = URL_MAP[url]
                 else:
                     resp = await sget(url)
-                    image_b64 = f"base64://{b64encode(resp.content).decode('utf-8')}"
+                    image_b64 = await asyncio.to_thread(_encode_image_b64_sync, resp.content)
                     URL_MAP[url] = image_b64
                 return [Message(type="image", data=image_b64)]
-            else:
-                return [Message(type="image", data=img)]
-        else:
-            image_bytes = img
+            return [Message(type="image", data=img)]
+        image_bytes = img
     else:
         return [message]
 
-    assert isinstance(image_bytes, bytes)
+    if isinstance(image_bytes, (bytearray, memoryview)):
+        image_bytes = bytes(image_bytes)
+    if not isinstance(image_bytes, bytes):
+        raise TypeError(f"不支持的图片数据类型: {type(image_bytes).__name__}")
 
     if send_type == "base64":
-        return [Message(type="image", data=image_b64)] if image_b64 else [MessageSegment.image(image_bytes)]
+        return [Message(type="image", data=await asyncio.to_thread(_encode_image_b64_sync, image_bytes))]
 
     return await _image_to_url(image_bytes, send_type, message)
 

@@ -1,13 +1,13 @@
 import math
+import asyncio
 from io import BytesIO
 from base64 import b64encode
-from typing import Union, overload
+from typing import Union, Literal, overload
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
 from gsuid_core.i18n import t
-from gsuid_core.pool import to_thread
 from gsuid_core.logger import logger
 from gsuid_core.utils.fonts.fonts import core_font
 from gsuid_core.utils.image.image_tools import draw_center_text_by_line
@@ -19,35 +19,35 @@ pic_quality: int = pic_gen_config.get_config("PicQuality").data
 @overload
 async def convert_img(
     img: Image.Image,
-    is_base64: bool = False,
+    is_base64: Literal[False] = False,
 ) -> bytes: ...
 
 
 @overload
 async def convert_img(
     img: Image.Image,
-    is_base64: bool = True,
+    is_base64: Literal[True],
 ) -> str: ...
 
 
 @overload
 async def convert_img(
-    img: bytes,
+    img: Union[bytes, Path, str],
     is_base64: bool = False,
 ) -> str: ...
 
 
 @overload
 async def convert_img(
-    img: Path,
+    img: Union[Image.Image, str, Path, bytes],
     is_base64: bool = False,
-) -> str: ...
+) -> Union[bytes, str]: ...
 
 
 async def convert_img(
     img: Union[Image.Image, str, Path, bytes],
     is_base64: bool = False,
-):
+) -> Union[bytes, str]:
     """
     :说明:
       将PIL.Image对象转换为bytes或者base64格式。
@@ -57,48 +57,41 @@ async def convert_img(
     :返回:
       * res: bytes对象或base64编码图片。
     """
-    return await _convert_img_sync(img, is_base64)
+    return await asyncio.to_thread(convert_img_sync, img, is_base64)
 
 
-@to_thread
-def _convert_img_sync(
+@overload
+def convert_img_sync(
+    img: Image.Image,
+    is_base64: Literal[False] = False,
+) -> bytes: ...
+
+
+@overload
+def convert_img_sync(
+    img: Image.Image,
+    is_base64: Literal[True],
+) -> str: ...
+
+
+@overload
+def convert_img_sync(
+    img: Union[bytes, Path, str],
+    is_base64: bool = False,
+) -> str: ...
+
+
+@overload
+def convert_img_sync(
     img: Union[Image.Image, str, Path, bytes],
     is_base64: bool = False,
-):
-    logger.info(t("log.image.gscore_processing_image"))
-
-    if isinstance(img, Image.Image):
-        if img.format == "GIF":
-            result_buffer = BytesIO()
-            img.save(result_buffer, format="GIF")
-        else:
-            img = img.convert("RGB")
-            result_buffer = BytesIO()
-            img.save(
-                result_buffer,
-                format="JPEG",
-                quality=pic_quality,
-            )
-
-        res = result_buffer.getvalue()
-        if is_base64:
-            res = "base64://" + b64encode(res).decode()
-        return res
-    elif isinstance(img, bytes):
-        pass
-    else:
-        with open(Path(img), "rb") as fp:
-            img = fp.read()
-
-    logger.success(t("log.image.gscore_processing_2"))
-
-    return f"base64://{b64encode(img).decode()}"
+) -> Union[bytes, str]: ...
 
 
 def convert_img_sync(
     img: Union[Image.Image, str, Path, bytes],
     is_base64: bool = False,
-):
+) -> Union[bytes, str]:
     logger.info(t("log.image.gscore_processing_image"))
 
     if isinstance(img, Image.Image):
@@ -187,7 +180,7 @@ def get_height(content: str, size: int) -> int:
     return (line_count + 1) * size
 
 
-async def text2pic(text: str, max_size: int = 800, font_size: int = 24):
+def _text2pic_sync(text: str, max_size: int = 800, font_size: int = 24) -> bytes:
     if text.endswith("\n"):
         text = text[:-1]
 
@@ -203,7 +196,11 @@ async def text2pic(text: str, max_size: int = 800, font_size: int = 24):
         True,
     )
     img = img.crop((0, 0, max_size, int(y + 80)))
-    return await convert_img(img)
+    return convert_img_sync(img, is_base64=False)
+
+
+async def text2pic(text: str, max_size: int = 800, font_size: int = 24) -> bytes:
+    return await asyncio.to_thread(_text2pic_sync, text, max_size, font_size)
 
 
 def number_to_chinese(num):

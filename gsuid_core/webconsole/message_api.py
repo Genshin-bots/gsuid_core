@@ -572,6 +572,24 @@ async def delete_image(image_path: Path):
     await asyncio.to_thread(_unlink_if_exists, image_path)
 
 
+def _load_resource_image_sync(
+    primary: Path,
+    fallback: Path | None = None,
+) -> tuple[Path, bytes, str] | None:
+    target = primary
+    if not target.exists() and fallback is not None:
+        target = fallback
+    if not target.exists() or not target.is_file():
+        return None
+    suffix = target.suffix.lower()
+    if suffix == ".gif":
+        return target, target.read_bytes(), "image/gif"
+    with Image.open(target) as image:
+        image_bytes_io = BytesIO()
+        image.convert("RGB").save(image_bytes_io, format="JPEG")
+        return target, image_bytes_io.getvalue(), "image/jpeg"
+
+
 @app.head("/api/image/{image_id}")
 @app.get("/api/image/{image_id}", summary="图片资源读取（阅后即焚）", tags=MESSAGE)
 async def get_resource_image(
@@ -587,35 +605,22 @@ async def get_resource_image(
         path = safe_join(image_res, image_id)
     except PathEscapeError:
         return Response(status_code=404)
-    if not path.exists() and "." not in image_id:
+    fallback_path: Path | None = None
+    if "." not in image_id:
         try:
-            path = safe_join(image_res, f"{image_id}.jpg")
+            fallback_path = safe_join(image_res, f"{image_id}.jpg")
         except PathEscapeError:
             return Response(status_code=404)
 
-    if not path.exists() or not path.is_file():
+    loaded = await asyncio.to_thread(_load_resource_image_sync, path, fallback_path)
+    if loaded is None:
         return Response(status_code=404)
 
-    # 根据实际图片格式返回正确的媒体类型
-    image = Image.open(path)
-    suffix = path.suffix.lower()
-
-    if suffix == ".gif":
-        media_type = "image/gif"
-        # GIF直接读取原始字节
-        image_bytes = path.read_bytes()
-    else:
-        media_type = "image/jpeg"
-        # 转换为 JPEG
-        image_bytes_io = BytesIO()
-        image.convert("RGB").save(image_bytes_io, format="JPEG")
-        image_bytes_io.seek(0)
-        image_bytes = image_bytes_io.getvalue()
-
+    resolved_path, image_bytes, media_type = loaded
     response = StreamingResponse(
         iter([image_bytes]),
         media_type=media_type,
     )
     if is_clean_pic:
-        asyncio.create_task(delete_image(path))
+        asyncio.create_task(delete_image(resolved_path))
     return response

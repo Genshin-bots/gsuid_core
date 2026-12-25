@@ -74,7 +74,7 @@ v1 **不承诺** `/api/send_msg` 触发的命令函数体内日志进入 HTTP �
 - 不引入 SQL 表；不给 daily log 建索引（v1 用 `to_thread` 扫描）。
 - v1 不改 `_safe_run` / `_process` / `handler.py`，因此**不**把命令函数体 / `handle_inbox_turn` 的日志并进 HTTP 桶。
 - 不记录请求 / 响应 body。
-- 不保证 `print()`、非 `GsCore` logger、`to_thread` 线程内日志被捕获。
+- 不保证 `print()`、非 `GsCore` logger 被捕获（`pool.to_thread` 与 `asyncio.to_thread` 已复制 `contextvars`，线程内 `GsCore` logger 会带上 `http_trace_id`）。
 - 不给命令追踪补 `error_count`。
 - v1 不对 WebConsole 的 2xx 轮询做采样丢弃（见 Alt-8，延期）。
 
@@ -385,7 +385,7 @@ endpoint **自己** `asyncio.create_task` / FastAPI `BackgroundTasks` 会复制 
 
 #### D.10 `to_thread`
 
-`pool.py::to_thread` → `run_in_executor` **无** `copy_context()`。线程内 GsCore logger 无 `http_trace_id`。已知限制。可选 PR4。不要在 PR4 里扩大 `pool.py` 已有的 `Any`/`cast` 面。
+`pool.py::to_thread` 在 `run_in_executor` 前 `copy_context()`，工作线程内 GsCore logger 带 `http_trace_id`。`asyncio.to_thread` 本身也复制 context。不要在这里扩大 `pool.py` 已有的 `Any`/`cast` 面。
 
 #### D.11 状态 / 499 / 500
 
@@ -836,7 +836,7 @@ export const httpTraceApi = {
 
 不需要装饰器。
 
-不会被捕获：`print`；非 GsCore logger（daily log 或许可因 root `merge_contextvars` 带上 id，内存桶没有）；`to_thread`；自建 `FastAPI()`；SSE/MCP/agent stream / `/api/system/health`；**经 `_Bot.queue` 跑在 `_process` 上的命令函数体**（§D.8）。
+不会被捕获：`print`；非 GsCore logger（daily log 或许可因 root `merge_contextvars` 带上 id，内存桶没有）；自建 `FastAPI()`；SSE/MCP/agent stream / `/api/system/health`；**经 `_Bot.queue` 跑在 `_process` 上的命令函数体**（§D.8）。`pool.to_thread` 与 `asyncio.to_thread` 均已透传 `contextvars`，线程内 `GsCore` logger 可被捕获。
 
 SKILL §19 事后补一句即可，不挡 v1。
 
@@ -941,7 +941,7 @@ contextvars + 读 body。**否决。**
 | 中 | 详情扫 daily log 卡事件循环 | v1 起 `to_thread`；无 info 面包屑 |
 | 中 | `limit=500` 忙日丢旧行 | 文档 + `errors_only` |
 | 中 | JSONL 交错 | **写路径**一行 `threading.Lock`；读路径无锁 |
-| 中 | `to_thread` 无 id | 文档 + 可选 PR4 |
+| 中 | `to_thread` 无 id | 已修复（`copy_context`） |
 | 低 | 跨日 running | 列表合并规则写明 |
 | 低 | `[h:]` 几乎看不见 | 非验收项 |
 
