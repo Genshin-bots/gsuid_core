@@ -201,6 +201,7 @@ def set_config(self, key, value):
 | `request_method`（OpenAI 请求方式：`chat_completions` ↔ `responses`） | ✅ | 仅 OpenAI provider；`get_openai_model_by_name()` 据此构造 `OpenAIChatModel`(/v1/chat/completions) 或 `OpenAIResponsesModel`(/v1/responses)，对 Agent 接口一致，TTFT/TPS/工具调用/日志全部复用 |
 | `remote_web_search`（OpenAI / Anthropic：`off` / `on`，默认 `on`） | ✅ | OpenAI：`request_method=responses` 且开关 on 时挂 pydantic-ai `WebSearch`；`chat_completions` 无视开关、永远本地。Anthropic：Messages API 无 Chat/Responses 分叉，开关 on 即挂 hosted `web_search` |
 | `usage_stats_mode`（流式 usage 统计模式：`auto`/`incremental`/`cumulative`） | ✅ | 仅 OpenAI provider；auto 按 base_url 白名单 + 在线探测识别「每 chunk 累计 usage」的 vLLM 系网关，防 token 统计膨胀（见 [§12.17](./12-developer-pitfalls.md)） |
+| `DataRetentionDays`（`GsCore数据看板配置`，`data/configs/dashboard_config.json`） | ✅ | 每日 `00:02` 的 `clear_cache` 动态读取，修改即生效（默认 `1000`，`0` 永久保留） |
 | Persona `system_prompt` | ✅ | 改 persona 文件后 mtime 检测自动重载（见 [§06](./06-ai-session-and-persona.md)） |
 
 > **写新配置项时的约定**：默认值放进对应 `setup_config()` / `CONFIG_DEFAULT`；只要消费侧

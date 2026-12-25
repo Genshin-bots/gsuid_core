@@ -18,11 +18,13 @@ from gsuid_core.utils.backup.backup_core import (
 )
 from gsuid_core.utils.backup.backup_files import clean_log, backup_file
 from gsuid_core.utils.database.base_models import DB_PATH
-from gsuid_core.utils.plugins_config.gs_config import log_config, backup_config
+from gsuid_core.utils.plugins_config.models import GsIntConfig
+from gsuid_core.utils.plugins_config.gs_config import log_config, backup_config, dashboard_config
 from gsuid_core.utils.database.global_val_models import (
     CoreDataSummary,
     CoreDataAnalysis,
 )
+from gsuid_core.utils.plugins_config.dashboard_config import DEFAULT_DATA_RETENTION_DAYS
 
 sv_core_clean = SV("Core清除", pm=0)
 sv_core_backup = SV("Core备份", pm=0)
@@ -87,6 +89,13 @@ async def database_backup():
     logger.success(t("log.core.gscore_database"))
 
 
+def _get_dashboard_retention_days() -> int:
+    cfg = dashboard_config.get_config("DataRetentionDays")
+    if isinstance(cfg, GsIntConfig):
+        return cfg.data
+    return DEFAULT_DATA_RETENTION_DAYS
+
+
 @scheduler.scheduled_job("cron", hour=0, minute=2)
 async def clear_cache():
     """
@@ -99,8 +108,10 @@ async def clear_cache():
         from gsuid_core.utils.database._legacy_mihoyo_models import GsUser, GsCache
 
         await GsCache.delete_all_cache(GsUser)
-    await CoreDataSummary.delete_outdate()
-    await CoreDataAnalysis.delete_outdate()
+    retention_days = _get_dashboard_retention_days()
+    if retention_days > 0:
+        await CoreDataSummary.delete_outdate(retention_days)
+        await CoreDataAnalysis.delete_outdate(retention_days)
     logger.success(t("log.core.gscore_cache_cleanup"))
 
 

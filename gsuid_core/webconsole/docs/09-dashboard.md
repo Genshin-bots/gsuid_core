@@ -119,3 +119,14 @@ GET /api/dashboard/daily/command-counts?days=60&bot_id=all
 ```
 
 `data` 按日期升序、连续补 0。
+
+---
+
+## 9.7 数据保留期限
+
+每日 `00:02` 的清理任务动态读取配置「GsCore数据看板配置 → 数据看板数据保留天数」（`DataRetentionDays`，修改即时热生效，无需重启），按批删除过期的 `CoreDataSummary` 与 `CoreDataAnalysis` 数据：
+
+- 默认 `1000` 天：保留当天及往前 1000 天，删除更早的数据；最大可配置 `36500` 天。
+- 配置为 `0`：永久保留，清理任务直接跳过这两张表。
+- 作用范围：仅清理 `CoreDataSummary` 与 `CoreDataAnalysis`，不影响 `CoreTraffic`。
+- 展示口径：当前看板趋势图仍固定展示近 30 天，日历计数接口 `/api/dashboard/daily/command-counts` 回溯上限为 366 天；延长保留期可保留更长历史，供按日查询、数据库管理页与周期统计工具使用。

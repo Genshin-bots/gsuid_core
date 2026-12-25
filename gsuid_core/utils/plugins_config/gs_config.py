@@ -39,6 +39,7 @@ from .config_default import CONIFG_DEFAULT
 from .pic_gen_config import PIC_GEN_CONIFG
 from .database_config import DATABASE_CONIFG
 from .send_pic_config import SEND_PIC_CONIFG
+from .dashboard_config import DASHBOARD_CONFIG
 from .pic_server_config import PIC_UPLOAD_CONIFG
 from .message_cache_config import MESSAGE_CACHE_CONIFG
 from .buttons_and_markdown_config import BM_CONIFG_DEFAULT
@@ -631,6 +632,12 @@ bm_config = StringConfig(
     "GsCore按钮和MD配置",
     CONFIGS_PATH / "bm_config.json",
     BM_CONIFG_DEFAULT,
+)
+
+dashboard_config = StringConfig(
+    "GsCore数据看板配置",
+    CONFIGS_PATH / "dashboard_config.json",
+    DASHBOARD_CONFIG,
 )
 
 
