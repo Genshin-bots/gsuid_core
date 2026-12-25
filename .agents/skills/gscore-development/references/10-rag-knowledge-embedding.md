@@ -125,7 +125,7 @@ EmbeddingProvider (ABC)
 | 配置项 | 默认 | 说明 |
 |--------|------|------|
 | `embedding_provider` | `"local"` | `local` / `openai` |
-| `embedding_model_name`（local） | `"BAAI/bge-small-zh-v1.5"` | 本地嵌入模型 |
+| `embedding_model_name`（local） | `"minishlab/blink-multilingual-64M-int8"` | 本地嵌入模型 |
 | `base_url`（openai） | `"https://api.openai.com/v1"` | API URL |
 | `api_key`（openai） | `["sk-"]` | 密钥列表 |
 | `embedding_model`（openai） | `"text-embedding-3-small"` | 嵌入模型 |
