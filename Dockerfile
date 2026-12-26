@@ -25,14 +25,16 @@ ARG GSCORE_PYTHON_INDEX
 EXPOSE 8765
 WORKDIR /gsuid_core
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml uv.lock README.md ./
+COPY packages/gscore-sdk/pyproject.toml packages/gscore-sdk/README.md ./packages/gscore-sdk/
 
-# 代码 + 依赖一起打入镜像：uv sync 装的是 uv.lock 锁定的 playwright，
-# 构建期就把对应 revision 的 chromium 烘进镜像（与基线镜像对齐时是秒级 no-op）。
+# 仅拷贝清单先装三方依赖并烘焙 Chromium，修改 gscore_sdk/*.py 不击穿依赖层缓存。
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --no-dev --index ${GSCORE_PYTHON_INDEX} \
+    uv sync --no-dev --frozen --no-install-workspace --index ${GSCORE_PYTHON_INDEX} \
     && playwright install chromium
 
 COPY . .
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --no-dev --frozen --index ${GSCORE_PYTHON_INDEX}
 
 CMD ["uv", "run", "--python", "/venv/bin/python", "core", "--host", "0.0.0.0"]

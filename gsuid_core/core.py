@@ -94,6 +94,12 @@ async def serve():
         type=str,
         help="监听地址 (0.0.0.0 = 监听全部地址，默认: localhost = 只允许本地访问)",
     )
+    parser.add_argument(
+        "--force-in-process",
+        default=False,
+        action="store_true",
+        help="紧急回滚：强制全部插件以主进程模式加载，忽略独立进程配置",
+    )
     args = parser.parse_args()
 
     import time
@@ -107,6 +113,11 @@ async def serve():
     await init_database()
 
     from gsuid_core.gss import gss, load_gss  # noqa: E402
+
+    if args.force_in_process:
+        from gsuid_core.runtime_bridge.state import set_force_in_process
+
+        set_force_in_process(True)
 
     await load_gss(args.dev)
 

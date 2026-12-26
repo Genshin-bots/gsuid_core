@@ -12,7 +12,9 @@ from typing import (
     Literal,
     Mapping,
     Optional,
+    Protocol,
     Coroutine,
+    runtime_checkable,
 )
 
 if TYPE_CHECKING:
@@ -1053,9 +1055,24 @@ class _Bot:
             asyncio.create_task(self._safe_run(ctx))
 
 
+@runtime_checkable
+class SessionWaiterProtocol(Protocol):
+    """宿主多步会话等待器协议（供本地 Bot 与跨进程 _RemoteWaiterSlot 共用）。"""
+
+    bot_id: str
+    session_id: str
+    receive_tag: bool
+    mutiply_tag: bool
+    resp: List[Event]
+    mutiply_resp: List[Event]
+
+    def set_event(self) -> None: ...
+    def set_mutiply_event(self) -> None: ...
+
+
 class Bot:
-    instances: Dict[str, "Bot"] = {}
-    mutiply_instances: Dict[str, "Bot"] = {}
+    instances: Dict[str, Union["Bot", SessionWaiterProtocol]] = {}
+    mutiply_instances: Dict[str, Union["Bot", SessionWaiterProtocol]] = {}
     mutiply_map: Dict[str, str] = {}
 
     def __init__(self, bot: _Bot, ev: Event, *, is_command: bool = False):

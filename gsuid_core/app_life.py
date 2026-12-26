@@ -19,6 +19,12 @@ async def lifespan(app: FastAPI):
 
     # 先执行启动前钩子（数据库迁移、全局变量加载等），阻塞式
     await core_start_before_execute()
+    from gsuid_core.ai_core.gate import is_module_loaded
+
+    if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+        await get_plugin_supervisor().run_all_workers_phase("before")
 
     # 会话页的实时推送要把消息从任意线程投回主循环，先把循环交给 hub
     from gsuid_core.message_history.hub import get_history_hub
@@ -30,6 +36,10 @@ async def lifespan(app: FastAPI):
 
     asyncio.create_task(check_speed())
     asyncio.create_task(core_start_execute())
+    if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+        asyncio.create_task(get_plugin_supervisor().run_all_workers_phase("start"))
 
     # playwright 的 chromium 绑死自身版本的 revision，升级后后台补齐；失败只告警
     asyncio.create_task(ensure_chromium())
@@ -54,6 +64,10 @@ async def lifespan(app: FastAPI):
     shutdown_event.set()
 
     await shutdown_scheduler()
+    if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+        await get_plugin_supervisor().shutdown_all()
     await core_shutdown_execute()
 
 

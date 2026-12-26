@@ -1,6 +1,4 @@
-import sys
 from typing import Any, Dict, List, Type
-from pathlib import Path
 from collections.abc import Callable
 
 from pydantic import BaseModel
@@ -14,19 +12,9 @@ from gsuid_core.utils.database.global_val_models import CoreTraffic, CoreDataSum
 
 
 def get_caller_plugin_name():
-    try:
-        frame = sys._getframe(2)
-        parts = Path(frame.f_code.co_filename).resolve().parts
+    from gsuid_core.runtime_bridge.caller_resolve import resolve_caller_plugin_name
 
-        # 从后往前查找 gsuid_core/plugins
-        for i in range(len(parts) - 2, 0, -1):
-            if parts[i - 1] == "gsuid_core" and parts[i] == "plugins":
-                # 返回 plugins 的下一级目录名
-                return parts[i + 1] if i + 1 < len(parts) else None
-
-    except ValueError:
-        # 栈层级不够，getframe(2)失败
-        return None
+    return resolve_caller_plugin_name()
 
 
 class PageSchema(BaseModel):

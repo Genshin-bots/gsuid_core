@@ -4,6 +4,7 @@ Plugins APIs
 """
 
 import base64
+import asyncio
 import hashlib
 from typing import Any, Dict, Literal, Optional, TypedDict
 from pathlib import Path
@@ -253,7 +254,10 @@ async def get_plugins_list(request: Request, _user: Dict[str, Any] = Depends(req
         data: 插件列表，每项包含 id、name、description、enabled、status、icon
     """
     from gsuid_core.server import get_plugin_import_memory
+    from gsuid_core.runtime_bridge.state import aget_plugin_runtime_info_lazy
 
+    raw_u = _user["user"] if "user" in _user else None
+    is_admin_viewer = isinstance(raw_u, dict) and "role" in raw_u and raw_u["role"] == "admin"
     mem_map = get_plugin_import_memory()
     tasks = []
 
@@ -264,6 +268,16 @@ async def get_plugins_list(request: Request, _user: Dict[str, Any] = Depends(req
         meta = plugin_registry.get(plugin_name, include_core=True, include_buildin=True)
         git = meta.git if meta is not None else None
         unmet_req, missing_rec = count_plugin_dep_gaps(meta) if meta is not None else (0, 0)
+        rt_info = await aget_plugin_runtime_info_lazy(plugin_name)
+        if not is_admin_viewer and rt_info["worker_status"] is not None:
+            rt_info = {
+                **rt_info,
+                "worker_status": {
+                    **rt_info["worker_status"],
+                    "pid": None,
+                    "last_error": "",
+                },
+            }
         tasks.append(
             {
                 "id": name,
@@ -284,6 +298,7 @@ async def get_plugins_list(request: Request, _user: Dict[str, Any] = Depends(req
                 "upstream_host": git.upstream_host if git is not None else "",
                 "upstream_url": git.upstream_url if git is not None else "",
                 "layout": meta.layout if meta is not None else "unknown",
+                **rt_info,
             }
         )
 
@@ -348,6 +363,14 @@ async def refresh_plugins_registry_api(
 ) -> _RefreshPluginsResp:
     """管理员触发全量磁盘与 Git 元信息重扫（single-flight 合并，不阻塞 WS）。"""
     await plugin_registry.refresh_all(with_commit=True)
+    from gsuid_core.ai_core.gate import is_module_loaded
+    from gsuid_core.runtime_bridge.state import invalidate_readonly_isolation_cache
+
+    invalidate_readonly_isolation_cache()
+    if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+        get_plugin_supervisor().invalidate_isolation_cache()
     entries = plugin_registry.list_cached(scope="plugin", include_disabled=True)
     git_count = sum(1 for item in entries if item.is_git and item.has_remote)
     disabled_count = sum(1 for item in entries if item.disabled)
@@ -586,8 +609,11 @@ async def get_plugin_detail(request: Request, plugin_name: str, _user: Dict[str,
                 }
             )
 
+    from gsuid_core.runtime_bridge.state import aget_plugin_runtime_info_lazy
+
     detail_meta = plugin_registry.get(actual_plugin_name, include_core=True, include_buildin=True)
     detail_git = detail_meta.git if detail_meta is not None else None
+    rt_info = await aget_plugin_runtime_info_lazy(actual_plugin_name)
     return {
         "status": 0,
         "msg": "ok",
@@ -612,6 +638,7 @@ async def get_plugin_detail(request: Request, plugin_name: str, _user: Dict[str,
             "sv_list": sv_list,
             "icon": icon_base64,
             "pages": pages_for_plugin(actual_plugin_name),
+            **rt_info,
         },
     }
 
@@ -1008,14 +1035,32 @@ async def update_plugin_service_config(
     if not plugin:
         return {"status": 1, "msg": "插件不存在"}
 
-    # Convert data types as needed
-    if "pm" in data:
-        data["pm"] = int(data["pm"])
-    if "priority" in data:
-        data["priority"] = int(data["priority"])
+    _PLUGIN_SERVICE_ALLOWED_FIELDS = frozenset(
+        {
+            "pm",
+            "priority",
+            "area",
+            "black_list",
+            "white_list",
+            "bot_white_list",
+            "bot_black_list",
+            "prefix",
+            "force_prefix",
+            "disable_force_prefix",
+            "allow_empty_prefix",
+            "enabled",
+        }
+    )
+    filtered = {k: v for k, v in data.items() if k in _PLUGIN_SERVICE_ALLOWED_FIELDS}
+    if "pm" in filtered:
+        filtered["pm"] = int(filtered["pm"])
+    if "priority" in filtered:
+        filtered["priority"] = int(filtered["priority"])
 
-    # Ensure lists are properly handled (no need for split, accept directly)
-    plugin.set(False, **data)
+    if filtered:
+        plugin.set(False, **filtered)
+    if "enabled" in filtered:
+        await _safe_push_sv_state_patch(plugin.name, plugin_enabled=bool(filtered["enabled"]))
     await record_recent_plugin(plugin_name, True)
 
     return {"status": 0, "msg": "服务配置已保存"}
@@ -1086,6 +1131,8 @@ async def update_plugin_service_field(
         value = int(value)
 
     plugin.set(False, **{field_name: value})
+    if field_name == "enabled":
+        await _safe_push_sv_state_patch(plugin.name, plugin_enabled=bool(value))
     await record_recent_plugin(plugin_name, True)
     return {"status": 0, "msg": "服务配置已保存"}
 
@@ -1127,6 +1174,8 @@ async def update_sv_config(
         update_data["priority"] = int(update_data["priority"])
 
     sv.set(False, **update_data)
+    if "enabled" in update_data:
+        await _safe_push_sv_state_patch(sv.self_plugin_name, sv_name=sv.name, sv_enabled=bool(update_data["enabled"]))
     await record_recent_plugin(plugin_name, True)
 
     return {"status": 0, "msg": "服务配置已保存"}
@@ -1172,6 +1221,8 @@ async def update_sv_field(
         value = int(value)
 
     sv.set(False, **{field_name: value})
+    if field_name == "enabled":
+        await _safe_push_sv_state_patch(sv.self_plugin_name, sv_name=sv.name, sv_enabled=bool(value))
     await record_recent_plugin(plugin_name, True)
     return {"status": 0, "msg": "服务配置已保存"}
 
@@ -1197,6 +1248,195 @@ async def toggle_plugin(
     return {"status": 0, "msg": f"插件已{'启用' if enabled else '禁用'}"}
 
 
+def _invalidate_all_isolation_caches() -> None:
+    from gsuid_core.ai_core.gate import is_module_loaded
+    from gsuid_core.runtime_bridge.state import invalidate_readonly_isolation_cache
+
+    invalidate_readonly_isolation_cache()
+    if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+        get_plugin_supervisor().invalidate_isolation_cache()
+
+
+async def _safe_push_sv_state_patch(
+    plugin_name: str,
+    *,
+    plugin_enabled: Optional[bool] = None,
+    sv_name: Optional[str] = None,
+    sv_enabled: Optional[bool] = None,
+) -> None:
+    from gsuid_core.ai_core.gate import is_module_loaded
+
+    if not is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        return
+    from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+    try:
+        await get_plugin_supervisor().push_sv_state_patch(
+            plugin_name,
+            plugin_enabled=plugin_enabled,
+            sv_name=sv_name,
+            sv_enabled=sv_enabled,
+        )
+    except (ConnectionError, asyncio.TimeoutError, OSError) as exc:
+        logger.debug(t("log.runtime.worker_trigger_error", plugin=plugin_name, error=exc))
+
+
+class RuntimeModeSwitchBody(BaseModel):
+    runtime_mode: Literal["in_process", "isolated"]
+    max_memory_mb: int = Field(default=0, ge=0, le=65536)
+    auto_restart: bool = True
+    concurrency: int = Field(default=16, ge=1, le=256)
+
+
+def _resolve_actual_plugin_name(plugin_name: str) -> Optional[str]:
+    low = plugin_name.lower()
+    for key in SL.plugins:
+        if key.lower() == low:
+            return key
+    meta = plugin_registry.get(plugin_name, include_core=True, include_buildin=True)
+    if meta is not None:
+        return meta.name
+    return None
+
+
+async def execute_plugin_runtime_mode_switch(
+    plugin_name: str,
+    body: RuntimeModeSwitchBody,
+) -> Dict[str, object]:
+    """双向零停机切换插件运行模式的共享执行体；不兼容插件在此由 AST 预检强制拦截。"""
+    from gsuid_core.ai_core.gate import is_module_loaded
+    from gsuid_core.runtime_bridge.state import (
+        is_force_in_process,
+        write_plugin_runtime_config,
+        aget_plugin_runtime_info_lazy,
+    )
+
+    actual_name = _resolve_actual_plugin_name(plugin_name)
+    if actual_name is None:
+        return {"status": 1, "msg": f"插件 {plugin_name} 不存在", "data": None}
+
+    meta = plugin_registry.get(actual_name, include_core=True, include_buildin=True)
+    if meta is not None:
+        if meta.scope != "plugin":
+            return {"status": 1, "msg": f"核心或内置插件 {actual_name} 不支持切换运行模式", "data": {"blocked": True}}
+        if meta.disabled:
+            return {"status": 1, "msg": f"插件 {actual_name} 已禁用，不支持切换运行模式", "data": {"blocked": True}}
+
+    if body.runtime_mode == "isolated" and is_force_in_process():
+        return {
+            "status": 1,
+            "msg": "当前处于 --force-in-process 紧急回滚模式，禁止切换插件至独立进程",
+            "data": {"blocked": True},
+        }
+
+    if body.runtime_mode == "isolated":
+        from gsuid_core.runtime_bridge.isolation_check import check_all_plugins_isolation
+
+        reports = await asyncio.to_thread(check_all_plugins_isolation)
+        if actual_name in reports:
+            report = reports[actual_name]
+        else:
+            low = actual_name.lower()
+            matched = next((rep for k, rep in reports.items() if k.lower() == low), None)
+            if matched is None:
+                return {"status": 1, "msg": f"插件 {actual_name} 未通过隔离预检", "data": {"blocked": True}}
+            report = matched
+        if not report["can_isolate"]:
+            reason = next(
+                (d["reason"] for d in report["diagnostics"] if d["level"] == "FORBIDDEN"),
+                report["diagnostics"][0]["reason"] if report["diagnostics"] else report["verdict"],
+            )
+            return {
+                "status": 1,
+                "msg": f"插件 {actual_name} 不支持独立进程模式：{reason}",
+                "data": {
+                    "blocked": True,
+                    "isolation_verdict": report["verdict"],
+                    "isolation_diagnostics": report["diagnostics"],
+                },
+            }
+    elif not is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        write_plugin_runtime_config(
+            actual_name,
+            runtime_mode="in_process",
+            max_memory_mb=body.max_memory_mb,
+            auto_restart=body.auto_restart,
+            concurrency=body.concurrency,
+        )
+        info = await aget_plugin_runtime_info_lazy(actual_name)
+        await record_recent_plugin(actual_name, True)
+        return {"status": 0, "msg": f"插件 {actual_name} 已切换至主进程模式", "data": info}
+
+    from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+    sup = get_plugin_supervisor()
+    try:
+        info = await asyncio.shield(
+            sup.switch_plugin_runtime_mode(
+                actual_name,
+                body.runtime_mode,
+                max_memory_mb=body.max_memory_mb,
+                auto_restart=body.auto_restart,
+                concurrency=body.concurrency,
+                prechecked=(body.runtime_mode == "isolated"),
+            )
+        )
+    except PermissionError as exc:
+        return {"status": 1, "msg": str(exc), "data": None}
+    except Exception as exc:
+        logger.exception(t("log.runtime.worker_start_fail", plugin=actual_name, error=exc))
+        return {"status": 1, "msg": f"切换插件运行模式失败：{exc}", "data": None}
+
+    await record_recent_plugin(actual_name, True)
+    mode_label = "独立进程模式" if body.runtime_mode == "isolated" else "主进程模式"
+    return {"status": 0, "msg": f"插件 {actual_name} 已切换至{mode_label}", "data": info}
+
+
+async def execute_plugin_worker_restart(plugin_name: str) -> Dict[str, object]:
+    """重启指定插件的独立子进程共享执行体。"""
+    from gsuid_core.ai_core.gate import is_module_loaded
+
+    actual_name = _resolve_actual_plugin_name(plugin_name)
+    if actual_name is None:
+        return {"status": 1, "msg": f"插件 {plugin_name} 不存在", "data": None}
+
+    if not is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        return {"status": 1, "msg": f"插件 {actual_name} 当前未运行在独立进程模式", "data": None}
+    from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+    sup = get_plugin_supervisor()
+    if not sup.is_plugin_isolated(actual_name):
+        return {"status": 1, "msg": f"插件 {actual_name} 当前未运行在独立进程模式", "data": None}
+    try:
+        status_view = await asyncio.shield(sup.restart_worker(actual_name))
+    except Exception as exc:
+        return {"status": 1, "msg": f"重启独立进程失败：{exc}", "data": None}
+
+    await record_recent_plugin(actual_name, True)
+    return {"status": 0, "msg": f"插件 {actual_name} 独立进程已重启", "data": status_view}
+
+
+@app.post("/api/plugins/{plugin_name}/runtime-mode", summary="在线切换插件运行模式（主进程 / 独立进程）", tags=PLUGINS)
+async def switch_plugin_runtime_mode_api(
+    plugin_name: str,
+    body: RuntimeModeSwitchBody,
+    _user: SessionRecord = Depends(require_admin),
+) -> Dict[str, object]:
+    """双向零停机切换插件运行模式；不兼容插件在后端 AST 预检拦截。"""
+    return await execute_plugin_runtime_mode_switch(plugin_name, body)
+
+
+@app.post("/api/plugins/{plugin_name}/worker/restart", summary="重启独立插件子进程", tags=PLUGINS)
+async def restart_plugin_worker_api(
+    plugin_name: str,
+    _user: SessionRecord = Depends(require_admin),
+) -> Dict[str, object]:
+    """重启指定插件的独立子进程（触发器在重启窗口排队 6 秒，不漏入 AI）。"""
+    return await execute_plugin_worker_restart(plugin_name)
+
+
 @app.post("/api/plugins/{plugin_name}/reload", summary="重新加载插件", tags=PLUGINS)
 async def reload_plugin_api(request: Request, plugin_name: str, _user: Dict[str, Any] = Depends(require_admin)):
     """
@@ -1211,6 +1451,29 @@ async def reload_plugin_api(request: Request, plugin_name: str, _user: Dict[str,
         status: 0成功
         msg: 操作结果信息
     """
+    from gsuid_core.ai_core.gate import is_module_loaded
+
+    actual_name = _resolve_actual_plugin_name(plugin_name) or plugin_name
+    if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+        sup = get_plugin_supervisor()
+        if sup.is_plugin_isolated(actual_name):
+            try:
+                await asyncio.shield(sup.restart_worker(actual_name))
+                await record_recent_plugin(actual_name, True)
+                return {
+                    "status": 0,
+                    "msg": f"✨ 已重启独立插件进程 {actual_name}!",
+                    "data": {"plugin_name": actual_name, "ok": True},
+                }
+            except Exception as exc:
+                return {
+                    "status": 1,
+                    "msg": f"❌ 重启独立插件进程失败：{exc}",
+                    "data": {"plugin_name": actual_name, "ok": False},
+                }
+
     result = await reload_plugin_async(plugin_name)
     # 始终带 data 字段：前端 api.post 会解包 data；无 data 时成功路径拿到 undefined，
     # 再读 result.status 会报 Cannot read properties of undefined (reading 'status')。
@@ -1743,6 +2006,8 @@ async def plugin_store_install_bundle_api(
     )
     data = bundle_result_to_dict(result)
     success = result.ok or (payload.mode == "full" and result.target_ok)
+    if success:
+        _invalidate_all_isolation_caches()
     return {"status": 0 if success else 1, "msg": result.msg, "data": data}
 
 
@@ -1775,6 +2040,7 @@ async def install_plugin(
         )
         if not bundle.ok and not bundle.target_ok:
             return {"status": 1, "msg": bundle.msg, "data": bundle_result_to_dict(bundle)}
+        _invalidate_all_isolation_caches()
         return {"status": 0, "msg": bundle.msg, "data": bundle_result_to_dict(bundle)}
     except Exception as e:
         return {"status": 1, "msg": f"安装失败: {str(e)}"}
@@ -1867,6 +2133,7 @@ async def install_plugin_from_url_api(
         result = await install_plugin_from_url(url, branch=branch)
         if result.lstrip().startswith("❌"):
             return {"status": 1, "msg": result}
+        _invalidate_all_isolation_caches()
         return {"status": 0, "msg": result}
     except Exception as e:
         return {"status": 1, "msg": f"安装失败: {str(e)}"}
@@ -1919,6 +2186,7 @@ async def install_plugin_from_upload_api(
                 else None
             )
             return {"status": 1, "msg": result.msg, "data": data}
+        _invalidate_all_isolation_caches()
         return {
             "status": 0,
             "msg": "ok",
@@ -1960,6 +2228,7 @@ async def update_plugin(request: Request, plugin_id: str, _user: Dict[str, Any] 
         if failure_msg is not None:
             return {"status": 1, "msg": failure_msg}
 
+        _invalidate_all_isolation_caches()
         return {"status": 0, "msg": "插件更新成功"}
     except Exception as e:
         return {"status": 1, "msg": f"更新失败: {str(e)}"}
@@ -2005,9 +2274,29 @@ async def uninstall_plugin(
                 },
             }
 
+        from gsuid_core.ai_core.gate import is_module_loaded
+
+        stopped_iso_name: Optional[str] = None
+        if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+            from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+            sup = get_plugin_supervisor()
+            canonical = sup.resolve_isolated_plugin_name(found.name)
+            if canonical is not None:
+                await sup.stop_worker(canonical, keep_triggers=False)
+                stopped_iso_name = canonical
+
         result = await _uninstall_plugin(found.path, force=force)
         if "❌" in result or "✅" not in result:
+            if stopped_iso_name is not None and found.path.exists():
+                from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+                try:
+                    await get_plugin_supervisor().start_worker(stopped_iso_name, run_start_hooks=True)
+                except Exception as rb_exc:
+                    logger.error(t("log.runtime.worker_start_fail", plugin=stopped_iso_name, error=rb_exc))
             return {"status": 1, "msg": result}
+        _invalidate_all_isolation_caches()
         return {"status": 0, "msg": result}
     except Exception as e:
         return {"status": 1, "msg": f"卸载失败: {str(e)}"}

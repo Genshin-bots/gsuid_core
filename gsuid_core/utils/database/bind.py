@@ -528,6 +528,32 @@ class DatabaseBind:
 
         write_budget = base_models._WRITE_BUDGET_S if budget_s is None else budget_s
 
+        if self.is_core and base_models._core_db_uses_rpc:
+            from gsuid_core.runtime_bridge.db_rpc_worker import (
+                set_db_rpc_write_context,
+                reset_db_rpc_write_context,
+            )
+
+            rpc_tok = set_db_rpc_write_context(True, write_budget)
+            try:
+                async with maker() as session:
+                    token = None
+                    current = asyncio.current_task()
+                    if current is not None:
+                        token = self.write_session_var.set(WriteBinding(session, current))
+                    try:
+                        yield session
+                        await session.commit()
+                    except BaseException:
+                        await session.rollback()
+                        raise
+                    finally:
+                        if token is not None:
+                            self.write_session_var.reset(token)
+            finally:
+                reset_db_rpc_write_context(rpc_tok)
+            return
+
         async with self.write_gate.hold(core=self.is_core, label=label):
             lease = base_models._SqliteDriverLease()
             session = maker()

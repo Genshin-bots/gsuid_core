@@ -207,7 +207,21 @@ async def run_skill_script(
     cmd_args = [str(a) for a in (args or [])]
     suffix = target.suffix.lower()
     if suffix == ".py":
-        argv = [sys.executable, str(target), *cmd_args]
+        py_exe = sys.executable
+        from gsuid_core.ai_core.gate import is_module_loaded
+
+        if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+            from gsuid_core.ai_core.skills.operations import get_skill_source
+            from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+            src_kind, matched_plugin = get_skill_source(name)
+            if src_kind == "plugin" and matched_plugin:
+                sup = get_plugin_supervisor()
+                if sup.is_plugin_isolated(matched_plugin):
+                    cand = await asyncio.to_thread(sup.get_worker_python_executable, matched_plugin)
+                    if cand:
+                        py_exe = cand
+        argv = [py_exe, str(target), *cmd_args]
     elif suffix == ".sh":
         argv = ["sh", str(target), *cmd_args]
     elif suffix == ".ps1":

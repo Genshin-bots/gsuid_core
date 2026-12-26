@@ -20,9 +20,11 @@ GsCore（早柚核心 / `gsuid-core`）是 **FastAPI + WebSocket + APScheduler**
 ├── .agents/skills/           # 编码 Agent 开发指南（非模型运行时 Skill）
 ├── docs/                     # 已落地的专题说明（改对应机制后同步更新）
 ├── plans/                    # 新方案设计文档写这里（.gitignore，单次一份，不进 docs/）
+├── packages/gscore-sdk/      # 独立插件协议包（wire / Plugin / Context / InProcess / IPC / Testing）
 ├── gsuid_core/               # 框架包
 │   ├── core.py / supervisor.py / app_life.py / server.py / gss.py / meta_plugins.py
 │   ├── handler.py / bot.py / sv.py / trigger.py / models.py / config.py
+│   ├── runtime_bridge/       # 独立插件子进程守护（supervisor / supervisor_catalog / isolation_check / db_rpc / db_admin_proxy / web_proxy / ai_bridge / worker_host / worker_shim / worker_proxies / worker_ai_shim）
 │   ├── utils/                # database / image / plugins_config / …
 │   ├── webconsole/           # 网页控制台 API + dist（禁止编译覆盖 dist，见 §1.12）
 │   ├── plugins/ / buildin_plugins/
@@ -56,11 +58,11 @@ GsCore（早柚核心 / `gsuid-core`）是 **FastAPI + WebSocket + APScheduler**
 ```sh
 # 安装与启动
 uv sync --python 3.12 --dev
-uv run core                                # --dev 只加载 -dev 插件；--host / --port 临时覆盖
+uv run core                                # --dev 只加载 -dev 插件；--host / --port / --force-in-process 临时覆盖
 
 # 交付闸（向用户宣告完成前必须全绿，缺一不可）
-uv run --dev ruff check gsuid_core tests eval
-uv run --dev ruff format --check gsuid_core tests eval
+uv run --dev ruff check gsuid_core tests eval packages
+uv run --dev ruff format --check gsuid_core tests eval packages
 uv run --dev pytest tests -q
 uv run --dev basedpyright
 ```

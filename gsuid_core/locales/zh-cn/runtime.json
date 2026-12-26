@@ -1,0 +1,20 @@
+{
+  "log.runtime.db_rpc_cleanup_error": "[隔离数据库] 清理 {stage} 异常: {error}",
+  "log.runtime.db_tx_timeout_abort": "[隔离数据库] Worker {worker} 写事务 #{tx_id} 超过租约上限 {budget_s}s，已强制中断并回滚",
+  "log.runtime.host_ai_rpc_fail": "[隔离桥接] 宿主 AI 反向 RPC ({service}) 调用失败: {error}",
+  "log.runtime.isolated_fallback_in_process": "[进程隔离] 插件 {plugin} 未通过隔离预检（{reason}），已自动回退为主进程加载",
+  "log.runtime.remote_config_save_fail": "[隔离配置] 写入远程插件配置 {name} 失败: {error}",
+  "log.runtime.remote_scheduler_error": "[进程隔离] 远程调度器操作 ({action}) 针对 {plugin} 失败: {error}",
+  "log.runtime.supervisor_close_timeout": "[进程隔离] 等待 PluginSupervisor 本地回环服务关闭超时",
+  "log.runtime.supervisor_started": "[进程隔离] PluginSupervisor 已监听本地回环端口 127.0.0.1:{port}",
+  "log.runtime.win32_job_error": "[进程隔离] Win32 Job Object ({op}) 失败: {error}",
+  "log.runtime.worker_circuit_open": "[进程隔离] 插件 {plugin} 连续崩溃 {count} 次，已熔断停止自动拉起",
+  "log.runtime.worker_crashed": "[进程隔离] 插件 {plugin} 独立进程意外退出（第 {count} 次），准备按退避策略重拉",
+  "log.runtime.worker_drain_early": "[进程隔离] 插件 {plugin} 排空关闭提前结束: {error}",
+  "log.runtime.worker_forwarded_log": "[Worker:{plugin}][{level}] {msg}",
+  "log.runtime.worker_memory_recycle": "[进程隔离] 插件 {plugin} 空闲内存 {uss_mb} MB 超过阈值 {limit_mb} MB，执行平滑重启回收",
+  "log.runtime.worker_phase_fail": "[进程隔离] 插件 {plugin} 生命周期阶段 {phase} 执行失败: {error}",
+  "log.runtime.worker_ready": "[进程隔离] 插件 {plugin} 独立进程就绪（PID={pid}，服务={svs}，AI工具={tools}）",
+  "log.runtime.worker_start_fail": "[进程隔离] 插件 {plugin} 独立进程启动失败: {error}",
+  "log.runtime.worker_trigger_error": "[进程隔离] 插件 {plugin} 触发器执行异常: {error}"
+}

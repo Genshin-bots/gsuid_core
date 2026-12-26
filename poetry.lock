@@ -1924,6 +1924,28 @@ typing-extensions = ">=4.12,<5.0"
 protobuf = ["grpcio-tools (>=1.85.4)"]
 
 [[package]]
+name = "gscore-sdk"
+version = "0.1.2"
+description = "Lightweight dual-mode plugin SDK and wire protocol for GsCore."
+optional = false
+python-versions = ">=3.11,<4.0"
+groups = ["main"]
+files = []
+develop = true
+
+[package.dependencies]
+msgspec = ">=0.18.0"
+
+[package.extras]
+db = ["aiosqlite (>=0.17.0)", "sqlalchemy (>=2.0.0,<2.1.0)", "sqlmodel (>=0.0.14,<0.0.31)"]
+image = ["pillow (>=12.0.0)"]
+web = ["fastapi (>=0.115.10)", "starlette (>=0.46.0)", "uvicorn (>=0.20.0)"]
+
+[package.source]
+type = "directory"
+url = "packages/gscore-sdk"
+
+[[package]]
 name = "h11"
 version = "0.16.0"
 description = "A pure-Python, bring-your-own-I/O implementation of HTTP/1.1"
@@ -6976,4 +6998,4 @@ type = ["pytest-mypy (>=1.0.1) ; platform_python_implementation != \"PyPy\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<4.0"
-content-hash = "59bd4e97faafeee1d2e9b77e142ff094f367f5136cf417d4ac4d71de220ba123"
+content-hash = "be2b7bdd00b5dc62a63ecb4375d42b3dbb46df6eeaf81daa0578573564c5e6e7"

@@ -1,0 +1,52 @@
+[project]
+name = "gscore-sdk"
+version = "0.1.2"
+description = "Lightweight dual-mode plugin SDK and wire protocol for GsCore."
+readme = "README.md"
+authors = [
+    { name = "KimigaiiWuyi", email = "444835641@qq.com" },
+    { name = "MingxuanGame", email = "MingxuanGame@outlook.com" },
+]
+requires-python = ">=3.11,<4.0"
+license = { text = "GPL-3.0-or-later" }
+keywords = ["gsuid-core", "gscore", "plugin", "sdk", "bot"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = [
+    "msgspec>=0.18.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Genshin-bots/gsuid_core"
+Repository = "https://github.com/Genshin-bots/gsuid_core"
+"Bug Tracker" = "https://github.com/Genshin-bots/gsuid_core/issues"
+
+[project.optional-dependencies]
+db = [
+    "sqlalchemy<2.1.0,>=2.0.0",
+    "sqlmodel>=0.0.14,<0.0.31",
+    "aiosqlite>=0.17.0",
+]
+image = [
+    "pillow>=12.0.0",
+]
+web = [
+    "fastapi>=0.115.10",
+    "starlette>=0.46.0",
+    "uvicorn>=0.20.0",
+]
+
+[build-system]
+requires = ["pdm-backend"]
+build-backend = "pdm.backend"
+
+[tool.pdm.build]
+includes = ["gscore_sdk"]

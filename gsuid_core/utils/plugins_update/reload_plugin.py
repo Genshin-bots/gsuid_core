@@ -246,6 +246,34 @@ def _clean_plugin_global_state(plugin_name: str) -> list[_DefHook]:
         except Exception as e:
             logger.warning(i18n_t("log.plugin.gscore_fail_admin_models", plugin_name=plugin_name, e=e))
 
+    # ⑧ SQLModel.metadata 与 _sa_registry 清理（避免热切回主进程撞表与 SAWarning）
+    if "sqlmodel" in sys.modules:
+        from sqlmodel import SQLModel
+        from sqlalchemy import Table
+
+        reg = SQLModel._sa_registry
+        stale_managers = []
+        stale_tables: list[Table] = []
+        for mapper in list(reg.mappers):
+            cls_obj = mapper.class_
+            cls_mod = str(cls_obj.__module__) if isinstance(cls_obj.__module__, str) else ""
+            if cls_mod and _belongs_to_plugin(cls_mod, plugin_name):
+                stale_managers.append(mapper.class_manager)
+                tbl = mapper.local_table
+                if isinstance(tbl, Table) and tbl.name in tbl.metadata.tables and tbl.metadata.tables[tbl.name] is tbl:
+                    stale_tables.append(tbl)
+        for mgr in stale_managers:
+            reg._managers.pop(mgr, None)
+            reg._dispose_manager_and_mapper(mgr)
+        for tbl in stale_tables:
+            tbl.metadata.remove(tbl)
+
+    # ⑨ 清理 gscore-sdk 主进程注册表（避免重载或切独立进程后残留旧实例与 @meta_service 闭包）
+    if "gscore_sdk.plugin" in sys.modules:
+        from gscore_sdk.plugin import unregister_sdk_plugin
+
+        unregister_sdk_plugin(plugin_name)
+
     return shutdown_hooks
 
 
@@ -280,13 +308,33 @@ def _clean_plugin_agent_state(plugin_name: str) -> None:
         if is_module_loaded("gsuid_core.ai_core.register"):
             from gsuid_core.ai_core.register import (
                 unregister_tools_of_plugin,
+                unregister_aliases_of_plugin,
                 unregister_entities_of_plugin,
                 unregister_ai_register_hooks_of_plugin,
             )
 
             tools = unregister_tools_of_plugin(plugin_name)
             unregister_entities_of_plugin(plugin_name)
+            unregister_aliases_of_plugin(plugin_name)
             unregister_ai_register_hooks_of_plugin(plugin_name)
+        if is_module_loaded("gsuid_core.ai_core.skills.operations"):
+            from gsuid_core.ai_core.skills.operations import unregister_plugin_skill_directories
+
+            unregister_plugin_skill_directories(plugin_name)
+        if is_module_loaded("gsuid_core.ai_core.trigger_bridge"):
+            from gsuid_core.ai_core.trigger_bridge import _MCP_TRIGGER_REGISTRY
+
+            stale_mcp = [
+                k
+                for k, v in _MCP_TRIGGER_REGISTRY.items()
+                if isinstance(v, dict)
+                and (
+                    ("plugin" in v and v["plugin"] == plugin_name)
+                    or ("plugin_name" in v and v["plugin_name"] == plugin_name)
+                )
+            ]
+            for k in stale_mcp:
+                _MCP_TRIGGER_REGISTRY.pop(k, None)
         if is_module_loaded("gsuid_core.ai_core.agent_node"):
             from gsuid_core.ai_core.agent_node import unregister_nodes_of_plugin
 
@@ -1026,6 +1074,20 @@ async def reload_plugin_async(plugin_name: str, *, flush_deps: bool = True) -> s
     再清空模块缓存并重导新代码，最后后台调度新插件的 @on_ai_register 与 @on_core_start。
     外层 shield 防止调用方取消导致已断流的插件停留在半卸载状态。
     """
+    from gsuid_core.ai_core.gate import is_module_loaded
+
+    if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+        sup = get_plugin_supervisor()
+        canonical = sup.resolve_isolated_plugin_name(plugin_name)
+        if canonical is not None:
+            try:
+                await asyncio.shield(sup.restart_worker(canonical))
+            except (RuntimeError, ValueError, OSError, asyncio.TimeoutError) as exc:
+                return f"❌ 重启独立插件进程 {canonical} 失败: {exc}"
+            return f"✨ 已重启独立插件进程 {canonical}!"
+
     loop = asyncio.get_running_loop()
     state = _get_loop_state(loop)
     _enter_async_reload(state, plugin_name)
@@ -1042,6 +1104,14 @@ def reload_plugin(plugin_name: str) -> str:
     后台串行队列执行，因此钩子内延迟导入可能命中新模块；需要完整隔离请用异步版本。
     """
     logger.info(i18n_t("log.plugin.plugin_name_3", plugin_name=plugin_name))
+    from gsuid_core.ai_core.gate import is_module_loaded
+
+    if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+        canonical = get_plugin_supervisor().resolve_isolated_plugin_name(plugin_name)
+        if canonical is not None:
+            return f"❌ 插件 {canonical} 运行在独立进程模式，请使用异步重载或重启子进程接口!"
     if _is_async_reload_active(plugin_name):
         logger.warning(i18n_t("log.plugin.gscore_sync_reload_while_async_active", plugin_name=plugin_name))
         return f"❌ 插件 {plugin_name} 正在重载中，请稍后再试!"

@@ -18,7 +18,7 @@ dependencies = [
     "aiosqlite>=0.17.0",
     "aiofiles>=0.8.0",
     "qrcode[pil]<8.0.0,>=7.3.1",
-    "msgspec>=0.13.1",
+    "msgspec>=0.18.0",
     "uvicorn>=0.20.0",
     "websockets>=13.1",
     # gs_logger 用到 starlette.websockets; 0.46 起 GZipMiddleware 才不压缩 SSE(#283)
@@ -66,9 +66,10 @@ dependencies = [
     # 0.1.x 的 Usage 带 output_reasoning_tokens, 需 pydantic-ai-slim>=2.54.0 才认, 否则归零
     "genai-prices>=0.1.9",
     "pydantic-monty>=1.0.0",
+    "gscore-sdk>=0.1.2",
 ]
 name = "gsuid-core"
-version = "0.12.6"
+version = "0.13.0"
 description = "KimigaiiWuyi/GenshinUID 的核心部分，平台无关，便于移植到其他平台以及框架。"
 readme = "README.md"
 
@@ -98,3 +99,12 @@ repository = "https://github.com/Genshin-bots/gsuid-core"
 
 [tool.uv]
 default-groups = []
+
+[tool.uv.workspace]
+members = ["packages/gscore-sdk"]
+
+[tool.uv.sources]
+gscore-sdk = { workspace = true }
+
+[tool.poetry.dependencies]
+gscore-sdk = { path = "packages/gscore-sdk", develop = true }

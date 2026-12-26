@@ -34,7 +34,7 @@ def data_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]
         hints._HINTS.update(saved_hints)
 
 
-def test_register_backup_path_resolves_and_confines(tmp_path: Path) -> None:
+def test_backup_hints_register_merge_and_apply(data_root: Path, tmp_path: Path) -> None:
     hint = register_backup_path("test_plugin_a", "test_plugin_a/players", "user_data", "测试用户数据")
     assert hint.rel == "test_plugin_a/players"
     assert hint.default_selected is True
@@ -42,8 +42,6 @@ def test_register_backup_path_resolves_and_confines(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         register_backup_path("test_plugin_a", tmp_path / "outside", "config", "越界路径")
 
-
-def test_apply_default_hints_once_and_covered(data_root: Path) -> None:
     ancestor = data_root / "test_plugin_b"
     ancestor.mkdir()
     register_backup_path("test_plugin_b", "test_plugin_b/players", "user_data", "测试用户数据")
@@ -67,8 +65,6 @@ def test_apply_default_hints_once_and_covered(data_root: Path) -> None:
     assert again_applied == applied
     assert again_changed is False
 
-
-def test_merge_backup_dir(data_root: Path) -> None:
     merged = merge_backup_dir(
         ["a", "b/c"],
         added=["d/e", "a", str(data_root / "f")],
@@ -88,8 +84,8 @@ def test_merge_backup_dir(data_root: Path) -> None:
     with pytest.raises(PathEscapeError):
         merge_backup_dir([], added=[], removed=["C:\\foreign\\path"])
 
-
-def test_apply_default_hints_replaces(data_root: Path) -> None:
+    # 独立场景前清空提示表，避免上一场景条目干扰 replaces 断言
+    hints._HINTS.clear()
     register_backup_path(
         "test_plugin_r",
         "test_plugin_r/new",
@@ -99,11 +95,11 @@ def test_apply_default_hints_replaces(data_root: Path) -> None:
     )
 
     # 旧路径还在勾选列表 → 换成新路径，保留用户的选择
-    paths, applied, changed = apply_default_hints(["test_plugin_r/old"], [])
-    assert changed is True
-    assert "test_plugin_r/old" not in paths
-    assert "test_plugin_r/new" in paths
-    assert "test_plugin_r/new" in applied
+    paths_r, applied_r, changed_r = apply_default_hints(["test_plugin_r/old"], [])
+    assert changed_r is True
+    assert "test_plugin_r/old" not in paths_r
+    assert "test_plugin_r/new" in paths_r
+    assert "test_plugin_r/new" in applied_r
 
     # 旧路径曾被自动勾选又被用户取消（在 applied 不在勾选列表）→ 新路径只记 applied
     paths2, applied2, _ = apply_default_hints([], ["test_plugin_r/old"])

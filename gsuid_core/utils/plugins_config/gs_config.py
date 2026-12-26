@@ -1,4 +1,3 @@
-import sys
 import json
 import datetime
 from abc import ABC
@@ -233,19 +232,9 @@ class StringConfig:
             logger.error(t("log.config.configuration_file_migration_fail", p0=self.config_name, e=e))
 
     def _get_caller_plugin_name(self):
-        try:
-            frame = sys._getframe(2)
-            parts = Path(frame.f_code.co_filename).resolve().parts
+        from gsuid_core.runtime_bridge.caller_resolve import resolve_caller_plugin_name
 
-            # 从后往前查找 gsuid_core/plugins
-            for i in range(len(parts) - 2, 0, -1):
-                if parts[i - 1] == "gsuid_core" and parts[i] == "plugins":
-                    # 返回 plugins 的下一级目录名
-                    return parts[i + 1] if i + 1 < len(parts) else None
-
-        except ValueError:
-            # 栈层级不够，getframe(2)失败
-            return None
+        return resolve_caller_plugin_name()
 
     def __len__(self):
         return len(self.config)

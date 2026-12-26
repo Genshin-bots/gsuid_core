@@ -146,6 +146,7 @@ class Trigger:
         self.to_me = to_me
         self._aside = aside
         self.sv = sv
+        self.worker_to_ai_meta: dict[str, object] | None = None
         # head 注册时拼好。探针是前缀首字；对不上就直接失败，不扫整句。
         self._head = prefix + keyword
         self._flex_gap = _needs_flex_gap(keyword)

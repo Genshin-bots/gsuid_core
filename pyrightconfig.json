@@ -1,10 +1,10 @@
 {
   "typeCheckingMode": "basic",
-  "extraPaths": ["gsuid_core"],
+  "extraPaths": ["gsuid_core", "packages/gscore-sdk"],
   "pythonVersion": "3.11",
   "venvPath": ".",
   "venv": ".venv",
-  "include": ["gsuid_core", "eval", "tests"],
+  "include": ["gsuid_core", "packages/gscore-sdk/gscore_sdk", "eval", "tests"],
   "exclude": [
     "**/node_modules",
     "**/__pycache__",

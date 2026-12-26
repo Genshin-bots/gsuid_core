@@ -244,6 +244,16 @@ async def _init_plugin_ai_registers() -> None:
 
     register_builtin_core_skills()
     await run_ai_register_hooks()
+    if is_module_loaded("gscore_sdk.plugin"):
+        from gscore_sdk.plugin import replay_in_process_sdk_ai_tools
+
+        replay_in_process_sdk_ai_tools()
+    if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+        sup = get_plugin_supervisor()
+        sup.replay_pending_ai_if_enabled()
+        await sup.run_all_workers_phase("ai_register")
 
 
 # AI 各子系统按依赖拓扑顺序初始化（先跑插件 AI 延迟注册，再同步 RAG，MCP Server 靠后）。

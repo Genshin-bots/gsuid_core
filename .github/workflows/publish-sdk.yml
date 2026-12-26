@@ -1,0 +1,178 @@
+name: Publish gscore-sdk
+
+on:
+  push:
+    tags:
+      - "sdk-v*"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "发布目标仓库（默认先发 TestPyPI 验证）"
+        required: true
+        default: "testpypi"
+        type: choice
+        options:
+          - testpypi
+          - pypi
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Verify, build & smoke-test gscore-sdk
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Check version consistency
+        shell: bash
+        run: |
+          uv run --python 3.12 --no-project python - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          pyproject = tomllib.loads(Path("packages/gscore-sdk/pyproject.toml").read_text(encoding="utf-8"))
+          pkg_ver = pyproject["project"]["version"]
+
+          init_text = Path("packages/gscore-sdk/gscore_sdk/__init__.py").read_text(encoding="utf-8")
+          m = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.MULTILINE)
+          assert m is not None, "gscore_sdk/__init__.py missing __version__"
+          mod_ver = m.group(1)
+          assert pkg_ver == mod_ver, f"Version mismatch: pyproject={pkg_ver} vs __init__.py={mod_ver}"
+
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/sdk-v"):
+              tag_ver = ref.removeprefix("refs/tags/sdk-v")
+              assert tag_ver == pkg_ver, f"Tag sdk-v{tag_ver} does not match pyproject version {pkg_ver}"
+          print(f"Verified gscore-sdk version: {pkg_ver}")
+          PY
+
+      - name: Install workspace dev dependencies
+        run: uv sync --python 3.12 --dev --frozen
+
+      - name: Lint, type-check & test SDK / isolation suite
+        run: |
+          uv run --dev ruff check packages/gscore-sdk
+          uv run --dev ruff format --check packages/gscore-sdk
+          uv run --dev basedpyright packages/gscore-sdk
+          uv run --dev pytest tests/test_runtime_isolation.py -q
+
+      - name: Build sdist and wheel
+        run: uv build --package gscore-sdk --out-dir dist-sdk
+
+      - name: Verify wheel contents & standalone install smoke test
+        shell: bash
+        run: |
+          uv run --python 3.12 --no-project python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          wheels = sorted(Path("dist-sdk").glob("gscore_sdk-*.whl"))
+          sdists = sorted(Path("dist-sdk").glob("gscore_sdk-*.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          assert "gscore_sdk/py.typed" in names, "Missing py.typed in wheel"
+          assert any(n.endswith("METADATA") for n in names), "Missing METADATA in wheel"
+          assert any(n.endswith("LICENSE") for n in names), "Missing LICENSE in wheel"
+          print(f"Wheel OK ({len(names)} files): {wheels[0].name}")
+          PY
+          uv venv /tmp/sdk-smoke --python 3.12
+          uv pip install --python /tmp/sdk-smoke/bin/python dist-sdk/gscore_sdk-*.whl
+          uv venv /tmp/sdk-smoke-sdist --python 3.12
+          uv pip install --python /tmp/sdk-smoke-sdist/bin/python dist-sdk/gscore_sdk-*.tar.gz
+          /tmp/sdk-smoke-sdist/bin/python -I -c "import gscore_sdk; assert gscore_sdk.__version__"
+          /tmp/sdk-smoke/bin/python -I - <<'PY'
+          import asyncio, importlib.util
+          import gscore_sdk
+          from gscore_sdk import Context, Event, MockContext, Plugin, make_mock_event
+          from gscore_sdk.wire.codec import event_to_wire, wire_to_event
+
+          assert importlib.util.find_spec("gsuid_core") is None, "gsuid_core leaked into standalone smoke venv"
+
+          plugin = Plugin("smoke_plg", prefix=["/"])
+
+          @plugin.on_command("ping")
+          async def _ping(ctx: Context, ev: Event) -> None:
+              await ctx.send(f"pong:{ev.text}")
+
+          async def _main() -> None:
+              ev = make_mock_event("ok", command="ping", user_id="100000001")
+              ctx = MockContext(ev)
+              cat = plugin.build_catalog()
+              await plugin.dispatch_trigger(cat.svs[0].triggers[0].trigger_id, ctx, ev)
+              assert ctx.sent_messages == ["pong:ok"]
+              rt = wire_to_event(event_to_wire(ev))
+              assert rt.text == "ok" and rt.user_id == "100000001"
+
+          asyncio.run(_main())
+          print("Standalone wheel smoke test passed:", gscore_sdk.__version__)
+          PY
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: gscore-sdk-dist
+          path: dist-sdk/
+          retention-days: 7
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    needs: build-and-verify
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi-sdk
+      url: https://test.pypi.org/p/gscore-sdk
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: gscore-sdk-dist
+          path: dist-sdk/
+
+      - name: Publish to TestPyPI (OIDC Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-sdk/
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build-and-verify
+    if: >-
+      startsWith(github.ref, 'refs/tags/sdk-v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-sdk
+      url: https://pypi.org/p/gscore-sdk
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: gscore-sdk-dist
+          path: dist-sdk/
+
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-sdk/

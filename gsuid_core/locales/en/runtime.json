@@ -1,0 +1,20 @@
+{
+  "log.runtime.db_rpc_cleanup_error": "[IsolatedDB] Cleanup failed during {stage}: {error}",
+  "log.runtime.db_tx_timeout_abort": "[IsolatedDB] Worker {worker} write tx #{tx_id} exceeded lease budget {budget_s}s; aborted and rolled back",
+  "log.runtime.host_ai_rpc_fail": "[RuntimeBridge] Host AI RPC ({service}) failed: {error}",
+  "log.runtime.isolated_fallback_in_process": "[Isolation] Plugin {plugin} failed isolation pre-check ({reason}); falling back to in-process mode",
+  "log.runtime.remote_config_save_fail": "[IsolatedConfig] Failed to save remote plugin config {name}: {error}",
+  "log.runtime.remote_scheduler_error": "[Isolation] Remote scheduler action ({action}) for {plugin} failed: {error}",
+  "log.runtime.supervisor_close_timeout": "[Isolation] Timed out waiting for PluginSupervisor loopback TCP server to close",
+  "log.runtime.supervisor_started": "[Isolation] PluginSupervisor listening on 127.0.0.1:{port}",
+  "log.runtime.win32_job_error": "[Isolation] Win32 Job Object ({op}) failed: {error}",
+  "log.runtime.worker_circuit_open": "[Isolation] Plugin {plugin} crashed {count} times consecutively; circuit breaker opened",
+  "log.runtime.worker_crashed": "[Isolation] Plugin {plugin} worker exited unexpectedly (crash #{count}); scheduling restart",
+  "log.runtime.worker_drain_early": "[Isolation] Worker drain for {plugin} ended early: {error}",
+  "log.runtime.worker_forwarded_log": "[Worker:{plugin}][{level}] {msg}",
+  "log.runtime.worker_memory_recycle": "[Isolation] Plugin {plugin} idle memory {uss_mb} MB exceeded limit {limit_mb} MB; recycling worker",
+  "log.runtime.worker_phase_fail": "[Isolation] Plugin {plugin} lifecycle phase {phase} failed: {error}",
+  "log.runtime.worker_ready": "[Isolation] Plugin {plugin} worker ready (PID={pid}, SVs={svs}, AI tools={tools})",
+  "log.runtime.worker_start_fail": "[Isolation] Plugin {plugin} worker startup failed: {error}",
+  "log.runtime.worker_trigger_error": "[Isolation] Plugin {plugin} trigger execution error: {error}"
+}

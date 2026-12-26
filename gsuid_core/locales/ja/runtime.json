@@ -1,0 +1,20 @@
+{
+  "log.runtime.db_rpc_cleanup_error": "[分離DB] {stage} のクリーンアップに失敗しました: {error}",
+  "log.runtime.db_tx_timeout_abort": "[分離DB] Worker {worker} の書き込みトランザクション #{tx_id} が上限 {budget_s}s を超過したため強制ロールバックしました",
+  "log.runtime.host_ai_rpc_fail": "[分離ブリッジ] ホスト AI RPC ({service}) の呼び出しに失敗しました: {error}",
+  "log.runtime.isolated_fallback_in_process": "[プロセス分離] プラグイン {plugin} は分離事前チェックを通過できませんでした（{reason}）。インプロセスで読み込みます",
+  "log.runtime.remote_config_save_fail": "[分離設定] リモートプラグイン設定 {name} の保存に失敗しました: {error}",
+  "log.runtime.remote_scheduler_error": "[プロセス分離] プラグイン {plugin} のリモートスケジューラ操作 ({action}) に失敗しました: {error}",
+  "log.runtime.supervisor_close_timeout": "[プロセス分離] PluginSupervisor のループバック TCP サーバー終了待機がタイムアウトしました",
+  "log.runtime.supervisor_started": "[プロセス分離] PluginSupervisor が 127.0.0.1:{port} で待受を開始しました",
+  "log.runtime.win32_job_error": "[プロセス分離] Win32 Job Object ({op}) に失敗しました: {error}",
+  "log.runtime.worker_circuit_open": "[プロセス分離] プラグイン {plugin} が {count} 回連続クラッシュしたため自動再起動を停止しました",
+  "log.runtime.worker_crashed": "[プロセス分離] プラグイン {plugin} のワーカーが予期せず終了しました（{count} 回目）。再起動を予約します",
+  "log.runtime.worker_drain_early": "[プロセス分離] プラグイン {plugin} のドレイン終了が早期に完了しました: {error}",
+  "log.runtime.worker_forwarded_log": "[Worker:{plugin}][{level}] {msg}",
+  "log.runtime.worker_memory_recycle": "[プロセス分離] プラグイン {plugin} の待機メモリ {uss_mb} MB が上限 {limit_mb} MB を超えたため再起動します",
+  "log.runtime.worker_phase_fail": "[プロセス分離] プラグイン {plugin} のライフサイクル段階 {phase} に失敗しました: {error}",
+  "log.runtime.worker_ready": "[プロセス分離] プラグイン {plugin} のワーカーが起動しました（PID={pid}、SV={svs}、AIツール={tools}）",
+  "log.runtime.worker_start_fail": "[プロセス分離] プラグイン {plugin} のワーカー起動に失敗しました: {error}",
+  "log.runtime.worker_trigger_error": "[プロセス分離] プラグイン {plugin} のトリガー実行でエラーが発生しました: {error}"
+}

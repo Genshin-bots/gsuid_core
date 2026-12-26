@@ -96,6 +96,7 @@ async_maker: async_sessionmaker[AsyncSession] = None  # type: ignore
 server_engine = None
 _db_init_lock = asyncio.Lock()
 _db_initialized = False
+_core_db_uses_rpc = False
 sqlite_semaphore = None
 sqlite_read_semaphore = None
 
@@ -548,10 +549,17 @@ async def _retry_db(call: Callable[[], Awaitable[R]]) -> R:
 
 
 def _resolve_bind(self_or_cls: object) -> DatabaseBind:
-    if isinstance(self_or_cls, BaseIDModel):
-        return type(self_or_cls).__db_bind__
-    if isinstance(self_or_cls, type) and issubclass(self_or_cls, BaseIDModel):
-        return self_or_cls.__db_bind__
+    cls_obj: type | None = None
+    if isinstance(self_or_cls, type):
+        cls_obj = self_or_cls
+    elif isinstance(self_or_cls, SQLModel):
+        cls_obj = type(self_or_cls)
+    if cls_obj is not None:
+        for base in cls_obj.__mro__:
+            if "__db_bind__" in base.__dict__:
+                raw_bind: object = base.__dict__["__db_bind__"]
+                if isinstance(raw_bind, DatabaseBind):
+                    return raw_bind
     return core_db
 
 
@@ -641,6 +649,17 @@ def _session_wrapper(
             raise DatabaseWriteTimeout(message)
 
         async def _once() -> R:
+            if target.is_core and _core_db_uses_rpc:
+                from gsuid_core.runtime_bridge.db_rpc_worker import (
+                    set_db_rpc_write_context,
+                    reset_db_rpc_write_context,
+                )
+
+                toks = set_db_rpc_write_context(not read_only, write_budget)
+                try:
+                    return await _run_in_session(None)
+                finally:
+                    reset_db_rpc_write_context(toks)
             if read_only:
                 sem = target.read_semaphore
                 if is_sqlite and sem is not None:

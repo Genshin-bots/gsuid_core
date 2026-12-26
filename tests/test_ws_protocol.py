@@ -49,7 +49,7 @@ def _restore_gss_state() -> Iterator[None]:
     gss.active_bot.update(saved_bot)
 
 
-def test_decode_inbound_frame_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ws_frame_decode_and_disconnect_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
     warnings: List[str] = []
     monkeypatch.setattr("gsuid_core.handler.logger.warning", lambda event, *a, **kw: warnings.append(str(event)))
 
@@ -68,8 +68,6 @@ def test_decode_inbound_frame_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     assert decoded is not None and decoded.bot_id == "yunzai" and decoded.content[0].data == "hi"
     assert warnings == []
 
-
-def test_gs_logger_and_disconnect_lifecycle() -> None:
     async def scenario() -> None:
         ws, sent = await _connected_socket()
         glog = GsLogger(BOT_ID, ws)
@@ -92,14 +90,17 @@ def test_gs_logger_and_disconnect_lifecycle() -> None:
         bot = _Bot(BOT_ID, fresh_ws)
         gss.active_ws[BOT_ID] = fresh_ws
         gss.active_bot[BOT_ID] = bot
+        try:
+            await gss.disconnect(BOT_ID, stale_ws)
+            assert BOT_ID in gss.active_ws and gss.active_ws[BOT_ID] is fresh_ws and bot.bot is fresh_ws
+            assert not any(m["type"] == "websocket.close" for m in fresh_sent)
 
-        await gss.disconnect(BOT_ID, stale_ws)
-        assert BOT_ID in gss.active_ws and gss.active_ws[BOT_ID] is fresh_ws and bot.bot is fresh_ws
-        assert not any(m["type"] == "websocket.close" for m in fresh_sent)
-
-        await gss.disconnect(BOT_ID, fresh_ws)
-        assert BOT_ID not in gss.active_ws and bot.bot is None
-        assert any(m["type"] == "websocket.close" for m in fresh_sent)
+            await gss.disconnect(BOT_ID, fresh_ws)
+            assert BOT_ID not in gss.active_ws and bot.bot is None
+            assert any(m["type"] == "websocket.close" for m in fresh_sent)
+        finally:
+            gss.active_ws.pop(BOT_ID, None)
+            gss.active_bot.pop(BOT_ID, None)
 
     asyncio.run(scenario())
 

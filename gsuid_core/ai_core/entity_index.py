@@ -336,3 +336,26 @@ def clear_entity_index() -> None:
     global _SCAN_ORDER
     _SURFACE_INDEX.clear()
     _SCAN_ORDER = None
+
+
+def unregister_entities_for_plugin(plugin: str) -> int:
+    """摘除指定插件登记的全部实体身份索引项（热重载/卸载独立插件时调用）。"""
+    global _SCAN_ORDER
+    if not plugin:
+        return 0
+    removed = 0
+    empty_keys: List[str] = []
+    for key, ref in _SURFACE_INDEX.items():
+        if plugin not in ref.plugins:
+            continue
+        ref.plugins = [p for p in ref.plugins if p != plugin]
+        ref.bindings = [(p, c) for p, c in ref.bindings if p != plugin]
+        ref.canonicals = list(dict.fromkeys(c for _p, c in ref.bindings if c))
+        removed += 1
+        if not ref.plugins:
+            empty_keys.append(key)
+    for key in empty_keys:
+        _SURFACE_INDEX.pop(key, None)
+    if empty_keys:
+        _SCAN_ORDER = None
+    return removed

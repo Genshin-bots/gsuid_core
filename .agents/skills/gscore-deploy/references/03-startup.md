@@ -38,6 +38,7 @@ python -m gsuid_core.core
 | `--dev` | flag | `False` | 启用开发模式（影响插件加载行为、日志详细度） |
 | `--port PORT` | str | `None` | 临时覆盖 `config.json` 的 `PORT`（**不写回文件**） |
 | `--host HOST` | str | `None` | 临时覆盖 `config.json` 的 `HOST`（**不写回文件**） |
+| `--force-in-process` | flag | `False` | 紧急回退：强制所有插件在主进程运行并禁止在线切入独立子进程（**不写回文件**） |
 
 ```sh
 # 监听所有网卡、端口 9527

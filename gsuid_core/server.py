@@ -924,19 +924,93 @@ class GsServer:
         # 阶段二：合并安装所有插件收集到的缺失依赖（一次性 pip 调用）
         flush_pending_installs()
 
-        # 阶段三：按依赖拓扑序先 import 基础设施插件并挂短别名，再按拓扑序 import 常规插件
+        # 阶段三：按依赖拓扑序先 import 基础设施插件并挂短别名，再按拓扑序 import 常规插件（隔离插件改由子进程拉起）
         _import_start = time.time()
         _import_durations.clear()
         _import_memory_mb.clear()
         meta_groups = self._topo_order_meta_groups(meta_groups)
         regular_groups = self._topo_order_regular_groups(regular_groups)
-        if meta_groups:
-            logger.info(t("log.server.meta_plugin_import_start", count=len(meta_groups)))
-        for _plugin, modules, info in meta_groups:
+        from gsuid_core.runtime_bridge.state import is_force_in_process
+
+        isolated_names: List[str] = []
+        in_process_meta_groups: List[Tuple[Path, List[Tuple[str, Path, str]], PluginKindMeta]] = []
+        in_process_groups: List[Tuple[Path, List[Tuple[str, Path, str]]]] = []
+        force_in_proc = is_force_in_process()
+        iso_reports_cache: Optional[Dict[str, object]] = None
+
+        async def _check_wants_isolated(pname: str) -> bool:
+            nonlocal iso_reports_cache
+            pcfg = plugin_config_store.get(pname)
+            wants_isolated = not force_in_proc and "runtime_mode" in pcfg and pcfg["runtime_mode"] == "isolated"
+            if not wants_isolated:
+                return False
+            if iso_reports_cache is None:
+                from gsuid_core.runtime_bridge.isolation_check import check_all_plugins_isolation
+
+                iso_reports_cache = dict(await asyncio.to_thread(check_all_plugins_isolation))
+            rep_obj = iso_reports_cache[pname] if pname in iso_reports_cache else None
+            can_iso = isinstance(rep_obj, dict) and bool(rep_obj["can_isolate"]) if rep_obj is not None else False
+            if can_iso:
+                return True
+            reason = ""
+            if isinstance(rep_obj, dict) and "diagnostics" in rep_obj and isinstance(rep_obj["diagnostics"], list):
+                first_diag = rep_obj["diagnostics"][0] if rep_obj["diagnostics"] else None
+                if isinstance(first_diag, dict) and "reason" in first_diag:
+                    reason = str(first_diag["reason"])
+            logger.warning(
+                t(
+                    "log.runtime.isolated_fallback_in_process",
+                    plugin=pname,
+                    reason=reason or "incompatible",
+                )
+            )
+            return False
+
+        for plugin_path, modules, info in meta_groups:
+            pname = plugin_path.stem if plugin_path.is_file() else plugin_path.name
+            if await _check_wants_isolated(pname):
+                isolated_names.append(pname)
+                continue
+            in_process_meta_groups.append((plugin_path, modules, info))
+
+        for plugin_path, modules in regular_groups:
+            pname = plugin_path.stem if plugin_path.is_file() else plugin_path.name
+            if await _check_wants_isolated(pname):
+                isolated_names.append(pname)
+                continue
+            in_process_groups.append((plugin_path, modules))
+
+        # 必须在导入任何 in_process 插件之前登记全部独立插件名，确保启动期 Host Library-Only Guard 生效
+        if isolated_names:
+            from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+            sup = get_plugin_supervisor()
+            sup.set_dev_mode(dev_mode)
+            sup.register_isolated_names(isolated_names)
+
+        if in_process_meta_groups:
+            logger.info(t("log.server.meta_plugin_import_start", count=len(in_process_meta_groups)))
+        for _plugin, modules, info in in_process_meta_groups:
             self._import_module_list(modules)
             self.bind_loaded_meta_plugin(info, modules)
-        for _plugin, modules in regular_groups:
+
+        for _plugin, modules in in_process_groups:
             self._import_module_list(modules)
+
+        if isolated_names:
+            from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+            sup = get_plugin_supervisor()
+            results = await asyncio.gather(
+                *(sup.start_worker(pname, run_start_hooks=False) for pname in isolated_names),
+                return_exceptions=True,
+            )
+            for pname, res in zip(isolated_names, results):
+                if isinstance(res, BaseException):
+                    plugin_registry.mark_load_result(pname, "failed", str(res))
+                else:
+                    plugin_registry.mark_load_result(pname, "loaded")
+
         logger.info(t("log.server.import_done", elapsed=time.time() - _import_start))
 
         # 启动耗时归因：输出导入最慢的插件 Top 10
@@ -1016,6 +1090,13 @@ class GsServer:
 
         except Exception as e:
             logger.exception(e)
+
+        from gsuid_core.ai_core.gate import is_module_loaded
+
+        if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+            from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+            await get_plugin_supervisor().broadcast_active_bots(list(self.active_bot.keys()))
         return bot
 
     async def disconnect(self, bot_id: str, websocket: Optional[WebSocket] = None) -> None:
@@ -1105,6 +1186,13 @@ class GsServer:
         bot._echo_records.clear()
         bot._recall_timeout_streak = 0
 
+        from gsuid_core.ai_core.gate import is_module_loaded
+
+        if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+            from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+            get_plugin_supervisor().cancel_remote_waiters_for_bot(bot_id)
+
         session_ids_to_remove = [sid for sid, b in Bot.instances.items() if b.bot_id == bot_id]
         for sid in session_ids_to_remove:
             del Bot.instances[sid]
@@ -1121,6 +1209,11 @@ class GsServer:
             logger.warning(t("log.server.mutiply_map_leak", count=len(mutiply_ids_to_remove)))
 
         logger.warning(t("log.server.bot_disconnect_keep", bot_id=bot_id))
+
+        if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+            from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+            await get_plugin_supervisor().broadcast_active_bots(list(self.active_bot.keys()))
 
     async def send(self, message: str, bot_id: str):
         if bot_id in self.active_ws:

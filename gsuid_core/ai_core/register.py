@@ -129,6 +129,7 @@ _MANUAL_ENTITIES: List[ManualKnowledgeBase] = []  # 手动添加的知识，不�
 _IMAGE_ENTITIES: List[ImageEntity] = []  # 来自插件注册的图片
 # 别名注册表 {scope: {别名: [正式名, ...]}}，隔离同名别名并支持一对多映射。
 _ALIASES: Dict[str, Dict[str, List[str]]] = {}
+_PLUGIN_ALIAS_OWNERSHIP: Dict[str, List[Tuple[str, str, str]]] = {}
 
 
 def _mark_evidence_error() -> None:
@@ -386,6 +387,7 @@ def ai_tools(
     raw_passthrough: bool = False,
     hide_from_main: Optional[bool] = None,
     skip_persist: bool = False,
+    plugin: Optional[str] = None,
     **check_kwargs,
 ) -> Callable[[F], F]: ...
 
@@ -411,6 +413,7 @@ def ai_tools(
     raw_passthrough: bool = False,
     hide_from_main: Optional[bool] = None,
     skip_persist: bool = False,
+    plugin: Optional[str] = None,
     **check_kwargs,
 ) -> Callable[[F], F] | F:
     """
@@ -498,8 +501,8 @@ def ai_tools(
             elif "Bot" in anno_str:
                 injected_params[p.name] = "Bot"
 
-        # 3. 构造实际被 PydanticAI 调用的 wrapper（共享统一执行脊柱）
-        async def wrapped_tool(ctx: RunContext[ToolContext], *args, **kwargs):
+        # 3. 构造实际被 PydanticAI 调用的 wrapper（共享统一执行脊柱；首参仅位置防与业务参数 ctx 冲突）
+        async def wrapped_tool(_gscore_run_ctx: RunContext[ToolContext], /, *args, **kwargs):
             async def _call_with_ctx(run_ctx: RunContext[ToolContext]) -> Union[str, Message, bytes, ToolReturn]:
                 call_kwargs = dict(kwargs)
                 for param_name, inject_type in injected_params.items():
@@ -514,11 +517,11 @@ def ai_tools(
                 return await fn(*args, **call_kwargs)
 
             async def _call() -> Union[str, Message, bytes, ToolReturn]:
-                return await _call_with_ctx(ctx)
+                return await _call_with_ctx(_gscore_run_ctx)
 
             return await execute_guarded_tool(
                 fn.__name__,
-                ctx,
+                _gscore_run_ctx,
                 _call,
                 call_with_ctx=_call_with_ctx,
                 check_func=check_func,
@@ -539,29 +542,30 @@ def ai_tools(
         wrapped_tool.__qualname__ = fn.__qualname__
         wrapped_tool.__module__ = fn.__module__  # 确保 typing.get_type_hints 能找到正确的上下文变量
 
+        # 5. 重写函数的 __signature__（若业务形参占用 ctx，则首参改名 _gscore_run_ctx 防重名冲突）
+        remaining_params = [
+            p
+            for i, p in enumerate(params)
+            if not (i == 0 and (func_takes_run_context or func_takes_tool_context)) and p.name not in injected_params
+        ]
+        ctx_param_name = "_gscore_run_ctx" if any(p.name == "ctx" for p in remaining_params) else "ctx"
+
         # 注解必须在**原函数模块**命名空间解析成真实类型再交给 pydantic-ai；留字符串会在
         # wrapped_tool.__globals__（register 模块）求值，工具签名里的 Any/自定义名将 NameError。
         annotations: Dict[str, object] = get_type_hints(fn)
-        annotations["ctx"] = RunContext[ToolContext]
+        annotations[ctx_param_name] = RunContext[ToolContext]
         for injected_name in injected_params.keys():
             annotations.pop(injected_name, None)
         wrapped_tool.__annotations__ = annotations
 
-        # 5. 重写函数的 __signature__
         new_params = [
             inspect.Parameter(
-                "ctx",
+                ctx_param_name,
                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
                 annotation=RunContext[ToolContext],
-            )
+            ),
+            *remaining_params,
         ]
-
-        for i, p in enumerate(params):
-            if i == 0 and (func_takes_run_context or func_takes_tool_context):
-                continue  # 跳过原函数旧的 context 参数
-            if p.name in injected_params:
-                continue
-            new_params.append(p)
 
         # 函数对象运行时支持 __signature__（inspect 协议），但 FunctionType 静态无此属性
         setattr(wrapped_tool, "__signature__", sig.replace(parameters=new_params))
@@ -583,8 +587,11 @@ def ai_tools(
 
             prepare_fn = _prepare
 
-        # 获取插件名称
-        plugin_name = _get_plugin_name_from_module(fn.__module__, fn)
+        # 获取插件名称（显式 plugin 仅允许非 core 业务名，防绕过特权分类限制）
+        inferred_plugin = _get_plugin_name_from_module(fn.__module__, fn)
+        plugin_name = (
+            plugin.strip() if (plugin and plugin.strip() and plugin.strip().lower() != "core") else inferred_plugin
+        )
         from gsuid_core.logger import hl_plugin
         from gsuid_core.ai_core.schema_brief import brief_looks_thin, make_schema_brief
 
@@ -763,6 +770,33 @@ def unregister_entities_of_plugin(plugin_name: str) -> int:
     return before - len(_ENTITIES)
 
 
+def unregister_aliases_of_plugin(plugin_name: str) -> int:
+    """摘除指定插件登记的别名及 entity_index 表面词（热重载/卸载独立插件用）。"""
+    from gsuid_core.ai_core.entity_index import unregister_entities_for_plugin
+
+    entries = _PLUGIN_ALIAS_OWNERSHIP.pop(plugin_name, [])
+    remaining_triples = {triple for other_entries in _PLUGIN_ALIAS_OWNERSHIP.values() for triple in other_entries}
+    removed = 0
+    for scope, alias_key, canonical in entries:
+        if (scope, alias_key, canonical) in remaining_triples:
+            continue
+        if scope not in _ALIASES:
+            continue
+        scope_map = _ALIASES[scope]
+        if alias_key not in scope_map:
+            continue
+        formals = scope_map[alias_key]
+        if canonical in formals:
+            formals.remove(canonical)
+            removed += 1
+        if not formals:
+            scope_map.pop(alias_key, None)
+        if not scope_map:
+            _ALIASES.pop(scope, None)
+    removed += unregister_entities_for_plugin(plugin_name)
+    return removed
+
+
 def get_all_tools() -> Dict[str, ToolBase]:
     """获取所有已注册的工具（平铺结构）"""
     result = {}
@@ -877,7 +911,7 @@ def get_family_members(tool_name: str) -> List[ToolBase]:
     return get_tools_by_capability_domain(target.capability_domain)
 
 
-def ai_alias(name: str, alias: Union[str, List[str]], scope: str = "global"):
+def ai_alias(name: str, alias: Union[str, List[str]], scope: str = "global", *, plugin: Optional[str] = None):
     """
     为特定实体注册别名。
 
@@ -890,6 +924,7 @@ def ai_alias(name: str, alias: Union[str, List[str]], scope: str = "global"):
         alias: 单个别名或别名列表
         scope: 别名作用域，默认 "global"（通用）。插件可传自己的业务 scope
                隔离同名别名，避免通用词在不同插件间串味。
+        plugin: 可选显式插件名（供跨进程代理指定真实归属插件，留空时回溯调用栈）。
 
     调用时, 例如:
 
@@ -917,29 +952,35 @@ def ai_alias(name: str, alias: Union[str, List[str]], scope: str = "global"):
             formals.append(name)
 
     # 同步进实体身份索引（纯增量，_ALIASES 行为不变——memory 消费方依赖 global scope）。
-    # 正式名本身不是 _ALIASES 的键（只有别名是），这里一并登记，否则"玄翎秧秧"查不到。
-    _index_entity_surfaces(name, alias)
+    owner_plugin = _index_entity_surfaces(name, alias, plugin_override=plugin)
+    if owner_plugin and owner_plugin != "unknown":
+        bucket = _PLUGIN_ALIAS_OWNERSHIP.setdefault(owner_plugin, [])
+        for a in alias:
+            triple = (scope, a, name)
+            if triple not in bucket:
+                bucket.append(triple)
 
     logger.trace(t("log.ai_registry.aliases_registered", name=name, scope=scope, alias=list(alias)))
 
 
-def _index_entity_surfaces(name: str, alias: List[str]) -> None:
-    """把正式名 + 别名登记到 `entity_index`，插件归属取自**调用方所在模块**。
-
-    `ai_alias` 是普通函数（不是装饰器），拿不到 `fn.__module__`，只能回溯调用栈。
-    """
+def _index_entity_surfaces(name: str, alias: List[str], *, plugin_override: Optional[str] = None) -> str:
+    """把正式名 + 别名登记到 `entity_index`，插件归属优先用显式值，否则取自调用方所在模块。"""
     from gsuid_core.ai_core.entity_index import register_entity_surface
 
-    frame = inspect.currentframe()
-    caller = frame.f_back.f_back if frame is not None and frame.f_back is not None else None
-    module_name = ""
-    if caller is not None and "__name__" in caller.f_globals:
-        module_name = str(caller.f_globals["__name__"])
+    if plugin_override and plugin_override.strip():
+        plugin = plugin_override.strip()
+    else:
+        frame = inspect.currentframe()
+        caller = frame.f_back.f_back if frame is not None and frame.f_back is not None else None
+        module_name = ""
+        if caller is not None and "__name__" in caller.f_globals:
+            module_name = str(caller.f_globals["__name__"])
+        plugin = _get_plugin_name_from_module(module_name)
 
-    plugin = _get_plugin_name_from_module(module_name)
     register_entity_surface(name, name, plugin)
     for a in alias:
         register_entity_surface(a, name, plugin)
+    return plugin
 
 
 def get_aliases_for_scope(scope: str = "global") -> Dict[str, List[str]]:
@@ -1180,10 +1221,25 @@ def ai_image(entity: ImageEntity):
     except Exception:
         pass
 
-    # 自动添加 source="plugin" 标识
+    # 自动添加 source="plugin" 标识，并按 id 原地去重（与 ai_entity 一致，防止热重载/重启无限累加）
     entity["source"] = "plugin"
-    _ENTITIES.append(entity)
-    _IMAGE_ENTITIES.append(entity)
+    ent_id = entity["id"] if "id" in entity else ""
+    if ent_id:
+        for idx, existing in enumerate(_IMAGE_ENTITIES):
+            if existing["id"] == ent_id:
+                _IMAGE_ENTITIES[idx] = entity
+                break
+        else:
+            _IMAGE_ENTITIES.append(entity)
+        for idx, existing_e in enumerate(_ENTITIES):
+            if existing_e["id"] == ent_id:
+                _ENTITIES[idx] = entity
+                break
+        else:
+            _ENTITIES.append(entity)
+    else:
+        _ENTITIES.append(entity)
+        _IMAGE_ENTITIES.append(entity)
     logger.trace(t("log.ai_registry.image_registered", tags=list(entity["tags"])))
 
 

@@ -1832,97 +1832,162 @@ async def update_from_git_async(
         max_count=40,
     )
 
-    # level >= 2: 强行强制更新 - clean -xdf
-    if level >= 2:
-        logger.warning(t("log.plugin.plugin_name_git_clean_xdf", plugin_name=plugin_name))
-        logger.warning(t("log.plugin.update_event"))
-        if plugin_name == "早柚核心":
-            return ["更新失败, 禁止强行强制更新核心..."]
-        await asyncio.sleep(2)
-        await git_clean_xdf(repo_path)
+    # 独立进程插件在改动工作区/装依赖前先停 Worker，释放 Windows .pyd 文件锁
+    stopped_isolated_name: Optional[str] = None
+    if plugin_name != "早柚核心" and (commits_diff or level >= 1):
+        from gsuid_core.ai_core.gate import is_module_loaded
 
-    # level >= 1: 强制更新 - reset --hard
-    if level >= 1:
-        logger.warning(t("log.plugin.plugin_name_git_reset_hard", plugin_name=plugin_name))
-        await git_reset_hard(repo_path)
+        if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+            from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
 
-    # 执行 git pull
-    success, pull_message = await git_pull(repo_path)
-    if not success:
-        logger.warning(t("log.plugin.pull_message", pull_message=pull_message))
-        return _parse_git_error(pull_message, plugin_name, operation="pull")
+            _sup = get_plugin_supervisor()
+            _cand = _sup.resolve_isolated_plugin_name(plugin_name) or _sup.resolve_isolated_plugin_name(repo_path.name)
+            if _cand is not None:
+                await _sup.stop_worker(_cand, keep_triggers=True, next_state="restarting")
+                stopped_isolated_name = _cand
 
-    logger.info(t("log.plugin.plugin_name_pull_message", plugin_name=plugin_name, pull_message=pull_message))
-
-    refresh_target = (
-        CORE_PLUGIN_NAME
-        if repo_like is None
-        else await asyncio.to_thread(
-            lambda p: CORE_PLUGIN_NAME if p.resolve() == CORE_PATH.resolve() else p.name,
-            repo_path,
-        )
-    )
-    await plugin_registry.refresh_one(refresh_target, with_commit=True)
-
-    # 构建更新日志
-    log_list: List[str] = []
-    if commits_diff:
-        log_list.append(f"✅本次插件 {plugin_name} , 更新内容如下：")
-        for commit_msg in commits_diff:
-            if log_key:
-                for key in log_key:
-                    if key in commit_msg:
-                        log_list.append(commit_msg)
-                        if len(log_list) >= log_limit:
-                            break
-            else:
-                log_list.append(commit_msg)
-                if len(log_list) >= log_limit:
-                    break
-    else:
-        log_list.append(f"✅插件 {plugin_name} 本次无更新内容！")
-
-    if repo_like is None and is_install_dep:
-        if await asyncio.to_thread(check_start_tool) != "uv":
-            # poetry / pdm / pip 没有延后补装链路，保持旧的运行中安装，行为不 regress
-            result = await asyncio.to_thread(run_install, CORE_PATH)
-            log_list.append(await asyncio.to_thread(handle_install_result, result))
-        elif commits_diff or level >= 1:
-            # 运行中装依赖必撞 Windows 文件锁，改为登记，重启时由 supervisor / 启动前兜底补装
-            await asyncio.to_thread(mark_pending_dep_sync, "core update")
-            log_list.append("⏳ 依赖已登记，core 重启时自动安装（无需手动操作）")
-
-    # 插件更新后、重载前，自动补齐/升级官方商店白名单内的 require_plugins（遵循 D4/D6）。
+    worker_resumed = False
     defer_reload_for_restart = False
-    if (commits_diff or level >= 1) and plugin_name != "早柚核心":
-        manifest = await asyncio.to_thread(read_plugin_manifest, repo_path)
-        if manifest.require_plugins:
-            dep_plan = await build_plan_from_local_dir(repo_path, plugin_name=plugin_name, interactive=False)
-            unmet_deps = [dep for dep in dep_plan.required if dep.status != "installed"]
-            if unmet_deps:
-                if not dep_plan.can_install:
-                    log_list.append(f"⚠️ 插件 {plugin_name} 必需依赖未满足：{'；'.join(dep_plan.blocking_reasons)}")
-                else:
-                    _ok, _err, _done, dep_logs, defer_reload_for_restart = await _install_required_deps_for_local_plan(
-                        unmet_deps,
-                        abort_on_fail=False,
-                    )
-                    log_list.extend(dep_logs)
-            if not defer_reload_for_restart and has_hot_reload_conflict((plugin_name,), (repo_path,)):
-                defer_reload_for_restart = True
+    try:
+        # level >= 2: 强行强制更新 - clean -xdf
+        if level >= 2:
+            logger.warning(t("log.plugin.plugin_name_git_clean_xdf", plugin_name=plugin_name))
+            logger.warning(t("log.plugin.update_event"))
+            if plugin_name == "早柚核心":
+                return ["更新失败, 禁止强行强制更新核心..."]
+            await asyncio.sleep(2)
+            await git_clean_xdf(repo_path)
 
-    # 仅在「确实有新提交」或「强制更新(reset --hard 可能改动工作区, 且为显式操作)」时才重载,
-    # 避免无更新的插件被无谓重载 —— 尤其凌晨自动更新会遍历全部插件。
-    if (commits_diff or level >= 1) and plugin_name != "早柚核心" and is_reload:
-        if defer_reload_for_restart:
-            log_list.append(f"⏳ 插件 {plugin_name} 已更新落盘，因刚补装核心兼容依赖，请重启 Core 后启用！")
+        # level >= 1: 强制更新 - reset --hard
+        if level >= 1:
+            logger.warning(t("log.plugin.plugin_name_git_reset_hard", plugin_name=plugin_name))
+            await git_reset_hard(repo_path)
+
+        # 执行 git pull
+        success, pull_message = await git_pull(repo_path)
+        if not success:
+            logger.warning(t("log.plugin.pull_message", pull_message=pull_message))
+            return _parse_git_error(pull_message, plugin_name, operation="pull")
+
+        logger.info(t("log.plugin.plugin_name_pull_message", plugin_name=plugin_name, pull_message=pull_message))
+
+        refresh_target = (
+            CORE_PLUGIN_NAME
+            if repo_like is None
+            else await asyncio.to_thread(
+                lambda p: CORE_PLUGIN_NAME if p.resolve() == CORE_PATH.resolve() else p.name,
+                repo_path,
+            )
+        )
+        await plugin_registry.refresh_one(refresh_target, with_commit=True)
+
+        # 构建更新日志
+        log_list: List[str] = []
+        if commits_diff:
+            log_list.append(f"✅本次插件 {plugin_name} , 更新内容如下：")
+            for commit_msg in commits_diff:
+                if log_key:
+                    for key in log_key:
+                        if key in commit_msg:
+                            log_list.append(commit_msg)
+                            if len(log_list) >= log_limit:
+                                break
+                else:
+                    log_list.append(commit_msg)
+                    if len(log_list) >= log_limit:
+                        break
         else:
-            reload_result = await reload_plugin_async(plugin_name)
-            if reload_result.lstrip().startswith("❌"):
-                logger.warning(t("log.plugin.auto_reload_fail", plugin_name=plugin_name, result=reload_result))
-                detail = reload_result.lstrip().removeprefix("❌").strip()
-                log_list.append(f"{AUTO_RELOAD_FAIL_PREFIX}[{plugin_name}] {detail}")
-    return log_list
+            log_list.append(f"✅插件 {plugin_name} 本次无更新内容！")
+
+        if repo_like is None and is_install_dep:
+            if await asyncio.to_thread(check_start_tool) != "uv":
+                # poetry / pdm / pip 没有延后补装链路，保持旧的运行中安装，行为不 regress
+                result = await asyncio.to_thread(run_install, CORE_PATH)
+                log_list.append(await asyncio.to_thread(handle_install_result, result))
+            elif commits_diff or level >= 1:
+                # 运行中装依赖必撞 Windows 文件锁，改为登记，重启时由 supervisor / 启动前兜底补装
+                await asyncio.to_thread(mark_pending_dep_sync, "core update")
+                log_list.append("⏳ 依赖已登记，core 重启时自动安装（无需手动操作）")
+
+        # 插件更新后、重载前，自动补齐/升级官方商店白名单内的 require_plugins（遵循 D4/D6）。
+        if (commits_diff or level >= 1) and plugin_name != "早柚核心":
+            manifest = await asyncio.to_thread(read_plugin_manifest, repo_path)
+            if manifest.require_plugins:
+                dep_plan = await build_plan_from_local_dir(repo_path, plugin_name=plugin_name, interactive=False)
+                unmet_deps = [dep for dep in dep_plan.required if dep.status != "installed"]
+                if unmet_deps:
+                    if not dep_plan.can_install:
+                        log_list.append(f"⚠️ 插件 {plugin_name} 必需依赖未满足：{'；'.join(dep_plan.blocking_reasons)}")
+                    else:
+                        (
+                            _ok,
+                            _err,
+                            _done,
+                            dep_logs,
+                            defer_reload_for_restart,
+                        ) = await _install_required_deps_for_local_plan(
+                            unmet_deps,
+                            abort_on_fail=False,
+                        )
+                        log_list.extend(dep_logs)
+                if not defer_reload_for_restart and has_hot_reload_conflict((plugin_name,), (repo_path,)):
+                    defer_reload_for_restart = True
+
+        # 独立进程插件更新落盘后刷新隔离缓存；若新版本不再兼容隔离则自动回落主进程
+        if stopped_isolated_name is not None:
+            from gsuid_core.runtime_bridge.state import (
+                write_plugin_runtime_config,
+                invalidate_readonly_isolation_cache,
+            )
+            from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+            _sup = get_plugin_supervisor()
+            invalidate_readonly_isolation_cache()
+            _sup.invalidate_isolation_cache()
+            if defer_reload_for_restart:
+                await _sup.stop_worker(stopped_isolated_name, keep_triggers=False)
+                log_list.append(f"⏳ 插件 {plugin_name} 已更新落盘，因刚补装核心兼容依赖，请重启 Core 后启用！")
+                worker_resumed = True
+            else:
+                report = await _sup.aget_isolation_report(stopped_isolated_name, fresh=True)
+                if not report["can_isolate"]:
+                    worker_resumed = True
+                    await _sup.stop_worker(stopped_isolated_name, keep_triggers=False)
+                    write_plugin_runtime_config(stopped_isolated_name, runtime_mode="in_process")
+                    reload_result = await reload_plugin_async(stopped_isolated_name)
+                    log_list.append(f"⚠️ 插件 {stopped_isolated_name} 新版本不兼容独立进程模式，已自动切回主进程加载")
+                    if reload_result.lstrip().startswith("❌"):
+                        detail = reload_result.lstrip().removeprefix("❌").strip()
+                        log_list.append(f"{AUTO_RELOAD_FAIL_PREFIX}[{plugin_name}] {detail}")
+                else:
+                    worker_resumed = True
+                    try:
+                        await _sup.start_worker(stopped_isolated_name, run_start_hooks=True)
+                    except Exception as _start_exc:
+                        logger.error(t("log.runtime.worker_start_fail", plugin=stopped_isolated_name, error=_start_exc))
+                        log_list.append(f"{AUTO_RELOAD_FAIL_PREFIX}[{plugin_name}] 独立进程重拉失败: {_start_exc}")
+            return log_list
+
+        # 仅在「确实有新提交」或「强制更新(reset --hard 可能改动工作区, 且为显式操作)」时才重载,
+        # 避免无更新的插件被无谓重载 —— 尤其凌晨自动更新会遍历全部插件。
+        if (commits_diff or level >= 1) and plugin_name != "早柚核心" and is_reload:
+            if defer_reload_for_restart:
+                log_list.append(f"⏳ 插件 {plugin_name} 已更新落盘，因刚补装核心兼容依赖，请重启 Core 后启用！")
+            else:
+                reload_result = await reload_plugin_async(plugin_name)
+                if reload_result.lstrip().startswith("❌"):
+                    logger.warning(t("log.plugin.auto_reload_fail", plugin_name=plugin_name, result=reload_result))
+                    detail = reload_result.lstrip().removeprefix("❌").strip()
+                    log_list.append(f"{AUTO_RELOAD_FAIL_PREFIX}[{plugin_name}] {detail}")
+        return log_list
+    finally:
+        if stopped_isolated_name is not None and not worker_resumed and not defer_reload_for_restart:
+            from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+            try:
+                await get_plugin_supervisor().start_worker(stopped_isolated_name, run_start_hooks=True)
+            except Exception as _re_exc:
+                logger.error(t("log.runtime.worker_start_fail", plugin=stopped_isolated_name, error=_re_exc))
 
 
 async def resolve_plugin_name(plugin_name: str) -> str:

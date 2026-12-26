@@ -395,8 +395,11 @@ def get_table_info(table_name: str) -> Optional[DatabaseTableInfo]:
 
 
 def _sa_table(model_class: type[SQLModel]) -> Table | None:
-    name = model_class.__name__.lower()
     tables = model_class.metadata.tables
+    raw_tn: object = model_class.__tablename__
+    if isinstance(raw_tn, str) and raw_tn in tables:
+        return tables[raw_tn]
+    name = model_class.__name__.lower()
     if name not in tables:
         return None
     return tables[name]

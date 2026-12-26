@@ -92,7 +92,10 @@ class ResourceManager:
         return 0
 
     def _put(self, resource_id: str, data: Union[str, bytes]) -> None:
-        """写入并维护总量，超过上限时淘汰最旧的条目。"""
+        """写入并维护总量，覆盖同 ID 先扣旧大小，超过上限时淘汰最旧的条目。"""
+        prev = self._store.pop(resource_id, None)
+        if prev is not None:
+            self._total_bytes = max(0, self._total_bytes - self._size_of(prev[0]))
         self._store[resource_id] = (data, time.time())
         self._total_bytes += self._size_of(data)
         # 至少留一条：单个资源就超上限时不该把自己也淘汰掉
@@ -182,6 +185,39 @@ class ResourceManager:
 
     def get_raw(self, resource_id: str) -> Union[str, bytes]:
         """peek 的别名：取回登记时的原始值，不下载、不解码。"""
+        return self.peek(resource_id)
+
+    async def aregister(self, data: Union[str, bytes, Image.Image]) -> str:
+        """异步登记图片资源，仅把 PIL 编码卸载至工作线程，缓存写入留在事件循环线程。"""
+        if isinstance(data, Image.Image):
+            from gsuid_core.utils.image.image_io import encode_pil_image
+
+            encoded, _ = await asyncio.to_thread(encode_pil_image, data)
+            return self.register(encoded)
+        return self.register(data)
+
+    async def aregister_audio(self, data: Union[str, bytes]) -> str:
+        """异步登记音频资源，兼容主进程与独立子进程跨进程 RM 代理。"""
+        return self.register_audio(data)
+
+    async def aregister_video(self, data: Union[str, bytes]) -> str:
+        """异步登记视频资源，兼容主进程与独立子进程跨进程 RM 代理。"""
+        return self.register_video(data)
+
+    async def aregister_file(self, data: str) -> Optional[str]:
+        """异步登记文件资源，兼容主进程与独立子进程跨进程 RM 代理。"""
+        return self.register_file(data)
+
+    async def ahas(self, resource_id: str, *, group_id: str = "") -> bool:
+        """异步检查资源 ID 是否存在，磁盘落盘探测卸载至工作线程。"""
+        if resource_id in self._store:
+            return True
+        if not group_id:
+            return False
+        return await asyncio.to_thread(self.has, resource_id, group_id=group_id)
+
+    async def apeek(self, resource_id: str) -> Union[str, bytes]:
+        """异步取回登记原始值，兼容独立子进程跨进程 RM 代理。"""
         return self.peek(resource_id)
 
     async def get(self, resource_id: str, *, group_id: str = "") -> bytes:

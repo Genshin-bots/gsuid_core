@@ -1,3 +1,6 @@
 __pycache__
 .venv/
 venv/
+.pdm-build/
+*.egg-info/
+.git/

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from typing import List, Literal, Optional
 
 from fastapi import Depends
-from pydantic import BaseModel
+from pydantic import Field, BaseModel
 
 from gsuid_core.bot import _Bot
 from gsuid_core.webconsole.app_app import app
@@ -259,3 +260,84 @@ async def evalInboxTurn(
         return out
     finally:
         reset_turn(tok)
+
+
+class EvalRuntimeSwitchRequest(BaseModel):
+    plugin_name: str
+    runtime_mode: Literal["in_process", "isolated"]
+    max_memory_mb: int = Field(default=0, ge=0, le=65536)
+    auto_restart: bool = True
+    concurrency: int = Field(default=16, ge=1, le=256)
+
+
+class EvalRuntimeRestartRequest(BaseModel):
+    plugin_name: str
+
+
+@app.get("/api/eval/runtime/plugins", include_in_schema=LOCAL_TEST_MODE, summary="评测插件隔离状态总览", tags=CHAT)
+async def evalRuntimePlugins(
+    _gate: Optional[None] = Depends(require_local_test),
+) -> dict[str, object]:
+    """仅 LOCAL_TEST_MODE 挂载：返回宿主 PID、全部插件隔离预检与 AI 工具归属（零提前唤醒 Supervisor）。"""
+    from gsuid_core.sv import SL
+    from gsuid_core.ai_core.gate import is_ai_enabled, is_module_loaded
+    from gsuid_core.runtime_bridge.state import aget_plugin_runtime_info_lazy
+
+    plugins_out: dict[str, object] = {}
+    for pname, pobj in SL.plugins.items():
+        svs = SL.detail_lst[pobj] if pobj in SL.detail_lst else []
+        trig_cnt = sum(sum(len(td) for td in sv.TL.values()) for sv in svs)
+        plugins_out[pname] = {
+            "enabled": pobj.enabled,
+            "sv_count": len(svs),
+            "trigger_count": trig_cnt,
+            "runtime": await aget_plugin_runtime_info_lazy(pname),
+        }
+
+    ai_tools_by_plugin: dict[str, list[str]] = {}
+    if is_ai_enabled() and is_module_loaded("gsuid_core.ai_core.register"):
+        from gsuid_core.ai_core.register import get_all_tools
+
+        for tb in get_all_tools().values():
+            if tb.plugin not in ai_tools_by_plugin:
+                ai_tools_by_plugin[tb.plugin] = []
+            ai_tools_by_plugin[tb.plugin].append(tb.name)
+
+    return {
+        "status": 0,
+        "data": {
+            "host_pid": os.getpid(),
+            "plugins": plugins_out,
+            "ai_tools_by_plugin": ai_tools_by_plugin,
+        },
+    }
+
+
+@app.post("/api/eval/runtime/switch", include_in_schema=LOCAL_TEST_MODE, summary="评测插件在线切换模式", tags=CHAT)
+async def evalRuntimeSwitch(
+    req: EvalRuntimeSwitchRequest,
+    _gate: Optional[None] = Depends(require_local_test),
+) -> dict[str, object]:
+    """仅 LOCAL_TEST_MODE 挂载：复用生产切换逻辑（含 AST 预检阻断）。"""
+    from gsuid_core.webconsole.plugins_api import RuntimeModeSwitchBody, execute_plugin_runtime_mode_switch
+
+    return await execute_plugin_runtime_mode_switch(
+        req.plugin_name,
+        RuntimeModeSwitchBody(
+            runtime_mode=req.runtime_mode,
+            max_memory_mb=req.max_memory_mb,
+            auto_restart=req.auto_restart,
+            concurrency=req.concurrency,
+        ),
+    )
+
+
+@app.post("/api/eval/runtime/restart", include_in_schema=LOCAL_TEST_MODE, summary="评测重启插件独立子进程", tags=CHAT)
+async def evalRuntimeRestart(
+    req: EvalRuntimeRestartRequest,
+    _gate: Optional[None] = Depends(require_local_test),
+) -> dict[str, object]:
+    """仅 LOCAL_TEST_MODE 挂载：复用生产重启逻辑。"""
+    from gsuid_core.webconsole.plugins_api import execute_plugin_worker_restart
+
+    return await execute_plugin_worker_restart(req.plugin_name)

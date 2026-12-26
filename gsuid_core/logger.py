@@ -1,3 +1,4 @@
+import os
 import re
 import sys
 import json
@@ -1389,8 +1390,9 @@ def setup_logging():
         stdout_handler.setFormatter(structlog.stdlib.ProcessorFormatter(processors=console_processors))
         root_logger.addHandler(stdout_handler)
 
-    # c. 配置文件 handler (每日轮转)
-    if "file" in logger_list:
+    # c. 配置文件 handler (每日轮转；独立插件子进程跳过打开本地文件句柄防 Windows 轮转锁)
+    _is_worker_proc = "GSCORE_WORKER_PLUGIN_NAME" in os.environ and bool(os.environ["GSCORE_WORKER_PLUGIN_NAME"])
+    if "file" in logger_list and not _is_worker_proc:
         file_handler = DailyNamedFileHandler(
             log_dir=LOG_PATH,
             backupCount=0,
@@ -1446,6 +1448,19 @@ def setup_logging():
 
 setup_logging()
 logger: TraceCapableLogger = structlog.get_logger("GsCore")
+
+
+def disable_file_handlers_for_worker() -> None:
+    """独立插件子进程兜底清理本地文件日志句柄（正常启动已由环境变量在 setup_logging 阶段跳过）。"""
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        if isinstance(handler, logging.FileHandler):
+            root.removeHandler(handler)
+            try:
+                handler.close()
+            except OSError as exc:
+                sys.stderr.write(f"[WorkerLog] close file handler failed: {exc}\n")
+
 
 # 初始化追踪收集器（在 setup_logging 和 logger 就绪后）
 trace_collector = _init_trace_collector()

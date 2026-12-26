@@ -88,6 +88,7 @@ LOG_MODULE_EMOJI: Dict[str, str] = {
     "trace": "📝",
     "logger": "📝",
     "firewall": "🛡️",
+    "runtime": "🧱",
     "output": "🛡️",
     "send": "📤",
     "message": "💬",

@@ -141,6 +141,10 @@ plugins_sample = {
     "force_prefix": [],
     "disable_force_prefix": False,
     "allow_empty_prefix": False,
+    "runtime_mode": "in_process",
+    "worker_max_memory_mb": 0,
+    "worker_auto_restart": True,
+    "worker_concurrency": 16,
     "sv": {},
 }
 

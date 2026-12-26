@@ -125,6 +125,25 @@ async def get_scheduler_jobs(
     （旧契约不变），此时 `data` 就是完整列表。
     """
     jobs = await asyncio.to_thread(collect_scheduler_jobs)
+    from gsuid_core.ai_core.gate import is_module_loaded
+
+    if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+        remote_jobs = await get_plugin_supervisor().collect_remote_scheduler_jobs()
+        for rj in remote_jobs:
+            ns_id = f"worker:{rj.plugin_name}:{rj.id}" if rj.plugin_name else rj.id
+            jobs.append(
+                {
+                    "id": ns_id,
+                    "name": f"[{rj.plugin_name}] {rj.name}" if rj.plugin_name else rj.name,
+                    "description": rj.description,
+                    "next_run_time": rj.next_run_time,
+                    "trigger": rj.trigger,
+                    "trigger_description": rj.trigger_description,
+                    "paused": rj.paused,
+                }
+            )
 
     keyword = (search or "").strip().lower()
     matched = [
@@ -158,6 +177,27 @@ async def get_scheduler_jobs(
     }
 
 
+async def _apply_action_local_or_remote(job_id: str, action: SchedulerAction) -> SchedulerActionResult:
+    from gsuid_core.ai_core.gate import is_module_loaded
+
+    if job_id.startswith("worker:"):
+        parts = job_id.split(":", 2)
+        if len(parts) == 3 and is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+            from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+            return await get_plugin_supervisor().apply_remote_scheduler_action(parts[2], action, plugin_name=parts[1])
+        return "missing"
+
+    result = await asyncio.to_thread(apply_scheduler_action, job_id, action)
+    if result == "ok":
+        return "ok"
+    if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+        return await get_plugin_supervisor().apply_remote_scheduler_action(job_id, action)
+    return "missing"
+
+
 @app.post("/api/scheduler/jobs/{job_id}/run", summary="手动触发任务", tags=SCHEDULER)
 async def run_scheduler_job(
     request: Request,
@@ -165,7 +205,7 @@ async def run_scheduler_job(
     _user: SessionRecord = Depends(require_admin),
 ) -> SchedulerActionResponse:
     """立即执行指定任务，忽略其调度周期。"""
-    result = await asyncio.to_thread(apply_scheduler_action, job_id, "run")
+    result = await _apply_action_local_or_remote(job_id, "run")
     if result == "ok":
         return {"status": 0, "msg": "任务已触发"}
     return {"status": 1, "msg": "任务不存在"}
@@ -178,7 +218,7 @@ async def delete_scheduler_job(
     _user: SessionRecord = Depends(require_admin),
 ) -> SchedulerActionResponse:
     """删除计划任务。"""
-    result = await asyncio.to_thread(apply_scheduler_action, job_id, "delete")
+    result = await _apply_action_local_or_remote(job_id, "delete")
     if result == "ok":
         return {"status": 0, "msg": "任务已删除"}
     return {"status": 1, "msg": "任务不存在"}
@@ -191,7 +231,7 @@ async def pause_scheduler_job(
     _user: SessionRecord = Depends(require_admin),
 ) -> SchedulerActionResponse:
     """暂停计划任务。"""
-    result = await asyncio.to_thread(apply_scheduler_action, job_id, "pause")
+    result = await _apply_action_local_or_remote(job_id, "pause")
     if result == "ok":
         return {"status": 0, "msg": "任务已暂停"}
     return {"status": 1, "msg": "任务不存在"}
@@ -204,7 +244,7 @@ async def resume_scheduler_job(
     _user: SessionRecord = Depends(require_admin),
 ) -> SchedulerActionResponse:
     """恢复已暂停的计划任务。"""
-    result = await asyncio.to_thread(apply_scheduler_action, job_id, "resume")
+    result = await _apply_action_local_or_remote(job_id, "resume")
     if result == "ok":
         return {"status": 0, "msg": "任务已启动"}
     return {"status": 1, "msg": "任务不存在"}

@@ -48,7 +48,9 @@ def plugin_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pa
     sys.modules.update(saved)
 
 
-def test_relative_import_across_nested_packages(plugin_roots: Path) -> None:
+def test_plugin_package_finder_nested_and_normal_lookup(
+    plugin_roots: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # 内层没有 __init__.py：from ..shared 需要未注册的内层包
     demo_outer = plugin_roots / "Demo"
     demo_inner = demo_outer / "Demo"
@@ -60,6 +62,10 @@ def test_relative_import_across_nested_packages(plugin_roots: Path) -> None:
     feature = _exec_module("plugins.Demo.Demo.feature", demo_inner / "feature" / "__init__.py")
     assert feature.VALUE == 42
     assert getattr(sys.modules["plugins.Demo"], "__path__") == [str(demo_outer)]
+
+    # 清理上一场景在 sys.modules 中注册的 plugins.* 中间包，保持各子场景独立
+    for name in [n for n in sys.modules if n == "plugins" or n.startswith("plugins.")]:
+        sys.modules.pop(name, None)
 
     # 跨到外层包与同目录 .py 兄弟模块
     waifu_outer = plugin_roots / "Waifu"
@@ -74,15 +80,14 @@ def test_relative_import_across_nested_packages(plugin_roots: Path) -> None:
     assert sys.modules["plugins.Waifu"].MARK == "outer"
     assert sys.modules["plugins.Waifu.Waifu.constants"].BASE == "https://example.com"
 
-
-def test_resolver_keeps_normal_lookup(plugin_roots: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write(plugin_roots / "Real" / "__init__.py")
     assert importlib.util.find_spec("plugins.Missing") is None
     real_spec = importlib.util.find_spec("plugins.Real")
     assert real_spec is not None and real_spec.origin == str(plugin_roots / "Real" / "__init__.py")
 
     # sys.path 上已有的同名包优先，兜底不遮蔽正常解析
-    sys.modules.pop("plugins", None)
+    for name in [n for n in sys.modules if n == "plugins" or n.startswith("plugins.")]:
+        sys.modules.pop(name, None)
     external = tmp_path / "external"
     _write(external / "plugins" / "__init__.py")
     _write(external / "plugins" / "Only.py", "VALUE = 1\n")

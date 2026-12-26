@@ -227,6 +227,16 @@ def register_plugin_skill_directory(path: Path, plugin: str) -> dict:
     }
 
 
+def unregister_plugin_skill_directories(plugin: str) -> int:
+    """摘除指定插件登记的运行时技能目录并重建 skills 字典。"""
+    before = len(plugin_skill_dirs)
+    plugin_skill_dirs[:] = [(p, owner) for p, owner in plugin_skill_dirs if owner != plugin]
+    removed = before - len(plugin_skill_dirs)
+    if removed > 0:
+        _rebuild_skills()
+    return removed
+
+
 def delete_skill(skill_name: str) -> dict:
     """
     删除指定的技能（删除整个文件夹）

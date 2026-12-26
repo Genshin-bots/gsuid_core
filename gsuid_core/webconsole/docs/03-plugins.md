@@ -368,3 +368,26 @@ POST /api/plugins/recent
     }
 }
 ```
+
+---
+
+## 3.14 运行模式切换与独立进程重启（管理员）
+```
+POST /api/plugins/{plugin_name}/runtime-mode
+POST /api/plugins/{plugin_name}/worker/restart
+```
+
+仅管理员可调用（`require_admin`）。
+
+- `POST /api/plugins/{plugin_name}/runtime-mode`：在线在 `in_process`（主进程）与 `isolated`（独立子进程）间切换插件运行模式。切入 `isolated` 前，后端执行静态 AST 与跨插件依赖预检；不兼容插件、核心/内置插件、已禁用插件或在 `--force-in-process` 回退模式下均会被拦截并返回 `data.blocked = true` 及诊断原因。
+- `POST /api/plugins/{plugin_name}/worker/restart`：重启当前处于 `isolated` 模式的插件子进程；重启窗口内触发器自动排队等待（6 秒），不漏入 AI。
+
+**`runtime-mode` 请求体**：
+```json
+{
+    "runtime_mode": "isolated",
+    "max_memory_mb": 0,
+    "auto_restart": true,
+    "concurrency": 16
+}
+```
