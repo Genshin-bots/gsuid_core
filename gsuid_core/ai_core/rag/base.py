@@ -6,6 +6,7 @@ import time
 import uuid
 import asyncio
 import hashlib
+import weakref
 import zipfile
 import tempfile
 import threading
@@ -380,6 +381,39 @@ async def ensure_embedding_dimension() -> int:
     return dim
 
 
+_pre_download_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _get_pre_download_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    if loop not in _pre_download_locks:
+        _pre_download_locks[loop] = asyncio.Lock()
+    return _pre_download_locks[loop]
+
+
+def _resolve_resource_hub_bundle(model_name: str) -> tuple[str, Path]:
+    """按当前选中的本地模型解析资源站 ai_core/ 下对应的 (zip_name, target_dir)。"""
+    from gsuid_core.ai_core.rag.embedding.local import resolve_fastembed_model_spec
+
+    normalized = model_name.strip().lower()
+    if "bge-small-zh-v1.5" in normalized:
+        return ("models_cache", MODELS_CACHE)
+    spec = resolve_fastembed_model_spec(model_name)
+    dirname = _hf_cache_dirname(spec.hf_repo)
+    return (dirname, MODELS_CACHE / dirname)
+
+
+def _safe_extract_zip(zip_path: str, dest_dir: Path) -> None:
+    """校验 zip 成员路径不越界后再解压到目标目录。"""
+    dest_root = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            member_path = (dest_root / info.filename).resolve()
+            if member_path != dest_root and dest_root not in member_path.parents:
+                raise ValueError(f"unsafe zip member path: {info.filename}")
+        zf.extractall(dest_root)
+
+
 def _format_size(size_bytes: int) -> str:
     """将字节数格式化为人类可读的大小"""
     if size_bytes < 1024:
@@ -472,12 +506,11 @@ async def _download_and_extract_zip(base_url: str, tag: str, zip_name: str, targ
                     )
                 )
 
-        # 解压到父目录，因为zip内部已包含同名文件夹（如 models_cache/models_cache）
+        # 解压到父目录，因为zip内部已包含同名文件夹（如 models_cache 或 models--...）
         parent_dir = target_dir.parent
         parent_dir.mkdir(parents=True, exist_ok=True)
 
-        with zipfile.ZipFile(tmp_path, "r") as zf:
-            zf.extractall(parent_dir)
+        await asyncio.to_thread(_safe_extract_zip, tmp_path, parent_dir)
 
         logger.success(
             t(
@@ -501,12 +534,8 @@ async def _download_and_extract_zip(base_url: str, tag: str, zip_name: str, targ
                 pass
 
 
-async def _try_download_from_resource_lib() -> bool:
-    """尝试从资源库下载模型缓存zip包
-
-    Returns:
-        True 表示成功，False 表示失败
-    """
+async def _try_download_from_resource_lib(zip_name: str, target_dir: Path) -> bool:
+    """尝试从资源库下载指定模型缓存zip包。"""
     from gsuid_core.utils.download_resource.download_core import check_speed
 
     try:
@@ -518,12 +547,7 @@ async def _try_download_from_resource_lib() -> bool:
         logger.warning(t("log.rag.resource_hub_speed_test", e=e))
         return False
 
-    # 下载 models_cache.zip
-    models_ok = await _download_and_extract_zip(base_url, tag, "models_cache", MODELS_CACHE)
-    if not models_ok:
-        return False
-
-    return True
+    return await _download_and_extract_zip(base_url, tag, zip_name, target_dir)
 
 
 def _get_dir_size(path: Path) -> int:
@@ -629,54 +653,62 @@ def _prefetch_local_embedding_model(model_name: str) -> None:
     )
 
 
-async def pre_download_models():
+async def pre_download_models() -> None:
     """提前下载本地嵌入与 Reranker 模型到缓存目录（BM25 稀疏检索已纯 Python 化，无需下载）。"""
     if not is_enable_ai():
         return
 
-    # 检查模型缓存是否已存在
+    embed_provider = str(ai_config.get_config("embedding_provider").data or "local").strip().lower()
+    if embed_provider != "local":
+        return
+
+    # 快速路径：缓存已完整直接跳过，避免无谓抢锁。
     if _is_models_cache_valid():
         return
 
-    model_name = str(local_embedding_config.get_config("embedding_model_name").data)
-    # 资源包只有默认中文 bge；其它模型必须走 HF / fastembed。
-    if "bge-small-zh-v1.5" in model_name:
+    # 串行化并发预下载：init_all 与插件 on_core_start 同步可能同时进入。
+    async with _get_pre_download_lock():
+        if _is_models_cache_valid():
+            return
+
+        model_name = str(local_embedding_config.get_config("embedding_model_name").data)
+        zip_name, target_dir = _resolve_resource_hub_bundle(model_name)
         logger.info(t("log.rag.preferring_download_cache_resource"))
-        resource_ok = await _try_download_from_resource_lib()
-        if resource_ok:
+        resource_ok = await _try_download_from_resource_lib(zip_name, target_dir)
+        if resource_ok and _is_models_cache_valid():
             logger.success(t("log.rag.resource_hub_cache_download"))
             return
 
-    logger.info(t("log.rag.resource_hub_download_falling"))
+        logger.info(t("log.rag.resource_hub_download_falling"))
 
-    os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "60"
-    try:
-        # 下载Embedding模型。已设置的 HF_ENDPOINT 由 huggingface_hub 自己读取。
-        from gsuid_core.ai_core.rag.embedding.local import resolve_fastembed_model_spec
+        os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "60"
+        try:
+            # 下载Embedding模型。已设置的 HF_ENDPOINT 由 huggingface_hub 自己读取。
+            from gsuid_core.ai_core.rag.embedding.local import resolve_fastembed_model_spec
 
-        embed_repo = resolve_fastembed_model_spec(model_name).hf_repo
-        logger.info(t("log.rag.pre_downloading_embedding_hf", EMBEDDING_HF_REPO=embed_repo))
-        await asyncio.to_thread(_prefetch_local_embedding_model, model_name)
-        logger.info(t("log.rag.embedding_pre_download"))
+            embed_repo = resolve_fastembed_model_spec(model_name).hf_repo
+            logger.info(t("log.rag.pre_downloading_embedding_hf", EMBEDDING_HF_REPO=embed_repo))
+            await asyncio.to_thread(_prefetch_local_embedding_model, model_name)
+            logger.info(t("log.rag.embedding_pre_download"))
 
-        # 下载Reranker模型（仅本地 rerank 模式需要预下载，按 fastembed 真实 HF 仓库解析）
-        rerank_provider = ai_config.get_config("rerank_provider").data
-        if is_enable_rerank() and rerank_provider == "local":
-            from huggingface_hub import snapshot_download
+            # 下载Reranker模型（仅本地 rerank 模式需要预下载，按 fastembed 真实 HF 仓库解析）
+            rerank_provider = ai_config.get_config("rerank_provider").data
+            if is_enable_rerank() and rerank_provider == "local":
+                from huggingface_hub import snapshot_download
 
-            from gsuid_core.ai_core.rag.embedding_migration import resolve_rerank_model_hf_repo
+                from gsuid_core.ai_core.rag.embedding_migration import resolve_rerank_model_hf_repo
 
-            rerank_model = str(rerank_model_config.get_config("rerank_model_name").data or RERANKER_HF_REPO).strip()
-            rerank_repo = resolve_rerank_model_hf_repo(rerank_model)
-            logger.info(t("log.rag.pre_downloading_reranker_hf", RERANKER_HF_REPO=rerank_repo))
-            await asyncio.to_thread(
-                snapshot_download,
-                repo_id=rerank_repo,
-                cache_dir=str(RERANK_MODELS_CACHE),
-            )
-            logger.info(t("log.rag.reranker_pre_download"))
-    except Exception as e:
-        logger.warning(t("log.rag.pre_download_attempt_load", e=e))
+                rerank_model = str(rerank_model_config.get_config("rerank_model_name").data or RERANKER_HF_REPO).strip()
+                rerank_repo = resolve_rerank_model_hf_repo(rerank_model)
+                logger.info(t("log.rag.pre_downloading_reranker_hf", RERANKER_HF_REPO=rerank_repo))
+                await asyncio.to_thread(
+                    snapshot_download,
+                    repo_id=rerank_repo,
+                    cache_dir=str(RERANK_MODELS_CACHE),
+                )
+                logger.info(t("log.rag.reranker_pre_download"))
+        except Exception as e:
+            logger.warning(t("log.rag.pre_download_attempt_load", e=e))
 
 
 class _EmbeddingModelWrapper:

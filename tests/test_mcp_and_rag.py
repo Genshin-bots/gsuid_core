@@ -1040,6 +1040,113 @@ def test_static_safetensors_cache_and_local_provider(tmp_path: Path, monkeypatch
         del_unknown = asyncio.run(emb_mig.delete_qdrant_collection_manual("legacy_custom"))
         assert del_unknown["removed_collections"] == ["legacy_custom"] and "legacy_custom" not in iq.cols
 
+    # 资源站分模型包路由、防 Zip Slip 解压、并发预下载串行化与插件同步竞态防线
+    import zipfile
+
+    import gsuid_core.ai_core.rag.knowledge as rag_knowledge
+    from gsuid_core.ai_core.configs.ai_config import ai_config
+
+    dl_cache = tmp_path / "dl_models_cache"
+    blink_dir_name = "models--minishlab--blink-multilingual-64M-int8"
+    good_zip = tmp_path / f"{blink_dir_name}.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr(f"{blink_dir_name}/model.safetensors", b"weights")
+        zf.writestr(f"{blink_dir_name}/tokenizer.json", b"{}")
+        zf.writestr(f"{blink_dir_name}/config.json", b'{"max_length": 8192}')
+
+    bad_zip = tmp_path / "slip.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("../escape.txt", b"x")
+    with pytest.raises(ValueError, match="unsafe zip member"):
+        rag_base._safe_extract_zip(str(bad_zip), dl_cache)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(rag_base, "MODELS_CACHE", dl_cache)
+        mp.setattr(ai_config.get_config("enable"), "data", True)
+        mp.setattr(ai_config.get_config("embedding_provider"), "data", "local")
+        mp.setattr(ai_config.get_config("enable_rerank"), "data", False)
+        mp.setattr(
+            local_embedding_config.get_config("embedding_model_name"),
+            "data",
+            "minishlab/blink-multilingual-64M-int8",
+        )
+        assert rag_base._resolve_resource_hub_bundle("BAAI/bge-small-zh-v1.5") == ("models_cache", dl_cache)
+        assert rag_base._resolve_resource_hub_bundle("minishlab/blink-multilingual-64M-int8") == (
+            blink_dir_name,
+            dl_cache / blink_dir_name,
+        )
+        assert rag_base._resolve_resource_hub_bundle("minishlab/potion-multilingual-128M") == (
+            "models--minishlab--potion-multilingual-128M",
+            dl_cache / "models--minishlab--potion-multilingual-128M",
+        )
+
+        dl_calls: list[tuple[str, Path]] = []
+        hf_calls: list[str] = []
+        order: list[str] = []
+
+        async def _fake_resource_dl(zip_name: str, target_dir: Path) -> bool:
+            dl_calls.append((zip_name, target_dir))
+            await asyncio.sleep(0.02)
+            target_dir.parent.mkdir(parents=True, exist_ok=True)
+            rag_base._safe_extract_zip(str(good_zip), target_dir.parent)
+            order.append("downloaded")
+            return True
+
+        def _fake_hf_prefetch(name: str) -> None:
+            hf_calls.append(name)
+
+        def _fake_init_embed() -> None:
+            assert rag_base._is_models_cache_valid() is True
+            order.append("init_embedding")
+
+        async def _noop_async() -> None:
+            return None
+
+        mp.setattr(rag_base, "_try_download_from_resource_lib", _fake_resource_dl)
+        mp.setattr(rag_base, "_prefetch_local_embedding_model", _fake_hf_prefetch)
+        mp.setattr(rag_base, "init_embedding_model", _fake_init_embed)
+        mp.setattr(rag_base, "ensure_embedding_dimension", _noop_async)
+        mp.setattr(rag_knowledge, "init_knowledge_collection", _noop_async)
+        mp.setattr(rag_base, "client", None)
+        mp.setattr(rag_base, "embedding_model", None)
+
+        # 非 local provider 不触发本地模型按需拉取
+        mp.setattr(ai_config.get_config("embedding_provider"), "data", "openai")
+        asyncio.run(rag_base.pre_download_models())
+        assert dl_calls == [] and hf_calls == []
+
+        # 切回 local 后按当前选中模型拉取，并与并发知识同步串行化
+        mp.setattr(ai_config.get_config("embedding_provider"), "data", "local")
+
+        async def _race() -> None:
+            await asyncio.gather(
+                rag_base.pre_download_models(),
+                rag_knowledge._ensure_knowledge_client(),
+            )
+
+        asyncio.run(_race())
+        assert dl_calls == [(blink_dir_name, dl_cache / blink_dir_name)]
+        assert hf_calls == []
+        assert order == ["downloaded", "init_embedding"]
+
+        # 资源站无对应模型包时平滑回退到 HuggingFace
+        async def _miss_resource_dl(zip_name: str, target_dir: Path) -> bool:
+            dl_calls.append((zip_name, target_dir))
+            return False
+
+        mp.setattr(rag_base, "_try_download_from_resource_lib", _miss_resource_dl)
+        mp.setattr(
+            local_embedding_config.get_config("embedding_model_name"),
+            "data",
+            "minishlab/potion-multilingual-128M",
+        )
+        asyncio.run(rag_base.pre_download_models())
+        assert dl_calls[-1] == (
+            "models--minishlab--potion-multilingual-128M",
+            dl_cache / "models--minishlab--potion-multilingual-128M",
+        )
+        assert hf_calls == ["minishlab/potion-multilingual-128M"]
+
 
 def test_qdrant_circuit_breaker_and_search_tools_bm25_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """HttpQdrant 传输异常归一与熔断、search_tools 断连降级 BM25、知识分页边界。"""

@@ -1247,10 +1247,15 @@ class _StoredSlice(NamedTuple):
 async def _ensure_knowledge_client() -> None:
     """集合初始化必须在同步锁外完成，锁顺序与 init_all 一致：先集合锁，再同步锁。"""
     import gsuid_core.ai_core.rag.base as rag_base
-    from gsuid_core.ai_core.rag.base import init_embedding_model, ensure_embedding_dimension
+    from gsuid_core.ai_core.rag.base import (
+        pre_download_models,
+        init_embedding_model,
+        ensure_embedding_dimension,
+    )
 
     if rag_base.client is None or rag_base.embedding_model is None:
         logger.info(i18n_t("log.rag.kb_init_sync_ai_enabled_rag"))
+        await pre_download_models()
         await asyncio.to_thread(init_embedding_model)
         await ensure_embedding_dimension()
     # client 已有时集合可能仍在 force_recreate，须等集合锁再 scroll。
