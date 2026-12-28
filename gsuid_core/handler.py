@@ -297,7 +297,6 @@ async def handle_meta_event(ws: _Bot, msg: MessageReceive) -> None:
         return
     if show_receive:
         logger.info(t("log.handler.meta_received"), event_payload=event)
-    _record_meta_history(event)
 
     # 2. 权限
     event.user_pm = user_pm = await get_user_pml(event)
@@ -306,6 +305,7 @@ async def handle_meta_event(ws: _Bot, msg: MessageReceive) -> None:
     black_list: List[str] = sp_config.get_config("BlackList").data
     if event.group_id in black_list or event.user_id in black_list:
         return
+    _record_meta_history(event)
 
     # 4. 鉴权级联 + 仅匹配 meta 触发器
     matched: Dict[Trigger, int] = {}

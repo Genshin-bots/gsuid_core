@@ -365,15 +365,15 @@ class HistoryManager:
             # 更新 Token 计数
             previous = self._session_tokens[storage_event] if storage_event in self._session_tokens else 0
             self._session_tokens[storage_event] = previous + new_tokens
-            self._retain_rolling(storage_event)
+            evicted_dialogue = self._retain_rolling(storage_event)
 
-            # 更新 session 元数据
+            # 更新 session 元数据（system 展示条不刷新 last_access，避免阻止 AI 会话空闲回收）
             now = time.time()
             if storage_event not in self._session_metadata:
                 self._session_metadata[storage_event] = {
                     "created_at": now,
                     "last_access": now,
-                    "history_length": len(history),
+                    "history_length": 1 if allocate_seq else 0,
                     "user_id": event.user_id,  # 保留原始 user_id
                     "group_id": event.group_id,
                     "bot_id": event.bot_id,
@@ -381,9 +381,13 @@ class HistoryManager:
                     "WS_BOT_ID": event.WS_BOT_ID,
                     "user_type": event.user_type,
                 }
-            else:
+            elif allocate_seq:
                 self._session_metadata[storage_event]["last_access"] = now
-                self._session_metadata[storage_event]["history_length"] = len(history)
+                prev_len = int(self._session_metadata[storage_event]["history_length"])
+                self._session_metadata[storage_event]["history_length"] = max(0, prev_len - evicted_dialogue + 1)
+            elif evicted_dialogue:
+                prev_len = int(self._session_metadata[storage_event]["history_length"])
+                self._session_metadata[storage_event]["history_length"] = max(0, prev_len - evicted_dialogue)
 
         # 控制台会话页靠这条实时推送增量，不用轮询
         try:
@@ -413,20 +417,23 @@ class HistoryManager:
 
         return record
 
-    def _retain_rolling(self, storage_event: "Event") -> None:
-        """只留最近 12 小时。队头早于窗口的丢掉，跨过零点的仍留着。"""
+    def _retain_rolling(self, storage_event: "Event") -> int:
+        """只留最近 12 小时。队头早于窗口的丢掉，返回被淘汰的非 system 消息条数。"""
         if storage_event not in self._histories:
-            return
+            return 0
         history = self._histories[storage_event]
         if not history:
-            return
+            return 0
         cutoff = history[-1].timestamp - self.RETAIN_SECONDS
         current = self._session_tokens[storage_event] if storage_event in self._session_tokens else 0
+        evicted_dialogue = 0
         while history and history[0].timestamp < cutoff:
             oldest = history.popleft()
             if oldest.role != "system":
                 current -= _estimate_tokens(oldest.content)
+                evicted_dialogue += 1
         self._session_tokens[storage_event] = current if current > 0 else 0
+        return evicted_dialogue
 
     def get_history(
         self,
@@ -559,12 +566,16 @@ class HistoryManager:
         picked.sort(key=lambda item: item[1], reverse=True)
         return picked[: max(1, limit)]
 
-    def get_history_count(self, event: "Event") -> int:
-        """获取指定session的历史消息数量"""
+    def get_history_count(self, event: "Event", *, include_system: bool = False) -> int:
+        """获取指定session的历史消息数量（默认不含 system 展示条）。"""
         storage_event = self._get_storage_event(event)
         with self._lock:
-            history = self._histories.get(storage_event, deque())
-            return len(history)
+            history = self._histories[storage_event] if storage_event in self._histories else None
+            if not history:
+                return 0
+            if include_system:
+                return len(history)
+            return sum(1 for rec in history if rec.role != "system")
 
     def head_seq(self, event: "Event") -> int:
         """会话 A 轨当前已分配的最大 seq；无记录为 0。"""
@@ -633,7 +644,7 @@ class HistoryManager:
         clean_id = str(msg_id).strip()
         if not clean_id or clean_id.startswith("__send_error__:"):
             return
-        already_recorded = False
+        published_primary = False
         with self._lock:
             if record.metadata is not None:
                 existing_primary = (
@@ -644,9 +655,9 @@ class HistoryManager:
                 if "msg_id_list" not in record.metadata or not isinstance(record.metadata["msg_id_list"], list):
                     record.metadata["msg_id_list"] = []
                 m_list = record.metadata["msg_id_list"]
-                already_recorded = existing_primary == clean_id and clean_id in m_list
                 if not existing_primary:
                     record.metadata["msg_id"] = clean_id
+                    published_primary = True
                 if clean_id not in m_list:
                     m_list.append(clean_id)
             if record.link is not None and not record.link.msg_id:
@@ -654,7 +665,8 @@ class HistoryManager:
             stale_keys = [k for k, v in self._msg_id_cache.items() if k[1] == clean_id and v is None]
             for k in stale_keys:
                 del self._msg_id_cache[k]
-        if session_id and not already_recorded:
+        # 仅主 msg_id 首次落定时补推与回写缓存（前端/DB 只存单列 msg_id）
+        if session_id and published_primary:
             self._publish_msg_id(record, clean_id, session_id)
 
     def _publish_msg_id(self, record: MessageRecord, msg_id: str, session_id: str) -> None:
@@ -684,6 +696,7 @@ class HistoryManager:
         storage_event = self._get_storage_event(event)
         target: Optional[MessageRecord] = None
         already_recalled = False
+        publish_mid = clean_id
         with self._lock:
             history = self._histories[storage_event] if storage_event in self._histories else None
             if history:
@@ -700,10 +713,14 @@ class HistoryManager:
                         if isinstance(record.metadata, dict):
                             already_recalled = "recalled" in record.metadata and bool(record.metadata["recalled"])
                             record.metadata["recalled"] = True
+                            # 多气泡撤回非首帧时按主 msg_id 推送与落库，避免重载丢失撤回态
+                            raw_primary = record.metadata["msg_id"] if "msg_id" in record.metadata else None
+                            if raw_primary is not None and str(raw_primary).strip():
+                                publish_mid = str(raw_primary).strip()
                         target = record
                         break
         if session_id and not already_recalled:
-            self._publish_recalled(target, clean_id, session_id)
+            self._publish_recalled(target, publish_mid, session_id)
         return target is not None
 
     def _publish_recalled(
@@ -1069,7 +1086,9 @@ class HistoryManager:
             target_history.clear()
             target_history.extend(merged_records)
             self._session_tokens.pop(source_key, None)
-            self._session_tokens[target_key] = sum(_estimate_tokens(rec.content) for rec in target_history)
+            self._session_tokens[target_key] = sum(
+                _estimate_tokens(rec.content) for rec in target_history if rec.role != "system"
+            )
             self._session_seq.pop(source_key, None)
             self._session_seq[target_key] = max(
                 (rec.link.seq for rec in target_history if rec.link is not None),
@@ -1090,7 +1109,7 @@ class HistoryManager:
                     source_metadata.get("last_access", 0),
                     now,
                 ),
-                "history_length": len(target_history),
+                "history_length": sum(1 for rec in target_history if rec.role != "system"),
                 "user_id": target_event.user_id,
                 "group_id": target_event.group_id,
                 "bot_id": target_event.bot_id,

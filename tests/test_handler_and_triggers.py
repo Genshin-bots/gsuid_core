@@ -1696,6 +1696,25 @@ def test_group_multi_speaker_coalesce_dedup_and_handle_event(
             )
             assert len(hm_e2e.get_history(e2e_base, include_system=True)) == count_before
 
+            # 全局黑名单用户的 meta 事件不得写入控制台历史
+            from gsuid_core.utils.plugins_config.models import GsListStrConfig
+            from gsuid_core.utils.plugins_config.gs_config import sp_config
+
+            bl_cfg = sp_config.get_config("BlackList")
+            assert isinstance(bl_cfg, GsListStrConfig)
+            old_bl = list(bl_cfg.data)
+            bl_cfg.data = [*old_bl, "100000099"]
+            try:
+                await _e2e(
+                    "",
+                    [Message("meta-poke", {"user_id": "100000099", "group_id": "70019", "target_id": "900000001"})],
+                    "100000099",
+                    "测试黑名单用户",
+                )
+            finally:
+                bl_cfg.data = old_bl
+            assert len(hm_e2e.get_history(e2e_base, include_system=True)) == count_before
+
             # 群成员撤回消息：写提示条并把被撤回的原消息标为已撤回
             recall_target = hm_e2e.add_message(
                 e2e_base,

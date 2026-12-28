@@ -450,6 +450,9 @@ def test_event_link_seq_reply_and_at_self(monkeypatch: pytest.MonkeyPatch) -> No
     from gsuid_core.message_history.segments import segments_preview, chat_message_from_record
 
     head_before = mgr.head_seq(b_ev)
+    meta_before = mgr.get_all_sessions_info()[b_ev.session_id]
+    count_before = mgr.get_history_count(b_ev)
+    count_all_before = mgr.get_history_count(b_ev, include_system=True)
     meta_ev = {
         "event": "user_join_group",
         "data": {"user_id": "100000002"},
@@ -464,7 +467,13 @@ def test_event_link_seq_reply_and_at_self(monkeypatch: pytest.MonkeyPatch) -> No
         metadata={"meta_event": meta_ev},
         segments=[{"type": "meta", **meta_ev, "text": "测试用户B 加入了群聊"}],
     )
+    meta_after = mgr.get_all_sessions_info()[b_ev.session_id]
     assert sys_rec.link is None and mgr.head_seq(b_ev) == head_before
+    # system 展示条不刷新 last_access，也不计入默认消息数 / history_length
+    assert meta_after["last_access"] == meta_before["last_access"]
+    assert meta_after["history_length"] == meta_before["history_length"]
+    assert mgr.get_history_count(b_ev) == count_before
+    assert mgr.get_history_count(b_ev, include_system=True) == count_all_before + 1
     # get_history 默认过滤 system 展示记录（保护 AI / 巡检 / 记忆隐私），仅 include_system=True 透出
     assert all(r.role != "system" for r in mgr.get_history(b_ev))
     assert mgr.get_history(b_ev, include_system=True)[-1] is sys_rec
@@ -488,11 +497,21 @@ def test_event_link_seq_reply_and_at_self(monkeypatch: pytest.MonkeyPatch) -> No
     assert mgr.mark_recalled(b_ev, "not-exist") is False
 
     out_rec = mgr.add_message(b_ev, "assistant", "分段播报", user_name="AI", metadata={})
-    mgr.attach_msg_id(out_rec, "__send_error__:ignore")
-    assert "msg_id" not in out_rec.metadata
-    mgr.attach_msg_id(out_rec, "seg_a")
-    mgr.attach_msg_id(out_rec, "seg_b")
-    assert mgr.mark_recalled(b_ev, "seg_b") is True and out_rec.metadata["recalled"] is True
+    published_ids: list[str] = []
+    recalled_ids: list[str] = []
+    orig_pub_mid = mgr._publish_msg_id
+    orig_pub_rec = mgr._publish_recalled
+    monkeypatch.setattr(mgr, "_publish_msg_id", lambda _r, mid, _sid: published_ids.append(mid))
+    monkeypatch.setattr(mgr, "_publish_recalled", lambda _r, mid, _sid: recalled_ids.append(mid))
+    mgr.attach_msg_id(out_rec, "__send_error__:ignore", b_ev.session_id)
+    assert "msg_id" not in out_rec.metadata and published_ids == []
+    mgr.attach_msg_id(out_rec, "seg_a", b_ev.session_id)
+    mgr.attach_msg_id(out_rec, "seg_b", b_ev.session_id)
+    assert published_ids == ["seg_a"]
+    assert mgr.mark_recalled(b_ev, "seg_b", b_ev.session_id) is True and out_rec.metadata["recalled"] is True
+    assert recalled_ids == ["seg_a"]
+    monkeypatch.setattr(mgr, "_publish_msg_id", orig_pub_mid)
+    monkeypatch.setattr(mgr, "_publish_recalled", orig_pub_rec)
 
     row_recalled = CoreMessageCache(
         session_id="OneBot:OneBot:900000001:group:70001",
@@ -531,12 +550,12 @@ def test_event_link_seq_reply_and_at_self(monkeypatch: pytest.MonkeyPatch) -> No
                 s.add(row_a)
                 s.add(row_b)
                 await s.flush()
-                # 模拟 MySQL FLOAT 轻微漂移（+0.4s）：只应更新最新单行，不得同时覆写两行
+                # 模拟 MySQL FLOAT 轻微漂移（+0.4s）：按 FIFO 更新最早未补写单行
                 updated = await CoreMessageCache._apply_msg_id_patch(
-                    s, "s_batch", 1700000000.4, "assistant", "同文连发", "mid_latest"
+                    s, "s_batch", 1700000000.4, "assistant", "同文连发", "mid_first"
                 )
                 assert updated == 1
-                recalled_cnt = await CoreMessageCache._apply_recalled_patch(s, "s_batch", "mid_latest")
+                recalled_cnt = await CoreMessageCache._apply_recalled_patch(s, "s_batch", "mid_first")
                 assert recalled_cnt == 1
                 rows = list(
                     (
@@ -549,8 +568,8 @@ def test_event_link_seq_reply_and_at_self(monkeypatch: pytest.MonkeyPatch) -> No
                     .scalars()
                     .all()
                 )
-                assert [r.msg_id for r in rows] == ["", "mid_latest"]
-                assert [r.recalled for r in rows] == [False, True]
+                assert [r.msg_id for r in rows] == ["mid_first", ""]
+                assert [r.recalled for r in rows] == [True, False]
         finally:
             await eng.dispose()
 

@@ -84,7 +84,7 @@ class CoreMessageCache(SQLModel, table=True):
         content: str,
         msg_id: str,
     ) -> int:
-        """按 ±1s 容差定位单条最新未补写行再按主键更新，兼容 MySQL FLOAT 精度。"""
+        """按 ±1s 容差定位单条最早未补写行再按主键更新，兼容 FIFO 回执与 MySQL FLOAT 精度。"""
         find_stmt = (
             select(col(cls.id))
             .where(
@@ -95,7 +95,7 @@ class CoreMessageCache(SQLModel, table=True):
                 col(cls.content) == content,
                 col(cls.msg_id) == "",
             )
-            .order_by(col(cls.id).desc())
+            .order_by(col(cls.id).asc())
             .limit(1)
         )
         row_id = (await session.execute(find_stmt)).scalar()
