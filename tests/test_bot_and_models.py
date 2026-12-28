@@ -302,8 +302,8 @@ def test_send_chat_result_splitting_and_segments(monkeypatch: pytest.MonkeyPatch
 def test_mark_recalled_flags_history_and_payload() -> None:
     """撤回标记：内存记录打 recalled、payload 透出、出站 msg_id_list 也能命中。"""
     from gsuid_core.message_history import HistoryManager
-    from gsuid_core.message_history.segments import chat_message_from_record
     from gsuid_core.message_history.cache import CoreMessageCache, payload_from_record
+    from gsuid_core.message_history.segments import chat_message_from_record
 
     mgr = HistoryManager()
     ev = Event("OneBot", "900000001", "", "group", "70001", "100000002", {"nickname": "测试用户B"}, 6)
@@ -334,7 +334,10 @@ def test_mark_recalled_flags_history_and_payload() -> None:
         recalled=True,
     )
     assert row.to_chat_message()["recalled"] is True
-    assert CoreMessageCache(session_id="s", role="user", content="x", timestamp=1.0).to_chat_message().get("recalled") is None
+    assert (
+        CoreMessageCache(session_id="s", role="user", content="x", timestamp=1.0).to_chat_message().get("recalled")
+        is None
+    )
 
 
 def test_group_recall_meta_writes_history_and_marks_recalled() -> None:
