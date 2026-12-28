@@ -14,7 +14,7 @@
 | 高污染触发器 | P0 | 严查 `on_keyword`、`on_message`、`on_regex(r".*")`：无前缀或宽泛正则会截胡群聊普通对话、阻断 AI 与其他插件；`on_message` 绝不可无条件 `bot.send()` |
 | 敏感命令权限 `pm` | P0 | 全员批量操作（如「全部签到」）、清缓存、改全局配置、刷数据管理命令必须放在独立 `SV(..., pm=0/1/2)`，不得与普通用户 `pm=6` 共用同一个 SV |
 | 触发器选型与冲突 | P1 | 精确无参命令用 `on_fullmatch(..., block=True)`；可选参数用 `on_command`；必带参数用 `on_prefix`；同 SV 内注意长短命令与正则重叠 |
-| 元事件 `on_meta` | P1 | 仅订阅四种标准事件（`user_join_group` / `user_exit_group` / `group_ban` / `poke`）；可选字段用 `ev.get_meta(key)` 做 `None` 守卫；不依赖 `ev.sender` 昵称或 `ev.msg_id` 引用回复 |
+| 元事件 `on_meta` | P1 | 仅订阅五种标准事件（`user_join_group` / `user_exit_group` / `group_ban` / `group_recall` / `poke`）；可选字段用 `ev.get_meta(key)` 做 `None` 守卫；不依赖 `ev.sender` 昵称或 `ev.msg_id` 引用回复 |
 | 签名与 Bot 封装 | P0 | 触发器签名固定为 `async def fn(bot: Bot, ev: Event)`；禁止直接导入或构造 `_Bot` |
 
 ## 3.2 消息收发与跨平台兼容

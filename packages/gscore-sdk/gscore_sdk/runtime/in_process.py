@@ -187,25 +187,57 @@ class InProcessBackend:
             return None
         raise TypeError(f"Unsupported host bot object: {type(self._bot).__name__}")
 
-    async def unsend(self, invoke_id: str, ev: Event, msg_id: MessageIdLike) -> bool:
+    async def unsend(
+        self,
+        invoke_id: str,
+        ev: Event,
+        msg_id: MessageIdLike,
+        *,
+        wait_result: bool = False,
+    ) -> bool:
         del invoke_id, ev
         if msg_id is None:
             return False
         from gsuid_core.bot import Bot
 
         if isinstance(self._bot, Bot):
-            await self._bot.unsend(msg_id)
-            return True
+            res = await self._bot.unsend(msg_id, wait_result=wait_result)
+            return (res == "") if wait_result else True
         return False
 
-    async def ban(self, invoke_id: str, ev: Event, user_id: str, duration_s: int) -> bool:
+    async def ban(
+        self,
+        invoke_id: str,
+        ev: Event,
+        user_id: str,
+        duration_s: int,
+        *,
+        wait_result: bool = False,
+    ) -> bool:
         del invoke_id
         from gsuid_core.bot import Bot
 
         if isinstance(self._bot, Bot):
             gid = ev.group_id if ev.group_id is not None else ""
-            await self._bot.ban(user_id, gid, duration_s)
-            return True
+            res = await self._bot.ban(user_id, gid, duration_s, wait_result=wait_result)
+            return (res == "") if wait_result else True
+        return False
+
+    async def kick(
+        self,
+        invoke_id: str,
+        ev: Event,
+        user_id: str,
+        *,
+        wait_result: bool = False,
+    ) -> bool:
+        del invoke_id
+        from gsuid_core.bot import Bot
+
+        if isinstance(self._bot, Bot):
+            gid = ev.group_id if ev.group_id is not None else ""
+            res = await self._bot.kick(user_id, gid, wait_result=wait_result)
+            return (res == "") if wait_result else True
         return False
 
     def ai_return(self, text: str) -> None:

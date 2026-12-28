@@ -786,57 +786,81 @@ class WorkerBotProxy:
             command_start_text=command_start_text,
         )
 
+    async def _send_control_action(
+        self,
+        action: Literal["unsend", "ban", "kick"],
+        extra: Dict[str, object],
+        wait_result: bool,
+    ) -> Optional[str]:
+        if current_ai_mock_ctx() is not None:
+            return None
+        ws_bot_id = self.ev.WS_BOT_ID or self.ev.real_bot_id or self.ev.bot_id
+        resp = await self._runtime.channel.request(
+            BotSendReq(
+                invoke_id=self.invoke_id,
+                ws_bot_id=ws_bot_id,
+                event=event_to_wire(self.ev),
+                action=action,
+                extra_json=json.dumps({**extra, "wait_result": wait_result}, ensure_ascii=False, default=str),
+            )
+        )
+        if not wait_result or not isinstance(resp, BotSendResp):
+            return None
+        return resp.control_result if resp.ok else (resp.error or None)
+
     async def unsend(
         self,
         message_id: object,
         target_type: Optional[str] = None,
         target_id: Optional[str] = None,
-    ) -> None:
-        if message_id is None or current_ai_mock_ctx() is not None:
-            return
-        ws_bot_id = self.ev.WS_BOT_ID or self.ev.real_bot_id or self.ev.bot_id
-        await self._runtime.channel.request(
-            BotSendReq(
-                invoke_id=self.invoke_id,
-                ws_bot_id=ws_bot_id,
-                event=event_to_wire(self.ev),
-                action="unsend",
-                extra_json=json.dumps(
-                    {"msg_id": message_id, "target_type": target_type, "target_id": target_id},
-                    ensure_ascii=False,
-                    default=str,
-                ),
-            )
+        wait_result: bool = False,
+    ) -> Optional[str]:
+        if message_id is None:
+            return None
+        return await self._send_control_action(
+            "unsend",
+            {"msg_id": message_id, "target_type": target_type, "target_id": target_id},
+            wait_result,
         )
 
     async def ban(
         self,
         user_id: Union[str, int],
         group_id: Union[str, int],
-        duration: int,
+        duration: Union[int, str],
         target_type: Optional[str] = None,
         target_id: Optional[str] = None,
-    ) -> None:
-        if current_ai_mock_ctx() is not None:
-            return
-        ws_bot_id = self.ev.WS_BOT_ID or self.ev.real_bot_id or self.ev.bot_id
-        await self._runtime.channel.request(
-            BotSendReq(
-                invoke_id=self.invoke_id,
-                ws_bot_id=ws_bot_id,
-                event=event_to_wire(self.ev),
-                action="ban",
-                extra_json=json.dumps(
-                    {
-                        "user_id": str(user_id),
-                        "group_id": str(group_id),
-                        "duration": duration,
-                        "target_type": target_type,
-                        "target_id": target_id,
-                    },
-                    ensure_ascii=False,
-                ),
-            )
+        wait_result: bool = False,
+    ) -> Optional[str]:
+        return await self._send_control_action(
+            "ban",
+            {
+                "user_id": str(user_id),
+                "group_id": str(group_id),
+                "duration": duration,
+                "target_type": target_type,
+                "target_id": target_id,
+            },
+            wait_result,
+        )
+
+    async def kick(
+        self,
+        user_id: Union[str, int],
+        group_id: Union[str, int],
+        target_type: Optional[str] = None,
+        target_id: Optional[str] = None,
+        wait_result: bool = False,
+    ) -> Optional[str]:
+        return await self._send_control_action(
+            "kick",
+            {
+                "user_id": str(user_id),
+                "group_id": str(group_id),
+                "target_type": target_type,
+                "target_id": target_id,
+            },
+            wait_result,
         )
 
     async def target_send(

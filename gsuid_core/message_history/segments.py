@@ -32,7 +32,7 @@ base64 只留类型占位 —— 控制台知道「发过这个」就够了。
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Protocol, TypedDict
+from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, TypedDict
 
 from gsuid_core.models import Event, Message
 from gsuid_core.message_history.link import EventLink
@@ -65,14 +65,14 @@ def _text_seg(text: str) -> Dict[str, Any]:
 
 def meta_event_segment(
     event_type: str,
-    data: Dict[str, Any],
+    data: Dict[str, object],
     *,
     text: str = "",
     user_name: str = "",
     bot_self_id: str = "",
-) -> Dict[str, Any]:
+) -> Dict[str, object]:
     """Meta 事件（进退群 / 戳一戳等）的控制台展示段。"""
-    seg: Dict[str, Any] = {"type": "meta", "event": event_type, "data": data, "text": text}
+    seg: Dict[str, object] = {"type": "meta", "event": event_type, "data": data, "text": text}
     if user_name:
         seg["user_name"] = user_name
     if bot_self_id:
@@ -80,20 +80,22 @@ def meta_event_segment(
     return seg
 
 
-def meta_event_from_segments(segments: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+def meta_event_from_segments(segments: Sequence[Mapping[str, object]]) -> Optional[Dict[str, object]]:
     """从段数组里取回 meta 事件信息（缓存路径用）。"""
     for seg in segments:
-        if not isinstance(seg, dict) or seg.get("type") != "meta":
+        if not isinstance(seg, Mapping) or "type" not in seg or seg["type"] != "meta":
             continue
-        event_name = seg.get("event")
+        event_name = seg["event"] if "event" in seg else None
         if not isinstance(event_name, str) or not event_name:
             continue
-        raw_data = seg.get("data")
-        out: Dict[str, Any] = {"event": event_name, "data": dict(raw_data) if isinstance(raw_data, dict) else {}}
+        raw_data = seg["data"] if "data" in seg else None
+        out: Dict[str, object] = {
+            "event": event_name,
+            "data": dict(raw_data) if isinstance(raw_data, dict) else {},
+        }
         for key in ("user_name", "bot_self_id"):
-            value = seg.get(key)
-            if isinstance(value, str) and value:
-                out[key] = value
+            if key in seg and isinstance(seg[key], str) and seg[key]:
+                out[key] = seg[key]
         return out
     return None
 
@@ -429,7 +431,7 @@ def chat_message_from_record(record: RecordLike, segments: Optional[List[Dict[st
         out["is_system"] = True
     elif role == "system":
         out["is_system"] = True
-    if meta.get("recalled"):
+    if "recalled" in meta and meta["recalled"]:
         out["recalled"] = True
     if "speech_channel" in meta and isinstance(meta["speech_channel"], str) and meta["speech_channel"]:
         out["speech_channel"] = meta["speech_channel"]
@@ -470,7 +472,8 @@ def segments_preview(segments: List[Dict[str, Any]], limit: int = 80) -> str:
         elif kind == "ark":
             parts.append("[卡片]")
         elif kind == "meta":
-            parts.append(str(seg["text"]) if "text" in seg and seg["text"] else f"[{seg.get('event') or 'meta'}]")
+            fallback_event = str(seg["event"]) if "event" in seg and seg["event"] else "meta"
+            parts.append(str(seg["text"]) if "text" in seg and seg["text"] else f"[{fallback_event}]")
     text = " ".join(part for part in parts if part).strip()
     text = " ".join(text.split())
     if len(text) > limit:

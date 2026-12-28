@@ -54,9 +54,33 @@ class RuntimeBackend(Protocol):
         timeout: float = 60.0,
     ) -> Optional[Event]: ...
 
-    async def unsend(self, invoke_id: str, ev: Event, msg_id: MessageIdLike) -> bool: ...
+    async def unsend(
+        self,
+        invoke_id: str,
+        ev: Event,
+        msg_id: MessageIdLike,
+        *,
+        wait_result: bool = False,
+    ) -> bool: ...
 
-    async def ban(self, invoke_id: str, ev: Event, user_id: str, duration_s: int) -> bool: ...
+    async def ban(
+        self,
+        invoke_id: str,
+        ev: Event,
+        user_id: str,
+        duration_s: int,
+        *,
+        wait_result: bool = False,
+    ) -> bool: ...
+
+    async def kick(
+        self,
+        invoke_id: str,
+        ev: Event,
+        user_id: str,
+        *,
+        wait_result: bool = False,
+    ) -> bool: ...
 
     def ai_return(self, text: str) -> None: ...
 

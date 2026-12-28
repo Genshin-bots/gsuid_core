@@ -27,6 +27,12 @@ async def handle_hello(ctx: Context, ev: Event) -> None:
     await ctx.send(f"你好，{ev.text or '旅行者'}！")
 
 
+@plugin.on_command("kick_demo")
+async def handle_kick(ctx: Context, ev: Event) -> None:
+    if ev.at:
+        await ctx.kick(ev.at, wait_result=True)  # unsend / ban / kick 均支持 wait_result
+
+
 @plugin.ai_tool(covers=["双数相加"])
 async def demo_add(a: int, b: int) -> str:
     """计算两个整数之和。"""

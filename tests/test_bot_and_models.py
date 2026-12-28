@@ -84,12 +84,15 @@ def _run(text: str, monkeypatch: pytest.MonkeyPatch, *, bubbles: Optional[int] =
 
 
 def _assert_control_receipts() -> None:
+    from gsuid_core.ai_core.trigger_bridge import MockBot
+    from gsuid_core.message_history.manager import MessageRecord
+
     low = _Bot("ws-control")
 
     async def _roundtrip(receipt_id: object) -> Optional[str]:
         echo, fut = low._register_control()
         msg = MessageReceive(
-            bot_id="onebot",
+            bot_id="onebot:red",
             bot_self_id="self1",
             msg_id="",
             user_type="group",
@@ -99,12 +102,79 @@ def _assert_control_receipts() -> None:
             user_pm=6,
             content=[Message("recall_message_id", {"echo": echo, "id": receipt_id})],
         )
+        assert low._session_id_of(msg) == "ws-control:onebot:self1:group:group_1"
+        assert low._outbound_session_id("onebot:red", "self1", "group", "group_1") == (
+            "ws-control:onebot:self1:group:group_1"
+        )
         assert low.resolve_recall(msg) is True
         return await low._wait_controls([(echo, fut)])
 
     assert asyncio.run(_roundtrip("ok")) == ""
     assert asyncio.run(_roundtrip("__send_error__:机器人不是管理员")) == "机器人不是管理员"
     assert asyncio.run(_roundtrip(None)) is None
+
+    # 断连时 cancel_pending_waiters 唤醒并清空所有等待器，且未连接时 wait_result=True 立即拒发不入队
+    async def _disconnect_and_edge_cases() -> None:
+        echo_c, fut_c = low._register_control()
+        rec = MessageRecord(role="assistant", content="测试", user_id="100000001", metadata={})
+        low._register_echo_record("e_empty", rec, "ws-control:onebot:self1:group:group_1")
+        # 空列表与 __send_error__ 回执不得崩溃或污染 msg_id
+        assert (
+            low.resolve_recall(
+                MessageReceive(
+                    bot_id="onebot",
+                    bot_self_id="self1",
+                    msg_id="",
+                    user_type="group",
+                    group_id="group_1",
+                    user_id="100000001",
+                    sender={},
+                    user_pm=6,
+                    content=[Message("recall_message_id", {"echo": "e_empty", "id": []})],
+                )
+            )
+            is True
+        )
+        assert "msg_id" not in rec.metadata
+        low._register_echo_record("e_err", rec, "ws-control:onebot:self1:group:group_1")
+        assert (
+            low.resolve_recall(
+                MessageReceive(
+                    bot_id="onebot",
+                    bot_self_id="self1",
+                    msg_id="",
+                    user_type="group",
+                    group_id="group_1",
+                    user_id="100000001",
+                    sender={},
+                    user_pm=6,
+                    content=[Message("recall_message_id", {"echo": "e_err", "id": "__send_error__:发送失败"})],
+                )
+            )
+            is True
+        )
+        assert "msg_id" not in rec.metadata
+
+        low.cancel_pending_waiters()
+        assert fut_c.done() and fut_c.result() is None
+        assert echo_c not in low._control_waiters and not low._echo_records
+
+        # 未连接 WS 时 wait_result=True 立刻返回断连错误且不把过期控制包塞入发送队列
+        err_kick = await low.kick("100000002", "group_1", "group", "group_1", "onebot", "self1", wait_result=True)
+        assert isinstance(err_kick, str) and err_kick != ""
+        assert low._send_queue.empty()
+
+        # AI 上下文 MockBot 屏蔽 ban / kick / unsend，避免 to_ai 触发器误执行真实群管理
+        ev = Event("onebot", "self1", "", "group", "group_1", "100000001", {}, 6, WS_BOT_ID="ws-control")
+        mock_bot = MockBot(
+            Bot(low, ev), {"bot_messages": [], "image_ids": [], "audio_ids": [], "video_ids": [], "file_ids": []}
+        )
+        assert await mock_bot.ban("100000002", "group_1", 60, wait_result=True) is None
+        assert await mock_bot.kick("100000002", "group_1", wait_result=True) is None
+        assert await mock_bot.unsend("m1", wait_result=True) is None
+        assert low._send_queue.empty()
+
+    asyncio.run(_disconnect_and_edge_cases())
 
 
 def test_bot_wrapper_and_connection_states(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -299,87 +369,6 @@ def test_send_chat_result_splitting_and_segments(monkeypatch: pytest.MonkeyPatch
         md_cfg.data, cap_cfg.data = old_md, old_cap
 
 
-def test_mark_recalled_flags_history_and_payload() -> None:
-    """撤回标记：内存记录打 recalled、payload 透出、出站 msg_id_list 也能命中。"""
-    from gsuid_core.message_history import HistoryManager
-    from gsuid_core.message_history.cache import CoreMessageCache, payload_from_record
-    from gsuid_core.message_history.segments import chat_message_from_record
-
-    mgr = HistoryManager()
-    ev = Event("OneBot", "900000001", "", "group", "70001", "100000002", {"nickname": "测试用户B"}, 6)
-    rec = mgr.add_message(ev, "user", "要撤回的消息", user_name="测试用户B", metadata={"msg_id": "rm1"})
-    assert "recalled" not in rec.metadata
-    assert "recalled" not in chat_message_from_record(rec)
-    assert mgr.mark_recalled(ev, "rm1") is True
-    assert rec.metadata["recalled"] is True
-    assert chat_message_from_record(rec)["recalled"] is True
-    assert payload_from_record(ev, rec)["recalled"] is True
-    # 未知 msg_id 不命中
-    assert mgr.mark_recalled(ev, "not-exist") is False
-
-    # 出站消息拆段发送时 msg_id 记在 msg_id_list 里，同样能被标记
-    out = mgr.add_message(ev, "assistant", "分段播报", user_name="AI", metadata={})
-    mgr.attach_msg_id(out, "seg_a")
-    mgr.attach_msg_id(out, "seg_b")
-    assert mgr.mark_recalled(ev, "seg_b") is True
-    assert out.metadata["recalled"] is True
-
-    # 缓存行还原的消息同样透出 recalled，前端才能区分展示
-    row = CoreMessageCache(
-        session_id="OneBot:OneBot:900000001:group:70001",
-        role="user",
-        content="要撤回的消息",
-        msg_id="rm1",
-        timestamp=1.0,
-        recalled=True,
-    )
-    assert row.to_chat_message()["recalled"] is True
-    assert (
-        CoreMessageCache(session_id="s", role="user", content="x", timestamp=1.0).to_chat_message().get("recalled")
-        is None
-    )
-
-
-def test_group_recall_meta_writes_history_and_marks_recalled() -> None:
-    """群撤回 meta：写居中提示条，并把被撤回的原消息标为已撤回。"""
-    import gsuid_core.handler as handler_mod
-
-    def make_ev(uid: str) -> Event:
-        return Event("OneBot", "900000001", "", "group", "70001", uid, {"nickname": "测试用户B"}, 6)
-
-    with isolated_history(make_ev("100000002")) as hm:
-        target = hm.add_message(
-            make_ev("100000002"),
-            "user",
-            "会被撤回的消息",
-            user_name="测试用户B",
-            metadata={"msg_id": "m_recall"},
-        )
-        meta_ev = make_ev("100000002")
-        meta_ev.meta_event_type = "group_recall"
-        meta_ev.meta_event_data = {
-            "user_id": "100000002",
-            "group_id": "70001",
-            "operator_id": "100000002",
-            "message_id": "m_recall",
-        }
-        rec = handler_mod._record_meta_history(meta_ev)
-        assert rec is not None and rec.role == "system" and "撤回了一条消息" in rec.content
-        assert target.metadata.get("recalled") is True
-
-        # 管理员撤回他人消息：提示里带操作者
-        admin_ev = make_ev("100000002")
-        admin_ev.meta_event_type = "group_recall"
-        admin_ev.meta_event_data = {
-            "user_id": "100000002",
-            "group_id": "70001",
-            "operator_id": "100000003",
-            "message_id": "m_recall",
-        }
-        admin_rec = handler_mod._record_meta_history(admin_ev)
-        assert admin_rec is not None and "被100000003撤回" in admin_rec.content
-
-
 def test_event_link_seq_reply_and_at_self(monkeypatch: pytest.MonkeyPatch) -> None:
     """EventLink：seq 单调递增、引用边解析到 uid/self/None、自动@不置 at_self、dict 往返保 link。"""
     from gsuid_core.message_history import MessageRecord, HistoryManager
@@ -476,6 +465,97 @@ def test_event_link_seq_reply_and_at_self(monkeypatch: pytest.MonkeyPatch) -> No
         segments=[{"type": "meta", **meta_ev, "text": "测试用户B 加入了群聊"}],
     )
     assert sys_rec.link is None and mgr.head_seq(b_ev) == head_before
+    # get_history 默认过滤 system 展示记录（保护 AI / 巡检 / 记忆隐私），仅 include_system=True 透出
+    assert all(r.role != "system" for r in mgr.get_history(b_ev))
+    assert mgr.get_history(b_ev, include_system=True)[-1] is sys_rec
+    from gsuid_core.ai_core.heartbeat.inspector import HeartbeatInspector
+
+    hb = HeartbeatInspector()
+    hb._history_manager = mgr
+    assert all(r.role != "system" for r in hb._get_history(b_ev))
+
+    # 撤回打标、msg_id_list 匹配、CoreMessageCache 单事务 flush_batch（含 ±1s 容差与单行更新）
+    from sqlmodel import SQLModel, col as _col, select as _select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    from gsuid_core.message_history.cache import CoreMessageCache, payload_from_record
+
+    rm_rec = mgr.add_message(b_ev, "user", "要撤回的消息", user_name="测试用户B", metadata={"msg_id": "rm1"})
+    assert "recalled" not in rm_rec.metadata and "recalled" not in chat_message_from_record(rm_rec)
+    assert mgr.mark_recalled(b_ev, "rm1") is True
+    assert rm_rec.metadata["recalled"] is True and chat_message_from_record(rm_rec)["recalled"] is True
+    assert payload_from_record(b_ev, rm_rec)["recalled"] is True
+    assert mgr.mark_recalled(b_ev, "not-exist") is False
+
+    out_rec = mgr.add_message(b_ev, "assistant", "分段播报", user_name="AI", metadata={})
+    mgr.attach_msg_id(out_rec, "__send_error__:ignore")
+    assert "msg_id" not in out_rec.metadata
+    mgr.attach_msg_id(out_rec, "seg_a")
+    mgr.attach_msg_id(out_rec, "seg_b")
+    assert mgr.mark_recalled(b_ev, "seg_b") is True and out_rec.metadata["recalled"] is True
+
+    row_recalled = CoreMessageCache(
+        session_id="OneBot:OneBot:900000001:group:70001",
+        role="user",
+        content="要撤回的消息",
+        msg_id="rm1",
+        timestamp=1.0,
+        recalled=True,
+    )
+    assert row_recalled.to_chat_message()["recalled"] is True
+    assert "recalled" not in CoreMessageCache(session_id="s", role="user", content="x", timestamp=1.0).to_chat_message()
+
+    async def _verify_cache_flush_batch() -> None:
+        eng = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with eng.begin() as conn:
+            await conn.run_sync(SQLModel.metadata.create_all)
+        maker = async_sessionmaker(eng, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with maker() as s:
+                row_a = CoreMessageCache(
+                    session_id="s_batch",
+                    role="assistant",
+                    content="同文连发",
+                    msg_id="",
+                    timestamp=1700000000.0,
+                    created_at=1,
+                )
+                row_b = CoreMessageCache(
+                    session_id="s_batch",
+                    role="assistant",
+                    content="同文连发",
+                    msg_id="",
+                    timestamp=1700000000.0,
+                    created_at=2,
+                )
+                s.add(row_a)
+                s.add(row_b)
+                await s.flush()
+                # 模拟 MySQL FLOAT 轻微漂移（+0.4s）：只应更新最新单行，不得同时覆写两行
+                updated = await CoreMessageCache._apply_msg_id_patch(
+                    s, "s_batch", 1700000000.4, "assistant", "同文连发", "mid_latest"
+                )
+                assert updated == 1
+                recalled_cnt = await CoreMessageCache._apply_recalled_patch(s, "s_batch", "mid_latest")
+                assert recalled_cnt == 1
+                rows = list(
+                    (
+                        await s.execute(
+                            _select(CoreMessageCache)
+                            .where(_col(CoreMessageCache.session_id) == "s_batch")
+                            .order_by(_col(CoreMessageCache.id))
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert [r.msg_id for r in rows] == ["", "mid_latest"]
+                assert [r.recalled for r in rows] == [False, True]
+        finally:
+            await eng.dispose()
+
+    asyncio.run(_verify_cache_flush_batch())
+
     sys_payload = chat_message_from_record(sys_rec)
     assert sys_payload["role"] == "system" and sys_payload["is_system"] is True
     assert sys_payload["meta_event"] == meta_ev

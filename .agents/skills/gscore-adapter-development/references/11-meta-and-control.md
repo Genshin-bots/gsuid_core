@@ -4,9 +4,9 @@
 
 | 方向 | 特性 | 载荷形态 |
 |------|------|---------|
-| 上报 平台→core | **元事件**（进群 / 退群 / 禁言 / 戳一戳，**标准事件仅此四种**） | `MessageReceive`，单段 `Message("meta-<事件名>", data)` |
-| 上报 平台→core | **撤回回执**（发完消息把平台 msg_id 回传，供插件 `wait_recall`） | `MessageReceive`，单段 `Message("recall_message_id", {...})` |
-| 下发 core→平台 | **主动撤回**（插件 `bot.unsend`）/ **禁言**（插件 `bot.ban`） | `MessageSend`，单段控制 `Message`，**不当普通消息发** |
+| 上报 平台→core | **元事件**（进群 / 退群 / 禁言 / 撤回 / 戳一戳，**标准事件仅此五种**） | `MessageReceive`，单段 `Message("meta-<事件名>", data)` |
+| 上报 平台→core | **撤回与控制回执**（发完消息或执行控制包后回传平台结果，供 `wait_recall` / `wait_result`） | `MessageReceive`，单段 `Message("recall_message_id", {...})` |
+| 下发 core→平台 | **主动撤回**（`bot.unsend`）/ **禁言**（`bot.ban`）/ **踢人**（`bot.kick`） | `MessageSend`，单段控制 `Message`，**不当普通消息发** |
 
 > 协议契约的权威来源：仓库根目录 `RECALL_AND_META_EVENTS.md`。本章是其**适配器侧**落地说明，
 > 配合官方参考实现 `GenshinUID/GenshinUID/meta_event.py`（上报映射）、`client.py`（下发分发与回执）、
@@ -109,7 +109,7 @@ def build_meta_receive(bot, ev, pm) -> Optional[MessageReceive]:
                           content=[Message(f"meta-{result.event_name}", data)], user_pm=pm)
 ```
 
-> ⚠️ 这四种元事件都是平台的 **notice / request** 类事件。在 NoneBot2 里用 `on_notice()` 与
+> ⚠️ 这五种元事件都是平台的 **notice / request** 类事件。在 NoneBot2 里用 `on_notice()` 与
 > `on_request()` 注册监听后交给映射函数（参考实现两者都注册，因个别适配器把进群分到 request）；
 > 其它框架挂在对应的事件钩子上即可。**QQ 官方**等被动平台：进退群事件在频道场景，
 > 按事件显式覆盖 `bot_id="qqguild"`、`user_type="group"`。
@@ -317,7 +317,7 @@ MessageReceive(
 
 - **互不冲突**：回执在 **core 收包处**按 `type=="recall_message_id"` 拦截；meta 在 **上报分发顶部**按
   `type` 前缀 `meta-` 拦截；撤回/禁言是**下行**单段控制包。各自作用于不同 `type`，不会串。
-- **撤回/禁言与普通消息共用同一发送队列**：保持与在途消息的相对顺序；断连时同样暂存、重连后发出。
+- **撤回/禁言/踢人与普通消息共用同一发送队列**：保持与在途消息的相对顺序；但带 `wait_result=True` 的控制包在 WS 断连时会直接拒发，且超过等待窗口（6 秒）后在发前丢弃，绝不会在重连后延迟补发。断连时 core 统一经 `cancel_pending_waiters()` 唤醒在途等待器。
 - **回执降级**：旧适配器从不回执 ⇒ core 等满 10 秒（`RECALL_WAIT_TIMEOUT`）后返回 `[]`；
   连续 3 次（`RECALL_DISABLE_AFTER_TIMEOUTS`）整次零回执会把该连接 latch 为"不支持回执"，
   此后 `wait_recall=True` 立即返回 `[]` 不再空等（任意一帧成功回执即清零计数并判定支持）。

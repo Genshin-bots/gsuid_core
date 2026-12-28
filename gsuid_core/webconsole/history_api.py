@@ -201,8 +201,8 @@ async def get_session_history(
             WS_BOT_ID=ws_bot_id,
         )
 
-        # 获取历史记录
-        history = manager.get_history(ev)
+        # 获取历史记录（管理端查看保留全部原始记录含 system 展示条）
+        history = manager.get_history(ev, include_system=True)
 
         if not history:
             return {

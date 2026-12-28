@@ -48,6 +48,8 @@ class CoreMessageCache(SQLModel, table=True):
     __table_args__ = (
         # 读消息只有「按会话取最近 N 条」和「按会话分组」两种，复合索引同时覆盖
         Index("ix_coremessagecache_session_time", "session_id", "timestamp"),
+        # 撤回打标按 (session_id, msg_id) 更新，复合索引避免扫全会话
+        Index("ix_coremessagecache_session_msg_id", "session_id", "msg_id"),
         # 清理是按写入时间删的，没有这个索引每次都要全表扫
         Index("ix_coremessagecache_created_at", "created_at"),
         {"extend_existing": True},
@@ -73,8 +75,7 @@ class CoreMessageCache(SQLModel, table=True):
     # 读写
 
     @classmethod
-    @with_session
-    async def update_msg_id(
+    async def _apply_msg_id_patch(
         cls,
         session: AsyncSession,
         session_id: str,
@@ -83,30 +84,34 @@ class CoreMessageCache(SQLModel, table=True):
         content: str,
         msg_id: str,
     ) -> int:
-        """出站消息发送后才拿到平台 msg_id，补写到缓存行（只补空值，不覆盖已有 id）。"""
-        statement = (
-            update(cls)
+        """按 ±1s 容差定位单条最新未补写行再按主键更新，兼容 MySQL FLOAT 精度。"""
+        find_stmt = (
+            select(col(cls.id))
             .where(
                 col(cls.session_id) == session_id,
-                col(cls.timestamp) == timestamp,
+                col(cls.timestamp) >= timestamp - 1.0,
+                col(cls.timestamp) <= timestamp + 1.0,
                 col(cls.role) == role,
                 col(cls.content) == content,
                 col(cls.msg_id) == "",
             )
-            .values(msg_id=msg_id)
+            .order_by(col(cls.id).desc())
+            .limit(1)
         )
-        result = await session.execute(statement)
+        row_id = (await session.execute(find_stmt)).scalar()
+        if row_id is None:
+            return 0
+        stmt = update(cls).where(col(cls.id) == row_id, col(cls.msg_id) == "").values(msg_id=msg_id)
+        result = await session.execute(stmt)
         return int(result.rowcount) if isinstance(result, CursorResult) else 0
 
     @classmethod
-    @with_session
-    async def update_recalled(
+    async def _apply_recalled_patch(
         cls,
         session: AsyncSession,
         session_id: str,
         msg_id: str,
     ) -> int:
-        """把会话里对应平台消息标记为已撤回（控制台据此区分展示）。"""
         statement = (
             update(cls)
             .where(
@@ -117,6 +122,39 @@ class CoreMessageCache(SQLModel, table=True):
         )
         result = await session.execute(statement)
         return int(result.rowcount) if isinstance(result, CursorResult) else 0
+
+    @classmethod
+    @with_session
+    async def flush_batch(
+        cls,
+        session: AsyncSession,
+        inserts: List[Dict[str, Any]],
+        msg_id_patches: List[Dict[str, object]],
+        recalled_patches: List[Dict[str, object]],
+    ) -> None:
+        """单事务内完成批量插入、msg_id 补写与撤回打标，降低写闸门竞争。"""
+        if inserts:
+            for row in inserts:
+                session.add(CoreMessageCache(**row))
+            await session.flush()
+            await CoreMessageCacheSession.bump(session, inserts)
+        for patch in msg_id_patches:
+            raw_ts = patch["timestamp"] if "timestamp" in patch else 0.0
+            ts_val = float(raw_ts) if isinstance(raw_ts, (int, float)) else 0.0
+            await cls._apply_msg_id_patch(
+                session,
+                str(patch["session_id"]),
+                ts_val,
+                str(patch["role"]),
+                str(patch["content"]),
+                str(patch["msg_id"]),
+            )
+        for recalled in recalled_patches:
+            await cls._apply_recalled_patch(
+                session,
+                str(recalled["session_id"]),
+                str(recalled["msg_id"]),
+            )
 
     @classmethod
     @with_session
@@ -542,25 +580,19 @@ async def _consume(queue: "asyncio.Queue[Dict[str, Any]]") -> None:
 
 
 async def _flush(batch: List[Dict[str, Any]]) -> None:
-    patches = [item for item in batch if item.get("__op__") == "patch_msg_id"]
-    recalled_patches = [item for item in batch if item.get("__op__") == "patch_recalled"]
-    inserts = [item for item in batch if item.get("__op__") not in ("patch_msg_id", "patch_recalled")]
+    patches: List[Dict[str, object]] = []
+    recalled_patches: List[Dict[str, object]] = []
+    inserts: List[Dict[str, Any]] = []
+    for item in batch:
+        op = item["__op__"] if "__op__" in item else ""
+        if op == "patch_msg_id":
+            patches.append(item)
+        elif op == "patch_recalled":
+            recalled_patches.append(item)
+        else:
+            inserts.append(item)
     try:
-        if inserts:
-            await CoreMessageCache.batch_insert(inserts)
-        for patch in patches:
-            await CoreMessageCache.update_msg_id(
-                str(patch["session_id"]),
-                float(patch["timestamp"]),
-                str(patch["role"]),
-                str(patch["content"]),
-                str(patch["msg_id"]),
-            )
-        for recalled in recalled_patches:
-            await CoreMessageCache.update_recalled(
-                str(recalled["session_id"]),
-                str(recalled["msg_id"]),
-            )
+        await CoreMessageCache.flush_batch(inserts, patches, recalled_patches)
     except Exception as e:  # 缓存失败不能影响正常消息收发
         logger.warning(t("log.cache.flush_failed", count=len(batch), e=e))
 

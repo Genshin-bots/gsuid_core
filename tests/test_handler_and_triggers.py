@@ -1511,15 +1511,17 @@ def test_group_multi_speaker_coalesce_dedup_and_handle_event(
             await rig_e2e.drain_next()
             assert [e.event.msg_id for e in rig_e2e.batches[1].entries] == ["e2e_ask", "e2e_shot"]
 
-            # Meta 事件（戳一戳）写入控制台历史：system 角色、不占 A 轨序号
+            # Meta 事件（戳一戳）写入控制台历史：system 角色、不占 A 轨序号，且默认 get_history 不透出
             seq_before = hm_e2e.head_seq(e2e_base)
+            dialogue_before = len(hm_e2e.get_history(e2e_base))
             await _e2e(
                 "",
                 [Message("meta-poke", {"user_id": "100000002", "group_id": "70019", "target_id": "900000001"})],
                 "100000002",
                 "测试用户B",
             )
-            meta_rec = hm_e2e.get_history(e2e_base)[-1]
+            assert len(hm_e2e.get_history(e2e_base)) == dialogue_before
+            meta_rec = hm_e2e.get_history(e2e_base, include_system=True)[-1]
             assert meta_rec.role == "system" and meta_rec.link is None
             assert hm_e2e.head_seq(e2e_base) == seq_before
             from gsuid_core.message_history.segments import chat_message_from_record
@@ -1531,14 +1533,14 @@ def test_group_multi_speaker_coalesce_dedup_and_handle_event(
             assert "戳了戳" in str(meta_payload["content"])
 
             # 不在展示白名单里的 meta 不写会话历史（避免好友申请/频道事件等刷屏）
-            count_before = len(hm_e2e.get_history(e2e_base))
+            count_before = len(hm_e2e.get_history(e2e_base, include_system=True))
             await _e2e(
                 "",
                 [Message("meta-group_msg_emoji_like", {"user_id": "100000002", "group_id": "70019"})],
                 "100000002",
                 "测试用户B",
             )
-            assert len(hm_e2e.get_history(e2e_base)) == count_before
+            assert len(hm_e2e.get_history(e2e_base, include_system=True)) == count_before
 
             # 群成员撤回消息：写提示条并把被撤回的原消息标为已撤回
             recall_target = hm_e2e.add_message(
@@ -1564,9 +1566,9 @@ def test_group_multi_speaker_coalesce_dedup_and_handle_event(
                 "100000002",
                 "测试用户B",
             )
-            recall_meta = hm_e2e.get_history(e2e_base)[-1]
+            recall_meta = hm_e2e.get_history(e2e_base, include_system=True)[-1]
             assert recall_meta.role == "system" and "撤回了一条消息" in recall_meta.content
-            assert recall_target.metadata.get("recalled") is True
+            assert "recalled" in recall_target.metadata and recall_target.metadata["recalled"] is True
             # 管理员撤回他人消息：提示里带操作者（机器人自己显示「你」）
             await _e2e(
                 "",
@@ -1584,7 +1586,7 @@ def test_group_multi_speaker_coalesce_dedup_and_handle_event(
                 "100000002",
                 "测试用户B",
             )
-            admin_meta = hm_e2e.get_history(e2e_base)[-1]
+            admin_meta = hm_e2e.get_history(e2e_base, include_system=True)[-1]
             assert "被你撤回" in admin_meta.content
 
         # 6) 活跃大群速率门控

@@ -55,6 +55,55 @@ def test_sdk_wire_rm_proxy_hmac_and_sdk_lifecycle(monkeypatch: pytest.MonkeyPatc
         assert gscore_sdk.Event is CoreEvent
         assert gscore_sdk.Message is CoreMessage
         assert gscore_sdk.Button is CoreButton
+        assert gscore_sdk.__version__ == "0.1.3"
+
+        # SDK 0.1.3 控制接口（kick + wait_result）离线夹具与宿主 supervisor / InProcessBackend 契约
+        import json
+
+        from gscore_sdk.wire.rpc_frames import BotSendReq, BotSendResp
+        from gscore_sdk.runtime.in_process import InProcessBackend
+        from gsuid_core.runtime_bridge.supervisor import PluginSupervisor, _WorkerRecord
+
+        ctrl_mock = MockContext(make_mock_event("kick", user_id="100000001", group_id="group_1"))
+        assert await ctrl_mock.kick("100000002", wait_result=True) is True
+        assert await ctrl_mock.ban("100000002", 60, wait_result=True) is True
+        assert await ctrl_mock.unsend("m_ctrl", wait_result=True) is True
+        assert ctrl_mock.mock_backend.kicked_users == ["100000002"]
+        assert ctrl_mock.mock_backend.banned_users == [("100000002", 60)]
+        assert ctrl_mock.mock_backend.unsent_ids == ["m_ctrl"]
+
+        # 宿主侧 BotSendReq(action="kick") 与 wait_result 控制回执透传
+        ctrl_ev = CoreEvent(
+            bot_id="onebot",
+            bot_self_id="200000001",
+            user_type="group",
+            group_id="group_1",
+            user_id="100000001",
+            WS_BOT_ID="ws_ctrl_sdk",
+        )
+        low_ctrl = _Bot("ws_ctrl_sdk")
+        live_ctrl_bot = Bot(low_ctrl, ctrl_ev)
+        sup_probe = PluginSupervisor()
+        rec_probe = _WorkerRecord(plugin_name="sdk_ctrl_probe")
+        sup_probe._active_invoke_bots["inv_ctrl"] = ("sdk_ctrl_probe", live_ctrl_bot, True)
+        # 未连接 WS 时 wait_result=True 返回非空错误原因并经 BotSendResp.control_result 透传
+        resp_kick = await sup_probe._handle_bot_send_req(
+            rec_probe,
+            BotSendReq(
+                invoke_id="inv_ctrl",
+                ws_bot_id="ws_ctrl_sdk",
+                event=event_to_wire(ctrl_ev),
+                action="kick",
+                extra_json=json.dumps({"user_id": "100000002", "group_id": "group_1", "wait_result": True}),
+            ),
+        )
+        assert isinstance(resp_kick, BotSendResp) and resp_kick.ok
+        assert isinstance(resp_kick.control_result, str) and resp_kick.control_result != ""
+        # InProcessBackend wait_result=True 仅在空串成功时返回 True，失败返回 False
+        inproc_ctrl = InProcessBackend(live_ctrl_bot)
+        assert await inproc_ctrl.kick("inv_ctrl", ctrl_ev, "100000002", wait_result=True) is False
+        assert await inproc_ctrl.kick("inv_ctrl", ctrl_ev, "100000002", wait_result=False) is True
+        low_ctrl.clear_send_queue()
 
         # AI 关闭期加载的主进程 SDK 插件，热开 AI 后须被 replay_in_process_sdk_ai_tools 幂等补注册
         orig_ai_enabled = ai_gate.is_ai_enabled

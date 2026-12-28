@@ -323,8 +323,8 @@ class HistoryManager:
         # 控制台展示的系统提示（meta 事件）不占 A 轨序号，AI 侧按 link is None 跳过
         allocate_seq = role != "system"
 
-        # 估算新消息的 Token 数
-        new_tokens = _estimate_tokens(content)
+        # 估算新消息的 Token 数（控制台展示用 system 记录不计入对话 Token 预算）
+        new_tokens = _estimate_tokens(content) if allocate_seq else 0
 
         with self._lock:
             seq: Optional[int] = None
@@ -424,15 +424,31 @@ class HistoryManager:
         current = self._session_tokens[storage_event] if storage_event in self._session_tokens else 0
         while history and history[0].timestamp < cutoff:
             oldest = history.popleft()
-            current -= _estimate_tokens(oldest.content)
+            if oldest.role != "system":
+                current -= _estimate_tokens(oldest.content)
         self._session_tokens[storage_event] = current if current > 0 else 0
 
-    def get_history(self, event: "Event", limit: Optional[int] = None) -> List[MessageRecord]:
-        """获取指定 session 的历史消息列表（时间正序）。"""
+    def get_history(
+        self,
+        event: "Event",
+        limit: Optional[int] = None,
+        *,
+        include_system: bool = False,
+    ) -> List[MessageRecord]:
+        """获取指定 session 的历史消息列表（时间正序）。
+
+        默认过滤 ``role == "system"``（Meta 事件展示条），确保 AI / 巡检 / 记忆隐私
+        读到的始终是纯对话流；控制台查看原始全量时显式传 ``include_system=True``。
+        """
         storage_event = self._get_storage_event(event)
         with self._lock:
-            history = self._histories.get(storage_event, deque())
-            records = list(history)
+            history = self._histories[storage_event] if storage_event in self._histories else None
+            if history is None:
+                return []
+            if include_system:
+                records = list(history)
+            else:
+                records = [rec for rec in history if rec.role != "system"]
 
         if limit and limit > 0:
             records = records[-limit:]
@@ -615,14 +631,22 @@ class HistoryManager:
     def attach_msg_id(self, record: MessageRecord, msg_id: str, session_id: Optional[str] = None) -> None:
         """回写出站记录的平台 msg_id，并清掉 _msg_id_cache 中同 ID 的负缓存。"""
         clean_id = str(msg_id).strip()
-        if not clean_id:
+        if not clean_id or clean_id.startswith("__send_error__:"):
             return
+        already_recorded = False
         with self._lock:
             if record.metadata is not None:
-                record.metadata["msg_id"] = clean_id
+                existing_primary = (
+                    str(record.metadata["msg_id"]).strip()
+                    if "msg_id" in record.metadata and record.metadata["msg_id"] is not None
+                    else ""
+                )
                 if "msg_id_list" not in record.metadata or not isinstance(record.metadata["msg_id_list"], list):
                     record.metadata["msg_id_list"] = []
                 m_list = record.metadata["msg_id_list"]
+                already_recorded = existing_primary == clean_id and clean_id in m_list
+                if not existing_primary:
+                    record.metadata["msg_id"] = clean_id
                 if clean_id not in m_list:
                     m_list.append(clean_id)
             if record.link is not None and not record.link.msg_id:
@@ -630,7 +654,7 @@ class HistoryManager:
             stale_keys = [k for k, v in self._msg_id_cache.items() if k[1] == clean_id and v is None]
             for k in stale_keys:
                 del self._msg_id_cache[k]
-        if session_id:
+        if session_id and not already_recorded:
             self._publish_msg_id(record, clean_id, session_id)
 
     def _publish_msg_id(self, record: MessageRecord, msg_id: str, session_id: str) -> None:
@@ -659,23 +683,26 @@ class HistoryManager:
             return False
         storage_event = self._get_storage_event(event)
         target: Optional[MessageRecord] = None
+        already_recalled = False
         with self._lock:
-            history = self._histories.get(storage_event)
+            history = self._histories[storage_event] if storage_event in self._histories else None
             if history:
                 for record in reversed(history):
                     meta = record.metadata if isinstance(record.metadata, dict) else {}
-                    hit = str(meta.get("msg_id") or "").strip() == clean_id
-                    if not hit:
-                        m_list = meta.get("msg_id_list")
+                    raw_mid = meta["msg_id"] if "msg_id" in meta else None
+                    hit = raw_mid is not None and str(raw_mid).strip() == clean_id
+                    if not hit and "msg_id_list" in meta:
+                        m_list = meta["msg_id_list"]
                         hit = isinstance(m_list, list) and clean_id in [str(x) for x in m_list]
                     if not hit and record.link is not None and record.link.msg_id == clean_id:
                         hit = True
                     if hit:
                         if isinstance(record.metadata, dict):
+                            already_recalled = "recalled" in record.metadata and bool(record.metadata["recalled"])
                             record.metadata["recalled"] = True
                         target = record
                         break
-        if session_id:
+        if session_id and not already_recalled:
             self._publish_recalled(target, clean_id, session_id)
         return target is not None
 
@@ -689,15 +716,11 @@ class HistoryManager:
         from gsuid_core.message_history.hub import get_history_hub
         from gsuid_core.message_history.cache import enqueue_recalled_patch
 
-        payload: Dict[str, Any] = {"msg_id": msg_id, "recalled": True}
+        payload: Dict[str, object] = {"msg_id": msg_id, "recalled": True}
         if record is not None:
-            payload.update(
-                {
-                    "role": record.role,
-                    "content": record.content or "",
-                    "timestamp": record.timestamp,
-                }
-            )
+            payload["role"] = record.role
+            payload["content"] = record.content or ""
+            payload["timestamp"] = record.timestamp
         get_history_hub().publish(
             {
                 "type": "message_patch",

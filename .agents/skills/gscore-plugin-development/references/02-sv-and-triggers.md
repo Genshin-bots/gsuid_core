@@ -150,12 +150,12 @@ async def my_handler(bot: Bot, ev: Event) -> None:
 > 提供 `send()` / `receive_resp()` / `target_send()` 等业务 API。框架内部连接管理用的
 > `_Bot` 是低层实现，**触发器代码绝不要直接 import `_Bot`**——详见 AGENTS.md §8。
 
-## 2.6 `on_meta`：监听平台元事件（进群 / 退群 / 禁言 / 戳一戳）
+## 2.6 `on_meta`：监听平台元事件（进群 / 退群 / 禁言 / 撤回 / 戳一戳）
 
 上面八种触发器都基于**聊天消息的文本**匹配。要监听平台的**非消息事件**，用 `@sv.on_meta(event_name)`。
-标准元事件**只有四种**：`user_join_group`（进群）、`user_exit_group`（退群）、`group_ban`（禁言/解禁）、`poke`（戳一戳）。
-为平台统一考量，**除这四种外其他事件不做适配**（管理变更/撤回/加好友等不会有上报，订阅了也不触发）。
-这四种事件的 `data` 字段已由各官方适配器**跨平台统一**，插件可放心监听，无需写平台分支：
+标准元事件**只有五种**：`user_join_group`（进群）、`user_exit_group`（退群）、`group_ban`（禁言/解禁）、`group_recall`（群消息撤回）、`poke`（戳一戳）。
+为平台统一考量，**除这五种外其他事件不做适配**（管理变更/加好友等不会有上报，订阅了也不触发）。
+这五种事件的 `data` 字段已由各官方适配器**跨平台统一**，插件可放心监听，无需写平台分支：
 
 ```python
 sv = SV("群管理")
@@ -179,18 +179,19 @@ async def _(bot: Bot, ev: Event) -> None:
 - 触发器内可用：`ev.meta_event_type`（事件名）、`ev.meta_event_data`（dict）、
   `ev.get_meta(key, default=None)`（缺字段返回 default，不报错）。
 - meta 触发器**完整继承** SV/Plugins 的权限（pm）、黑白名单、area、enabled 限制——与命令路径同口径。
-- meta 走**独立分发路径**：不经文本/AI/历史/记忆/`command_start` 前缀剥离；普通消息**不会**误触发 meta 函数，
+- meta 走**独立分发路径**：仅以 `role="system"`（`link=None`）写入控制台展示时间线，不占 A 轨 `seq`，不进 `HistoryManager.get_history()` 默认返回值、AI、记忆或 `command_start` 管道；普通消息**不会**误触发 meta 函数，
   meta 事件也**不会**误触发普通触发器（双向隔离）。
-- **只订阅四种标准事件名**：`user_join_group` / `user_exit_group` / `group_ban` / `poke`。其他事件名不做适配，
+- **只订阅五种标准事件名**：`user_join_group` / `user_exit_group` / `group_ban` / `group_recall` / `poke`。其他事件名不做适配，
   订阅了永远不会触发。
 
-**四种标准事件与 `data` 字段**（跨平台统一，id 值一律为 `str`）：
+**五种标准事件与 `data` 字段**（跨平台统一，id 值一律为 `str`）：
 
 | 事件名 | 触发时机 | 必有键 | 可选键 |
 |--------|---------|--------|--------|
 | `user_join_group` | 有人进群/进频道 | `user_id` `group_id` | `operator_id`（平台提供操作者时带） |
 | `user_exit_group` | 有人退群/被踢 | `user_id` `group_id` | `kick`（bool，是否被踢）、`operator_id`（平台提供操作者时带） |
 | `group_ban` | 群成员被禁言/解除禁言 | `user_id`(被禁言成员) `group_id` `duration`(禁言秒数，`0` 表示解除禁言) | `operator_id`（平台提供操作者时带） |
+| `group_recall` | 群消息被撤回 | `user_id`(被撤回消息的发送者) `group_id` `message_id`(被撤回的消息 ID) | `operator_id`（撤回操作者；缺省或等于 `user_id` 视为本人撤回） |
 | `poke` | 戳一戳（群/私聊） | `user_id`(发起者) `target_id`(被戳者) | `group_id`（**仅群聊**有；私聊无此键，且被戳者即 bot 自身） |
 
 > 必有键可放心直接读；可选键用 `ev.get_meta(key)` 留好 `None` 判断（如 Discord/Telegram 不提供

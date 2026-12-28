@@ -646,22 +646,15 @@ class IpcWorkerBackend:
             before_wait=_send_prompt if reply is not None else None,
         )
 
-    async def unsend(self, invoke_id: str, ev: Event, msg_id: MessageIdLike) -> bool:
-        if current_ai_mock_ctx() is not None or msg_id is None:
-            return False
-        ws_bot_id = ev.WS_BOT_ID or ev.real_bot_id or ev.bot_id
-        resp = await self._channel.request(
-            BotSendReq(
-                invoke_id=invoke_id,
-                ws_bot_id=ws_bot_id,
-                event=event_to_wire(ev),
-                action="unsend",
-                extra_json=json.dumps({"msg_id": msg_id}, ensure_ascii=False, default=str),
-            )
-        )
-        return isinstance(resp, BotSendResp) and resp.ok
-
-    async def ban(self, invoke_id: str, ev: Event, user_id: str, duration_s: int) -> bool:
+    async def _send_control_action(
+        self,
+        invoke_id: str,
+        ev: Event,
+        action: Literal["unsend", "ban", "kick"],
+        extra: Dict[str, object],
+        *,
+        wait_result: bool,
+    ) -> bool:
         if current_ai_mock_ctx() is not None:
             return False
         ws_bot_id = ev.WS_BOT_ID or ev.real_bot_id or ev.bot_id
@@ -670,17 +663,65 @@ class IpcWorkerBackend:
                 invoke_id=invoke_id,
                 ws_bot_id=ws_bot_id,
                 event=event_to_wire(ev),
-                action="ban",
-                extra_json=json.dumps(
-                    {
-                        "user_id": user_id,
-                        "group_id": ev.group_id if ev.group_id is not None else "",
-                        "duration": duration_s,
-                    }
-                ),
+                action=action,
+                extra_json=json.dumps({**extra, "wait_result": wait_result}, ensure_ascii=False, default=str),
             )
         )
-        return isinstance(resp, BotSendResp) and resp.ok
+        if not isinstance(resp, BotSendResp) or not resp.ok:
+            return False
+        return (resp.control_result == "") if wait_result else True
+
+    async def unsend(
+        self,
+        invoke_id: str,
+        ev: Event,
+        msg_id: MessageIdLike,
+        *,
+        wait_result: bool = False,
+    ) -> bool:
+        if msg_id is None:
+            return False
+        return await self._send_control_action(invoke_id, ev, "unsend", {"msg_id": msg_id}, wait_result=wait_result)
+
+    async def ban(
+        self,
+        invoke_id: str,
+        ev: Event,
+        user_id: str,
+        duration_s: int,
+        *,
+        wait_result: bool = False,
+    ) -> bool:
+        return await self._send_control_action(
+            invoke_id,
+            ev,
+            "ban",
+            {
+                "user_id": user_id,
+                "group_id": ev.group_id if ev.group_id is not None else "",
+                "duration": duration_s,
+            },
+            wait_result=wait_result,
+        )
+
+    async def kick(
+        self,
+        invoke_id: str,
+        ev: Event,
+        user_id: str,
+        *,
+        wait_result: bool = False,
+    ) -> bool:
+        return await self._send_control_action(
+            invoke_id,
+            ev,
+            "kick",
+            {
+                "user_id": user_id,
+                "group_id": ev.group_id if ev.group_id is not None else "",
+            },
+            wait_result=wait_result,
+        )
 
     def ai_return(self, text: str) -> None:
         mock_ctx = current_ai_mock_ctx()

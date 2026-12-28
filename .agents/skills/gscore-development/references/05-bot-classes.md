@@ -35,6 +35,8 @@ class _Bot:
 | 关键方法 | 说明 |
 |----------|------|
 | `target_send()` | 底层发送：消息转换、Markdown、按钮、历史记录、记忆集成 |
+| `ban()` / `kick()` / `unsend()` | 下发禁言/踢人/撤回控制包，支持 `wait_result=True`（断连拒发、超时丢弃） |
+| `cancel_pending_waiters()` | WS 断连时统一唤醒并清空 `_recall_waiters`、`_control_waiters` 与 `_echo_records` |
 | `_send_worker()` | 独立发送 worker，从 `_send_queue` 串行取消息发送 |
 | `start_send_worker()` | WS 连接时启动发送 worker |
 | `_process()` | 任务消费循环，支持 `shutdown_event` 优雅关闭 |
@@ -89,11 +91,12 @@ class Bot:
 | `receive_resp()` | 发送并等待用户回复（交互式） |
 | `send_option()` | 发送带选项按钮的消息 |
 | `wait_for_key()` | 等待用户回复 |
+| `ban()` / `kick()` / `unsend()` | 禁言/踢人/撤回控制操作（支持 `wait_result=True` 等待平台回执） |
 | `target_send()` | 指定目标发送 |
 
 ## 5.4 `MockBot` —— AI 调用代理
 
-AI 调触发器时，真实 `Bot` 被 `MockBot` 代理，**拦截 `send` 把内容收集而非真正发送**。
+AI 调触发器时，真实 `Bot` 被 `MockBot` 代理，**拦截 `send` 把内容收集而非真正发送**，同时屏蔽 `ban()` / `kick()` / `unsend()` 防止 AI 工具调用误触发真实群管理操作。
 
 ```python
 class MockBot:

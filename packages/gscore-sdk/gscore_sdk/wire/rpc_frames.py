@@ -229,13 +229,14 @@ class BotSendReq(Struct, tag="bot_send_req"):
     at_sender: bool = False
     wait_recall: bool = False
     is_command: bool = True
-    action: Literal["send", "reply", "send_option", "unsend", "ban"] = "send"
+    action: Literal["send", "reply", "send_option", "unsend", "ban", "kick"] = "send"
     extra_json: str = "{}"
 
 
 class BotSendResp(Struct, tag="bot_send_resp"):
     ok: bool = True
     recall_ids: Optional[List[str]] = None
+    control_result: Optional[str] = None
     error: str = ""
 
 

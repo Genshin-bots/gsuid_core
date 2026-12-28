@@ -104,7 +104,7 @@
   漏回会被 core latch 成"不支持回执"，插件 `wait_recall` 此后直接拿空。
 - 上报 meta 事件时 `content` **只放一个** `Message("meta-<事件名>", data)`，别和文本混发——整包会被劫持进
   meta 路径而跳过文本触发器。
-- meta 标准事件**仅四种**：`user_join_group` / `user_exit_group` / `group_ban` / `poke`，`data` 字段名按 §11.1 统一表
+- meta 标准事件**仅五种**：`user_join_group` / `user_exit_group` / `group_ban` / `group_recall` / `poke`，`data` 字段名按 §11.1 统一表
   严格对齐（插件依赖跨平台一致性）；其他事件不做适配、不要上报。见 [§11.1/§11.2](./11-meta-and-control.md)。
 
 ## 自查清单（复制到 PR 描述里逐条打勾）
@@ -123,6 +123,6 @@
 - [ ] 平台内部引用（file_id 等）上报前已转 url/base64
 - [ ] 控制包 `excute_delete_message`/`excute_ban_user`/`excute_kick_user` 分发前短路、不误发空消息
 - [ ] `echo` 非空必回执（没拿到 id 也回）；meta 段 `meta-` 前缀且单独成包
-- [ ] meta 只上报四种标准事件（`user_join_group`/`user_exit_group`/`group_ban`/`poke`），字段名与 §11.1 统一表一致
+- [ ] meta 只上报五种标准事件（`user_join_group`/`user_exit_group`/`group_ban`/`group_recall`/`poke`），字段名与 §11.1 统一表一致
 - [ ] 引用上报 `reply`=正文、`reply_id`=id，引用图始终作为 `image` 上报；下发 `reply`/`reply_id` 按 msg_id 引用
 </content>

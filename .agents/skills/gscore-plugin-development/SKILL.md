@@ -2,7 +2,7 @@
 name: gscore-plugin-development
 description: >-
   早柚核心业务插件开发指南。新建或改造 GsCore 业务插件、编写触发器/数据库/渲染/Web 页或接入 AI 工具与能力代理时优先读取。
-  覆盖：嵌套入口三件套、Plugins/SV 层级与 meta plugin、8 类触发器与 on_meta 四类标准元事件（进退群/禁言/戳一戳）、消息收发与 wait_recall/unsend/ban、
+  覆盖：嵌套入口三件套、Plugins/SV 层级与 meta plugin、8 类触发器与 on_meta 五类标准元事件（进退群/禁言/撤回/戳一戳）、消息收发与 wait_recall/unsend/ban/kick、
   StringConfig 配置、SQLModel 基类（@with_session/@with_read_session/exec_list/后台注册）、gs_subscribe 订阅与定时任务、生命周期钩子、
   register_help/register_status、PIL→pytakumi→playwright 渲染与自定义字体、to_ai+ai_return 批量改造（优先）与 @ai_tools（covers/aliases）、
   ai_entity/ai_alias/create_agent/AgentNode 能力代理/ai_skill 运行时技能、共享 FastAPI 路由与 register_plugin_page 前端页、register_embedding_provider 与代码红线。
@@ -17,8 +17,8 @@ description: >-
 | 章节 | 核心主题 | 参考文档 |
 |------|----------|----------|
 | 一 | 插件基础结构：目录命名、嵌套入口三件套、`Plugins` vs `SV`、`pyproject.toml`、资源路径、`meta` 插件、独立 Ruff / `.vscode` | [01-plugin-basics.md](./references/01-plugin-basics.md) |
-| 二 | `SV` 与触发器：8 类消息触发器语义对比、通用参数、签名规范、`on_meta` 四类标准元事件 | [02-sv-and-triggers.md](./references/02-sv-and-triggers.md) |
-| 三 | 消息收发：`Event` 字段、`bot.send` 多形态、`send_option`、`receive_resp` 多步会话、`wait_recall`/`unsend`/`ban` | [03-messaging.md](./references/03-messaging.md) |
+| 二 | `SV` 与触发器：8 类消息触发器语义对比、通用参数、签名规范、`on_meta` 五类标准元事件 | [02-sv-and-triggers.md](./references/02-sv-and-triggers.md) |
+| 三 | 消息收发：`Event` 字段、`bot.send` 多形态、`send_option`、`receive_resp` 多步会话、`wait_recall`/`unsend`/`ban`/`kick` | [03-messaging.md](./references/03-messaging.md) |
 | 四 | 配置管理：`CONFIG_DEFAULT`、`StringConfig` 与全量 `Gs*Config` 类型 | [04-config-management.md](./references/04-config-management.md) |
 | 五 | 数据库操作：SQLModel 基类、`@with_session` / `@with_read_session`、`async_maker`、后台管理注册、`exec_list` 迁移 | [05-database.md](./references/05-database.md) |
 | 六 | 定时任务与订阅：APScheduler 装饰器、`gs_subscribe` 主动推送强制规范 | [06-scheduler-and-subscribe.md](./references/06-scheduler-and-subscribe.md) |
@@ -44,8 +44,8 @@ description: >-
 ## 核心开发规范速查
 
 - **目录入口、meta 插件与独立工程配置**：标准嵌套结构为外层 `__init__.py` + 空 `__nest__.py`、内层 `__init__.py`（声明 `Plugins(...)`）+ 空 `__full__.py`。基础设施插件声明 `[tool.gsuid] kind = "meta"` 并暴露内层 `api/`（硬依赖直接 `import`，软依赖先 `import_api("pkg")` 再 `import`，禁 `try/except` 或改 Core）。插件仓根自带 `ruff.toml` 与 `.vscode/settings.json`（`extraPaths` 指向 Core 根，见 [§01](./references/01-plugin-basics.md)）。
-- **`Plugins` / `SV`、触发器与元事件**：`Plugins` 为插件级配置，`SV` 按调用栈自动归属插件。优先用 `on_command` / `on_prefix` / `on_fullmatch` / `on_regex`，慎用无前缀 `on_keyword` / `on_message` 防污染全局消息流。`on_meta` 仅监听四类跨平台归一事件（`user_join_group` / `user_exit_group` / `group_ban` / `poke`），用 `ev.get_meta(key)` 取值，与命令流双向隔离（[§02](./references/02-sv-and-triggers.md)）。
-- **撤回、禁言、踢人与主动推送**：`await bot.send(..., wait_recall=True)` 返回消息 ID 列表供 `await bot.unsend(...)` 撤回；`await bot.ban(user_id, group_id, duration)` 禁言（`0` 解禁）、`await bot.kick(user_id, group_id)` 踢人（HTTP 模式不支持，见 [§03](./references/03-messaging.md)）。定时/主动推送**强制走 `gs_subscribe`**，严禁遍历 `gss.active_bot` 硬编码发群（[§06](./references/06-scheduler-and-subscribe.md)）。
+- **`Plugins` / `SV`、触发器与元事件**：`Plugins` 为插件级配置，`SV` 按调用栈自动归属插件。优先用 `on_command` / `on_prefix` / `on_fullmatch` / `on_regex`，慎用无前缀 `on_keyword` / `on_message` 防污染全局消息流。`on_meta` 仅监听五类跨平台归一事件（`user_join_group` / `user_exit_group` / `group_ban` / `group_recall` / `poke`），用 `ev.get_meta(key)` 取值，与命令流及默认对话历史双向隔离（[§02](./references/02-sv-and-triggers.md)）。
+- **撤回、禁言、踢人与主动推送**：`await bot.send(..., wait_recall=True)` 返回消息 ID 列表供 `await bot.unsend(...)` 撤回；`await bot.ban(user_id, group_id, duration)` 禁言（`0` 解禁）、`await bot.kick(user_id, group_id)` 踢人，三者均支持 `wait_result=True` 等待平台回执（HTTP 模式与 AI `MockBot` 下均忽略，独立子进程经 `WorkerBotProxy` 与 `gscore-sdk >= 0.1.3` `Context` 同步支持，见 [§03](./references/03-messaging.md)）。定时/主动推送**强制走 `gs_subscribe`**，严禁遍历 `gss.active_bot` 硬编码发群（[§06](./references/06-scheduler-and-subscribe.md)）。
 - **数据库与运行时存储**：运行时文件一律存 `get_res_path("<PluginName>")`（`data/` 下），禁写插件源码目录（[§16](./references/16-common-utilities.md)）。SQLModel 类禁写 `__tablename__`；纯查询挂 `@with_read_session`，写操作挂 `@with_session`；已上线表加列放 `on_core_start_before` 跑 `exec_list`（[§05](./references/05-database.md)）。图片渲染优先级为 **PIL → pytakumi → playwright**（[§09](./references/09-image-rendering.md)）。
 - **AI 工具、召回面、能力代理与运行时 Skill**：同一函数 `to_ai` 与 `@ai_tools` 二选一（用户也可触发的命令一律用 `to_ai`，并下钻到「数据已获取、图片未生成」的数据层注入 `_ai_return_xxx()`，该辅助函数是插件内**唯一**允许 `try/except` 兜底之处，见 [§10](./references/10-ai-to-ai-and-ai-return.md)、[§17](./references/17-code-redlines.md)、[§18](./references/18-ai-trigger-migration.md)）。工具必须补齐 `covers`（数据域）与带领域前缀的 `aliases` 保跨措辞召回（[§11](./references/11-ai-tools-decorator.md)）。多步专业域注册 `AgentNode` 能力代理（交付边界由框架自动叠加，出图派 `render_agent`，见 [§14](./references/14-ai-capability-profile.md)）。随仓分发运行时技能在顶层调 `ai_skill(Path(__file__).parent / "skills")`（区别于 `.agents/skills` 开发文档，见 [§21](./references/21-ai-skill-registration.md)）。
 - **Web 接口、前端页、MCP 钩子与嵌入扩展**：后端接口直接从 `gsuid_core.webconsole.app_app import app` 挂 `/api/<plugin>/...` 并配 `Depends(require_auth)`（禁另起 FastAPI 实例，独立进程模式下宿主强制校验路由位于 `/api/<plugin_slug>/` 命名空间，见 [§19](./references/19-fastapi-plugin-api.md)）；控制台前端页用 `register_plugin_page` + `PluginAPI()` + `web/locales/*.json`（[§22](./references/22-plugin-pages.md)）。MCP Server 鉴权/补字段/导出过滤钩子与 `register_embedding_provider` 懒 import 工厂均在插件 `__init__.py` 顶层注册（[§20](./references/20-embedding-provider-registry.md)、[`gscore-ai-core-api §11`](./../gscore-ai-core-api/references/11-mcp-image-search-and-meme.md)）。

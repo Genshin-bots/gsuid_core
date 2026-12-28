@@ -532,9 +532,8 @@ class HeartbeatInspector:
         return is_session_busy(event.session_id)
 
     def _get_history(self, event: Event) -> List[MessageRecord]:
-        """获取会话的全部历史记录"""
-        histories = self._history_manager._histories
-        return list(histories[event]) if event in histories else []
+        """获取会话的纯对话历史（默认过滤 system 展示记录，避免 meta 事件干扰巡检）。"""
+        return self._history_manager.get_history(event)
 
     def _last_ai_age_sec(self, history: List[MessageRecord]) -> float | None:
         now_ts = time.time()

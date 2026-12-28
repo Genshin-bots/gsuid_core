@@ -65,6 +65,7 @@ class MockBackend:
     queued_responses: List[Event] = field(default_factory=list)
     unsent_ids: List[str] = field(default_factory=list)
     banned_users: List[tuple[str, int]] = field(default_factory=list)
+    kicked_users: List[str] = field(default_factory=list)
     service_stubs: Dict[tuple[str, str], object] = field(default_factory=dict)
     _rm: MockRmBackend = field(default_factory=MockRmBackend)
 
@@ -117,8 +118,15 @@ class MockBackend:
             return self.queued_responses.pop(0)
         return None
 
-    async def unsend(self, invoke_id: str, ev: Event, msg_id: MessageIdLike) -> bool:
-        del invoke_id, ev
+    async def unsend(
+        self,
+        invoke_id: str,
+        ev: Event,
+        msg_id: MessageIdLike,
+        *,
+        wait_result: bool = False,
+    ) -> bool:
+        del invoke_id, ev, wait_result
         if msg_id is None:
             return False
         if isinstance(msg_id, list):
@@ -128,9 +136,29 @@ class MockBackend:
             self.unsent_ids.append(str(msg_id))
         return True
 
-    async def ban(self, invoke_id: str, ev: Event, user_id: str, duration_s: int) -> bool:
-        del invoke_id, ev
+    async def ban(
+        self,
+        invoke_id: str,
+        ev: Event,
+        user_id: str,
+        duration_s: int,
+        *,
+        wait_result: bool = False,
+    ) -> bool:
+        del invoke_id, ev, wait_result
         self.banned_users.append((user_id, duration_s))
+        return True
+
+    async def kick(
+        self,
+        invoke_id: str,
+        ev: Event,
+        user_id: str,
+        *,
+        wait_result: bool = False,
+    ) -> bool:
+        del invoke_id, ev, wait_result
+        self.kicked_users.append(user_id)
         return True
 
     def ai_return(self, text: str) -> None:

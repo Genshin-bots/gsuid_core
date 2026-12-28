@@ -236,15 +236,16 @@ async def _(bot: Bot, ev: Event) -> None:
   连续 3 次整次零回执后该连接被记为"不支持回执"，此后 `wait_recall=True` **立即**返回 `[]` 不再等待。
 - AI 上下文（`MockBot`）下 `wait_recall` 被忽略、返回 `None`——**透传给 `unsend` 也安全**（见下）。
 
-**`bot.unsend(message_id, target_type=None, target_id=None)` 关键点**：
+**`bot.unsend(message_id, target_type=None, target_id=None, wait_result=False)` 关键点**：
 
 - `message_id` 接受 `str | int | List[...] | None`；传 `None` / 空列表**静默忽略**，所以可以无脑透传
   `wait_recall` 的返回值，不用判空。
 - `target_type` / `target_id` 缺省取**当前事件所在会话**。撤回 `target_send` 发往**其他会话**的消息时，
   必须**连同 `target_id` 一起显式传入**。
-- fire-and-forget：**无回执、无返回值**，不保证平台一定撤回成功（超时窗口 / 权限由平台决定）。
-- 需要执行结果时传 `wait_result=True`（`unsend` / `ban` / `kick` 都支持）：返回空串=成功、
-  非空=失败原因、`None`=适配器未回执（结果未知），最长等 6 秒；旧适配器不回报执。
+- 默认 fire-and-forget（返回 `None`），不保证平台一定撤回成功（超时窗口 / 权限由平台决定）。
+- 需要执行结果时传 `wait_result=True`（`unsend` / `ban` / `kick` 均支持）：返回空串 `""` = 成功、
+  非空字符串 = 失败原因（含 WS 断连拒发）、`None` = 适配器未回执（结果未知），最长等 6 秒；
+  超时未发出时会自动丢弃，不会在重连后延迟补发。旧适配器不回报执。
 
 ### 禁言群成员（`bot.ban`）
 
@@ -259,9 +260,9 @@ async def _(bot: Bot, ev: Event) -> None:
 await bot.ban(ev.at, ev.group_id, duration=0)
 ```
 
-- 签名：`bot.ban(user_id, group_id, duration, target_type=None, target_id=None)`。
-- `duration` 传 **int，单位秒**，`0` = 解除禁言；core 原样下发**不做校验**，非数字值会被适配器侧丢弃。
-- 同样是 fire-and-forget，无返回值；传 `wait_result=True` 时返回执行结果（语义同上）。
+- 签名：`bot.ban(user_id, group_id, duration, target_type=None, target_id=None, wait_result=False)`。
+- `duration` 传 **int 或纯数字串，单位秒**，`0` = 解除禁言；core 原样下发**不做校验**，非数字值会被适配器侧丢弃。
+- 默认 fire-and-forget 返回 `None`；传 `wait_result=True` 时返回执行结果（语义同上）。
   **平台能力差异大**：OneBot/Milky 等支持，Telegram/Discord 概念不同、私聊无意义时 adapter 会 warning 跳过。
 
 ### 踢出群成员（`bot.kick`）
@@ -273,13 +274,14 @@ async def _(bot: Bot, ev: Event) -> None:
         await bot.kick(ev.at, ev.group_id)
 ```
 
-- 签名：`bot.kick(user_id, group_id, target_type=None, target_id=None)`。
-- 同样是 fire-and-forget，无返回值；传 `wait_result=True` 时返回执行结果（语义同上）；平台不支持或机器人无管理员权限时由 adapter 跳过。
+- 签名：`bot.kick(user_id, group_id, target_type=None, target_id=None, wait_result=False)`。
+- 默认 fire-and-forget 返回 `None`；传 `wait_result=True` 时返回执行结果（语义同上）；平台不支持或机器人无管理员权限时由 adapter 跳过。
 
-> ⚠️ **HTTP 模式（`/api/send_msg`）这些控制能力均不可用**：`wait_recall` 被忽略（返回 `None` 而非 `[]`），
-> `unsend` / `ban` / `kick` 被静默忽略并记 debug 日志（无 adapter WS 连接）。
-> 这些 API 的下行协议与适配器落地见适配器 SKILL 的
-> [§11.2–§11.5](../../gscore-adapter-development/references/11-meta-and-control.md)。
+> ⚠️ **HTTP 模式、AI 上下文与独立子进程说明**：
+> - HTTP 模式（`/api/send_msg`）与 AI `MockBot` 上下文下，`wait_recall`、`unsend` / `ban` / `kick` 均返回 `None` 不执行真实平台操作；
+> - 独立子进程模式：传统插件的 `WorkerBotProxy` 与主进程 `Bot` 签名保持一致；`gscore-sdk >= 0.1.3` 插件使用 `await ctx.unsend/ban/kick(..., wait_result=False)`（返回 `bool`：`wait_result=False` 时已投递即 `True`，`wait_result=True` 时仅平台确认成功才返回 `True`）。
+> - 这些 API 的下行协议与适配器落地见适配器 SKILL 的
+>   [§11.2–§11.5](../../gscore-adapter-development/references/11-meta-and-control.md)。
 
 ### 常用参数
 
