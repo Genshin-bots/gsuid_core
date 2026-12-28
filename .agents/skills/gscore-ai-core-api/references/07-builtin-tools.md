@@ -185,7 +185,7 @@ async def web_search_tool(
 async def web_fetch_tool(ctx: RunContext[ToolContext], url: str) -> str
 ```
 
-- **搜索**：调度 `web_search()`，主用默认 **AnySearch**（免 Key 可匿名），支持 Firecrawl / DeepSeek / Tavily / Exa / Jina（`s.jina.ai`）/ Keenable / Parallel / SpecStream / TinyFish / MCP；按 `websearch_provider` + `websearch_lb_strategy`（默认 `error_switch`）在抛错或空结果时自动切源。结果落 FileOS（短标题取 `query`），过公共名词门的 `query` 弱挂 `world:web:…` 供后续 `search_cognition` 命中（SERP 不晋升百科）。
+- **搜索**：调度 `web_search()`，主用默认 **AnySearch**（免 Key 可匿名），支持 Firecrawl / DeepSeek / Tavily / Exa / Jina（`s.jina.ai`）/ Keenable / Parallel / SpecStream / TinyFish / SearchApi / MCP；按 `websearch_provider` + `websearch_lb_strategy`（默认 `error_switch`）在抛错或空结果时自动切源。结果落 FileOS（短标题取 `query`），过公共名词门的 `query` 弱挂 `world:web:…` 供后续 `search_cognition` 命中（SERP 不晋升百科）。
 - **抓取**：默认 **Jina Reader**（`r.jina.ai`，Key 可选），支持 DeepSeek / Exa Contents / AnySearch Extract / Keenable Fetch / `local` 直连（`webfetch_*` 配置同构）；返回带 `[source=web|staleness_risk=high]` 时效标记。详见 [§11.3](./11-mcp-image-search-and-meme.md)。
 
 ### `run_code` — Monty 沙箱 Python 批量汇总
