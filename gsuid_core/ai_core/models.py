@@ -199,6 +199,7 @@ class ToolBase:
     skip_persist: bool  # True 表示内容已有本地真身，不落 FileOS、不折叠、不回流认知层
     pm: int  # 所需最低权限值（0=主人/超管，2=管理员，6=普通用户，越小权限越高）
     pm_resolver: Optional[Callable[[], int]]  # 运行期动态读取所需最低 pm，支持热更
+    access_resolver: Optional[Callable[[Event, Optional[int]], bool]]  # 触发器工具的 SV 级访问判定
 
     def __init__(
         self,
@@ -219,6 +220,7 @@ class ToolBase:
         skip_persist: bool = False,
         pm: int = 6,
         pm_resolver: Optional[Callable[[], int]] = None,
+        access_resolver: Optional[Callable[[Event, Optional[int]], bool]] = None,
     ):
         self.name = name
         self.description = description
@@ -237,6 +239,16 @@ class ToolBase:
         self.skip_persist = skip_persist
         self.pm = pm
         self.pm_resolver = pm_resolver
+        self.access_resolver = access_resolver
+
+    def allowed_for_event(self, event: Event, user_pm: Optional[int] = None) -> bool:
+        """按服务归属校验当前事件是否可访问本工具；不叠加工具自身 pm。"""
+        eff_pm = event.user_pm if user_pm is None else user_pm
+        if self.access_resolver is not None:
+            return self.access_resolver(event, eff_pm)
+        from gsuid_core.sv import is_plugin_name_authorized
+
+        return is_plugin_name_authorized(self.plugin, event, eff_pm)
 
     def effective_pm(self) -> int:
         """返回当前生效的最低权限值，支持运行时权限热更。"""

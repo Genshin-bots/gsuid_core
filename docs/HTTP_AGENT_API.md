@@ -45,6 +45,7 @@ HTTP 入口默认 `outbound_stream=True`：`text` 帧在模型 delta 到达时�
 - **不是** OpenAI `chat/completions` 兼容接口。
 - **不是** WebConsole `/api/chat_with_history`（那是评测门，非流）。
 - **不进** 命令匹配 / 适配器黑白名单。
+- HTTP Agent 会话无真实群聊上下文：AI 侧插件/SV 的 white_list、area 与 Bot 名单不生效；enabled、pm、black_list 仍生效。
 - v1 **没有** `thinking` / `tool.call` SSE；长时间只有心跳、没有台词是合法的。
 
 默认端口 `8765`，路径前缀 `/api/v1/agent`。

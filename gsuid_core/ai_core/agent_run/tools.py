@@ -23,7 +23,8 @@ from gsuid_core.ai_core.register import find_tool_base, get_tools_by_capability_
 from gsuid_core.ai_core.thinking import _normalize_thinking_tags
 from gsuid_core.ai_core.rag.tools import (
     ToolList,
-    effective_caller_pm,
+    CallerVisibility,
+    resolve_visibility,
     get_main_agent_tools,
     get_scope_context_tags,
     pin_trigger_keyword_hits,
@@ -159,10 +160,12 @@ async def recall_turn_seeds(
     scope_key: str = "",
     ignore_surfaces: tuple[str, ...] = (),
     user_pm: int | None = None,
+    visibility: CallerVisibility | None = None,
 ) -> TurnSeedRecall:
     """生产装配与 assemble_preview 共用：实体路由召回 → 触发词置顶 → 插件锁对齐。"""
     from gsuid_core.ai_core.entity_index import lock_plugin, strip_surfaces
 
+    vis = resolve_visibility(visibility, user_pm)
     found = await search_tools_with_entity_routing(
         query=search_query,
         route_text=route_text,
@@ -172,9 +175,9 @@ async def recall_turn_seeds(
         ignore_surfaces=ignore_surfaces,
         exclude_names=exclude_names,
         scope=scope,
-        user_pm=user_pm,
+        visibility=vis,
     )
-    seeds = pin_trigger_keyword_hits(route_text, found, limit=_TURN_SEED_CAP, scope=scope, user_pm=user_pm)
+    seeds = pin_trigger_keyword_hits(route_text, found, limit=_TURN_SEED_CAP, scope=scope, visibility=vis)
     scan = strip_surfaces(utterance, ignore_surfaces) if ignore_surfaces else utterance
     lock = lock_plugin(scan, background)
     if lock.plugin:
@@ -185,7 +188,7 @@ async def recall_turn_seeds(
             scope,
             hard=False,
             deep_recall=lock.explicit,
-            user_pm=user_pm,
+            visibility=vis,
         )
     return TurnSeedRecall(found=found, seeds=seeds, lock=lock, scan_text=scan)
 
@@ -199,11 +202,12 @@ async def select_turn_hint_names(
     bot_id: str,
     user_id: str,
     user_pm: int | None = None,
+    visibility: CallerVisibility | None = None,
 ) -> tuple[list[str], list[str]]:
     """挑本轮只提示、不进 tools[] 的种子，返回 (状态种子, 检索种子)；私有 MCP 与权限过门控。"""
-    from gsuid_core.ai_core.rag.tools import tool_allowed_for_user_pm
     from gsuid_core.ai_core.mcp.node_profile import mcp_hint_allowed_for_turn
 
+    vis = resolve_visibility(visibility, user_pm)
     exclusive = _capability_exclusive_tool_names()
     prio = pick_turn_seed_names(present, priority_seeds, exclusive=exclusive, cap=_PRIORITY_SEED_CAP)
     rag = pick_turn_seed_names(
@@ -217,9 +221,7 @@ async def select_turn_hint_names(
         kept: list[str] = []
         for name in names:
             tb = find_tool_base(name)
-            if tb is None:
-                continue
-            if not tool_allowed_for_user_pm(tb, user_pm):
+            if tb is None or not vis.allows_tool(tb):
                 continue
             if tb.category == "mcp" and not await mcp_hint_allowed_for_turn(
                 name, query, bot_id=bot_id, user_id=user_id
@@ -667,7 +669,8 @@ async def _recall_turn_seeds_stage(
             session_id=st.ev.session_id,
             bot_id=str(st.ev.bot_id or ""),
         )
-    turn_pm = effective_caller_pm(st.ev, st.context.events_by_seq if st.context is not None else None)
+    turn_events = st.context.events_by_seq if st.context is not None else None
+    vis = CallerVisibility.from_events(st.ev, turn_events)
     recall = await recall_turn_seeds(
         search_query=search_query,
         route_text=query,
@@ -678,9 +681,9 @@ async def _recall_turn_seeds_stage(
         scope=scope,
         scope_key=ctx_scope_key,
         ignore_surfaces=ignore,
-        user_pm=turn_pm,
+        visibility=vis,
     )
-    if recall.lock.plugin:
+    if recall.lock.plugin and vis.allows_plugin(recall.lock.plugin):
         st.run_extra[ALIAS_PLUGIN_EXTRA_KEY] = recall.lock.plugin
         st.run_extra[ALIAS_PLUGIN_EXPLICIT_EXTRA_KEY] = recall.lock.explicit
         if recall.scan_text:
@@ -756,13 +759,15 @@ def _collect_off_roster_agent_hints(
     query: str,
     persona_name: str | None,
     caller_is_master: bool = False,
+    visibility: CallerVisibility | None = None,
     cap: int = _OFF_ROSTER_HINT_CAP,
 ) -> list[str]:
-    """收集当轮命中、但未常驻花名册的专职代理（过滤仅主人节点，供 user 侧 1 行动态补位）。"""
+    """收集当轮命中、但未常驻花名册的专职代理（过滤仅主人节点与未授权插件，供 user 侧 1 行动态补位）。"""
     from gsuid_core.ai_core.tool_risk import node_requires_master
     from gsuid_core.ai_core.agent_node.registry import (
         get_node,
         owning_nodes_of_tools,
+        node_allowed_for_visibility,
         is_off_roster_capability_node,
         persona_allows_capability_agent,
         match_off_roster_capability_nodes,
@@ -795,6 +800,8 @@ def _collect_off_roster_agent_hints(
             continue
         if node_requires_master(node) and not caller_is_master:
             continue
+        if not node_allowed_for_visibility(node, visibility):
+            continue
         if not persona_allows_capability_agent(persona_name, nid):
             continue
         label = (node.display_name or "").strip()
@@ -826,7 +833,8 @@ async def _inject_progressive_exposure(
             st.tools.append(ct.tool)
     if st.expose_dynamic:
         logger.debug(i18n_t("log.agent.find_tools_progressive_exposure"))
-        turn_pm = effective_caller_pm(st.ev, st.context.events_by_seq if st.context is not None else None)
+        turn_events = st.context.events_by_seq if st.context is not None else None
+        vis = CallerVisibility.from_events(st.ev, turn_events)
         prio_picked, rag_picked = await select_turn_hint_names(
             st.tools,
             priority_seeds,
@@ -834,7 +842,7 @@ async def _inject_progressive_exposure(
             query=query,
             bot_id=str(st.ev.bot_id) if st.ev is not None else "",
             user_id=str(st.ev.user_id) if st.ev is not None else "",
-            user_pm=turn_pm,
+            visibility=vis,
         )
         hint_picked = [*prio_picked, *rag_picked]
         if hint_picked:
@@ -877,6 +885,7 @@ async def _inject_progressive_exposure(
                 query=query,
                 persona_name=persona_name,
                 caller_is_master=event_is_master(st.ev),
+                visibility=vis,
             )
             if agent_hints:
                 st.final_user_message = _append_user_text(

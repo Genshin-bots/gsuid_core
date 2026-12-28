@@ -14,7 +14,7 @@ import tarfile
 import zipfile
 import tempfile
 import subprocess
-from typing import List, Tuple, Optional, TypedDict, NotRequired
+from typing import TYPE_CHECKING, List, Tuple, Optional, TypedDict, NotRequired
 from pathlib import Path, PurePosixPath
 from urllib.parse import urljoin, parse_qs, urlparse
 
@@ -37,6 +37,9 @@ from gsuid_core.ai_core.skills.resource import (
     plugin_skill_dirs,
     skill_source_plugin,
 )
+
+if TYPE_CHECKING:
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
 
 # 随框架复用 ai_skill() 挂载的面向用户/开发者的只读文档技能目录白名单
 _BUILTIN_CORE_SKILL_NAMES: tuple[str, ...] = (
@@ -117,14 +120,28 @@ def readonly_skill_message(skill_name: str) -> str:
     return f"该技能由插件 {plugin} 管理，请在其仓库内修改，可在控制台关闭启用状态"
 
 
+def is_skill_authorized(skill_name: str, visibility: Optional["CallerVisibility"] = None) -> bool:
+    """校验技能所属插件在当前会话是否可用；框架内置与本地 data 技能不受插件名单限制。"""
+    if visibility is None:
+        return True
+    src_kind, owner = get_skill_source(skill_name)
+    if src_kind == "plugin" and owner:
+        return visibility.allows_plugin(owner)
+    return True
+
+
 def is_skill_enabled(skill_name: str) -> bool:
     """技能是否已加载且处于启用状态。"""
     return skill_name in skills and skill_name not in disabled_skills
 
 
-def get_enabled_skills() -> dict[str, Skill]:
-    """返回当前已启用的技能子集（供系统提示索引与运行时技能工具使用）。"""
-    return {name: skill for name, skill in skills.items() if name not in disabled_skills}
+def get_enabled_skills(visibility: Optional["CallerVisibility"] = None) -> dict[str, Skill]:
+    """返回当前已启用的技能子集；传入 visibility 时同步过滤所属插件不可用的技能。"""
+    return {
+        name: skill
+        for name, skill in skills.items()
+        if name not in disabled_skills and is_skill_authorized(name, visibility)
+    }
 
 
 def save_disabled_skills(state_path: Path | None = None) -> None:

@@ -239,31 +239,37 @@ async def _create_subagent_impl(
     agent_profile: str,
 ) -> str:
     """create_subagent 实现体（已在 pause_wall_clock 内）。"""
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
     from gsuid_core.ai_core.agent_node import get_node, resolve_node
     from gsuid_core.ai_core.agent_node.registry import (
+        node_allowed_for_visibility,
         list_persona_capability_nodes,
         persona_allows_capability_agent,
     )
     from gsuid_core.ai_core.capability_agents.runner import delegator_persona_name
 
-    persona_name = delegator_persona_name(ctx.deps.ev, _caller_persona_name(ctx))
+    ev = ctx.deps.ev
+    vis = CallerVisibility.from_events(ev)
+    persona_name = delegator_persona_name(ev, _caller_persona_name(ctx))
     if not agent_profile.strip():
-        ids = [n.node_id for n in list_persona_capability_nodes(persona_name)][:8]
+        ids = [n.node_id for n in list_persona_capability_nodes(persona_name, visibility=vis)][:8]
         return f"⚠️ 未指定 agent_profile。请从花名册填写 node_id：{'、'.join(ids) if ids else '（花名册为空）'}"
 
     pid = resolve_node(agent_profile)
     profile = get_node(pid) if pid else None
     if not pid or profile is None:
-        ids = [n.node_id for n in list_persona_capability_nodes(persona_name)][:8]
+        ids = [n.node_id for n in list_persona_capability_nodes(persona_name, visibility=vis)][:8]
         return (
             f"⚠️ 未匹配到能力节点 `{agent_profile.strip()}`。可用 node_id：{'、'.join(ids) if ids else '（花名册为空）'}"
         )
     if not persona_allows_capability_agent(persona_name, pid):
-        ids = [n.node_id for n in list_persona_capability_nodes(persona_name)][:8]
+        ids = [n.node_id for n in list_persona_capability_nodes(persona_name, visibility=vis)][:8]
         return f"⚠️ 当前人格未启用能力代理 `{pid}`。可用 node_id：{'、'.join(ids) if ids else '（无）'}"
+    if not node_allowed_for_visibility(profile, vis):
+        return f"⚠️ 能力代理 `{pid}` 所属插件在当前群或用户不可用。"
     from gsuid_core.ai_core.tool_risk import refuse_master_only_node
 
-    blocked = refuse_master_only_node(ctx.deps.ev, profile)
+    blocked = refuse_master_only_node(ev, profile)
     if blocked:
         return blocked
     _wake_block = _delivery_wake_delegate_block(ctx.deps.extra, ctx.deps.ev, pid)

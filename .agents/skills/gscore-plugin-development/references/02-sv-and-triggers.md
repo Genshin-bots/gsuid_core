@@ -12,14 +12,16 @@ sv = SV(
     priority=5,            # 优先级，数字越小越先执行，默认 5
     enabled=True,          # 是否启用，默认 True
     area="ALL",            # 作用范围：GROUP / DIRECT / ALL
-    black_list=[],         # 用户 ID 黑名单
-    white_list=[],         # 用户 ID 白名单
+    black_list=[],         # 用户或群 ID 黑名单
+    white_list=[],         # 用户或群 ID 白名单
 )
 
 add_sv = SV(name="查询帮助信息", pm=6, area="ALL") # 一般只需要定义这三项即可
 ```
 
 同一 `name` 的 SV 是单例，多次创建会返回同一个实例，可跨文件共享。
+
+`enabled` / `pm` / `black_list` / `white_list` / `area` / Bot 账号名单不仅约束命令触发，也统一约束 Core 帮助条目、AI 工具与 `to_ai` 触发器、插件能力代理、插件 Skill、自主行动命令清单和回执源码只读访问；`black_list`、`enabled` 与 `pm` 对 MCP / HTTP Agent 服务通道仍然生效。
 
 ## 2.2 触发器语义速查
 

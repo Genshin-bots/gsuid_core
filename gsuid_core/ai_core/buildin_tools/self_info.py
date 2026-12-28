@@ -9,7 +9,7 @@ import json
 import time
 import asyncio
 import platform
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from pathlib import Path
 
 from pydantic_ai import RunContext
@@ -20,6 +20,10 @@ from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 from gsuid_core.utils.resource_manager import RM
 from gsuid_core.ai_core.persona.persona import Persona
+
+if TYPE_CHECKING:
+    from gsuid_core.sv import SV, Plugins
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
 
 _PROCESS_START_TS = time.time()
 
@@ -146,14 +150,14 @@ async def get_self_info(ctx: RunContext[ToolContext]) -> str:
     Returns:
         结构化的自我认知档案文本
     """
-    from gsuid_core.sv import SL
     from gsuid_core.config import core_config
     from gsuid_core.version import __version__
-    from gsuid_core.ai_core.skills import get_enabled_skills
     from gsuid_core.ai_core.register import format_capability_family_overview
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
     from gsuid_core.ai_core.agent_node.registry import format_capability_roster
 
     ev = ctx.deps.ev
+    vis = CallerVisibility.from_deps(ctx.deps)
     session_id = ev.session_id if ev else ""
 
     persona_name = "未知"
@@ -175,8 +179,8 @@ async def get_self_info(ctx: RunContext[ToolContext]) -> str:
         pass
 
     roster_persona = persona_name if persona_name != "未知" else None
-    roster = format_capability_roster(roster_persona) or "（无能力代理）"
-    families = format_capability_family_overview(max_families=8, max_chars=600) or "（无工具族）"
+    roster = format_capability_roster(roster_persona, visibility=vis) or "（无能力代理）"
+    families = format_capability_family_overview(max_families=8, max_chars=600, visibility=vis) or "（无工具族）"
     capability_lines = [
         roster,
         families,
@@ -202,9 +206,12 @@ async def get_self_info(ctx: RunContext[ToolContext]) -> str:
     except Exception:
         pass
 
-    total_plugins = len(SL.plugins)
-    enabled_plugins = sum(1 for p in SL.plugins.values() if p.enabled)
-    enabled_skills_count = len(get_enabled_skills())
+    from gsuid_core.ai_core.skills import get_enabled_skills
+
+    visible_plugins = _visible_plugins(vis)
+    total_plugins = len(visible_plugins)
+    enabled_plugins = sum(1 for p in visible_plugins if p.enabled)
+    enabled_skills_count = len(get_enabled_skills(vis))
 
     lines = [
         "【自我认知档案】",
@@ -347,26 +354,38 @@ def _format_uptime(seconds: float) -> str:
     return "".join(parts)
 
 
-def _format_plugins_section(plugin_filter: str) -> str:
+def _visible_plugins(visibility: "CallerVisibility") -> list["Plugins"]:
     from gsuid_core.sv import SL
 
+    raw = sorted(SL.plugins.values(), key=lambda p: p.name.lower())
+    return [p for p in raw if visibility.allows_plugin_object(p, require_any_sv=True)]
+
+
+def _visible_svs(plugin: "Plugins", visibility: "CallerVisibility") -> list["SV"]:
+    from gsuid_core.sv import SL
+
+    raw = SL.detail_lst[plugin] if plugin in SL.detail_lst else []
+    return [sv for sv in raw if visibility.allows_sv(sv)]
+
+
+def _format_plugins_section(plugin_filter: str, visibility: "CallerVisibility") -> str:
     needle = plugin_filter.strip().lower()
-    all_plugins = sorted(SL.plugins.values(), key=lambda p: p.name.lower())
+    all_plugins = _visible_plugins(visibility)
     if not all_plugins:
-        return "【已加载插件】当前无已加载插件。"
+        return "【已加载插件】当前会话无可用插件。"
 
     if needle:
         matched = [
             p for p in all_plugins if needle in p.name.lower() or any(needle in str(a).lower() for a in (p.alias or []))
         ]
         if not matched:
-            return f"【已加载插件】未找到匹配 `{plugin_filter}` 的插件（共加载 {len(all_plugins)} 个）。"
+            return f"【已加载插件】未找到匹配 `{plugin_filter}` 的可用插件（当前可用 {len(all_plugins)} 个）。"
         lines: list[str] = [f"【插件详情（匹配 {plugin_filter}，共 {len(matched)} 个）】"]
         for p in matched[:10]:
             state = "已启用" if p.enabled else "已停用"
             prefixes = [str(x) for x in [*(p.force_prefix or []), *(p.prefix or [])] if str(x)]
             prefix_txt = f" | 前缀: {', '.join(prefixes[:6])}" if prefixes else ""
-            sv_list = SL.detail_lst[p] if p in SL.detail_lst else []
+            sv_list = _visible_svs(p, visibility)
             lines.append(f"- {p.name}（{state}，{len(sv_list)} 个服务{prefix_txt}）")
             for sv in sv_list[:15]:
                 sv_state = "启用" if sv.enabled else "停用"
@@ -382,7 +401,7 @@ def _format_plugins_section(plugin_filter: str) -> str:
     disabled_list = [p for p in all_plugins if not p.enabled]
     lines = [f"【已加载插件】共 {len(all_plugins)} 个（启用 {len(enabled_list)} / 停用 {len(disabled_list)}）"]
     for p in enabled_list[:40]:
-        sv_count = len(SL.detail_lst[p]) if p in SL.detail_lst else 0
+        sv_count = len(_visible_svs(p, visibility))
         prefixes = [str(x) for x in [*(p.force_prefix or []), *(p.prefix or [])] if str(x)]
         extra = f"，前缀: {'/'.join(prefixes[:3])}" if prefixes else ""
         lines.append(f"- {p.name}（{sv_count} 服务{extra}）")
@@ -395,15 +414,23 @@ def _format_plugins_section(plugin_filter: str) -> str:
     return "\n".join(lines)
 
 
-def _format_skills_section() -> str:
+def _format_skills_section(visibility: "CallerVisibility") -> str:
     from gsuid_core.ai_core.skills import skills, get_skill_source, get_enabled_skills
 
-    enabled_map = get_enabled_skills()
-    disabled_count = len(skills) - len(enabled_map)
+    enabled_map = get_enabled_skills(visibility)
+    scoped = bool(visibility.events)
+    disabled_count = max(0, len(skills) - len(enabled_map)) if not scoped else 0
+    if not enabled_map and scoped:
+        return "【AI 技能】当前会话未启用任何技能。"
     if not skills:
         return "【AI 技能】当前未加载任何技能。"
     source_label = {"builtin": "框架内置", "plugin": "插件", "data": "本地"}
-    lines = [f"【AI 技能】共 {len(skills)} 个（启用 {len(enabled_map)} / 停用 {disabled_count}）"]
+    header = (
+        f"【AI 技能】当前可用 {len(enabled_map)} 个"
+        if scoped
+        else f"【AI 技能】共 {len(skills)} 个（启用 {len(enabled_map)} / 停用 {disabled_count}）"
+    )
+    lines = [header]
     for name in sorted(enabled_map)[:30]:
         src, owner = get_skill_source(name)
         tag = source_label[src] if src in source_label else src
@@ -415,7 +442,7 @@ def _format_skills_section() -> str:
     return "\n".join(lines)
 
 
-def _format_subsystems_section() -> str:
+def _format_subsystems_section(visibility: "CallerVisibility") -> str:
     from gsuid_core.gss import gss
     from gsuid_core.ai_core.register import get_all_tools
     from gsuid_core.ai_core.configs.ai_config import ai_config, mcp_server_config
@@ -425,8 +452,14 @@ def _format_subsystems_section() -> str:
     mem_on = bool(ai_config.get_config("enable_memory").data)
     rerank_on = bool(ai_config.get_config("enable_rerank").data)
     mcp_srv_on = bool(mcp_server_config.get_config("enable_mcp_server").data)
-    tool_count = len(get_all_tools())
-    cap_nodes = [n for n in list_nodes() if n.source != "persona" and n.node_id != "capability_evaluator"]
+    tool_count = sum(1 for tb in get_all_tools().values() if visibility.allows_tool_access(tb))
+    cap_nodes = [
+        n
+        for n in list_nodes()
+        if n.source != "persona"
+        and n.node_id != "capability_evaluator"
+        and (n.source != "plugin" or visibility.allows_plugin(n.plugin))
+    ]
     # 仅汇总已连入的适配器通道数量与去重前缀，绝不泄露 bot_self_id / IP / Token
     bot_ids = sorted(gss.active_bot.keys())
     adapter_summary = f"{len(bot_ids)} 个在线连接" if bot_ids else "暂无在线连接"
@@ -476,24 +509,25 @@ async def get_core_runtime_info(
     Returns:
         结构化的实时框架运行状态文本
     """
-    del ctx
-    from gsuid_core.sv import SL
     from gsuid_core.version import __version__
-    from gsuid_core.ai_core.skills import skills, get_enabled_skills
+    from gsuid_core.ai_core.skills import get_enabled_skills
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
 
+    vis = CallerVisibility.from_deps(ctx.deps)
     if section == "plugins":
-        return _format_plugins_section(plugin_filter)
+        return _format_plugins_section(plugin_filter, vis)
     if section == "skills":
-        return _format_skills_section()
+        return _format_skills_section(vis)
     if section == "subsystems":
-        return _format_subsystems_section()
+        return _format_subsystems_section(vis)
 
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     os_name = platform.system() or "Unknown"
     uptime = _format_uptime(time.time() - _PROCESS_START_TS)
-    total_plugins = len(SL.plugins)
-    enabled_plugins = sum(1 for p in SL.plugins.values() if p.enabled)
-    enabled_skills = get_enabled_skills()
+    visible_plugins = _visible_plugins(vis)
+    total_plugins = len(visible_plugins)
+    enabled_plugins = sum(1 for p in visible_plugins if p.enabled)
+    enabled_skills = get_enabled_skills(vis)
 
     parts = [
         "【早柚核心（GsCore）实时运行概览】",
@@ -501,8 +535,8 @@ async def get_core_runtime_info(
         f"- 运行环境: Python {py_ver} / {os_name}",
         f"- 已运行时长: {uptime}",
         f"- 插件状态: 启用 {enabled_plugins} / 共 {total_plugins} 个（详情调 section='plugins'）",
-        f"- AI 技能: 启用 {len(enabled_skills)} / 共 {len(skills)} 个（详情调 section='skills'）",
+        f"- AI 技能: 可用 {len(enabled_skills)} 个（详情调 section='skills'）",
         "",
-        _format_subsystems_section(),
+        _format_subsystems_section(vis),
     ]
     return "\n".join(parts)

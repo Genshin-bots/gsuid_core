@@ -1,6 +1,6 @@
-"""测量命令循环的另一半成本：_sv_authorized 的逐 SV 鉴权。
+"""测量命令循环的另一半成本：is_sv_authorized 的逐 SV 鉴权。
 
-循环 = O(#SV) 次 _sv_authorized + O(#Trigger) 次 check_command。
+循环 = O(#SV) 次 is_sv_authorized + O(#Trigger) 次 check_command。
 索引只解决后半段；这里量化前半段，判断它是否值得一并处理。
 """
 
@@ -8,9 +8,8 @@ from __future__ import annotations
 
 import time
 
-from gsuid_core.sv import SV, Plugins
+from gsuid_core.sv import SV, Plugins, is_sv_authorized
 from gsuid_core.models import Event as _Ev
-from gsuid_core.handler import _sv_authorized
 
 N_SV = 50
 ROUNDS = 20000
@@ -40,7 +39,7 @@ def main() -> None:
     def full_loop() -> int:
         n = 0
         for sv in svs:
-            if _sv_authorized(sv, ev, 6):
+            if is_sv_authorized(sv, ev, 6):
                 n += 1
         return n
 
@@ -74,7 +73,7 @@ def main() -> None:
 
     print(f"{N_SV} 个 SV / {ROUNDS} 轮\n")
     print(f"{'写法':<52}{'每次(µs)':>11}")
-    print(f"{'完整 _sv_authorized 逐个判断':<52}{ta:>11.1f}")
+    print(f"{'完整 is_sv_authorized 逐个判断':<52}{ta:>11.1f}")
     print(f"{'只比 enabled + pm':<52}{tb:>11.1f}")
     print(f"{'裸循环（仅下界参照）':<52}{tc:>11.1f}")
 

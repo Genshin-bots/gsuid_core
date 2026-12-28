@@ -96,8 +96,13 @@ def make_plugin_source_tool(roots: Path | list[Path] | tuple[Path, ...]) -> Tool
         relative_path 相对插件根目录，例如 ``pkg/handler.py``（多插件批次前加 ``插件名/``）。
         传空字符串则列出目录中可读的源码与文档文件。只读，不能读该目录以外的路径。
         """
-        del ctx
-        return await asyncio.to_thread(_read_or_list_roots, root_list, relative_path)
+        from gsuid_core.ai_core.rag.tools import CallerVisibility
+
+        vis = CallerVisibility.from_deps(ctx.deps)
+        allowed_roots = [r for r in root_list if vis.allows_plugin(r.name)]
+        if root_list and not allowed_roots:
+            return "🚫 当前群或用户无权访问该插件源码。"
+        return await asyncio.to_thread(_read_or_list_roots, allowed_roots, relative_path, len(root_list) > 1)
 
     return Tool(read_command_plugin_file, name="read_command_plugin_file")
 
@@ -121,8 +126,8 @@ def resolve_plugin_file(root: Path, relative_path: str) -> Path | None:
     return candidate
 
 
-def _read_or_list_roots(roots: list[Path], relative_path: str) -> str:
-    if len(roots) <= 1:
+def _read_or_list_roots(roots: list[Path], relative_path: str, force_multi: bool = False) -> str:
+    if len(roots) <= 1 and not force_multi:
         if not roots:
             return "未绑定可用插件目录。"
         return _read_or_list(roots[0], relative_path)

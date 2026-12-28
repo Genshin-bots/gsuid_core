@@ -22,11 +22,12 @@ sv_help = SV("MyPlugin 帮助")
 async def send_help_img(bot: Bot, ev: Event):
     await bot.send(await get_help())
 
-# 注册到全局帮助一览（命令在框架接收到 "core 帮助" 时会列出所有插件）
+# 注册到全局帮助一览（"core 帮助" 会按当前群/用户的插件黑白名单、area 与权限自动过滤）
 register_help(
     "MyPlugin",
     f"{get_plugin_available_prefix('MyPlugin')}帮助",   # 自动取插件的可用前缀
     Image.open(ICON),
+    # 可选：若从非插件目录的公共工具函数封装调用，显式传 plugin_name="MyPlugin" 绑定真实插件名
 )
 ```
 

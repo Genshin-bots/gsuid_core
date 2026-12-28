@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import uuid
 from copy import deepcopy
-from typing import Dict, List, Tuple, Union, Literal, Callable, Optional
+from typing import Dict, List, Tuple, Union, Literal, Callable, Optional, Sequence
 from functools import wraps
 
 from gsuid_core.bot import Bot
@@ -12,6 +12,7 @@ from gsuid_core.config import core_config, plugins_sample, plugin_config_store
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.trigger import Trigger, bump_registry_version
+from gsuid_core.service_channels import HTTP_AGENT_WS_BOT_ID, MCP_SERVER_BOT_SELF_ID
 
 
 class SVList:
@@ -95,7 +96,7 @@ class Plugins:
             return _plugin
 
     def __hash__(self) -> int:
-        return hash(f"{self.name}{self.priority}{self.pm}{self.area}")
+        return hash(self.name)
 
     def __eq__(self, other):
         if isinstance(other, Plugins):
@@ -892,3 +893,173 @@ def get_plugin_available_prefix(plugin_name: str) -> str:
         return ""
     else:
         return ""
+
+
+def _non_empty_id_list(raw: Sequence[object]) -> List[str]:
+    return [str(item) for item in raw if item is not None and str(item)]
+
+
+def _is_service_event(event: Event) -> bool:
+    return event.WS_BOT_ID == HTTP_AGENT_WS_BOT_ID or (
+        not event.WS_BOT_ID and event.bot_self_id == MCP_SERVER_BOT_SELF_ID
+    )
+
+
+def _check_acl(
+    enabled: bool,
+    pm: int,
+    black_list: Sequence[object],
+    white_list: Sequence[object],
+    area: str,
+    event: Event,
+    eff_pm: int,
+    *,
+    area_bypass: bool = False,
+    service_event: bool = False,
+) -> bool:
+    if not enabled or eff_pm > pm:
+        return False
+    uid = str(event.user_id) if event.user_id is not None else ""
+    gid = str(event.group_id) if event.group_id is not None else ""
+    black = _non_empty_id_list(black_list)
+    if (gid and gid in black) or (uid and uid in black):
+        return False
+    if not (
+        area_bypass
+        or service_event
+        or area == "ALL"
+        or (event.user_type == "group" and area == "GROUP")
+        or (event.user_type == "direct" and area == "DIRECT")
+    ):
+        return False
+    if service_event:
+        return True
+    white = _non_empty_id_list(white_list)
+    return not white or bool((gid and gid in white) or (uid and uid in white))
+
+
+def find_plugin_by_name(plugin_name: str) -> Optional[Plugins]:
+    """按目录名、插件名或别名查找已注册的 Plugins 对象。"""
+    target = (plugin_name or "").strip()
+    if not target:
+        return None
+    if target in SL.plugins:
+        return SL.plugins[target]
+    folded = target.casefold()
+    for key, plugin in SL.plugins.items():
+        if key.casefold() == folded or plugin.name.casefold() == folded:
+            return plugin
+    return next(
+        (p for p in SL.plugins.values() if any(str(a).casefold() == folded for a in (p.alias or ()))),
+        None,
+    )
+
+
+def is_plugin_authorized(
+    plugin: Plugins,
+    event: Event,
+    user_pm: Optional[int] = None,
+    *,
+    service_exempt: bool = False,
+) -> bool:
+    """校验单个 Plugins 对象在当前会话下是否可用（启停 / pm / 黑白名单 / Bot 名单 / area）。"""
+    eff_pm = event.user_pm if user_pm is None else user_pm
+    service = service_exempt and _is_service_event(event)
+    if not _check_acl(
+        plugin.enabled,
+        plugin.pm,
+        plugin.black_list,
+        plugin.white_list,
+        plugin.area,
+        event,
+        eff_pm,
+        area_bypass=plugin.area == "SV",
+        service_event=service,
+    ):
+        return False
+    if service:
+        return True
+    bot_self_id = str(event.bot_self_id) if event.bot_self_id is not None else ""
+    bot_black = _non_empty_id_list(plugin.bot_black_list)
+    if bot_black and bot_self_id in bot_black:
+        return False
+    bot_white = _non_empty_id_list(plugin.bot_white_list)
+    return not bot_white or bot_self_id in bot_white
+
+
+def is_sv_authorized(
+    sv: SV,
+    event: Event,
+    user_pm: Optional[int] = None,
+    *,
+    service_exempt: bool = False,
+) -> bool:
+    """级联校验 Plugins 与 SV 在当前会话下是否可用（命令 / meta / 帮助 / AI 共用单源真值）。"""
+    eff_pm = event.user_pm if user_pm is None else user_pm
+    service = service_exempt and _is_service_event(event)
+    plugin = sv.plugins if "plugins" in sv.__dict__ else None
+    if plugin is not None and not is_plugin_authorized(plugin, event, eff_pm, service_exempt=service_exempt):
+        return False
+    plugin_area = plugin.area if plugin is not None else "SV"
+    return _check_acl(
+        sv.enabled,
+        sv.pm,
+        sv.black_list,
+        sv.white_list,
+        sv.area,
+        event,
+        eff_pm,
+        area_bypass=plugin_area == "ALL",
+        service_event=service,
+    )
+
+
+def is_plugin_available_for_event(
+    plugin: Plugins,
+    event: Event,
+    user_pm: Optional[int] = None,
+    *,
+    require_any_sv: bool = False,
+    service_exempt: bool = False,
+) -> bool:
+    """校验插件在当前会话下是否可用；require_any_sv=True 且存在 SV 时要求至少一个 SV 可用。"""
+    eff_pm = event.user_pm if user_pm is None else user_pm
+    if not is_plugin_authorized(plugin, event, eff_pm, service_exempt=service_exempt):
+        return False
+    if not require_any_sv or plugin not in SL.detail_lst or not SL.detail_lst[plugin]:
+        return True
+    return any(is_sv_authorized(sv, event, eff_pm, service_exempt=service_exempt) for sv in SL.detail_lst[plugin])
+
+
+_UNSCOPED_PLUGIN_NAMES = frozenset({"", "core", "unknown", "ephemeral"})
+
+
+def is_plugin_name_authorized(
+    plugin_name: str,
+    event: Optional[Event],
+    user_pm: Optional[int] = None,
+    *,
+    require_any_sv: bool = False,
+) -> bool:
+    """按插件名校验当前会话授权；非插件归属或无 Plugins 配置对象时放行。"""
+    cleaned = (plugin_name or "").strip()
+    if event is None or cleaned in _UNSCOPED_PLUGIN_NAMES:
+        return True
+    eff_pm = event.user_pm if user_pm is None else user_pm
+    if event.WS_BOT_ID and not _is_service_event(event):
+        # 定时任务重建事件默认 pm=6；按 masters/superusers 还原身份上限，不反写事件。
+        uid = str(event.user_id)
+        masters = core_config.get_config("masters")
+        superusers = core_config.get_config("superusers")
+        if uid in {str(item) for item in masters}:
+            eff_pm = min(eff_pm, 0)
+        elif uid in {str(item) for item in superusers}:
+            eff_pm = min(eff_pm, 1)
+    plugin = find_plugin_by_name(cleaned)
+    return plugin is None or is_plugin_available_for_event(
+        plugin,
+        event,
+        eff_pm,
+        require_any_sv=require_any_sv,
+        service_exempt=True,
+    )

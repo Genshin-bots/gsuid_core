@@ -647,7 +647,11 @@ def _mount_ai_state(
     )
     from gsuid_core.ai_core.agent_node import AgentNode, register_tool_pack, register_agent_node
     from gscore_sdk.runtime.ipc_transport import RpcChannelClosedError
-    from gsuid_core.ai_core.trigger_bridge import _MCP_TRIGGER_REGISTRY, _assemble_trigger_output
+    from gsuid_core.ai_core.trigger_bridge import (
+        _MCP_TRIGGER_REGISTRY,
+        build_trigger_sv_access,
+        _assemble_trigger_output,
+    )
     from gsuid_core.ai_core.agent_node.registry import get_node as get_agent_node
     from gsuid_core.runtime_bridge.supervisor_catalog import decode_one_segment
     from gsuid_core.ai_core.buildin_tools.find_tools_rank import covers_from_trigger_keywords
@@ -936,25 +940,10 @@ def _mount_ai_state(
         }
         trig_validator = build_validator_from_json_schema(tool_name, dict(trig_schema))
 
-        def _check_remote_sv(
-            ctx: RunContext[ToolContext],
-            _sv_name: str = trig.sv_name,
-            _pname: str = plugin_name,
-        ) -> Tuple[bool, str]:
-            ev = ctx.deps.ev
-            if ev is None:
-                return False, "❌ 无法获取事件上下文。"
-            plg = SL.plugins[_pname] if _pname in SL.plugins else None
-            sv_obj = SL.lst[_sv_name] if _sv_name in SL.lst else None
-            if plg is not None and not plg.enabled:
-                return False, "❌ 该插件已禁用。"
-            if sv_obj is not None and not sv_obj.enabled:
-                return False, "❌ 该功能已禁用。"
-            if plg is not None and ev.user_pm > plg.pm:
-                return False, f"❌ 权限不足：该插件需要权限等级 {plg.pm}，当前用户权限等级为 {ev.user_pm}。"
-            if sv_obj is not None and ev.user_pm > sv_obj.pm:
-                return False, f"❌ 权限不足：该功能需要权限等级 {sv_obj.pm}，当前用户权限等级为 {ev.user_pm}。"
-            return True, ""
+        _check_remote_sv, _remote_sv_access = build_trigger_sv_access(
+            sv_name=trig.sv_name,
+            plugin_name=plugin_name,
+        )
 
         async def _remote_trigger_tool(
             ctx: RunContext[ToolContext],
@@ -1126,6 +1115,7 @@ def _mount_ai_state(
             check_in_wrapper=True,
             pm=_resolve_pm(),
             pm_resolver=_resolve_pm,
+            access_resolver=_remote_sv_access,
         )
         _MCP_TRIGGER_REGISTRY[tool_name] = {
             "func": _remote_trigger_tool,

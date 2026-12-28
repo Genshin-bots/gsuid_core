@@ -112,6 +112,8 @@ MIN_INTERVAL_SECONDS = 300        # 循环最小间隔 5 分钟
 
 ### 执行器与重启恢复
 
+定时任务重建的 Event 固定 `user_pm=6`；`is_plugin_name_authorized` 仅在插件名/AI 访问路径按 `masters` / `superusers` 还原有效权限上限（不反写 `event.user_pm`），避免主人的定时任务误失插件 `@ai_tools`，又不放开审批与高危执行。MCP / HTTP Agent 的 `user_pm` 是调用方权威值，不做这项还原。
+
 `execute_scheduled_task(task_id)`：读 DB → 建 Event → 派中性子代理 `ScheduledTask_Exec`（`max_iterations=16`、`wall_clock_budget=180s`，接入 `ToolCircuitBreaker` 连错按工具名硬熔断并保留 `state_*` 通道）执行 → 按类型更新状态（循环则 +`current_executions`、重算 `next_run_time`、
 重注册）→ 记 `record_trigger("scheduled")` → 推送结果（出站正文不附带内部 `task_id` 尾注，
 `task_id` 留存在 `extra_metadata`（`source_label` / `trigger_reason`）与主会话同步历史；
@@ -261,7 +263,7 @@ APScheduler 任务 `ai_autonomy_tick`，每 5 分钟最多挑一个到期人格�
 发信前经 `proactive/speak.py`（`Autonomy_Output`，与 `Heartbeat_Output` 共用入戏/人设/表情/底线系统提示和主动发言约束）
 收束成简短自然的口语台词，隔离调研工具上下文以防套话与数据复读；气氛突兀时可返回 `<SILENCE>` 跳过发送。
 
-代跑命令固定 `user_pm = 6`，对象必须在本轮观察名单。发送工具和高危执行不挂。
+代跑命令固定 `user_pm = 6`，对象必须在本轮观察名单。发送工具和高危执行不挂。`scan_plugin_commands(events, keep_privileged)` 在传事件时只保留任一探测事件可用的 SV；`run_guarded_command` 以 `keep_privileged=True` 保留管理命令给最长匹配拦截，防止越权管理命令降级触发较短普通命令。`list_plugin_commands` 在自主行动守卫下按观察对象会话、允许群与自身构造普通成员探测事件，群白名单/area=GROUP 命令不会整表消失。
 审计表只有 `aiautonomyactivity`。问过模型的一轮把 `session_id` 写进行里，会话日志来源是
 `Autonomy`；只记休息的行没有会话号。登录用户 `GET /api/autonomy/feed` 看各人格最近一行
 和分页记录，`GET /api/autonomy/{persona}/activities` 查单个人格。产出物页「自主行动」页签

@@ -14,4 +14,4 @@ sv_core_help_img = SV("Core帮助")
 )
 async def send_core_help_msg(bot: Bot, ev: Event):
     logger.info(t("log.core.gscore_help_image_start"))
-    await bot.send(await draw_core_help(ev.user_pm))
+    await bot.send(await draw_core_help(ev.user_pm, ev))

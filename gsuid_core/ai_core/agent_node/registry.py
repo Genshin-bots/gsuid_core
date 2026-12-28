@@ -8,11 +8,14 @@
 
 import re
 import inspect
-from typing import Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 from pathlib import Path
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+
+if TYPE_CHECKING:
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
 
 from .models import AgentNode
 from .tool_packs import TASK_BASICS_PACK, INTERNAL_DATA_PACK, resolve_pack_tool_names
@@ -234,8 +237,23 @@ def persona_allows_capability_agent(persona_name: str | None, node_id: str) -> b
     return nid in allow
 
 
-def list_persona_capability_nodes(persona_name: str | None) -> list[AgentNode]:
-    return [n for n in _delegable_capability_nodes() if persona_allows_capability_agent(persona_name, n.node_id)]
+def node_allowed_for_visibility(node: AgentNode, visibility: Optional["CallerVisibility"] = None) -> bool:
+    """插件注册的能力代理须受所属插件黑白名单/范围约束；内置/用户/人格节点不受插件名单限制。"""
+    if node.source != "plugin" or visibility is None:
+        return True
+    return visibility.allows_plugin(node.plugin)
+
+
+def list_persona_capability_nodes(
+    persona_name: str | None,
+    *,
+    visibility: Optional["CallerVisibility"] = None,
+) -> list[AgentNode]:
+    return [
+        n
+        for n in _delegable_capability_nodes()
+        if persona_allows_capability_agent(persona_name, n.node_id) and node_allowed_for_visibility(n, visibility)
+    ]
 
 
 _ROSTER_FILLER_PREFIX_RE = re.compile(r"^(?:用户命令「[^」]+」[：:]\s*|用户要(?:在)?|需要进行|需要把|需要为|需要|负责)")
@@ -324,9 +342,13 @@ def _format_off_roster_summary(nodes: list[AgentNode]) -> str:
     return f"- 其他专职代理（需时先调 `find_tools` 获取 node_id）：{body}"
 
 
-def format_capability_roster(persona_name: str | None = None) -> str:
+def format_capability_roster(
+    persona_name: str | None = None,
+    *,
+    visibility: Optional["CallerVisibility"] = None,
+) -> str:
     """可委派短花名册：内置核心节点逐行展示 + 非花名册节点 1 行插件聚合摘要。"""
-    allowed = list_persona_capability_nodes(persona_name)
+    allowed = list_persona_capability_nodes(persona_name, visibility=visibility)
     pinned: list[AgentNode] = [n for n in allowed if is_builtin_roster_node(n)]
     cap = _CAPABILITY_ROSTER_LINE_MAX
     lines: list[str] = []

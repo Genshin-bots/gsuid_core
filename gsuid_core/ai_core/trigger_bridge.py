@@ -11,11 +11,12 @@ import json
 import inspect
 import contextvars
 from copy import deepcopy
-from typing import Any, Dict, List, Tuple, Union, Literal, Optional, Protocol, TypeGuard, runtime_checkable
+from typing import Any, Dict, List, Tuple, Union, Literal, Callable, Optional, Protocol, TypeGuard, runtime_checkable
 
 from pydantic_ai import RunContext
 from pydantic_ai.tools import Tool
 
+from gsuid_core.sv import SL, SV, Plugins, is_sv_authorized, is_plugin_authorized
 from gsuid_core.bot import Bot, _Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
@@ -36,6 +37,73 @@ def _make_command_literal(keywords: tuple[str, ...]) -> object:
     if isinstance(lit_form, _Subscriptable):
         return lit_form[(*keywords, "")]
     return str
+
+
+class _PluginAccessLike(Protocol):
+    enabled: bool
+    pm: int
+
+
+class _SVAccessLike(Protocol):
+    enabled: bool
+    pm: int
+
+    @property
+    def plugins(self) -> _PluginAccessLike | None: ...
+
+
+TriggerAccessCheck = Callable[[RunContext[ToolContext]], Tuple[bool, str]]
+TriggerAccessResolver = Callable[[Event, Optional[int]], bool]
+
+
+def build_trigger_sv_access(
+    sv: _SVAccessLike | None = None,
+    *,
+    sv_name: str = "",
+    plugin_name: str = "",
+) -> tuple[TriggerAccessCheck, TriggerAccessResolver]:
+    """生成 to_ai 触发器共用的权限检查与访问 resolver；远端模式按名动态解析。"""
+
+    def _resolve() -> tuple[_SVAccessLike | None, _PluginAccessLike | None]:
+        subject = sv
+        if subject is None and sv_name:
+            subject = SL.lst[sv_name] if sv_name in SL.lst else None
+        plugin = subject.plugins if subject is not None else None
+        if plugin is None and plugin_name:
+            plugin = SL.plugins[plugin_name] if plugin_name in SL.plugins else None
+        return subject, plugin
+
+    def _allowed(event: Event, user_pm: Optional[int] = None) -> bool:
+        eff_pm = event.user_pm if user_pm is None else user_pm
+        subject, plugin = _resolve()
+        if plugin is not None and (not plugin.enabled or eff_pm > plugin.pm):
+            return False
+        if subject is not None and (not subject.enabled or eff_pm > subject.pm):
+            return False
+        if isinstance(subject, SV):
+            return is_sv_authorized(subject, event, eff_pm, service_exempt=True)
+        if isinstance(plugin, Plugins):
+            return is_plugin_authorized(plugin, event, eff_pm, service_exempt=True)
+        return True
+
+    def _check(ctx: RunContext[ToolContext]) -> Tuple[bool, str]:
+        ev = ctx.deps.ev
+        if ev is None:
+            return False, "❌ 无法获取事件上下文。"
+        subject, plugin = _resolve()
+        if plugin is not None and not plugin.enabled:
+            return False, "❌ 该插件已禁用。"
+        if subject is not None and not subject.enabled:
+            return False, "❌ 该功能已禁用。"
+        if plugin is not None and ev.user_pm > plugin.pm:
+            return False, f"❌ 权限不足：该插件需要权限等级 {plugin.pm}，当前用户权限等级为 {ev.user_pm}。"
+        if subject is not None and ev.user_pm > subject.pm:
+            return False, f"❌ 权限不足：该功能需要权限等级 {subject.pm}，当前用户权限等级为 {ev.user_pm}。"
+        if not _allowed(ev):
+            return False, "❌ 当前群或用户不在该插件或功能的可用范围内。"
+        return True, ""
+
+    return _check, _allowed
 
 
 # ─── ContextVar ───────────────────────────────────────────────────────────────
@@ -433,19 +501,7 @@ def _register_trigger_as_ai_tool(
                     return kw, stripped[len(kw) :].lstrip(), ""
         return primary_keyword, body, ""
 
-    def _check_sv_access(ctx: RunContext[ToolContext]) -> Tuple[bool, str]:
-        ev = ctx.deps.ev
-        if ev is None:
-            return False, "❌ 无法获取事件上下文。"
-        if sv.plugins is not None and not sv.plugins.enabled:
-            return False, "❌ 该插件已禁用。"
-        if not sv.enabled:
-            return False, "❌ 该功能已禁用。"
-        if sv.plugins is not None and ev.user_pm > sv.plugins.pm:
-            return False, f"❌ 权限不足：该插件需要权限等级 {sv.plugins.pm}，当前用户权限等级为 {ev.user_pm}。"
-        if ev.user_pm > sv.pm:
-            return False, f"❌ 权限不足：该功能需要权限等级 {sv.pm}，当前用户权限等级为 {ev.user_pm}。"
-        return True, ""
+    _check_sv_access, _sv_access_resolver = build_trigger_sv_access(sv)
 
     async def _ai_tool_wrapper(
         ctx: RunContext[ToolContext],
@@ -646,6 +702,7 @@ def _register_trigger_as_ai_tool(
         check_in_wrapper=True,
         pm=_resolve_sv_pm(),
         pm_resolver=_resolve_sv_pm,
+        access_resolver=_sv_access_resolver,
     )
 
     if "by_trigger" not in _TOOL_REGISTRY:

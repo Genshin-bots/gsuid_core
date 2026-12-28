@@ -138,8 +138,8 @@ WebConsole 账号**不走 Bot 命令**，在 `http://HOST:PORT/app` 网页里操
 `config.json` 的 `sv.<service>.black_list` / `white_list`：
 
 - `black_list`：`["user_id", "group_id"]`，这些用户 / 群对该服务不响应
-- `white_list`：留空 = 所有用户可用；非空 = 仅白名单可用
-- 同时存在：`white_list` 生效，`black_list` 不生效
+- `white_list`：`["user_id", "group_id"]`；留空 = 所有用户可用，非空 = 仅白名单内用户或群可用
+- 同时存在：`black_list` 优先，命中黑名单即拒绝
 
 全局黑名单（`core_config.json` 的 `BlackList`）：用户 / 群**完全**不会触发
 任何命令。

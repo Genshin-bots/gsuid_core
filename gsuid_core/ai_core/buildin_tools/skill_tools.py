@@ -4,17 +4,27 @@ from __future__ import annotations
 
 import sys
 import asyncio
+from typing import TYPE_CHECKING
 from pathlib import Path
 
 from pydantic_ai import RunContext
 
 from gsuid_core.pool import to_thread
 from gsuid_core.ai_core.models import ToolContext
-from gsuid_core.ai_core.skills import Skill, skills, is_skill_enabled, get_enabled_skills
+from gsuid_core.ai_core.skills import (
+    Skill,
+    skills,
+    is_skill_enabled,
+    get_enabled_skills,
+    is_skill_authorized,
+)
 from gsuid_core.ai_core.register import ai_tools
 from gsuid_core.ai_core.tool_risk import check_high_risk_operator, visible_to_master_operator
 from gsuid_core.ai_core.skills.loader import SCRIPT_SUFFIXES, is_hidden_or_skipped_path
 from gsuid_core.ai_core.control.outbound_detectors import EXPOSED_TOOLS_EXTRA_KEY
+
+if TYPE_CHECKING:
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
 
 _MAX_SKILL_CONTENT_CHARS = 24_000
 _MAX_RESOURCE_CHARS = 24_000
@@ -82,6 +92,12 @@ def _exposed_names(ctx: RunContext[ToolContext]) -> set[str]:
     return set()
 
 
+def _visibility(ctx: RunContext[ToolContext]) -> CallerVisibility:
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
+
+    return CallerVisibility.from_deps(ctx.deps)
+
+
 @ai_tools(
     category="buildin",
     capability_domain="技能",
@@ -91,8 +107,10 @@ def _exposed_names(ctx: RunContext[ToolContext]) -> set[str]:
 async def load_skill(ctx: RunContext[ToolContext], skill_name: str) -> str:
     """按名加载技能完整指引。"""
     name = (skill_name or "").strip()
-    enabled_map = get_enabled_skills()
+    enabled_map = get_enabled_skills(_visibility(ctx))
     if name not in enabled_map:
+        if name in skills and not is_skill_authorized(name, _visibility(ctx)):
+            return f"⚠️ 技能 `{name}` 在当前群或用户不可用。"
         if name in skills:
             return f"⚠️ 技能 `{name}` 已停用，如需使用请在控制台重新启用。"
         avail = "、".join(sorted(enabled_map)[:20]) if enabled_map else "（当前无已启用技能）"
@@ -132,8 +150,7 @@ async def load_skill(ctx: RunContext[ToolContext], skill_name: str) -> str:
 )
 async def list_skills(ctx: RunContext[ToolContext]) -> str:
     """列出全部已启用技能名称与简介（供按需调用 load_skill）。"""
-    del ctx
-    enabled_map = get_enabled_skills()
+    enabled_map = get_enabled_skills(_visibility(ctx))
     if not enabled_map:
         return "当前没有已启用的技能。"
     lines: list[str] = []
@@ -163,8 +180,9 @@ async def read_skill_resource(ctx: RunContext[ToolContext], skill_name: str, res
         skill_name: 技能名称
         resource_name: 资源相对路径或唯一文件名（见 load_skill 提示）
     """
-    del ctx
     name = (skill_name or "").strip()
+    if not is_skill_authorized(name, _visibility(ctx)):
+        return f"⚠️ 技能 `{name}` 在当前群或用户不可用。"
     if not is_skill_enabled(name):
         if name in skills:
             return f"⚠️ 技能 `{name}` 已停用，无法读取资源。"
@@ -194,8 +212,9 @@ async def run_skill_script(
         script_name: 脚本相对路径或唯一文件名（如 scripts/run.py）
         args: 传递给脚本的命令行参数列表
     """
-    del ctx
     name = (skill_name or "").strip()
+    if not is_skill_authorized(name, _visibility(ctx)):
+        return f"⚠️ 技能 `{name}` 在当前群或用户不可用。"
     if not is_skill_enabled(name):
         if name in skills:
             return f"⚠️ 技能 `{name}` 已停用，无法执行脚本。"

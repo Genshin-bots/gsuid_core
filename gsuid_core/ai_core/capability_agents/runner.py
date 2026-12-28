@@ -132,6 +132,15 @@ def _resolve_tools(node: AgentNode) -> ToolList:
     return tools
 
 
+def _filter_tools_for_event_access(tools: ToolList, ev: Optional[Event]) -> ToolList:
+    """显式节点工具只按插件/SV 服务范围过滤；工具 pm 与高危标记不在这里裁剪。"""
+    if ev is None:
+        return tools
+    from gsuid_core.ai_core.register import find_tool_base
+
+    return [tool for tool in tools if (tb := find_tool_base(tool.name)) is None or tb.allowed_for_event(ev)]
+
+
 def _strip_non_render_cap_deny(tools: ToolList, *, node_id: str) -> ToolList:
     """render_agent 保留渲染白名单；其它能力代理剥离嵌套委派与 render_*。"""
     if node_id == "render_agent":
@@ -158,7 +167,7 @@ def capability_tools(profile_id: str, ev: Optional[Event]) -> ToolList:
     node = get_node(profile_id)
     if node is None:
         return []
-    tools = _strip_non_render_cap_deny(_resolve_tools(node), node_id=node.node_id)
+    tools = _strip_non_render_cap_deny(_filter_tools_for_event_access(_resolve_tools(node), ev), node_id=node.node_id)
     from gsuid_core.ai_core.tool_risk import strip_high_risk_tools
 
     return strip_high_risk_tools(tools, ev)
@@ -216,7 +225,9 @@ async def task_system_prompt(node: AgentNode, ev: Optional[Event], persona_name:
     from gsuid_core.ai_core.skills import get_enabled_skills, format_skills_index
 
     parts: list[str] = [compose_task_prompt(node).rstrip()]
-    skills_index = format_skills_index(get_enabled_skills())
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
+
+    skills_index = format_skills_index(get_enabled_skills(CallerVisibility.from_events(ev)))
     if skills_index:
         parts.append(skills_index)
     block = delegator_persona_ref(delegator_persona_name(ev, persona_name))
@@ -463,12 +474,13 @@ async def _run_capability_agent_detached(
     if node is None:
         return f"⚠️ 能力代理节点不存在: {profile_id}"
 
-    tools = _resolve_tools(node)
+    from gsuid_core.ai_core.rag.tools import CallerVisibility, search_tools, expand_tools_to_families
+
+    vis = CallerVisibility.from_events(ev)
+    tools = _filter_tools_for_event_access(_resolve_tools(node), ev)
     # 封闭白名单节点（allow_task_backfill=False）跳过 task 向量回填，防止捞入域外工具。
     if node.allow_task_backfill:
         try:
-            from gsuid_core.ai_core.rag.tools import search_tools, expand_tools_to_families
-
             tq = (node.tool_query or "").strip()
             task_text = (task or "").strip()
             if tq and task_text:
@@ -483,7 +495,7 @@ async def _run_capability_agent_detached(
                     query=search_query,
                     limit=max(recall, 8),
                     non_category="self",
-                    user_pm=ev.user_pm if ev is not None else None,
+                    visibility=vis,
                 )
                 from gsuid_core.ai_core.register import is_core_only_category
 
@@ -495,6 +507,7 @@ async def _run_capability_agent_detached(
                     seeds,
                     exclude_names=seen | set(_NON_RENDER_CAP_DENY_TOOLS),
                     max_tools=max_extra,
+                    visibility=vis,
                 )
                 if extra:
                     tools = tools + extra
