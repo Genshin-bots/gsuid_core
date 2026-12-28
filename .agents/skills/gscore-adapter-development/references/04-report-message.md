@@ -227,6 +227,6 @@ msg = MessageReceive(
 这与按钮回调（§4.8 把 `data` 当 `text` 重新驱动命令）是**两条不同的路**：meta 段**不参与**文本/命令
 解析，专供插件监听平台事件。
 
-标准事件**仅三种**：`user_join_group` / `user_exit_group` / `poke`，为平台统一考量其他事件不做适配。
-三者统一的 `data` 字段、多适配器映射拆分写法见 [§11.1](./11-meta-and-control.md#111-元事件上报meta-event)。
+标准事件**仅五种**：`user_join_group` / `user_exit_group` / `group_ban` / `group_recall` / `poke`，为平台统一考量其他事件不做适配。
+五者统一的 `data` 字段、多适配器映射拆分写法见 [§11.1](./11-meta-and-control.md#111-元事件上报meta-event)。
 </content>

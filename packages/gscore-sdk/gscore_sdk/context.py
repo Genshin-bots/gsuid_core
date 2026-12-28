@@ -92,11 +92,14 @@ class Context:
     ) -> Optional[Event]:
         return await self._backend.receive_resp(self.invoke_id, self.ev, reply, timeout=timeout)
 
-    async def unsend(self, msg_id: MessageIdLike) -> bool:
-        return await self._backend.unsend(self.invoke_id, self.ev, msg_id)
+    async def unsend(self, msg_id: MessageIdLike, *, wait_result: bool = False) -> bool:
+        return await self._backend.unsend(self.invoke_id, self.ev, msg_id, wait_result=wait_result)
 
-    async def ban(self, user_id: str, duration_s: int) -> bool:
-        return await self._backend.ban(self.invoke_id, self.ev, user_id, duration_s)
+    async def ban(self, user_id: str, duration_s: int, *, wait_result: bool = False) -> bool:
+        return await self._backend.ban(self.invoke_id, self.ev, user_id, duration_s, wait_result=wait_result)
+
+    async def kick(self, user_id: str, *, wait_result: bool = False) -> bool:
+        return await self._backend.kick(self.invoke_id, self.ev, user_id, wait_result=wait_result)
 
     def ai_return(self, text: str) -> None:
         self._backend.ai_return(text)

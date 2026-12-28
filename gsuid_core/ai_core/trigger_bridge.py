@@ -253,6 +253,42 @@ class MockBot:
             await self.send(reply)
         return None
 
+    async def ban(
+        self,
+        user_id: Union[str, int],
+        group_id: Union[str, int],
+        duration: Union[int, str],
+        target_type: Optional[str] = None,
+        target_id: Optional[str] = None,
+        wait_result: bool = False,
+    ) -> Optional[str]:
+        """AI 上下文下屏蔽管理控制包，避免 to_ai 触发器误执行真实禁言。"""
+        del user_id, group_id, duration, target_type, target_id, wait_result
+        return None
+
+    async def kick(
+        self,
+        user_id: Union[str, int],
+        group_id: Union[str, int],
+        target_type: Optional[str] = None,
+        target_id: Optional[str] = None,
+        wait_result: bool = False,
+    ) -> Optional[str]:
+        """AI 上下文下屏蔽管理控制包，避免 to_ai 触发器误执行真实踢人。"""
+        del user_id, group_id, target_type, target_id, wait_result
+        return None
+
+    async def unsend(
+        self,
+        message_id: object,
+        target_type: Optional[str] = None,
+        target_id: Optional[str] = None,
+        wait_result: bool = False,
+    ) -> Optional[str]:
+        """AI 上下文下屏蔽撤回控制包，避免 to_ai 触发器误执行真实撤回。"""
+        del message_id, target_type, target_id, wait_result
+        return None
+
     def __getattr__(self, name: str) -> Any:
         """代理所有其他属性到真实 Bot。"""
         return getattr(object.__getattribute__(self, "_real_bot"), name)

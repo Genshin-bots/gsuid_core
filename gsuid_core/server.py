@@ -1178,13 +1178,8 @@ class GsServer:
         if not still_ours(bot):
             return
 
-        # set_result(None) 后，收集处会丢掉 None。调用方拿到已到达的那部分。
-        for _fut in list(bot._recall_waiters.values()):
-            if not _fut.done():
-                _fut.set_result(None)
-        bot._recall_waiters.clear()
-        bot._echo_records.clear()
-        bot._recall_timeout_streak = 0
+        # 统一唤醒并清空在途回执等待器（recall + control），避免调用方空等超时。
+        bot.cancel_pending_waiters()
 
         from gsuid_core.ai_core.gate import is_module_loaded
 

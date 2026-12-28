@@ -1494,14 +1494,17 @@ class PluginSupervisor:
         try:
             if req.action == "unsend":
                 extra: object = json.loads(req.extra_json) if req.extra_json else {}
+                ctrl_res: Optional[str] = None
                 if isinstance(extra, dict):
                     msg_id = extra["msg_id"] if "msg_id" in extra else None
                     ttype = _as_target_type(extra["target_type"] if "target_type" in extra else None)
                     tid = str(extra["target_id"]) if "target_id" in extra and extra["target_id"] is not None else None
-                    await bot.unsend(msg_id, target_type=ttype, target_id=tid)
-                return BotSendResp(ok=True)
+                    wait_res = bool(extra["wait_result"]) if "wait_result" in extra else False
+                    ctrl_res = await bot.unsend(msg_id, target_type=ttype, target_id=tid, wait_result=wait_res)
+                return BotSendResp(ok=True, control_result=ctrl_res)
             if req.action == "ban":
                 extra_b: object = json.loads(req.extra_json) if req.extra_json else {}
+                ctrl_res_b: Optional[str] = None
                 if isinstance(extra_b, dict):
                     uid = str(extra_b["user_id"]) if "user_id" in extra_b else ""
                     gid = str(extra_b["group_id"]) if "group_id" in extra_b else ""
@@ -1522,8 +1525,37 @@ class PluginSupervisor:
                         if "target_id" in extra_b and extra_b["target_id"] is not None
                         else None
                     )
-                    await bot.ban(uid, gid, dur, target_type=ttype_b, target_id=tid_b)
-                return BotSendResp(ok=True)
+                    wait_res_b = bool(extra_b["wait_result"]) if "wait_result" in extra_b else False
+                    ctrl_res_b = await bot.ban(
+                        uid,
+                        gid,
+                        dur,
+                        target_type=ttype_b,
+                        target_id=tid_b,
+                        wait_result=wait_res_b,
+                    )
+                return BotSendResp(ok=True, control_result=ctrl_res_b)
+            if req.action == "kick":
+                extra_k: object = json.loads(req.extra_json) if req.extra_json else {}
+                ctrl_res_k: Optional[str] = None
+                if isinstance(extra_k, dict):
+                    uid_k = str(extra_k["user_id"]) if "user_id" in extra_k else ""
+                    gid_k = str(extra_k["group_id"]) if "group_id" in extra_k else ""
+                    ttype_k = _as_target_type(extra_k["target_type"] if "target_type" in extra_k else None)
+                    tid_k = (
+                        str(extra_k["target_id"])
+                        if "target_id" in extra_k and extra_k["target_id"] is not None
+                        else None
+                    )
+                    wait_res_k = bool(extra_k["wait_result"]) if "wait_result" in extra_k else False
+                    ctrl_res_k = await bot.kick(
+                        uid_k,
+                        gid_k,
+                        target_type=ttype_k,
+                        target_id=tid_k,
+                        wait_result=wait_res_k,
+                    )
+                return BotSendResp(ok=True, control_result=ctrl_res_k)
 
             msgs = await _decode_outbound_segments_impl(rec.plugin_name, req.segments_json, req.blobs)
             if req.invoke_id in self._aside_buffers:

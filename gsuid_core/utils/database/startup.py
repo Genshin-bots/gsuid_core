@@ -253,6 +253,9 @@ exec_list = [
     "CREATE INDEX ix_aitooloutputrecord_created_id ON aitooloutputrecord (created_at, id);",
     "CREATE INDEX IF NOT EXISTS ix_aitooloutputrecord_tool_created ON aitooloutputrecord (tool_name, created_at);",
     "CREATE INDEX ix_aitooloutputrecord_tool_created ON aitooloutputrecord (tool_name, created_at);",
+    "ALTER TABLE coremessagecache ADD COLUMN recalled BOOLEAN DEFAULT FALSE;",
+    "CREATE INDEX IF NOT EXISTS ix_coremessagecache_session_msg_id ON coremessagecache (session_id, msg_id);",
+    "CREATE INDEX ix_coremessagecache_session_msg_id ON coremessagecache (session_id, msg_id);",
 ]
 
 

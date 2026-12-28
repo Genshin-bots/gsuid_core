@@ -19,6 +19,7 @@ import threading
 from typing import TYPE_CHECKING, Any, Dict, List, Iterable, Optional, Sequence
 
 from sqlmodel import Field, Index, SQLModel, col, func, delete, select
+from sqlalchemy import update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,6 +48,8 @@ class CoreMessageCache(SQLModel, table=True):
     __table_args__ = (
         # 读消息只有「按会话取最近 N 条」和「按会话分组」两种，复合索引同时覆盖
         Index("ix_coremessagecache_session_time", "session_id", "timestamp"),
+        # 撤回打标按 (session_id, msg_id) 更新，复合索引避免扫全会话
+        Index("ix_coremessagecache_session_msg_id", "session_id", "msg_id"),
         # 清理是按写入时间删的，没有这个索引每次都要全表扫
         Index("ix_coremessagecache_created_at", "created_at"),
         {"extend_existing": True},
@@ -67,8 +70,91 @@ class CoreMessageCache(SQLModel, table=True):
     msg_id: str = Field(default="", title="消息ID")
     timestamp: float = Field(default=0.0, title="消息时间")
     created_at: int = Field(default=0, title="写入时间(ms)")
+    recalled: bool = Field(default=False, title="已撤回")
 
     # 读写
+
+    @classmethod
+    async def _apply_msg_id_patch(
+        cls,
+        session: AsyncSession,
+        session_id: str,
+        timestamp: float,
+        role: str,
+        content: str,
+        msg_id: str,
+    ) -> int:
+        """按 ±1s 容差定位单条最早未补写行再按主键更新，兼容 FIFO 回执与 MySQL FLOAT 精度。"""
+        find_stmt = (
+            select(col(cls.id))
+            .where(
+                col(cls.session_id) == session_id,
+                col(cls.timestamp) >= timestamp - 1.0,
+                col(cls.timestamp) <= timestamp + 1.0,
+                col(cls.role) == role,
+                col(cls.content) == content,
+                col(cls.msg_id) == "",
+            )
+            .order_by(col(cls.id).asc())
+            .limit(1)
+        )
+        row_id = (await session.execute(find_stmt)).scalar()
+        if row_id is None:
+            return 0
+        stmt = update(cls).where(col(cls.id) == row_id, col(cls.msg_id) == "").values(msg_id=msg_id)
+        result = await session.execute(stmt)
+        return int(result.rowcount) if isinstance(result, CursorResult) else 0
+
+    @classmethod
+    async def _apply_recalled_patch(
+        cls,
+        session: AsyncSession,
+        session_id: str,
+        msg_id: str,
+    ) -> int:
+        statement = (
+            update(cls)
+            .where(
+                col(cls.session_id) == session_id,
+                col(cls.msg_id) == msg_id,
+            )
+            .values(recalled=True)
+        )
+        result = await session.execute(statement)
+        return int(result.rowcount) if isinstance(result, CursorResult) else 0
+
+    @classmethod
+    @with_session
+    async def flush_batch(
+        cls,
+        session: AsyncSession,
+        inserts: List[Dict[str, Any]],
+        msg_id_patches: List[Dict[str, object]],
+        recalled_patches: List[Dict[str, object]],
+    ) -> None:
+        """单事务内完成批量插入、msg_id 补写与撤回打标，降低写闸门竞争。"""
+        if inserts:
+            for row in inserts:
+                session.add(CoreMessageCache(**row))
+            await session.flush()
+            await CoreMessageCacheSession.bump(session, inserts)
+        for patch in msg_id_patches:
+            raw_ts = patch["timestamp"] if "timestamp" in patch else 0.0
+            ts_val = float(raw_ts) if isinstance(raw_ts, (int, float)) else 0.0
+            await cls._apply_msg_id_patch(
+                session,
+                str(patch["session_id"]),
+                ts_val,
+                str(patch["role"]),
+                str(patch["content"]),
+                str(patch["msg_id"]),
+            )
+        for recalled in recalled_patches:
+            await cls._apply_recalled_patch(
+                session,
+                str(recalled["session_id"]),
+                str(recalled["msg_id"]),
+            )
 
     @classmethod
     @with_session
@@ -190,12 +276,16 @@ class CoreMessageCache(SQLModel, table=True):
         ``key`` 用自增主键：`msg_id` 只有入站消息才有（出站记录在发送前构造，
         平台还没返回 ID），所以机器人连发两条同样的话时，前端只能靠这个主键区分。
         """
+        from gsuid_core.message_history.segments import meta_event_from_segments
+
         sender = _loads(self.sender, {})
+        segments = _loads(self.segments, [])
+        meta_event = meta_event_from_segments(segments) if isinstance(segments, list) else None
         user_id = self.user_id
         # 机器人自己发的那条，record.user_id 存的是提问的人，跟内存路径一样换回 bot
         if self.role == "assistant" and sender.get("user_id"):
             user_id = str(sender["user_id"])
-        return {
+        out: Dict[str, Any] = {
             "key": f"c{self.id}" if self.id is not None else "",
             "role": self.role,
             "user_id": user_id,
@@ -203,11 +293,19 @@ class CoreMessageCache(SQLModel, table=True):
             "user_avatar": sender.get("avatar") or None,
             "timestamp": self.timestamp,
             "content": self.content,
-            "segments": _loads(self.segments, []),
+            "segments": segments,
             "sender": sender,
             "msg_id": self.msg_id,
             "link": None,
         }
+        if meta_event is not None:
+            out["meta_event"] = meta_event
+            out["is_system"] = True
+        elif self.role == "system":
+            out["is_system"] = True
+        if self.recalled:
+            out["recalled"] = True
+        return out
 
 
 class CoreMessageCacheSession(SQLModel, table=True):
@@ -403,7 +501,39 @@ def payload_from_record(
         "msg_id": str(meta.get("msg_id") or ""),
         "timestamp": float(record.timestamp or 0.0),
         "created_at": int(time.time() * 1000),
+        "recalled": bool(meta.get("recalled")),
     }
+
+
+def enqueue_msg_id_patch(
+    session_id: str,
+    timestamp: float,
+    role: str,
+    content: str,
+    msg_id: str,
+) -> None:
+    """投递一条 msg_id 补写任务（复用写库队列，不阻塞发送链路）。"""
+    enqueue(
+        {
+            "__op__": "patch_msg_id",
+            "session_id": session_id,
+            "timestamp": float(timestamp),
+            "role": role,
+            "content": content[:_CONTENT_MAX],
+            "msg_id": msg_id,
+        }
+    )
+
+
+def enqueue_recalled_patch(session_id: str, msg_id: str) -> None:
+    """投递一条撤回标记任务（复用写库队列，不阻塞撤回链路）。"""
+    enqueue(
+        {
+            "__op__": "patch_recalled",
+            "session_id": session_id,
+            "msg_id": msg_id,
+        }
+    )
 
 
 def enqueue(payload: Dict[str, Any]) -> None:
@@ -450,8 +580,19 @@ async def _consume(queue: "asyncio.Queue[Dict[str, Any]]") -> None:
 
 
 async def _flush(batch: List[Dict[str, Any]]) -> None:
+    patches: List[Dict[str, object]] = []
+    recalled_patches: List[Dict[str, object]] = []
+    inserts: List[Dict[str, Any]] = []
+    for item in batch:
+        op = item["__op__"] if "__op__" in item else ""
+        if op == "patch_msg_id":
+            patches.append(item)
+        elif op == "patch_recalled":
+            recalled_patches.append(item)
+        else:
+            inserts.append(item)
     try:
-        await CoreMessageCache.batch_insert(list(batch))
+        await CoreMessageCache.flush_batch(inserts, patches, recalled_patches)
     except Exception as e:  # 缓存失败不能影响正常消息收发
         logger.warning(t("log.cache.flush_failed", count=len(batch), e=e))
 

@@ -4,9 +4,9 @@
 
 | 方向 | 特性 | 载荷形态 |
 |------|------|---------|
-| 上报 平台→core | **元事件**（进群 / 退群 / 戳一戳，**标准事件仅此三种**） | `MessageReceive`，单段 `Message("meta-<事件名>", data)` |
-| 上报 平台→core | **撤回回执**（发完消息把平台 msg_id 回传，供插件 `wait_recall`） | `MessageReceive`，单段 `Message("recall_message_id", {...})` |
-| 下发 core→平台 | **主动撤回**（插件 `bot.unsend`）/ **禁言**（插件 `bot.ban`） | `MessageSend`，单段控制 `Message`，**不当普通消息发** |
+| 上报 平台→core | **元事件**（进群 / 退群 / 禁言 / 撤回 / 戳一戳，**标准事件仅此五种**） | `MessageReceive`，单段 `Message("meta-<事件名>", data)` |
+| 上报 平台→core | **撤回与控制回执**（发完消息或执行控制包后回传平台结果，供 `wait_recall` / `wait_result`） | `MessageReceive`，单段 `Message("recall_message_id", {...})` |
+| 下发 core→平台 | **主动撤回**（`bot.unsend`）/ **禁言**（`bot.ban`）/ **踢人**（`bot.kick`） | `MessageSend`，单段控制 `Message`，**不当普通消息发** |
 
 > 协议契约的权威来源：仓库根目录 `RECALL_AND_META_EVENTS.md`。本章是其**适配器侧**落地说明，
 > 配合官方参考实现 `GenshinUID/GenshinUID/meta_event.py`（上报映射）、`client.py`（下发分发与回执）、
@@ -47,23 +47,27 @@ core 端 `@sv.on_meta("user_exit_group")` 触发器据此分发；插件用 `ev.
 2. **`content` 只放这一个 meta 段**，不要和文本混发——整包会被劫持进 meta 路径而跳过文本触发器。
 3. **`data` 是 dict，字段名按下方统一表**，务必带上 `user_id` / `group_id`（若适用）：插件靠它读取，core 也会在
    顶层字段为空时从 `data` 回填。**但推荐顶层 `user_id`/`group_id` 也照常填**，保证 area / 黑白名单准确。
-4. **只上报三种标准事件**：`user_join_group` / `user_exit_group` / `poke`（见下表）。机制上 core 能分发
-   任意 `meta-*` 段，但**为平台统一考量，除这三种外其他事件不做适配**——插件侧文档只承诺监听这三种，
-   自创事件名（`group_ban` / `group_recall` / `friend_add` 等）不会有插件消费，不要上报。
+4. **只上报五种标准事件**：`user_join_group` / `user_exit_group` / `group_ban` / `group_recall` / `poke`（见下表）。机制上 core 能分发
+   任意 `meta-*` 段，但**为平台统一考量，除这五种外其他事件不做适配**——插件侧文档只承诺监听这五种，
+   自创事件名（`friend_add` / `group_title_change` 等）不会有插件消费，不要上报。
 5. 旧 core / 无 `on_meta` 的插件收到 meta 段会**静默忽略**，零副作用——放心上报。
 
-### 标准事件（适配器需要适配，仅此三种）
+### 标准事件（适配器需要适配，仅此五种）
 
 | 事件名 | 触发时机 | 必填字段 | 可选字段 |
 |--------|---------|---------|---------|
 | `user_join_group` | 有人进群/进频道 | `user_id` `group_id` | `operator_id`（平台提供操作者时带） |
-| `user_exit_group` | 有人退群/被踢 | `user_id` `group_id` | `operator_id`（同上） |
+| `user_exit_group` | 有人退群/被踢 | `user_id` `group_id` | `kick`（bool，是否被踢）、`operator_id`（平台提供操作者时带） |
+| `group_ban` | 群成员被禁言/解除禁言 | `user_id`(被禁言成员) `group_id` `duration`(禁言秒数，`0` 表示解除禁言) | `operator_id`（平台提供操作者时带） |
+| `group_recall` | 群消息被撤回 | `user_id`(被撤回消息的发送者) `group_id` `message_id`(被撤回的消息 ID) | `operator_id`（撤回操作者；缺省或等于 `user_id` 视为本人撤回） |
 | `poke` | 戳一戳（群/私聊） | `user_id`(发起者) `target_id`(被戳者) | `group_id`（**仅群聊**带；私聊省略，被戳者即 bot 自身——平台不提供 target 时填 `bot.self_id`） |
 
-- **字段名必须严格按上表统一**：插件侧基于「三种事件跨平台 `data` 一致」的承诺直接读这些键，
+- **字段名必须严格按上表统一**：插件侧基于「五种事件跨平台 `data` 一致」的承诺直接读这些键，
   改名/漏填会破坏所有跨平台插件。id 值一律 `str()` 归一。
 - 平台**没有对应概念就不上报**（如 QQ 官方/Discord/Telegram/飞书无 `poke`），不要硬造。
-- 平台特有的**补充字段可以附加**进 `data`（如 OneBot v11 的 `sub_type`、Milky 的 `invitor_id`），
+- 平台没有**平台侧禁言通知**时（如 QQ 官方），适配器可在自身禁言/解禁 API 调用成功后补报 `meta-group_ban`，
+  让控制台会话管理能看到操作记录（`operator_id` 填操作者，机器人自身操作时填 `bot.self_id`）。
+- 平台特有的**补充字段可以附加**进 `data`（如 Milky 的 `invitor_id`），
   但只能是增量，不得取代或挪用标准字段名。
 
 ### 多适配器映射要拆分（参考实现）
@@ -105,7 +109,7 @@ def build_meta_receive(bot, ev, pm) -> Optional[MessageReceive]:
                           content=[Message(f"meta-{result.event_name}", data)], user_pm=pm)
 ```
 
-> ⚠️ 这三种元事件都是平台的 **notice / request** 类事件。在 NoneBot2 里用 `on_notice()` 与
+> ⚠️ 这五种元事件都是平台的 **notice / request** 类事件。在 NoneBot2 里用 `on_notice()` 与
 > `on_request()` 注册监听后交给映射函数（参考实现两者都注册，因个别适配器把进群分到 request）；
 > 其它框架挂在对应的事件钩子上即可。**QQ 官方**等被动平台：进退群事件在频道场景，
 > 按事件显式覆盖 `bot_id="qqguild"`、`user_type="group"`。
@@ -184,7 +188,7 @@ MessageSend(
     target_type="group" | "direct",       # 消息所在会话
     target_id="<会话 id>",
     content=[Message("excute_delete_message", {"message_id": "<待撤回 id>"})],
-    # echo 为 None: 撤回请求本身不参与回执
+    echo=None,  # 需要回执时由 core 填入，按 §11.5.1 回执行结果
 )
 ```
 
@@ -255,11 +259,65 @@ elif _c.type == "excute_ban_user":
 
 ---
 
-## 11.5 三类交互的隔离与边界
+## 11.5 踢人（`excute_kick_user`）
+
+插件 `await bot.kick(user_id, group_id)` 时，core 下发单段 `excute_kick_user`：
+
+```python
+MessageSend(
+    content=[Message("excute_kick_user", {
+        "user_id": "999999",
+        "group_id": "888888",
+    })],
+    bot_id=..., bot_self_id=..., target_type=..., target_id=...,
+)
+```
+
+适配器调平台踢人 API（OneBot v11 参考实现）：
+
+```python
+elif _c.type == "excute_kick_user":
+    user_id = _c.data.get("user_id")
+    group_id = _c.data.get("group_id")
+    if user_id is not None and group_id is not None:
+        await bot.set_group_kick(group_id=int(group_id), user_id=int(user_id))
+```
+
+- 平台无踢人能力（私聊、无管理员权限等）时 warning 跳过，不抛异常。
+- 默认 fire-and-forget；`echo` 非空时按 §11.5.1 回执执行结果。成功后的退群/被踢 meta 由平台事件正常上报即可。
+
+### 11.5.1 控制包回执（禁言 / 踢人 / 撤回）
+
+`excute_delete_message` / `excute_ban_user` / `excute_kick_user` 三种控制包若带 `MessageSend.echo`，
+适配器调完平台 API 后**必须**按发送回执同样的格式推一条 `recall_message_id` 回执（否则调用方等满 6 秒判为未知）：
+
+```python
+MessageReceive(
+    bot_id=send.bot_id, bot_self_id=send.bot_self_id, msg_id="",
+    user_type="direct" if send.target_type == "direct" else "group",
+    group_id=..., user_id=..., sender={}, user_pm=6,
+    content=[Message("recall_message_id", {
+        "echo": send.echo,
+        "id": "ok" if ok else f"__send_error__:{reason}",  # 成功回 "ok"，失败回错误前缀
+    })],
+)
+```
+
+- core 按 `echo` 唤醒等待方：`id == "ok"` 视为成功，`__send_error__:` 开头取后半段作失败原因，
+  `id is None` 或超时视为结果未知。
+- 插件可用 `bot.ban(...) / bot.kick(...) / bot.unsend(..., wait_result=True)` 等待结果；
+  控制台会话管理页的禁言 / 撤回 / 踢出就依赖它回显真实执行状态。
+- 旧适配器不回执不会报错，只是调用方拿到未知（`None`）——但**建议尽快补上**。
+- 回执只能反映平台接口的返回：部分协议端（如 NapCat 的 `delete_msg`）在 QQ 服务端拒绝撤回时仍返回
+  `retcode: 0`，适配器只能照实回 `"ok"`，无法从返回值感知服务端拒绝。
+
+---
+
+## 11.6 三类交互的隔离与边界
 
 - **互不冲突**：回执在 **core 收包处**按 `type=="recall_message_id"` 拦截；meta 在 **上报分发顶部**按
   `type` 前缀 `meta-` 拦截；撤回/禁言是**下行**单段控制包。各自作用于不同 `type`，不会串。
-- **撤回/禁言与普通消息共用同一发送队列**：保持与在途消息的相对顺序；断连时同样暂存、重连后发出。
+- **撤回/禁言/踢人与普通消息共用同一发送队列**：保持与在途消息的相对顺序；但带 `wait_result=True` 的控制包在 WS 断连时会直接拒发，且超过等待窗口（6 秒）后在发前丢弃，绝不会在重连后延迟补发。断连时 core 统一经 `cancel_pending_waiters()` 唤醒在途等待器。
 - **回执降级**：旧适配器从不回执 ⇒ core 等满 10 秒（`RECALL_WAIT_TIMEOUT`）后返回 `[]`；
   连续 3 次（`RECALL_DISABLE_AFTER_TIMEOUTS`）整次零回执会把该连接 latch 为"不支持回执"，
   此后 `wait_recall=True` 立即返回 `[]` 不再空等（任意一帧成功回执即清零计数并判定支持）。
@@ -269,12 +327,14 @@ elif _c.type == "excute_ban_user":
 
 ---
 
-## 11.6 自查清单
+## 11.7 自查清单
 
 - [ ] meta 段 `type` 带 `meta-` 前缀，且**单独成包**、不与文本混发
 - [ ] meta `data` 带齐 `user_id`/`group_id`，顶层字段也照常填
-- [ ] 只上报三种标准事件（`user_join_group`/`user_exit_group`/`poke`），字段名严格按 §11.1 统一表
+- [ ] 只上报五种标准事件（`user_join_group`/`user_exit_group`/`group_ban`/`group_recall`/`poke`），字段名严格按 §11.1 统一表
 - [ ] 多平台映射已拆分、import 惰性
 - [ ] `echo` 非空就回执，**即便没拿到 id 也回**（`id=None`）；node 逐条发回 `List[str]`
 - [ ] `excute_delete_message` 在分发前短路、按 `bot_id` 调撤回 API、带会话定位、不误发空消息
 - [ ] `excute_ban_user` 的 `duration=0` 当解禁；无能力平台 warning 跳过、不抛异常
+- [ ] `excute_kick_user` 分发前短路、调平台踢人 API；无能力平台 warning 跳过、不抛异常
+- [ ] 控制包带 `echo` 时回执 `recall_message_id`（成功 `"ok"`，失败 `"__send_error__:<原因>"`）

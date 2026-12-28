@@ -133,6 +133,35 @@ RECALL_WAIT_TIMEOUT: float = 10.0
 # 连续 N 次「整次调用一帧都没回执」后，将该连接标记为"不支持回执"，后续 wait_recall=True
 # 直接返回空结果不再等待；任意一帧成功回执即清零。避免旧 adapter 反复吃满超时。
 RECALL_DISABLE_AFTER_TIMEOUTS: int = 3
+# 控制包（禁言/踢人/撤回）等待平台回执的上限（秒），仅 wait_result=True 时生效。
+CONTROL_WAIT_TIMEOUT: float = 6.0
+# 适配器把平台错误塞在回执 id 位时使用的前缀。
+_SEND_ERROR_PREFIX: str = "__send_error__:"
+
+
+def _normalize_bot_id(bot_id: str) -> str:
+    """与 Event.bot_id 同口径：含冒号的 real_bot_id 只取平台前缀。"""
+    if ":" in bot_id:
+        return bot_id.split(":", 1)[0]
+    return bot_id
+
+
+def _extract_valid_msg_ids(raw: object) -> List[str]:
+    """从回执 id 字段提取合法平台消息 ID（跳过空值与 __send_error__ 前缀）。"""
+    if raw is None:
+        return []
+    items = raw if isinstance(raw, list) else [raw]
+    valid: List[str] = []
+    for item in items:
+        if item is None:
+            continue
+        text = str(item).strip()
+        if not text or text.startswith(_SEND_ERROR_PREFIX):
+            continue
+        valid.append(text)
+    return valid
+
+
 BOT_RETAIN_TIMEOUT: float = 300.0
 
 
@@ -254,14 +283,17 @@ class _Bot:
         # ── recall_message_id 回执机制 ──
         # echo -> Future[Optional[str]]，按连接隔离的等待登记表（逐帧登记）
         self._recall_waiters: Dict[str, asyncio.Future] = {}
+        # 控制包（禁言/踢人/撤回）回执等待表：echo -> Future[Optional[str]]
+        self._control_waiters: Dict[str, asyncio.Future[Optional[str]]] = {}
         # 连接内单调自增的 echo 计数器（逐帧自增；连接内唯一即足够，比 uuid4 更省）
         self._echo_seq: int = 0
         # 能力探测缓存：None=未知 / True=支持 / False=已确认不支持
         self._supports_recall: Optional[bool] = None
         # 连续「整次调用零回执」计数，达到阈值后将 _supports_recall 置 False
         self._recall_timeout_streak: int = 0
-        # echo -> MessageRecord 出站消息记录关联表（用于回执异步回写平台 msg_id）
-        self._echo_records: Dict[str, "MessageRecord"] = {}
+        # echo -> (MessageRecord, session_id)：出站消息记录关联表（回执异步回写平台 msg_id）
+        # session_id 取自入库事件，不能依赖回执帧字段（部分适配器回执不带会话目标）
+        self._echo_records: Dict[str, Tuple["MessageRecord", str]] = {}
 
     def get_connection_state(
         self,
@@ -289,11 +321,47 @@ class _Bot:
             return RecallCapabilityState.UNSUPPORTED
         return RecallCapabilityState.PROBING
 
-    def _register_echo_record(self, echo: str, record: "MessageRecord") -> None:
+    def _register_echo_record(self, echo: str, record: "MessageRecord", session_id: str) -> None:
         if len(self._echo_records) >= 1000:
             for k in list(self._echo_records.keys())[:200]:
                 self._echo_records.pop(k, None)
-        self._echo_records[echo] = record
+        self._echo_records[echo] = (record, session_id)
+
+    def _session_id_of(self, msg: MessageReceive) -> str:
+        """按 Event.session_id 的规则拼会话号，回执里只有消息级字段。"""
+        ws_bid = self.bot_id or msg.bot_id or "0"
+        bid = _normalize_bot_id(msg.bot_id) if msg.bot_id else "0"
+        bself = msg.bot_self_id or "0"
+        if msg.user_type == "direct":
+            return f"{ws_bid}:{bid}:{bself}:private:{msg.user_id or '0'}"
+        return f"{ws_bid}:{bid}:{bself}:group:{msg.group_id or '0'}"
+
+    def _outbound_session_id(
+        self,
+        bot_id: str,
+        bot_self_id: str,
+        target_type: str,
+        target_id: Optional[str],
+    ) -> str:
+        ws_bid = self.bot_id or "0"
+        bid = _normalize_bot_id(bot_id) if bot_id else "0"
+        bself = bot_self_id or "0"
+        if target_type == "direct":
+            return f"{ws_bid}:{bid}:{bself}:private:{target_id or '0'}"
+        return f"{ws_bid}:{bid}:{bself}:group:{target_id or '0'}"
+
+    def cancel_pending_waiters(self) -> None:
+        """WS 断连时统一唤醒并清空在途回执等待器，避免调用方空等超时。"""
+        for fut in list(self._recall_waiters.values()):
+            if not fut.done():
+                fut.set_result(None)
+        self._recall_waiters.clear()
+        for fut in list(self._control_waiters.values()):
+            if not fut.done():
+                fut.set_result(None)
+        self._control_waiters.clear()
+        self._echo_records.clear()
+        self._recall_timeout_streak = 0
 
     def _add_bg_task(self, task: asyncio.Task) -> None:
         """将后台任务加入 bg_tasks，并注册完成时自动移除的回调。
@@ -377,12 +445,25 @@ class _Bot:
         if isinstance(data, dict) and "echo" in data and data["echo"] is not None:
             echo_key = str(data["echo"])
             fut = self._recall_waiters.pop(echo_key, None)
-            rec = self._echo_records.pop(echo_key, None)
+            control_fut = self._control_waiters.pop(echo_key, None)
+            rec_entry = self._echo_records.pop(echo_key, None)
             _mid = data["id"] if "id" in data else None
-            if rec is not None and rec.metadata is not None and _mid is not None:
-                new_id = str(_mid[0]) if isinstance(_mid, list) else str(_mid)
-                get_history_manager().attach_msg_id(rec, new_id)
-            if fut is not None and not fut.done():
+            if rec_entry is not None and rec_entry[0].metadata is not None:
+                valid_ids = _extract_valid_msg_ids(_mid)
+                if valid_ids:
+                    rec, rec_sid = rec_entry
+                    sid = rec_sid or self._session_id_of(msg)
+                    hm = get_history_manager()
+                    for idx, valid_id in enumerate(valid_ids):
+                        hm.attach_msg_id(rec, valid_id, sid if idx == 0 else None)
+            if control_fut is not None and not control_fut.done():
+                if _mid is None:
+                    control_fut.set_result(None)
+                elif isinstance(_mid, list):
+                    control_fut.set_result(str(_mid[0]) if _mid else None)
+                else:
+                    control_fut.set_result(str(_mid))
+            elif fut is not None and not fut.done():
                 # 消息 ID 统一规范化为 str，多条发送返回的 list 在外层扁平化处理。
                 if _mid is None:
                     fut.set_result(None)
@@ -450,6 +531,7 @@ class _Bot:
         # 记录 bot 回复到历史记录
         # 真正的 add_message 挪到转换之后：控制台要看的是最终发出去的那条
         _record: Optional["MessageRecord"] = None
+        _record_session_id: str = ""
         _hist_pending: Optional[Tuple[Event, str, Dict[str, Any]]] = None
         try:
             # 确定 group_id 和 user_id；缺 bot_self_id 时从历史活跃会话补齐，避免落幽灵桶
@@ -668,6 +750,7 @@ class _Bot:
                     metadata=_hist_meta,
                     segments=segments_from_messages(_message),
                 )
+                _record_session_id = _hist_ev.session_id
                 if (
                     "speech_channel" in _hist_meta
                     and _hist_meta["speech_channel"] == "plugin_broadcast"
@@ -813,7 +896,7 @@ class _Bot:
                         _recall_echos.append(_echo)
                         _recall_futs.append(_fut)
                     if _record is not None:
-                        self._register_echo_record(_echo, _record)
+                        self._register_echo_record(_echo, _record, _record_session_id)
 
                 send = MessageSend(
                     content=mr,
@@ -878,8 +961,15 @@ class _Bot:
 
             # 能力探测：拿到任意真实 id 才算"支持回执"。断连会 set_result(None)，
             # 不能据此误判为支持——否则 _supports_recall 永远停在 True，无法再 latch 为不支持。
-            if _record is not None and ids and _record.metadata is not None:
-                _record.metadata["msg_id"] = str(ids[0])
+            valid_ids = [mid for mid in ids if mid and not mid.startswith(_SEND_ERROR_PREFIX)]
+            if _record is not None and valid_ids and _record.metadata is not None:
+                existing_mid = _record.metadata["msg_id"] if "msg_id" in _record.metadata else ""
+                if not existing_mid:
+                    get_history_manager().attach_msg_id(
+                        _record,
+                        valid_ids[0],
+                        _record_session_id or self._outbound_session_id(bot_id, bot_self_id, target_type, target_id),
+                    )
             if ids:
                 self._supports_recall = True
                 self._recall_timeout_streak = 0
@@ -900,39 +990,132 @@ class _Bot:
             for _e in _recall_echos:
                 self._recall_waiters.pop(_e, None)
 
-    async def ban(
+    def _register_control(self) -> Tuple[str, asyncio.Future[Optional[str]]]:
+        self._echo_seq += 1
+        echo = str(self._echo_seq)
+        fut: asyncio.Future[Optional[str]] = asyncio.get_running_loop().create_future()
+        self._control_waiters[echo] = fut
+        return echo, fut
+
+    async def _wait_controls(
         self,
-        user_id: Union[str, int],
-        group_id: Union[str, int],
-        duration: int,
+        pairs: List[Tuple[str, asyncio.Future[Optional[str]]]],
+    ) -> Optional[str]:
+        """等待控制包回执：空串=成功、非空=失败原因、None=未收到回执（结果未知）。"""
+        if not pairs:
+            return None
+        futs = [fut for _, fut in pairs]
+        try:
+            done, pending = await asyncio.wait(futs, timeout=CONTROL_WAIT_TIMEOUT)
+            for fut in pending:
+                fut.cancel()
+            # 优先透出已收到的明确平台错误，避免被同批其他帧超时掩盖
+            unknown = bool(pending)
+            for fut in futs:
+                if fut not in done or fut.cancelled():
+                    continue
+                result = fut.result()
+                if result is None:
+                    unknown = True
+                elif result.startswith(_SEND_ERROR_PREFIX):
+                    return result[len(_SEND_ERROR_PREFIX) :] or t("log.bot.control_failed_default")
+            return None if unknown else ""
+        finally:
+            for echo, _ in pairs:
+                self._control_waiters.pop(echo, None)
+
+    def _is_ws_connected(self) -> bool:
+        return self.bot is not None and self.bot.application_state == WebSocketState.CONNECTED
+
+    async def _send_control(
+        self,
+        msg_type: str,
+        data: Dict[str, object],
         target_type: Literal["group", "direct", "channel", "sub_channel"],
         target_id: Optional[str],
         bot_id: str,
         bot_self_id: str,
-    ) -> None:
-        """请求 adapter 在群聊中禁言指定用户（fire-and-forget，无回执）。
-
-        content 为单个 Message(type="excute_ban_user",
-        data={"user_id": str, "group_id": str, "duration": int|str})。
-        duration 在 core 侧校验为 int 或纯数字字符串后再下发；与普通消息共用发送队列，
-        保证与在途消息的相对顺序。
-        """
+        echo: Optional[str] = None,
+        deadline: Optional[float] = None,
+    ) -> bool:
+        """控制包与普通消息共用发送队列；带 deadline 时断连即拒发、超时不补发。"""
+        if deadline is not None and not self._is_ws_connected():
+            logger.warning(t("log.bot.ws_not_connected_drop"))
+            return False
         send = MessageSend(
-            content=[
-                Message(
-                    type="excute_ban_user",
-                    data={
-                        "user_id": str(user_id),
-                        "group_id": str(group_id),
-                        "duration": duration,
-                    },
-                )
-            ],
+            content=[Message(type=msg_type, data=data)],
             bot_id=bot_id,
             bot_self_id=bot_self_id,
             target_type=target_type,
             target_id=target_id,
+            echo=echo,
         )
+        body = msgjson.encode(send)
+
+        async def _do_send(body: bytes = body, send_deadline: Optional[float] = deadline):
+            if send_deadline is not None and time.monotonic() > send_deadline:
+                logger.warning(t("log.bot.control_expired_drop", msg_type=msg_type))
+                return
+            if self.bot is not None:
+                await self.bot.send_bytes(body)
+            else:
+                logger.warning(t("log.bot.ws_not_connected_drop"))
+
+        await self._enqueue_send(_do_send())
+        return True
+
+    async def _dispatch_single_control(
+        self,
+        msg_type: str,
+        data: Dict[str, object],
+        target_type: Literal["group", "direct", "channel", "sub_channel"],
+        target_id: Optional[str],
+        bot_id: str,
+        bot_self_id: str,
+        wait_result: bool,
+    ) -> Optional[str]:
+        echo: Optional[str] = None
+        fut: Optional[asyncio.Future[Optional[str]]] = None
+        deadline: Optional[float] = None
+        if wait_result:
+            echo, fut = self._register_control()
+            deadline = time.monotonic() + CONTROL_WAIT_TIMEOUT
+        enqueued = await self._send_control(
+            msg_type,
+            data,
+            target_type,
+            target_id,
+            bot_id,
+            bot_self_id,
+            echo,
+            deadline=deadline,
+        )
+        if not enqueued:
+            if echo is not None:
+                self._control_waiters.pop(echo, None)
+            return t("log.bot.control_ws_disconnected") if wait_result else None
+        if wait_result and echo is not None and fut is not None:
+            return await self._wait_controls([(echo, fut)])
+        return None
+
+    async def ban(
+        self,
+        user_id: Union[str, int],
+        group_id: Union[str, int],
+        duration: Union[int, str],
+        target_type: Literal["group", "direct", "channel", "sub_channel"],
+        target_id: Optional[str],
+        bot_id: str,
+        bot_self_id: str,
+        wait_result: bool = False,
+    ) -> Optional[str]:
+        """请求 adapter 在群聊中禁言指定用户。
+
+        content 为单个 Message(type="excute_ban_user",
+        data={"user_id": str, "group_id": str, "duration": int|str})。
+        duration 原样下发给适配器校验；与普通消息共用发送队列，保证与在途消息的相对顺序。
+        ``wait_result=True`` 时等待平台回执：空串=成功、非空=失败原因、``None``=未收到回执。
+        """
         logger.info(
             t(
                 "log.bot.banuserto_id_target_type",
@@ -944,15 +1127,51 @@ class _Bot:
                 duration=duration,
             )
         )
-        body = msgjson.encode(send)
+        return await self._dispatch_single_control(
+            "excute_ban_user",
+            {"user_id": str(user_id), "group_id": str(group_id), "duration": duration},
+            target_type,
+            target_id,
+            bot_id,
+            bot_self_id,
+            wait_result,
+        )
 
-        async def _do_send(body: bytes = body):
-            if self.bot is not None:
-                await self.bot.send_bytes(body)
-            else:
-                logger.warning(t("log.bot.ws_not_connected_drop"))
+    async def kick(
+        self,
+        user_id: Union[str, int],
+        group_id: Union[str, int],
+        target_type: Literal["group", "direct", "channel", "sub_channel"],
+        target_id: Optional[str],
+        bot_id: str,
+        bot_self_id: str,
+        wait_result: bool = False,
+    ) -> Optional[str]:
+        """请求 adapter 将指定用户踢出群聊。
 
-        await self._enqueue_send(_do_send())
+        content 为单个 Message(type="excute_kick_user",
+        data={"user_id": str, "group_id": str})，与普通消息共用发送队列，
+        保证与在途消息的相对顺序。``wait_result`` 语义同 ``ban``。
+        """
+        logger.info(
+            t(
+                "log.bot.kickuser_to",
+                bot_id=bot_id,
+                target_type=target_type,
+                target_id=target_id,
+                group_id=group_id,
+                user_id=user_id,
+            )
+        )
+        return await self._dispatch_single_control(
+            "excute_kick_user",
+            {"user_id": str(user_id), "group_id": str(group_id)},
+            target_type,
+            target_id,
+            bot_id,
+            bot_self_id,
+            wait_result,
+        )
 
     async def unsend(
         self,
@@ -961,32 +1180,47 @@ class _Bot:
         target_id: Optional[str],
         bot_id: str,
         bot_self_id: str,
-    ) -> None:
-        """请求 adapter 撤回已发出的消息（fire-and-forget，无回执）。
+        wait_result: bool = False,
+    ) -> Optional[str]:
+        """请求 adapter 撤回已发出的消息。
 
         每个 id 单独成包：content 为单个 Message(type="excute_delete_message",
         data={"message_id": "<id>"})。
         id 在 core 侧 str() 归一；与普通消息共用发送队列，保证与在途消息的相对顺序。
+        ``wait_result`` 语义同 ``ban``（多 id 时全部回执成功才算成功）。
         """
         mids = message_id if isinstance(message_id, list) else [message_id]
+        if not mids:
+            return None
+        deadline: Optional[float] = time.monotonic() + CONTROL_WAIT_TIMEOUT if wait_result else None
+        pairs: List[Tuple[str, asyncio.Future[Optional[str]]]] = []
         for mid in mids:
-            send = MessageSend(
-                content=[Message(type="excute_delete_message", data={"message_id": str(mid)})],
-                bot_id=bot_id,
-                bot_self_id=bot_self_id,
-                target_type=target_type,
-                target_id=target_id,
-            )
+            echo: Optional[str] = None
+            fut: Optional[asyncio.Future[Optional[str]]] = None
+            if wait_result:
+                echo, fut = self._register_control()
             logger.info(t("log.bot.recall_to", bot_id=bot_id, target_type=target_type, target_id=target_id, mid=mid))
-            body = msgjson.encode(send)
-
-            async def _do_send(body: bytes = body):
-                if self.bot is not None:
-                    await self.bot.send_bytes(body)
-                else:
-                    logger.warning(t("log.bot.ws_not_connected_drop"))
-
-            await self._enqueue_send(_do_send())
+            enqueued = await self._send_control(
+                "excute_delete_message",
+                {"message_id": str(mid)},
+                target_type,
+                target_id,
+                bot_id,
+                bot_self_id,
+                echo,
+                deadline=deadline,
+            )
+            if not enqueued:
+                if echo is not None:
+                    self._control_waiters.pop(echo, None)
+                for prev_echo, _ in pairs:
+                    self._control_waiters.pop(prev_echo, None)
+                return t("log.bot.control_ws_disconnected") if wait_result else None
+            if echo is not None and fut is not None:
+                pairs.append((echo, fut))
+        if pairs:
+            return await self._wait_controls(pairs)
+        return None
 
     async def wait_task(
         self,
@@ -1426,10 +1660,11 @@ class Bot:
         self,
         user_id: Union[str, int],
         group_id: Union[str, int],
-        duration: int,
+        duration: Union[int, str],
         target_type: Optional[Literal["group", "direct", "channel", "sub_channel"]] = None,
         target_id: Optional[str] = None,
-    ) -> None:
+        wait_result: bool = False,
+    ) -> Optional[str]:
         """请求 adapter 在群聊中禁言指定用户。
 
         :param user_id: 被禁言的用户 id。
@@ -1437,20 +1672,54 @@ class Bot:
         :param duration: 禁言时长（秒），int 或纯数字字符串。
         :param target_type: 会话类型；缺省为当前事件所在会话。
         :param target_id: 会话 id；仅在显式传入 ``target_type`` 时使用。
+        :param wait_result: 是否等待平台回执；为 True 时返回空串（成功）、
+            非空错误文案（失败）或 ``None``（未收到回执，结果未知）。
         """
         if self.ev.task_event is not None:
             logger.debug(t("log.bot.ban_http_unsupported"))
-            return
+            return None
         if target_type is None:
             target_type = self.ev.user_type
-        await self.bot.ban(
+        return await self.bot.ban(
             user_id,
             group_id,
             duration,
             target_type,
-            str(user_id),
+            target_id if target_id is not None else str(group_id),
             self.ev.real_bot_id,
             self.bot_self_id,
+            wait_result=wait_result,
+        )
+
+    async def kick(
+        self,
+        user_id: Union[str, int],
+        group_id: Union[str, int],
+        target_type: Optional[Literal["group", "direct", "channel", "sub_channel"]] = None,
+        target_id: Optional[str] = None,
+        wait_result: bool = False,
+    ) -> Optional[str]:
+        """请求 adapter 将指定用户踢出群聊。
+
+        :param user_id: 被踢出的用户 id。
+        :param group_id: 踢人发生的群 id。
+        :param target_type: 会话类型；缺省为当前事件所在会话。
+        :param target_id: 会话 id；仅在显式传入 ``target_type`` 时使用。
+        :param wait_result: 同 ``ban``，等待平台回执并返回结果。
+        """
+        if self.ev.task_event is not None:
+            logger.debug(t("log.bot.kick_http_unsupported"))
+            return None
+        if target_type is None:
+            target_type = self.ev.user_type
+        return await self.bot.kick(
+            user_id,
+            group_id,
+            target_type,
+            target_id if target_id is not None else str(group_id),
+            self.ev.real_bot_id,
+            self.bot_self_id,
+            wait_result=wait_result,
         )
 
     async def unsend(
@@ -1458,7 +1727,8 @@ class Bot:
         message_id: Union[str, int, List[Union[str, int]], None],
         target_type: Optional[Literal["group", "direct", "channel", "sub_channel"]] = None,
         target_id: Optional[str] = None,
-    ) -> None:
+        wait_result: bool = False,
+    ) -> Optional[str]:
         """撤回 bot 已发出的消息。
 
         :param message_id: 出站消息 id（或 id 列表），即 ``send(..., wait_recall=True)``
@@ -1466,22 +1736,24 @@ class Bot:
         :param target_type: 消息所在会话类型；缺省为当前事件所在会话。
             撤回 ``target_send`` 发往其他会话的消息时需连同 ``target_id`` 一起显式传入。
         :param target_id: 消息所在会话 id；仅在显式传入 ``target_type`` 时使用。
+        :param wait_result: 同 ``ban``，等待平台回执并返回结果。
         """
         if message_id is None:
-            return
+            return None
         if self.ev.task_event is not None:
             # HTTP 模式（/api/send_msg）无 adapter WS 连接，撤回请求无处投递
             logger.debug(t("log.bot.unsend_http_unsupported"))
-            return
+            return None
         if target_type is None:
             target_type = self.ev.user_type
             target_id = self.ev.user_id if self.ev.user_type == "direct" else self.ev.group_id
-        await self.bot.unsend(
+        return await self.bot.unsend(
             message_id,
             target_type,
             target_id,
             self.ev.real_bot_id,
             self.bot_self_id,
+            wait_result=wait_result,
         )
 
     async def target_send(

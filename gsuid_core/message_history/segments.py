@@ -20,6 +20,7 @@
     {"type": "markdown", "content": "...", "template": {...}, "raw": "..."}
     {"type": "button",   "rows": [[btn, ...]], "raw": "..."}
     {"type": "ark",      "templateId": 0, "kv": [{"key": "", "value": ""}], "raw": "..."}
+    {"type": "meta",     "event": "poke", "data": {...}, "text": "小明 戳了戳你"}
     {"type": "unknown",  "kind": "...", "text": "[kind]"}
 
 `url` 拿不到时才会出现 `error`，前端优先显示它而不是通用的「加载失败」。
@@ -31,7 +32,7 @@ base64 只留类型占位 —— 控制台知道「发过这个」就够了。
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Protocol, TypedDict
+from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, TypedDict
 
 from gsuid_core.models import Event, Message
 from gsuid_core.message_history.link import EventLink
@@ -60,6 +61,43 @@ def _md_plain(text: str) -> str:
 def _text_seg(text: str) -> Dict[str, Any]:
     """普通文本原样保留，不当 markdown 解析。"""
     return {"type": "text", "text": text}
+
+
+def meta_event_segment(
+    event_type: str,
+    data: Dict[str, object],
+    *,
+    text: str = "",
+    user_name: str = "",
+    bot_self_id: str = "",
+) -> Dict[str, object]:
+    """Meta 事件（进退群 / 戳一戳等）的控制台展示段。"""
+    seg: Dict[str, object] = {"type": "meta", "event": event_type, "data": data, "text": text}
+    if user_name:
+        seg["user_name"] = user_name
+    if bot_self_id:
+        seg["bot_self_id"] = bot_self_id
+    return seg
+
+
+def meta_event_from_segments(segments: Sequence[Mapping[str, object]]) -> Optional[Dict[str, object]]:
+    """从段数组里取回 meta 事件信息（缓存路径用）。"""
+    for seg in segments:
+        if not isinstance(seg, Mapping) or "type" not in seg or seg["type"] != "meta":
+            continue
+        event_name = seg["event"] if "event" in seg else None
+        if not isinstance(event_name, str) or not event_name:
+            continue
+        raw_data = seg["data"] if "data" in seg else None
+        out: Dict[str, object] = {
+            "event": event_name,
+            "data": dict(raw_data) if isinstance(raw_data, dict) else {},
+        }
+        for key in ("user_name", "bot_self_id"):
+            if key in seg and isinstance(seg[key], str) and seg[key]:
+                out[key] = seg[key]
+        return out
+    return None
 
 
 def _strip_link(data: str) -> str:
@@ -335,12 +373,24 @@ def chat_message_from_record(record: RecordLike, segments: Optional[List[Dict[st
     """
     meta = record.metadata if isinstance(record.metadata, dict) else {}
     meta_images = meta["images"] if "images" in meta and isinstance(meta["images"], list) else []
+    content_text = str(record.content or "")
+    meta_event = meta["meta_event"] if "meta_event" in meta and isinstance(meta["meta_event"], dict) else None
     if not isinstance(segments, list) or not segments:
-        content = str(record.content or "")
-        segments = [{"type": "text", "text": content}] if content else []
-        for img_url in meta_images:
-            if isinstance(img_url, str) and img_url:
-                segments.append({"type": "image", "url": img_url})
+        if meta_event is not None:
+            segments = [
+                meta_event_segment(
+                    str(meta_event["event"]) if "event" in meta_event else "",
+                    meta_event["data"] if "data" in meta_event and isinstance(meta_event["data"], dict) else {},
+                    text=content_text,
+                    user_name=str(meta_event["user_name"]) if "user_name" in meta_event else "",
+                    bot_self_id=str(meta_event["bot_self_id"]) if "bot_self_id" in meta_event else "",
+                )
+            ]
+        else:
+            segments = [{"type": "text", "text": content_text}] if content_text else []
+            for img_url in meta_images:
+                if isinstance(img_url, str) and img_url:
+                    segments.append({"type": "image", "url": img_url})
     elif meta_images:
         repaired: List[Dict[str, object]] = []
         img_idx = 0
@@ -354,6 +404,8 @@ def chat_message_from_record(record: RecordLike, segments: Optional[List[Dict[st
                     continue
             repaired.append(seg)
         segments = repaired
+    if meta_event is None:
+        meta_event = meta_event_from_segments(segments)
     sender = meta["sender"] if "sender" in meta else None
     sender_dict = sender if isinstance(sender, dict) else {}
     role = record.role or "user"
@@ -374,6 +426,13 @@ def chat_message_from_record(record: RecordLike, segments: Optional[List[Dict[st
         "msg_id": str(meta["msg_id"] or "") if "msg_id" in meta else "",
         "link": record.link.to_dict() if record.link is not None else None,
     }
+    if meta_event is not None:
+        out["meta_event"] = meta_event
+        out["is_system"] = True
+    elif role == "system":
+        out["is_system"] = True
+    if "recalled" in meta and meta["recalled"]:
+        out["recalled"] = True
     if "speech_channel" in meta and isinstance(meta["speech_channel"], str) and meta["speech_channel"]:
         out["speech_channel"] = meta["speech_channel"]
     if "source_label" in meta and isinstance(meta["source_label"], str) and meta["source_label"]:
@@ -412,6 +471,9 @@ def segments_preview(segments: List[Dict[str, Any]], limit: int = 80) -> str:
             parts.append("[按钮]")
         elif kind == "ark":
             parts.append("[卡片]")
+        elif kind == "meta":
+            fallback_event = str(seg["event"]) if "event" in seg and seg["event"] else "meta"
+            parts.append(str(seg["text"]) if "text" in seg and seg["text"] else f"[{fallback_event}]")
     text = " ".join(part for part in parts if part).strip()
     text = " ".join(text.split())
     if len(text) > limit:
