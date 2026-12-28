@@ -29,6 +29,7 @@ from gsuid_core.utils.cooldown import cooldown_tracker
 from gsuid_core.message_history import (
     MessageRecord,
     segments_preview,
+    meta_event_segment,
     get_history_manager,
     register_node_media,
     segments_from_event,
@@ -335,7 +336,7 @@ def _extract_meta_segment(msg: MessageReceive) -> Optional[Message]:
 
 
 async def handle_meta_event(ws: _Bot, msg: MessageReceive) -> None:
-    """Meta 事件独立分发：鉴权口径与命令一致，但不走文本/AI/历史/记忆管道。"""
+    """Meta 事件独立分发：鉴权口径与命令一致，不进文本 / AI / 记忆管道。"""
     show_receive: bool = log_config.get_config("ShowReceive").data
 
     # 1. MessageReceive → Event（meta 字段已在 msg_process 内填充并回填 user_id/group_id）
@@ -346,6 +347,7 @@ async def handle_meta_event(ws: _Bot, msg: MessageReceive) -> None:
         return
     if show_receive:
         logger.info(t("log.handler.meta_received"), event_payload=event)
+    _record_meta_history(event)
 
     # 2. 权限
     event.user_pm = user_pm = await get_user_pml(event)
@@ -419,6 +421,148 @@ def _sender_snapshot(event: Event) -> Dict[str, str]:
         if isinstance(value, str) and value:
             snapshot[dst] = value
     return snapshot
+
+
+def _as_int(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return 0
+
+
+def _format_ban_duration_zh(seconds: int) -> str:
+    if seconds <= 0:
+        return ""
+    if seconds % 86400 == 0:
+        return f"{seconds // 86400} 天"
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600} 小时"
+    if seconds % 60 == 0:
+        return f"{seconds // 60} 分钟"
+    return f"{seconds} 秒"
+
+
+def _meta_event_text(
+    event_type: str,
+    data: Dict[str, object],
+    actor: str,
+    bot_self_id: str,
+    actor_id: str = "",
+) -> str:
+    """Meta 事件的纯文本摘要（会话列表预览 / 文本模式兜底）。"""
+    if actor_id and bot_self_id and actor_id == bot_self_id:
+        actor = "你"
+    if event_type == "user_join_group":
+        return f"{actor} 加入了群聊"
+    if event_type == "user_exit_group":
+        raw_kick = data["kick"] if "kick" in data else False
+        raw_sub = data["sub_type"] if "sub_type" in data else ""
+        sub_type = raw_sub.lower() if isinstance(raw_sub, str) else ""
+        kicked = (
+            raw_kick is True
+            or (isinstance(raw_kick, str) and raw_kick.lower() == "true")
+            or sub_type in ("kick", "kick_me")
+        )
+        if kicked:
+            raw_operator = data["operator_id"] if "operator_id" in data else None
+            operator = str(raw_operator) if raw_operator is not None else ""
+            if operator and bot_self_id and operator == bot_self_id:
+                return f"{actor} 被你踢出了群聊"
+            if operator:
+                return f"{actor} 被{operator}踢出了群聊"
+            return f"{actor} 被踢出了群聊"
+        return f"{actor} 退出了群聊"
+    if event_type == "group_ban":
+        raw_operator = data["operator_id"] if "operator_id" in data else None
+        operator = str(raw_operator) if raw_operator is not None else ""
+        if operator and bot_self_id and operator == bot_self_id:
+            operator = "你"
+        duration = _as_int(data["duration"]) if "duration" in data else 0
+        if "duration" in data and duration <= 0:
+            return f"{actor} 被{operator}解除禁言" if operator else f"{actor} 被解除禁言"
+        dur_text = _format_ban_duration_zh(duration)
+        suffix = f" {dur_text}" if dur_text else ""
+        return f"{actor} 被{operator}禁言{suffix}" if operator else f"{actor} 被禁言{suffix}"
+    if event_type == "group_recall":
+        raw_operator = data["operator_id"] if "operator_id" in data else None
+        operator = str(raw_operator) if raw_operator is not None else ""
+        if not operator or operator == actor_id:
+            return f"{actor} 撤回了一条消息"
+        if bot_self_id and operator == bot_self_id:
+            return f"{actor} 的消息被你撤回"
+        return f"{actor} 的消息被{operator}撤回"
+    if event_type == "poke":
+        raw_action = data["action"] if "action" in data else ""
+        action = raw_action if isinstance(raw_action, str) and raw_action and raw_action != "戳一戳" else "戳了戳"
+        raw_target = data["target_id"] if "target_id" in data else None
+        target = str(raw_target) if raw_target is not None else ""
+        raw_is_you = data["is_you"] if "is_you" in data else False
+        is_you = raw_is_you is True or (isinstance(raw_is_you, str) and raw_is_you.lower() == "true")
+        if is_you or (target and bot_self_id and target == bot_self_id):
+            return f"{actor} {action}你"
+        if target:
+            return f"{actor} {action} {target}"
+        return f"{actor} {action}"
+    return f"[{event_type}]"
+
+
+# 只有这几种会在会话管理里显示成提示条
+_META_HISTORY_EVENTS = frozenset({"user_join_group", "user_exit_group", "group_ban", "group_recall", "poke"})
+
+
+def _record_meta_history(event: Event) -> Optional[MessageRecord]:
+    """Meta 事件只写入控制台展示用的 system 记录，不占 A 轨序号、不进 AI 管道。"""
+    event_type = event.meta_event_type
+    if not event_type or event_type not in _META_HISTORY_EVENTS:
+        return None
+    raw_data = event.meta_event_data if isinstance(event.meta_event_data, dict) else {}
+    data: Dict[str, object] = {str(key): value for key, value in raw_data.items()}
+    sender = _sender_snapshot(event)
+    actor_id = str(event.user_id or "")
+    user_name = sender["card"] if "card" in sender else sender["nickname"] if "nickname" in sender else ""
+    if not user_name:
+        user_name = actor_id
+    bot_self_id = str(event.bot_self_id or "")
+    text = _meta_event_text(event_type, data, user_name or event_type, bot_self_id, actor_id)
+    meta_event: Dict[str, object] = {
+        "event": event_type,
+        "data": data,
+        "user_name": user_name,
+        "bot_self_id": bot_self_id,
+    }
+    segment = meta_event_segment(
+        event_type,
+        data,
+        text=text,
+        user_name=user_name,
+        bot_self_id=bot_self_id,
+    )
+    metadata: Dict[str, object] = {
+        "meta_event": meta_event,
+        "sender": sender,
+        "bot_id": event.bot_id,
+        "user_type": event.user_type,
+        "msg_id": event.msg_id,
+    }
+    avatar = sender["avatar"] if "avatar" in sender else ""
+    record = get_history_manager().add_message(
+        event=event,
+        role="system",
+        content=text,
+        user_name=user_name or None,
+        user_avatar=avatar or None,
+        metadata=metadata,
+        segments=[segment],
+    )
+    if event_type == "group_recall":
+        raw_mid = data["message_id"] if "message_id" in data else ""
+        message_id = str(raw_mid).strip() if raw_mid is not None else ""
+        if message_id:
+            get_history_manager().mark_recalled(event, message_id, event.session_id)
+    return record
 
 
 _RICH_SEGMENT_TYPES = frozenset(

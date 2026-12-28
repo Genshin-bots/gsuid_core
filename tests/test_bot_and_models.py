@@ -83,6 +83,30 @@ def _run(text: str, monkeypatch: pytest.MonkeyPatch, *, bubbles: Optional[int] =
     return [_plain_text(message) for message in _drive(text, monkeypatch, bubbles=bubbles)]
 
 
+def _assert_control_receipts() -> None:
+    low = _Bot("ws-control")
+
+    async def _roundtrip(receipt_id: object) -> Optional[str]:
+        echo, fut = low._register_control()
+        msg = MessageReceive(
+            bot_id="onebot",
+            bot_self_id="self1",
+            msg_id="",
+            user_type="group",
+            group_id="group_1",
+            user_id="100000001",
+            sender={},
+            user_pm=6,
+            content=[Message("recall_message_id", {"echo": echo, "id": receipt_id})],
+        )
+        assert low.resolve_recall(msg) is True
+        return await low._wait_controls([(echo, fut)])
+
+    assert asyncio.run(_roundtrip("ok")) == ""
+    assert asyncio.run(_roundtrip("__send_error__:机器人不是管理员")) == "机器人不是管理员"
+    assert asyncio.run(_roundtrip(None)) is None
+
+
 def test_bot_wrapper_and_connection_states(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bot/_Bot 包装契约（§8）与连接留存窗、回执能力三态机。"""
     from gsuid_core.bot import BOT_RETAIN_TIMEOUT, BotConnectionState, RecallCapabilityState
@@ -112,6 +136,7 @@ def test_bot_wrapper_and_connection_states(monkeypatch: pytest.MonkeyPatch) -> N
     assert low.recall_capability_state == RecallCapabilityState.UNSUPPORTED
 
     _assert_reply_switches(monkeypatch)
+    _assert_control_receipts()
     _assert_waiter_ownership()
 
 
@@ -274,7 +299,85 @@ def test_send_chat_result_splitting_and_segments(monkeypatch: pytest.MonkeyPatch
         md_cfg.data, cap_cfg.data = old_md, old_cap
 
 
-def test_event_link_seq_reply_and_at_self() -> None:
+def test_mark_recalled_flags_history_and_payload() -> None:
+    """撤回标记：内存记录打 recalled、payload 透出、出站 msg_id_list 也能命中。"""
+    from gsuid_core.message_history import HistoryManager
+    from gsuid_core.message_history.segments import chat_message_from_record
+    from gsuid_core.message_history.cache import CoreMessageCache, payload_from_record
+
+    mgr = HistoryManager()
+    ev = Event("OneBot", "900000001", "", "group", "70001", "100000002", {"nickname": "测试用户B"}, 6)
+    rec = mgr.add_message(ev, "user", "要撤回的消息", user_name="测试用户B", metadata={"msg_id": "rm1"})
+    assert "recalled" not in rec.metadata
+    assert "recalled" not in chat_message_from_record(rec)
+    assert mgr.mark_recalled(ev, "rm1") is True
+    assert rec.metadata["recalled"] is True
+    assert chat_message_from_record(rec)["recalled"] is True
+    assert payload_from_record(ev, rec)["recalled"] is True
+    # 未知 msg_id 不命中
+    assert mgr.mark_recalled(ev, "not-exist") is False
+
+    # 出站消息拆段发送时 msg_id 记在 msg_id_list 里，同样能被标记
+    out = mgr.add_message(ev, "assistant", "分段播报", user_name="AI", metadata={})
+    mgr.attach_msg_id(out, "seg_a")
+    mgr.attach_msg_id(out, "seg_b")
+    assert mgr.mark_recalled(ev, "seg_b") is True
+    assert out.metadata["recalled"] is True
+
+    # 缓存行还原的消息同样透出 recalled，前端才能区分展示
+    row = CoreMessageCache(
+        session_id="OneBot:OneBot:900000001:group:70001",
+        role="user",
+        content="要撤回的消息",
+        msg_id="rm1",
+        timestamp=1.0,
+        recalled=True,
+    )
+    assert row.to_chat_message()["recalled"] is True
+    assert CoreMessageCache(session_id="s", role="user", content="x", timestamp=1.0).to_chat_message().get("recalled") is None
+
+
+def test_group_recall_meta_writes_history_and_marks_recalled() -> None:
+    """群撤回 meta：写居中提示条，并把被撤回的原消息标为已撤回。"""
+    import gsuid_core.handler as handler_mod
+
+    def make_ev(uid: str) -> Event:
+        return Event("OneBot", "900000001", "", "group", "70001", uid, {"nickname": "测试用户B"}, 6)
+
+    with isolated_history(make_ev("100000002")) as hm:
+        target = hm.add_message(
+            make_ev("100000002"),
+            "user",
+            "会被撤回的消息",
+            user_name="测试用户B",
+            metadata={"msg_id": "m_recall"},
+        )
+        meta_ev = make_ev("100000002")
+        meta_ev.meta_event_type = "group_recall"
+        meta_ev.meta_event_data = {
+            "user_id": "100000002",
+            "group_id": "70001",
+            "operator_id": "100000002",
+            "message_id": "m_recall",
+        }
+        rec = handler_mod._record_meta_history(meta_ev)
+        assert rec is not None and rec.role == "system" and "撤回了一条消息" in rec.content
+        assert target.metadata.get("recalled") is True
+
+        # 管理员撤回他人消息：提示里带操作者
+        admin_ev = make_ev("100000002")
+        admin_ev.meta_event_type = "group_recall"
+        admin_ev.meta_event_data = {
+            "user_id": "100000002",
+            "group_id": "70001",
+            "operator_id": "100000003",
+            "message_id": "m_recall",
+        }
+        admin_rec = handler_mod._record_meta_history(admin_ev)
+        assert admin_rec is not None and "被100000003撤回" in admin_rec.content
+
+
+def test_event_link_seq_reply_and_at_self(monkeypatch: pytest.MonkeyPatch) -> None:
     """EventLink：seq 单调递增、引用边解析到 uid/self/None、自动@不置 at_self、dict 往返保 link。"""
     from gsuid_core.message_history import MessageRecord, HistoryManager
 
@@ -350,6 +453,128 @@ def test_event_link_seq_reply_and_at_self() -> None:
     mgr.attach_msg_id(delayed, "late_mid_1")
     assert mgr.find_by_msg_id(b_ev, "late_mid_1") is delayed
     assert delayed.link is not None and delayed.link.msg_id == "late_mid_1"
+
+    # system 展示记录（meta 事件）不占 A 轨序号、不分配 link，段与预览可还原
+    from gsuid_core.message_history.segments import segments_preview, chat_message_from_record
+
+    head_before = mgr.head_seq(b_ev)
+    meta_ev = {
+        "event": "user_join_group",
+        "data": {"user_id": "100000002"},
+        "user_name": "测试用户B",
+        "bot_self_id": "900000001",
+    }
+    sys_rec = mgr.add_message(
+        b_ev,
+        "system",
+        "测试用户B 加入了群聊",
+        user_name="测试用户B",
+        metadata={"meta_event": meta_ev},
+        segments=[{"type": "meta", **meta_ev, "text": "测试用户B 加入了群聊"}],
+    )
+    assert sys_rec.link is None and mgr.head_seq(b_ev) == head_before
+    sys_payload = chat_message_from_record(sys_rec)
+    assert sys_payload["role"] == "system" and sys_payload["is_system"] is True
+    assert sys_payload["meta_event"] == meta_ev
+    assert segments_preview([{"type": "meta", **meta_ev, "text": "测试用户B 加入了群聊"}]) == "测试用户B 加入了群聊"
+
+    # 控制台返回前用 coreuser 昵称补齐 meta 事件发起者/目标，查不到保留原始 id
+    import gsuid_core.webconsole.session_chat_api as chat_api
+    from gsuid_core.utils.database.models import CoreUser
+
+    async def _fake_names(user_ids: list[str], bot_id: str | None = None) -> dict[str, str]:
+        assert bot_id == "qqgroup"
+        return {uid: "数据库昵称" for uid in user_ids if uid == "100000002"}
+
+    monkeypatch.setattr(CoreUser, "get_names_by_ids", _fake_names)
+    filled = [
+        {
+            "role": "system",
+            "user_id": "100000002",
+            "user_name": "100000002",
+            "segments": [],
+            "meta_event": {
+                "event": "user_join_group",
+                "data": {"user_id": "100000002"},
+                "user_name": "100000002",
+            },
+        },
+        {
+            "role": "system",
+            "user_id": "100000009",
+            "user_name": "100000009",
+            "segments": [],
+            "meta_event": {
+                "event": "poke",
+                "data": {"user_id": "100000009", "target_id": "100000002"},
+                "user_name": "100000009",
+            },
+        },
+    ]
+    asyncio.run(chat_api._fill_at_names(filled, "qqgroup"))
+    assert filled[0]["meta_event"]["user_name"] == "数据库昵称"
+    assert filled[0]["user_name"] == "数据库昵称"
+    assert filled[1]["meta_event"]["data"]["target_name"] == "数据库昵称"
+    assert filled[1]["meta_event"]["user_name"] == "100000009"
+    filled.append(
+        {
+            "role": "system",
+            "user_id": "100000009",
+            "user_name": "100000009",
+            "segments": [],
+            "meta_event": {
+                "event": "user_exit_group",
+                "data": {"user_id": "100000009", "kick": True, "operator_id": "100000002"},
+                "user_name": "100000009",
+            },
+        }
+    )
+    asyncio.run(chat_api._fill_at_names(filled, "qqgroup"))
+    assert filled[2]["meta_event"]["data"]["operator_name"] == "数据库昵称"
+
+    # 戳一戳目标即 bot 自身时用 is_you 判定（平台 openid 与 bot_self_id 不同域）
+    from gsuid_core.handler import _meta_event_text
+
+    assert (
+        _meta_event_text("poke", {"target_id": "100000009", "is_you": True}, "测试用户B", "900000001")
+        == "测试用户B 戳了戳你"
+    )
+    assert (
+        _meta_event_text("poke", {"target_id": "100000009"}, "测试用户B", "900000001") == "测试用户B 戳了戳 100000009"
+    )
+    assert (
+        _meta_event_text("poke", {"target_id": "100000009"}, "900000001", "900000001", actor_id="900000001")
+        == "你 戳了戳 100000009"
+    )
+    assert _meta_event_text("group_ban", {"duration": 600}, "测试用户B", "900000001") == "测试用户B 被禁言 10 分钟"
+    assert _meta_event_text("group_ban", {"duration": 0}, "测试用户B", "900000001") == "测试用户B 被解除禁言"
+    assert _meta_event_text("group_ban", {}, "测试用户B", "900000001") == "测试用户B 被禁言"
+    assert (
+        _meta_event_text("group_ban", {"duration": 600, "operator_id": "100000009"}, "测试用户B", "900000001")
+        == "测试用户B 被100000009禁言 10 分钟"
+    )
+    assert (
+        _meta_event_text("group_ban", {"duration": 0, "operator_id": "900000001"}, "测试用户B", "900000001")
+        == "测试用户B 被你解除禁言"
+    )
+    assert _meta_event_text("user_exit_group", {"kick": True}, "测试用户B", "900000001") == "测试用户B 被踢出了群聊"
+    assert (
+        _meta_event_text("user_exit_group", {"kick": True, "operator_id": "100000009"}, "测试用户B", "900000001")
+        == "测试用户B 被100000009踢出了群聊"
+    )
+    assert (
+        _meta_event_text("user_exit_group", {"kick": True, "operator_id": "900000001"}, "测试用户B", "900000001")
+        == "测试用户B 被你踢出了群聊"
+    )
+    assert (
+        _meta_event_text("user_exit_group", {"sub_type": "kick_me"}, "测试用户B", "900000001")
+        == "测试用户B 被踢出了群聊"
+    )
+    assert _meta_event_text("user_exit_group", {}, "测试用户B", "900000001") == "测试用户B 退出了群聊"
+    assert (
+        _meta_event_text("group_ban", {"duration": 600}, "900000001", "900000001", actor_id="900000001")
+        == "你 被禁言 10 分钟"
+    )
 
 
 def test_detached_turn_scope_isolates_turn_and_outbound() -> None:

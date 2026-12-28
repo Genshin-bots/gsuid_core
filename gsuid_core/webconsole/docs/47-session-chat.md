@@ -34,8 +34,15 @@
 {"type": "markdown", "content": "## 标题", "template": {}, "raw": "…"}
 {"type": "button",   "rows": [[{"text": "点我", "callback": "hi"}]]}
 {"type": "ark",      "templateId": 23, "kv": [{"key": "", "value": ""}], "raw": "…"}
+{"type": "meta",     "event": "user_join_group", "data": {"user_id": "10000"}, "text": "小明 加入了群聊"}
 {"type": "unknown",  "kind": "some_type", "text": "[some_type]"}
 ```
+
+Meta 事件（`user_join_group` / `user_exit_group` / `group_ban` / `poke` 等）在 `handle_meta_event` 里以 `role="system"` 记一条展示记录：
+不占 A 轨 `seq`、`link` 为 `null`，不进 AI / 记忆管道；接口返回额外带 `is_system: true` 与
+`meta_event: {event, data, user_name, bot_self_id}`，前端按居中系统提示渲染。返回前会用 `coreuser`
+的 `user_name` 补齐事件发起者（`meta_event.user_name`）、戳一戳目标（`data.target_name`）与操作者（`data.operator_name`）昵称，
+库里查不到则保留原始 id；前端点击居中提示即可复制原始 id。
 
 媒体一律不留大体积数据进内存：
 - 直链（`http://` / `https://`）直接保留 URL 供前端加载；
@@ -183,6 +190,23 @@ POST /api/history/chat/{session_id}/repeat    (application/json)
 - `http(s)` 图片在 `base64` 发送模式下逐跳校验公网 DNS 与重定向后拉取字节（上限 20 MB），阻断内网/回环 SSRF，不经过 `sget` 全局缓存；
 - 跳过 `@`、引用、本地路径与过期占位图；无可复读内容时返回 `status: 1`。
 
+### 47.5.2 群成员管理（禁言 / 踢人 / 撤回）
+
+```
+POST /api/history/chat/{session_id}/ban     {"user_id": "10000", "duration": 600}   // duration 秒，0 = 解除禁言
+POST /api/history/chat/{session_id}/kick    {"user_id": "10000"}
+POST /api/history/chat/{session_id}/recall  {"msg_id": "<平台消息 ID>"}
+```
+
+- 分别对应 `Bot.ban` / `Bot.kick` / `Bot.unsend`，经当前会话的活跃 Bot WS 下发控制包
+  （`excute_ban_user` / `excute_kick_user` / `excute_delete_message`），并传 `wait_result=True` 等待平台回执。
+- 返回 `data.confirmed`：`true` 平台执行成功；`false` 表示请求已发出但未收到回执（结果未知，最长等 6 秒）；
+  平台明确失败时返回 `status: 1` 与失败原因。
+- `ban` / `kick` 仅群聊可用；`ban` 的 `duration` 上限 30 天（超出按 30 天处理），`0` 表示解除禁言。
+- `recall` 用于撤回机器人自己的消息（管理员身份也可撤回群成员消息），`msg_id` 即消息列表返回的平台消息 ID。
+  机器人自己发出的消息在发送完成后补写 `msg_id`，右键菜单同样显示「撤回」。
+- 会话管理页消息右键菜单里的「撤回 / 禁言 / 踢出」即调用这三个接口，并按 `confirmed` 回显成功/警告。
+
 ## 47.6 会话偏好
 
 ```
@@ -213,12 +237,13 @@ WS /api/history/chat/ws?token=<控制台登录令牌>
 
 ```json
 {"type": "message", "session_id": "…", "message": {…}}
+{"type": "message_patch", "session_id": "…", "message": {"role": "assistant", "content": "…", "timestamp": 0, "msg_id": "…"}}
 {"type": "cleared", "session_id": "…"}
 {"type": "deleted", "session_id": "…"}
 {"type": "ping"}
 ```
 
-`HistoryManager.add_message` 写入后经 `message_history/hub.py` 广播；订阅者队列上限 128 条，满时丢新消息不阻塞发消息主链路；`ping` 每 25 秒一帧，用来保活并顺带发现断开的客户端。
+`HistoryManager.add_message` 写入后经 `message_history/hub.py` 广播；订阅者队列上限 128 条，满时丢新消息不阻塞发消息主链路；`ping` 每 25 秒一帧，用来保活并顺带发现断开的客户端。出站消息发出后才拿到平台 `msg_id`，`attach_msg_id` 会补发 `message_patch` 并回写缓存行，前端收到后给该条消息补上 `msg_id`（右键撤回依赖它）。
 
 ## 47.9 消息缓存
 

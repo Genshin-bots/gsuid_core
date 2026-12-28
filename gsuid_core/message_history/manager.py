@@ -320,21 +320,19 @@ class HistoryManager:
             reply_to_author = "self"
         at_self = bool(meta["at_bot"] if "at_bot" in meta else False) and reply_to_author != "self"
         binding = current_outbound() if role == "assistant" else None
+        # 控制台展示的系统提示（meta 事件）不占 A 轨序号，AI 侧按 link is None 跳过
+        allocate_seq = role != "system"
 
         # 估算新消息的 Token 数
         new_tokens = _estimate_tokens(content)
 
         with self._lock:
-            seq = (self._session_seq[storage_event] if storage_event in self._session_seq else 0) + 1
-            self._session_seq[storage_event] = seq
-            record = MessageRecord(
-                role=role,
-                content=content,
-                user_id=event.user_id,
-                user_name=user_name,
-                user_avatar=user_avatar,
-                metadata=meta,
-                link=EventLink(
+            seq: Optional[int] = None
+            if allocate_seq:
+                seq = (self._session_seq[storage_event] if storage_event in self._session_seq else 0) + 1
+                self._session_seq[storage_event] = seq
+            link = (
+                EventLink(
                     seq=seq,
                     msg_id=str(meta["msg_id"]) if "msg_id" in meta and meta["msg_id"] is not None else "",
                     reply_to_seq=reply_to_seq,
@@ -344,7 +342,18 @@ class HistoryManager:
                     seen_seq=binding.seen_seq if binding is not None else None,
                     in_reply_to_seqs=binding.in_reply_to_seqs if binding is not None else (),
                     evidence=binding.evidence if binding is not None else (),
-                ),
+                )
+                if seq is not None
+                else None
+            )
+            record = MessageRecord(
+                role=role,
+                content=content,
+                user_id=event.user_id,
+                user_name=user_name,
+                user_avatar=user_avatar,
+                metadata=meta,
+                link=link,
             )
             if storage_event not in self._histories:
                 self._histories[storage_event] = deque()
@@ -514,6 +523,8 @@ class HistoryManager:
                 filter_records_for_user(records_list, user_id) if (not group_id and is_group_session) else records_list
             )
             for rec in visible:
+                if rec.role == "system":
+                    continue
                 body = (rec.content or "").lower()
                 if not body:
                     continue
@@ -601,7 +612,7 @@ class HistoryManager:
             self._msg_id_cache[cache_key] = None
         return None
 
-    def attach_msg_id(self, record: MessageRecord, msg_id: str) -> None:
+    def attach_msg_id(self, record: MessageRecord, msg_id: str, session_id: Optional[str] = None) -> None:
         """回写出站记录的平台 msg_id，并清掉 _msg_id_cache 中同 ID 的负缓存。"""
         clean_id = str(msg_id).strip()
         if not clean_id:
@@ -619,6 +630,82 @@ class HistoryManager:
             stale_keys = [k for k, v in self._msg_id_cache.items() if k[1] == clean_id and v is None]
             for k in stale_keys:
                 del self._msg_id_cache[k]
+        if session_id:
+            self._publish_msg_id(record, clean_id, session_id)
+
+    def _publish_msg_id(self, record: MessageRecord, msg_id: str, session_id: str) -> None:
+        """出站消息的 msg_id 晚于入队才拿到：补推前端并回写缓存行。"""
+        from gsuid_core.message_history.hub import get_history_hub
+        from gsuid_core.message_history.cache import enqueue_msg_id_patch
+
+        get_history_hub().publish(
+            {
+                "type": "message_patch",
+                "session_id": session_id,
+                "message": {
+                    "role": record.role,
+                    "content": record.content or "",
+                    "timestamp": record.timestamp,
+                    "msg_id": msg_id,
+                },
+            }
+        )
+        enqueue_msg_id_patch(session_id, record.timestamp, record.role, record.content or "", msg_id)
+
+    def mark_recalled(self, event: "Event", msg_id: str, session_id: Optional[str] = None) -> bool:
+        """把会话里的某条消息标记为已撤回：内存记录打标、推前端并回写缓存行。"""
+        clean_id = str(msg_id).strip()
+        if not clean_id:
+            return False
+        storage_event = self._get_storage_event(event)
+        target: Optional[MessageRecord] = None
+        with self._lock:
+            history = self._histories.get(storage_event)
+            if history:
+                for record in reversed(history):
+                    meta = record.metadata if isinstance(record.metadata, dict) else {}
+                    hit = str(meta.get("msg_id") or "").strip() == clean_id
+                    if not hit:
+                        m_list = meta.get("msg_id_list")
+                        hit = isinstance(m_list, list) and clean_id in [str(x) for x in m_list]
+                    if not hit and record.link is not None and record.link.msg_id == clean_id:
+                        hit = True
+                    if hit:
+                        if isinstance(record.metadata, dict):
+                            record.metadata["recalled"] = True
+                        target = record
+                        break
+        if session_id:
+            self._publish_recalled(target, clean_id, session_id)
+        return target is not None
+
+    def _publish_recalled(
+        self,
+        record: Optional[MessageRecord],
+        msg_id: str,
+        session_id: str,
+    ) -> None:
+        """撤回后推前端并回写缓存行；内存里已被挤出的消息只靠 msg_id 匹配。"""
+        from gsuid_core.message_history.hub import get_history_hub
+        from gsuid_core.message_history.cache import enqueue_recalled_patch
+
+        payload: Dict[str, Any] = {"msg_id": msg_id, "recalled": True}
+        if record is not None:
+            payload.update(
+                {
+                    "role": record.role,
+                    "content": record.content or "",
+                    "timestamp": record.timestamp,
+                }
+            )
+        get_history_hub().publish(
+            {
+                "type": "message_patch",
+                "session_id": session_id,
+                "message": payload,
+            }
+        )
+        enqueue_recalled_patch(session_id, msg_id)
 
     @staticmethod
     def _matches_target(ev_key: "Event", target_type: str, target_id: str) -> bool:

@@ -243,6 +243,8 @@ async def _(bot: Bot, ev: Event) -> None:
 - `target_type` / `target_id` 缺省取**当前事件所在会话**。撤回 `target_send` 发往**其他会话**的消息时，
   必须**连同 `target_id` 一起显式传入**。
 - fire-and-forget：**无回执、无返回值**，不保证平台一定撤回成功（超时窗口 / 权限由平台决定）。
+- 需要执行结果时传 `wait_result=True`（`unsend` / `ban` / `kick` 都支持）：返回空串=成功、
+  非空=失败原因、`None`=适配器未回执（结果未知），最长等 6 秒；旧适配器不回报执。
 
 ### 禁言群成员（`bot.ban`）
 
@@ -259,13 +261,25 @@ await bot.ban(ev.at, ev.group_id, duration=0)
 
 - 签名：`bot.ban(user_id, group_id, duration, target_type=None, target_id=None)`。
 - `duration` 传 **int，单位秒**，`0` = 解除禁言；core 原样下发**不做校验**，非数字值会被适配器侧丢弃。
-- 同样是 fire-and-forget，无返回值。**平台能力差异大**：OneBot/Milky 等支持，Telegram/Discord
-  概念不同、私聊无意义时 adapter 会 warning 跳过。
+- 同样是 fire-and-forget，无返回值；传 `wait_result=True` 时返回执行结果（语义同上）。
+  **平台能力差异大**：OneBot/Milky 等支持，Telegram/Discord 概念不同、私聊无意义时 adapter 会 warning 跳过。
 
-> ⚠️ **HTTP 模式（`/api/send_msg`）三者均不可用**：`wait_recall` 被忽略（返回 `None` 而非 `[]`），
-> `unsend` / `ban` 被静默忽略并记 debug 日志（无 adapter WS 连接）。
-> 这三个 API 的下行协议与适配器落地见适配器 SKILL 的
-> [§11.2–§11.4](../../gscore-adapter-development/references/11-meta-and-control.md)。
+### 踢出群成员（`bot.kick`）
+
+```python
+@sv.on_command("踢人")
+async def _(bot: Bot, ev: Event) -> None:
+    if ev.at and ev.group_id:
+        await bot.kick(ev.at, ev.group_id)
+```
+
+- 签名：`bot.kick(user_id, group_id, target_type=None, target_id=None)`。
+- 同样是 fire-and-forget，无返回值；传 `wait_result=True` 时返回执行结果（语义同上）；平台不支持或机器人无管理员权限时由 adapter 跳过。
+
+> ⚠️ **HTTP 模式（`/api/send_msg`）这些控制能力均不可用**：`wait_recall` 被忽略（返回 `None` 而非 `[]`），
+> `unsend` / `ban` / `kick` 被静默忽略并记 debug 日志（无 adapter WS 连接）。
+> 这些 API 的下行协议与适配器落地见适配器 SKILL 的
+> [§11.2–§11.5](../../gscore-adapter-development/references/11-meta-and-control.md)。
 
 ### 常用参数
 

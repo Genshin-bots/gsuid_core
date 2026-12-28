@@ -5,6 +5,8 @@
   "log.bot.drop_direct_at": "[Send] Removed {count} at segment(s) from a private message",
   "log.bot.exec_fail": "[CoreExecError] Uncaught exception while running function {func_name}",
   "log.bot.exec_start": "[CoreExec] Function {func_name} started",
+  "log.bot.kick_http_unsupported": "[kick] Kick is not supported in HTTP mode; ignored",
+  "log.bot.kickuser_to": "[KickUserTo] {bot_id} - {target_type} - {target_id} - group={group_id} user={user_id}",
   "log.bot.mute_check_fail": "[Core AI Control] Mute-state check failed; sending anyway: {error}",
   "log.bot.queue_wait": "[QueueWarning] Function {name} waited {wait_time:.2f}s before starting",
   "log.bot.recall_disabled": "[_Bot] {bot_id} received no ack {streak} times in a row; disabling recall wait",

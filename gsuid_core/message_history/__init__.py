@@ -17,8 +17,10 @@ from gsuid_core.message_history.manager import (
 )
 from gsuid_core.message_history.segments import (
     segments_preview,
+    meta_event_segment,
     segments_from_event,
     segments_from_messages,
+    meta_event_from_segments,
 )
 
 __all__ = [
@@ -30,4 +32,6 @@ __all__ = [
     "segments_from_event",
     "segments_from_messages",
     "segments_preview",
+    "meta_event_segment",
+    "meta_event_from_segments",
 ]

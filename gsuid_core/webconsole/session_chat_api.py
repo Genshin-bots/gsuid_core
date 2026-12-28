@@ -308,15 +308,27 @@ async def _cached_sender(session_id: str, user_id: str = "") -> Dict[str, str]:
 
 
 async def _fill_at_names(messages: List[Dict[str, Any]], bot_id: str) -> None:
-    """给 at 段补昵称。"""
+    """给 at 段与 meta 事件补昵称。"""
     candidates: List[str] = []
+
+    def _add(value: object) -> None:
+        text = str(value or "").strip()
+        if text and text not in candidates:
+            candidates.append(text)
+
     for item in messages:
         for seg in item.get("segments") or []:
             if seg.get("type") != "at" or seg.get("name"):
                 continue
-            value = str(seg.get("qq") or "")
-            if value and value not in candidates:
-                candidates.append(value)
+            _add(seg.get("qq"))
+        meta = item.get("meta_event")
+        if isinstance(meta, dict):
+            data = meta.get("data")
+            data_dict = data if isinstance(data, dict) else {}
+            _add(data_dict.get("user_id"))
+            _add(item.get("user_id"))
+            _add(data_dict.get("target_id"))
+            _add(data_dict.get("operator_id"))
     if not candidates:
         return
 
@@ -336,6 +348,24 @@ async def _fill_at_names(messages: List[Dict[str, Any]], bot_id: str) -> None:
             value = str(seg.get("qq") or "")
             if value in names:
                 seg["name"] = names[value]
+        meta = item.get("meta_event")
+        if not isinstance(meta, dict):
+            continue
+        data = meta.get("data")
+        data_dict = data if isinstance(data, dict) else {}
+        actor_id = str(data_dict.get("user_id") or item.get("user_id") or "")
+        actor_name = names.get(actor_id)
+        if actor_name:
+            meta["user_name"] = actor_name
+            item["user_name"] = actor_name
+        target_id = str(data_dict.get("target_id") or "")
+        target_name = names.get(target_id)
+        if target_name:
+            data_dict["target_name"] = target_name
+        operator_id = str(data_dict.get("operator_id") or "")
+        operator_name = names.get(operator_id)
+        if operator_name:
+            data_dict["operator_name"] = operator_name
 
 
 # ---------------------------------------------------------------------------
@@ -779,9 +809,12 @@ async def get_chat_messages(
                     fingerprint = (item["role"], round(item["timestamp"], 3), item["content"])
                     if fingerprint in cached_by_fp and cached_by_fp[fingerprint]:
                         matched_row = cached_by_fp[fingerprint].pop(0)
-                        for k in ("link", "speech_channel", "source_label", "visual_digests"):
+                        for k in ("link", "speech_channel", "source_label", "visual_digests", "recalled"):
                             if k in item and k not in matched_row:
                                 matched_row[k] = item[k]
+                        # 出站 msg_id 是回执晚到后补写的，库里那行可能还没刷到
+                        if not matched_row["msg_id"] and item["msg_id"]:
+                            matched_row["msg_id"] = item["msg_id"]
                         continue
                     extra.append(item)
                 messages = sorted(cached + extra, key=lambda item: item["timestamp"])
@@ -1288,6 +1321,121 @@ async def repeat_chat_message(
 
 
 # ---------------------------------------------------------------------------
+# 群成员管理：禁言 / 踢人 / 撤回
+# ---------------------------------------------------------------------------
+
+
+class ChatBanBody(BaseModel):
+    user_id: str = ""
+    duration: int = 0
+
+
+class ChatKickBody(BaseModel):
+    user_id: str = ""
+
+
+class ChatRecallBody(BaseModel):
+    msg_id: str = ""
+
+
+# 禁言上限 30 天（秒
+_MAX_BAN_SECONDS = 30 * 86400
+
+
+def _control_result(result: Optional[str], payload: Dict[str, Any], fail_prefix: str) -> Dict[str, Any]:
+    """控制包回执转响应：空串=成功、None=未收到回执（结果未知）、非空=失败原因。"""
+    if result == "":
+        return _ok({**payload, "confirmed": True})
+    if result is None:
+        return _ok({**payload, "confirmed": False})
+    return _fail(f"{fail_prefix}: {result}")
+
+
+@app.post("/api/history/chat/{session_id}/ban", summary="禁言群成员", tags=SESSION_CHAT)
+async def ban_chat_member(
+    session_id: str,
+    body: ChatBanBody,
+    _: Dict[str, Any] = Depends(require_auth),
+) -> Dict[str, Any]:
+    """禁言群成员；``duration`` 单位秒，``0`` 表示解除禁言。"""
+    ev = _resolve(session_id)
+    if ev is None:
+        return _fail("无效的 session_id 格式")
+    if not ev.group_id:
+        return _fail("只有群聊支持禁言")
+    user_id = body.user_id.strip()
+    if not user_id:
+        return _fail("缺少 user_id")
+    ws_bot, bot_err = _require_active_bot(ev)
+    if ws_bot is None:
+        return _fail(bot_err)
+
+    from gsuid_core.bot import Bot
+
+    duration = min(max(int(body.duration), 0), _MAX_BAN_SECONDS)
+    try:
+        result = await Bot(ws_bot, ev).ban(user_id, ev.group_id, duration, wait_result=True)
+    except Exception as e:
+        return _fail(f"禁言失败: {e}")
+    return _control_result(result, {"user_id": user_id, "duration": duration}, "禁言失败")
+
+
+@app.post("/api/history/chat/{session_id}/kick", summary="踢出群成员", tags=SESSION_CHAT)
+async def kick_chat_member(
+    session_id: str,
+    body: ChatKickBody,
+    _: Dict[str, Any] = Depends(require_auth),
+) -> Dict[str, Any]:
+    ev = _resolve(session_id)
+    if ev is None:
+        return _fail("无效的 session_id 格式")
+    if not ev.group_id:
+        return _fail("只有群聊支持踢人")
+    user_id = body.user_id.strip()
+    if not user_id:
+        return _fail("缺少 user_id")
+    ws_bot, bot_err = _require_active_bot(ev)
+    if ws_bot is None:
+        return _fail(bot_err)
+
+    from gsuid_core.bot import Bot
+
+    try:
+        result = await Bot(ws_bot, ev).kick(user_id, ev.group_id, wait_result=True)
+    except Exception as e:
+        return _fail(f"踢出失败: {e}")
+    return _control_result(result, {"user_id": user_id}, "踢出失败")
+
+
+@app.post("/api/history/chat/{session_id}/recall", summary="撤回消息", tags=SESSION_CHAT)
+async def recall_chat_message(
+    session_id: str,
+    body: ChatRecallBody,
+    _: Dict[str, Any] = Depends(require_auth),
+) -> Dict[str, Any]:
+    """按平台消息 ID 撤回消息（机器人自己的消息，或管理员身份撤回群成员消息）。"""
+    ev = _resolve(session_id)
+    if ev is None:
+        return _fail("无效的 session_id 格式")
+    msg_id = body.msg_id.strip()
+    if not msg_id:
+        return _fail("缺少 msg_id")
+    ws_bot, bot_err = _require_active_bot(ev)
+    if ws_bot is None:
+        return _fail(bot_err)
+
+    from gsuid_core.bot import Bot
+
+    try:
+        result = await Bot(ws_bot, ev).unsend(msg_id, wait_result=True)
+    except Exception as e:
+        return _fail(f"撤回失败: {e}")
+    if result == "":
+        get_history_manager().mark_recalled(ev, msg_id, ev.session_id)
+    return _control_result(result, {"msg_id": msg_id}, "撤回失败")
+
+
+# ---------------------------------------------------------------------------
 # 会话偏好：置顶 / 备注 / 拉黑
 # ---------------------------------------------------------------------------
 
@@ -1474,6 +1622,7 @@ async def chat_ws(websocket: WebSocket) -> None:
     """新消息实时推送。帧格式：
 
     ``{"type": "message", "session_id": "...", "message": {...}}``
+    ``{"type": "message_patch", "session_id": "...", "message": {...}}``（出站消息补回 msg_id）
     ``{"type": "cleared" | "deleted", "session_id": "..."}``
     ``{"type": "ping"}``
     """

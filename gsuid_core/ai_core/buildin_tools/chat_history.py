@@ -82,7 +82,7 @@ def _visible_records_for_caller(
     target: Event,
 ) -> list[MessageRecord]:
     """群聊读本群全量；私聊读群会话时仅保留与当前用户直接相关的消息行。"""
-    records = manager.get_history(target)
+    records = [rec for rec in manager.get_history(target) if rec.role != "system"]
     if not records:
         return []
     if _is_private(current) and not _is_private(target):

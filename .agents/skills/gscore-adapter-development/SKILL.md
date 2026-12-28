@@ -5,7 +5,7 @@ description: >-
   覆盖：/ws/{bot_id} 路由与二进制帧（msgspec）、Message/MessageReceive/MessageSend/Button 结构、bot_id 三层语义与冒号拆分、
   Token 鉴权/心跳/重连与收发双协程、上报构造（user_pm/is_tome/命令前缀/reply 正文与 reply_id 拆分/node 合并转发）、
   下发路由与 log_ 日志包、base64:///link:///file:// 三态图片、按钮与 Markdown 映射、双 ID 平台（villa/heybox）与 QQ 官方 msg_seq 时序、
-  meta 三类标准元事件（进退群/戳一戳）、echo 撤回回执及 unsend/ban 控制包。
+  meta 四类标准元事件（进退群/禁言/戳一戳）、echo 撤回回执及 unsend/ban 控制包。
 ---
 
 # GsCore 平台适配器开发指南
@@ -29,7 +29,7 @@ description: >-
 | 十一 | 元事件与控制通道：进退群/戳一戳上报、`echo` 撤回回执、主动撤回与禁言控制包 | [11-meta-and-control.md](./references/11-meta-and-control.md) |
 | 十二 | 引用拆分与合并转发迁移：`reply`=正文 / `reply_id`=ID、上报与查看 `node` | [12-reply-and-node.md](./references/12-reply-and-node.md) |
 
-- **任务直达**：从零接入 `01 → 02 → 03 → 04 → 05 → 09`；富媒体与特殊平台 `06 / 07 / 08`；元事件与撤回禁言 `11`；旧适配器升级引用/转发 `12`；交付前逐项核对 `10`、`11 §11.6`、`12 §12.9`。
+- **任务直达**：从零接入 `01 → 02 → 03 → 04 → 05 → 09`；富媒体与特殊平台 `06 / 07 / 08`；元事件与撤回禁言 `11`；旧适配器升级引用/转发 `12`；交付前逐项核对 `10`、`11 §11.7`、`12 §12.9`。
 
 ## 核心协议不变量
 
@@ -40,8 +40,8 @@ description: >-
 - **图片三态全兼容**：下行 `image` 可能为 `base64://`、`link://`（自动转链）或 `file://`（本机/协议端路径透传），适配器三者均须支持（[§07](./references/07-image-and-media.md)）。
 - **引用拆分与 `node` 合并转发**：上报时 `reply` 填被引用正文、`reply_id` 填被引用消息 ID，被引用图片作 `image` 段同报；下发时 `reply` 与 `reply_id` 均作消息 ID 转平台引用段。合并转发 `node` 的 `data` 为扁平 `List[Message]`（禁嵌套、禁拼入 `text`）；引用转发时 `reply` 以 `[合并转发]` 开头并附 `node`；不支持原生转发的平台遍历逐条发送（[§04](./references/04-report-message.md)、[§05](./references/05-send-message.md)、[§12](./references/12-reply-and-node.md)）。
 - **双 ID 会话拼接**：需双 ID 定位的平台（如米游社大别野、小黑盒）上报构造 `group_id = f"{id1}-{id2}"`，下发按 `split("-")` 还原（[§08](./references/08-special-platforms.md)）。
-- **日志包与控制包禁当聊天发送**：`bot_id == 路由 bot_id` 且首段 `type` 为 `log_INFO/WARNING/ERROR/SUCCESS` 时仅按级别打印日志（[§05](./references/05-send-message.md)）；`excute_delete_message` 与 `excute_ban_user` 须调用平台撤回/禁言 API；`MessageSend.echo` 非空时发完必须回传 `recall_message_id` 回执（[§11](./references/11-meta-and-control.md)）。
-- **标准元事件仅三类**：`user_join_group`、`user_exit_group`、`poke`，统一以单段 `Message("meta-<事件名>", data)` 上报（[§11](./references/11-meta-and-control.md)）。
+- **日志包与控制包禁当聊天发送**：`bot_id == 路由 bot_id` 且首段 `type` 为 `log_INFO/WARNING/ERROR/SUCCESS` 时仅按级别打印日志（[§05](./references/05-send-message.md)）；`excute_delete_message`、`excute_ban_user` 与 `excute_kick_user` 须调用平台撤回/禁言/踢人 API；`MessageSend.echo` 非空时发完必须回传 `recall_message_id` 回执（[§11](./references/11-meta-and-control.md)）。
+- **标准元事件仅四类**：`user_join_group`、`user_exit_group`、`group_ban`、`poke`，统一以单段 `Message("meta-<事件名>", data)` 上报（[§11](./references/11-meta-and-control.md)）。
 
 ## Core 源码与关联指引
 

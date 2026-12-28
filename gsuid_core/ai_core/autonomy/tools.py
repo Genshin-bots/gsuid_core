@@ -570,7 +570,7 @@ def _recent_chat_context_for_send(
     from gsuid_core.message_history import get_history_manager
     from gsuid_core.ai_core.thread_view import render_window
 
-    records = get_history_manager().get_history(event, limit=12)
+    records = [r for r in get_history_manager().get_history(event) if r.role != "system"][-12:]
     if records:
         rendered = render_window(
             records[-10:],
@@ -715,7 +715,7 @@ async def send_message_by_ai(
         _hm = get_history_manager()
         for ev in _hm.list_sessions():
             if ev.user_type == "direct" and ev.user_id == dest_user_id:
-                if _hm.get_history(ev, limit=1):
+                if any(r.role != "system" for r in _hm.get_history(ev)):
                     has_prior_dm = True
                     break
 
