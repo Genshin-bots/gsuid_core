@@ -34,6 +34,8 @@ from .models import ToolBase, ImageEntity, KnowledgeBase, KnowledgePoint, Manual
 if TYPE_CHECKING:
     from pydantic_ai import RunContext, ToolReturn
 
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
+
 _PARAM_ERROR_HINTS: Dict[str, str] = {
     "render_chart_spec": '⚠️ 缺少 data。正确格式：data=[{"label":"A","value":1}, ...]',
 }
@@ -200,6 +202,17 @@ async def execute_guarded_tool(
     from pydantic_ai import ToolReturn
 
     from gsuid_core.ai_core.delivery import handle_tool_result
+
+    tb_self = find_tool_base(name)
+    ev_ctx = ctx.deps.ev if ctx.deps is not None else None
+    if (
+        tb_self is not None
+        and tb_self.access_resolver is None
+        and ev_ctx is not None
+        and not tb_self.allowed_for_event(ev_ctx)
+    ):
+        _mark_evidence_error()
+        return f"❌ 工具 `{name}` 所属插件在当前群或用户不可用。"
 
     if check_func is not None:
         is_passed, message = await run_tool_check_func(check_func, ctx, check_kwargs)
@@ -834,12 +847,19 @@ def main_persona_roster_ok(tb: ToolBase) -> bool:
     return tb.name not in _capability_exclusive_tool_names()
 
 
-def format_capability_family_overview(*, max_families: int = 30, max_chars: int = 1200) -> str:
+def format_capability_family_overview(
+    *,
+    max_families: int = 30,
+    max_chars: int = 1200,
+    visibility: Optional[CallerVisibility] = None,
+) -> str:
     """按 capability_domain 聚合的工具族速览。只给 find_tools / get_self 回执，不进 system。"""
     grouped: dict[str, list[ToolBase]] = {}
     for tb in get_all_tools().values():
         domain = tb.capability_domain
         if not domain or not main_persona_roster_ok(tb):
+            continue
+        if visibility is not None and not visibility.allows_tool(tb):
             continue
         grouped.setdefault(domain, []).append(tb)
     if not grouped:

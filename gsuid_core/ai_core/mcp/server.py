@@ -58,6 +58,7 @@ from gsuid_core.logger import logger
 from gsuid_core.models import Event, Message as GsMessage
 from gsuid_core.server import on_core_shutdown
 from gsuid_core.ai_core.models import ToolBase, ToolContext
+from gsuid_core.service_channels import MCP_SERVER_BOT_SELF_ID
 from gsuid_core.utils.path_safety import reject_outbound_http_url
 from gsuid_core.utils.image.image_io import unwrap_image_url
 from gsuid_core.ai_core.mcp.transport import (
@@ -491,7 +492,7 @@ def _create_mock_event(
     ev.raw_text = f"{command} {text}".strip()
     ev.user_pm = user_pm
     ev.user_id = user_id
-    ev.bot_self_id = "MCP_Server"
+    ev.bot_self_id = MCP_SERVER_BOT_SELF_ID
     if bot_id:
         ev.bot_id = bot_id
     if group_id:
@@ -704,7 +705,7 @@ class _McpBot(_Bot):
 def _create_mock_bot(ev: Event, extra: Optional[Dict[str, object]] = None) -> Bot:
     """MCP 调用用的模拟 Bot（拦截出站消息并转为 MCP 资源）。"""
     _bot = _McpBot(
-        str(ev.bot_id or "MCP_Server"),
+        str(ev.bot_id or MCP_SERVER_BOT_SELF_ID),
         extra if extra is not None else {"source": "mcp_server", "mcp_image_ids": [], "mcp_texts": []},
     )
     return Bot(_bot, ev)

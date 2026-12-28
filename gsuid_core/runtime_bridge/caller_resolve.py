@@ -23,6 +23,7 @@ _WRAPPER_FILENAMES = frozenset(
         "plugin.py",
     }
 )
+_WRAPPER_REL_PATHS = frozenset({("help", "utils.py")})
 
 
 def _extract_from_parts(parts: Sequence[str], *, require_core_parent: bool) -> Optional[str]:
@@ -40,8 +41,8 @@ def _extract_from_parts(parts: Sequence[str], *, require_core_parent: bool) -> O
     return None
 
 
-def _is_core_internal_frame(raw_path: Path) -> bool:
-    """判断帧文件是否落在 gsuid_core 包内部目录（不含 plugins / buildin_plugins）。"""
+def _core_internal_rel_parts(raw_path: Path) -> Optional[tuple[str, ...]]:
+    """返回相对 gsuid_core 内部目录（不含 plugins / buildin_plugins）的路径段，否则返回 None。"""
     core_norm = os.path.normcase(str(_CORE_PKG_DIR))
     for cand in (raw_path, raw_path.resolve()):
         cand_norm = os.path.normcase(str(cand))
@@ -53,9 +54,14 @@ def _is_core_internal_frame(raw_path: Path) -> bool:
             continue
         parts = Path(rel_str).parts
         if parts and parts[0] in _PLUGIN_ROOT_MARKERS:
-            return False
-        return True
-    return False
+            return None
+        return tuple(os.path.normcase(part) for part in parts)
+    return None
+
+
+def _is_core_internal_frame(raw_path: Path) -> bool:
+    """判断帧文件是否落在 gsuid_core 包内部目录（不含 plugins / buildin_plugins）。"""
+    return _core_internal_rel_parts(raw_path) is not None
 
 
 def _is_wrapper_frame(filename: str) -> bool:
@@ -67,7 +73,8 @@ def _is_wrapper_frame(filename: str) -> bool:
         return True
     if p.name == "plugin.py" and "gscore_sdk" in parts:
         return True
-    if p.name in _WRAPPER_FILENAMES and _is_core_internal_frame(p):
+    rel_parts = _core_internal_rel_parts(p)
+    if rel_parts is not None and (p.name in _WRAPPER_FILENAMES or rel_parts in _WRAPPER_REL_PATHS):
         return True
     return False
 

@@ -103,7 +103,7 @@ async def list_plugin_commands(
     ctx: RunContext[ToolContext],
     keyword: str = "",
 ) -> str:
-    """列出当前机器人已加载插件中普通成员可用的命令触发器与触发词。
+    """列出当前机器人已加载插件中当前会话可用的命令触发器与触发词。
 
     用户询问某个功能用什么指令触发、或机器人有哪些可用插件命令时调用，无需联网搜索。
 
@@ -111,7 +111,14 @@ async def list_plugin_commands(
         ctx: 工具运行上下文。
         keyword: 可选过滤关键词（支持空格/逗号分隔多词任一命中，如 "天气 定时"）；留空列出前 40 条。
     """
-    del ctx
-    from gsuid_core.ai_core.autonomy.tools import format_commands, scan_plugin_commands
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
+    from gsuid_core.ai_core.autonomy.tools import (
+        format_commands,
+        get_active_guard,
+        scan_plugin_commands,
+        autonomy_command_events,
+    )
 
-    return format_commands(scan_plugin_commands(), keyword)
+    guard = get_active_guard()
+    events = autonomy_command_events(guard) if guard is not None else CallerVisibility.from_deps(ctx.deps).events
+    return format_commands(scan_plugin_commands(events=events), keyword)

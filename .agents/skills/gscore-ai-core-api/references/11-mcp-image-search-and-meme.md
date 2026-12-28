@@ -201,6 +201,8 @@ register_mcp_event_enricher(_enrich_mcp_event)
 一旦有人注册，未命中任何过滤器的工具（含框架内置）不再导出。只想给本插件工具开绿灯、
 同时保留其它工具时，对非本插件工具也返回 `True`。
 
+MCP 调用没有真实聊天会话：插件/SV 的 `white_list`、`area` 与 Bot 账号名单不作为导出或执行门槛；`enabled`、`pm` 与 `black_list` 仍严格执行，且 `user_pm` 以 MCP 身份委托链解析结果为准。
+
 ```python
 def _export_mcp_tool(export_name: str, category: str, tool: ToolBase) -> bool:
     if category in ("buildin", "common", "by_trigger"):

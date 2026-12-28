@@ -5,8 +5,12 @@
 支持注入情绪状态和群聊上下文。
 """
 
+from typing import TYPE_CHECKING
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+if TYPE_CHECKING:
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
 
 from .mood import get_mood_description
 from .resource import load_persona
@@ -57,6 +61,7 @@ async def build_persona_prompt(
     extra_stable_context: str | None = None,
     clock_date: str | None = None,
     include_meme_protocol: bool = True,
+    visibility: "CallerVisibility | None" = None,
 ) -> str:
     """
     组装完整的角色提示词
@@ -161,15 +166,15 @@ async def build_persona_prompt(
         persona_allows_capability_agent,
     )
 
-    roster = format_capability_roster(char_name)
+    roster = format_capability_roster(char_name, visibility=visibility)
     if roster:
         heading = render_prompt(char_name, "capability_heading")
         prompt += f"\n\n{heading}\n{roster}"
 
-    # 技能索引进稳定前缀：仅纳入已启用技能，替代原英文 SkillsToolset 隐式指令。
+    # 技能索引进稳定前缀：仅纳入当前会话可用且已启用的技能，替代原英文 SkillsToolset 隐式指令。
     from gsuid_core.ai_core.skills import get_enabled_skills, format_skills_index
 
-    skills_index = format_skills_index(get_enabled_skills())
+    skills_index = format_skills_index(get_enabled_skills(visibility))
     if skills_index:
         prompt += f"\n\n{skills_index}"
 

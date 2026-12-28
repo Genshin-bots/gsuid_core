@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from fastapi.responses import JSONResponse
 
 from gsuid_core.models import Event, Message, MessageReceive
+from gsuid_core.service_channels import HTTP_AGENT_WS_BOT_ID
 
-HTTP_AGENT_WS_BOT_ID = "HTTP_AGENT"
 TOKEN_PREFIX = "gsk_"
 KEY_ID_LEN = 8
 HTTP_STATS_CHAT_TYPE = "Http_Chat"

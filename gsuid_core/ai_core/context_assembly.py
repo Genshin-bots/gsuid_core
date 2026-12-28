@@ -116,6 +116,21 @@ async def fire_stable_context_hooks(event: Event, persona_name: str = "") -> str
     return "\n\n".join(parts)
 
 
+def _session_scope_event(event: Event) -> Event:
+    """建群会话前缀时剥离单人身份，仅按群/Bot/区域过滤插件可见性，避免首条发言人名单污染共享前缀。"""
+    if not event.group_id:
+        return event
+    return Event(
+        bot_id=event.bot_id,
+        bot_self_id=event.bot_self_id,
+        user_id="",
+        user_pm=6,
+        user_type=event.user_type,
+        group_id=event.group_id,
+        WS_BOT_ID=event.WS_BOT_ID,
+    )
+
+
 async def build_session_system_prompt_with_meta(
     event: Event,
     persona_name: str,
@@ -138,11 +153,15 @@ async def build_session_system_prompt_with_meta(
         extra_stable_context = "\n\n".join(part for part in (stable_core, journal_block) if part)
     else:
         extra_stable_context = stable_core
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
+
+    session_visibility = CallerVisibility.from_events(_session_scope_event(event))
     prompt = await build_persona_prompt(
         persona_name,
         group_description=group_description or None,
         extra_stable_context=extra_stable_context or None,
         clock_date=clock_date,
+        visibility=session_visibility,
     )
     # 线程视图群聊阅读协议仅在群聊/频道会话注入；私聊无群时间线，跳过省 ~600 字。
     if event.group_id:

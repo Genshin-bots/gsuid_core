@@ -11,11 +11,11 @@ from dataclasses import dataclass
 
 import pytest
 
-from gsuid_core.sv import SL, SV, Plugins
+from gsuid_core.sv import SL, SV, Plugins, is_sv_authorized
 from gsuid_core.bot import _Bot
 from tests._support import isolated_history
 from gsuid_core.models import Event, Message, MessageReceive
-from gsuid_core.handler import _sv_authorized, dispatch_sort_key
+from gsuid_core.handler import dispatch_sort_key
 from gsuid_core.trigger_index import get_trigger_index, reset_trigger_index
 from gsuid_core.ai_core.inbox.turn import InboxTurn
 from gsuid_core.ai_core.inbox.state import Strength, WakeItem, WakeKind, PendingEntry, ReceiptContext
@@ -246,14 +246,14 @@ def sample_sv() -> Iterator[SV]:
         reset_trigger_index()
 
 
-def test_sv_authorization_and_bot_lists(sample_sv: SV) -> None:
+def test_sv_authorization_and_bot_lists(sample_sv: SV, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     @sample_sv.on_fullmatch("帮助")
     async def help_handler(bot, ev):
         pass
 
-    assert not _sv_authorized(sample_sv, _make_event("测帮助", pm=6), 6)
+    assert not is_sv_authorized(sample_sv, _make_event("测帮助", pm=6), 6)
     ev_ok = _make_event("测帮助", pm=0)
-    assert _sv_authorized(sample_sv, ev_ok, 0)
+    assert is_sv_authorized(sample_sv, ev_ok, 0)
     assert any(t.check_command(ev_ok) for td in sample_sv.TL.values() for t in td.values())
 
     for white, black, bot_self_id, expected in (
@@ -265,7 +265,161 @@ def test_sv_authorization_and_bot_lists(sample_sv: SV) -> None:
     ):
         sample_sv.plugins.bot_white_list = white
         sample_sv.plugins.bot_black_list = black
-        assert _sv_authorized(sample_sv, _make_event("测帮助", pm=1, bot_self_id=bot_self_id), 1) is expected
+        assert is_sv_authorized(sample_sv, _make_event("测帮助", pm=1, bot_self_id=bot_self_id), 1) is expected
+
+    # Plugins 以稳定 name 入哈希：注册后热改 pm 仍能从 SL.detail_lst 命中，黑名单 SV 不失联
+    SL.detail_lst[sample_sv.plugins] = [sample_sv]
+    sample_sv.plugins.pm = 1
+    sample_sv.black_list = ["user_ban"]
+    ev_hash = _make_event("测帮助", pm=0)
+    ev_hash.user_id = "user_ban"
+    assert sample_sv.plugins in SL.detail_lst
+    assert not is_sv_authorized(sample_sv, ev_hash, 0)
+
+    # MCP / HTTP Agent 服务事件跳过 white_list、area 与 Bot 名单，但不跳过 black_list / enabled / pm
+    sample_sv.black_list = []
+    sample_sv.white_list = ["group_allow"]
+    sample_sv.area = "GROUP"
+    sample_sv.plugins.white_list = ["group_allow"]
+    sample_sv.plugins.area = "GROUP"
+    sample_sv.plugins.bot_white_list = ["bot1"]
+    ev_service = _make_event("测帮助", pm=0, bot_self_id="bot_other")
+    ev_service.group_id = "group_other"
+    ev_service.WS_BOT_ID = "HTTP_AGENT"
+    assert is_sv_authorized(sample_sv, ev_service, 0, service_exempt=True)
+    assert not is_sv_authorized(sample_sv, ev_service, 0)
+    ev_service.WS_BOT_ID = None
+    ev_service.bot_self_id = "MCP_Server"
+    assert is_sv_authorized(sample_sv, ev_service, 0, service_exempt=True)
+    ev_service.user_id = "user_ban"
+    sample_sv.black_list = ["user_ban"]
+    assert not is_sv_authorized(sample_sv, ev_service, 0, service_exempt=True)
+    sample_sv.black_list = []
+    sample_sv.enabled = False
+    assert not is_sv_authorized(sample_sv, ev_service, 0, service_exempt=True)
+    sample_sv.enabled = True
+    sample_sv.white_list = []
+    sample_sv.area = "ALL"
+    sample_sv.plugins.white_list = []
+    sample_sv.plugins.area = "SV"
+    sample_sv.plugins.bot_white_list = []
+
+    # 定时任务重建事件的 pm=6： masters/superusers 仅在名称路径还原身份，不反写事件；MCP 不按主人放宽
+    from gsuid_core.sv import is_plugin_name_authorized
+    from gsuid_core.config import core_config
+
+    sample_sv.plugins.pm = 1
+    sample_sv.pm = 1
+    real_get_config = core_config.get_config
+    monkeypatch.setattr(
+        core_config, "get_config", lambda key: ["100000001"] if key == "masters" else real_get_config(key)
+    )
+    ev_sched = _make_event("测帮助", pm=6)
+    ev_sched.user_id = "100000001"
+    ev_sched.WS_BOT_ID = "adapter_ws"
+    assert is_plugin_name_authorized(sample_sv.plugins.name, ev_sched)
+    assert ev_sched.user_pm == 6
+    ev_mcp_same = _make_event("测帮助", pm=6)
+    ev_mcp_same.user_id = "100000001"
+    ev_mcp_same.bot_self_id = "MCP_Server"
+    assert not is_plugin_name_authorized(sample_sv.plugins.name, ev_mcp_same)
+    SL.detail_lst.pop(sample_sv.plugins, None)
+
+    # Core 帮助「插件帮助一览」须按当前会话的插件黑白名单、area 与 Bot 名单过滤且不串缓存
+    from pathlib import Path
+
+    import gsuid_core.data_store as data_store
+    import gsuid_core.help.draw_new_plugin_help as new_help
+    from gsuid_core.help import utils as help_utils
+    from gsuid_core.help.draw_core_help import draw_core_help, filter_plugins_help_for_event
+    from gsuid_core.help.draw_new_plugin_help import cache as new_help_cache
+
+    def _tmp_res_path(path: object = None) -> Path:
+        target = tmp_path if path is None else (path if isinstance(path, Path) else tmp_path / str(path))
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    monkeypatch.setattr(data_store, "get_res_path", _tmp_res_path)
+    monkeypatch.setattr(new_help, "get_res_path", _tmp_res_path)
+
+    sample_sv.plugins.bot_white_list = []
+    sample_sv.plugins.bot_black_list = []
+    sample_sv.plugins.pm = 6
+    sample_sv.pm = 6
+    sample_sv.plugins.white_list = ["group_allow"]
+    sample_sv.plugins.black_list = ["user_ban"]
+    plugin_key = sample_sv.plugins.name
+    entry_label = f"{plugin_key}_别名帮助"
+    saved_help_items = list(help_utils.plugins_help["插件帮助一览"]["data"])
+    # 模拟真实进程内插件不传 plugin_name 调用 register_help，验证 caller_resolve 穿过 help/utils.py
+    fake_plugin_file = str(Path(help_utils.__file__).resolve().parents[1] / "plugins" / plugin_key / "help_mod.py")
+    exec(
+        compile("register_help(entry_label, '测帮助', None)", fake_plugin_file, "exec"),
+        {"register_help": help_utils.register_help, "entry_label": entry_label},
+    )
+    assert help_utils.get_help_plugin_owner(entry_label) == plugin_key
+    help_disk_file = tmp_path / "help" / "GsCore_6.jpg"
+    help_disk_file.unlink(missing_ok=True)
+    new_help_cache.pop("GsCore", None)
+    had_core_cmd = "core_command" in SL.plugins
+    if not had_core_cmd:
+        Plugins(name="core_command", force=True)
+    try:
+        ev_allow = Event(raw_text="帮助", text="帮助", user_pm=6, group_id="group_allow", user_id="user_ok")
+        ev_other_group = Event(raw_text="帮助", text="帮助", user_pm=6, group_id="group_other", user_id="user_ok")
+        ev_black_user = Event(raw_text="帮助", text="帮助", user_pm=6, group_id="group_allow", user_id="user_ban")
+        ev_direct = Event(raw_text="帮助", text="帮助", user_pm=6, user_type="direct", group_id=None, user_id="user_ok")
+
+        _, names_allow = filter_plugins_help_for_event(ev_allow, 6)
+        _, names_other = filter_plugins_help_for_event(ev_other_group, 6)
+        _, names_black = filter_plugins_help_for_event(ev_black_user, 6)
+        assert entry_label in names_allow
+        assert entry_label not in names_other
+        assert entry_label not in names_black
+
+        # 带 ev 渲染不得写脏全局磁盘缓存或置位全局 cache["GsCore"]
+        rendered = asyncio.run(draw_core_help(6, ev_allow))
+        assert isinstance(rendered, bytes) and len(rendered) > 0
+        assert not help_disk_file.exists()
+        assert "GsCore" not in new_help_cache
+
+        # 单条帮助移除不牵连同插件兄弟条目；插件自定义帮助桶进入 Core 帮助数据
+        sibling_label = f"{plugin_key}_兄弟帮助"
+        help_utils.register_help(sibling_label, "测兄弟", None, plugin_name=plugin_key)
+        help_utils.clean_help_entry(entry_label)
+        overview_names = {str(item["name"]) for item in help_utils.plugins_help["插件帮助一览"]["data"]}
+        assert entry_label not in overview_names and sibling_label in overview_names
+        from gsuid_core.help.model import PluginHelp
+
+        custom_bucket: PluginHelp = {"desc": "自定义测试桶", "data": []}
+        help_utils.plugins_help["自定义测试桶"] = custom_bucket
+        import gsuid_core.help.draw_core_help as core_help_mod
+
+        captured: set[str] = set()
+
+        async def _fake_new_help(**kwargs: object) -> bytes:
+            plugin_help = kwargs["plugin_help"]
+            if isinstance(plugin_help, dict):
+                captured.update(str(key) for key in plugin_help)
+            return b"fake"
+
+        monkeypatch.setattr(core_help_mod, "get_new_help", _fake_new_help)
+        assert asyncio.run(draw_core_help(6)) == b"fake"
+        assert "自定义测试桶" in captured and "插件帮助一览" in captured
+        help_utils.plugins_help.pop("自定义测试桶", None)
+
+        sample_sv.plugins.white_list = []
+        sample_sv.plugins.area = "GROUP"
+        _, names_direct = filter_plugins_help_for_event(ev_direct, 6)
+        assert entry_label not in names_direct
+    finally:
+        if not had_core_cmd:
+            from gsuid_core.sv import config_plugins
+
+            SL.plugins.pop("core_command", None)
+            config_plugins.pop("core_command", None)
+        help_utils.clean_plugin_help(plugin_key)
+        help_utils.plugins_help["插件帮助一览"]["data"][:] = saved_help_items
 
 
 def test_dispatch_sort_and_longest_match(sample_sv: SV) -> None:

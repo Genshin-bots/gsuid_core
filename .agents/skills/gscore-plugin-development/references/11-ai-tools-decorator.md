@@ -157,6 +157,7 @@ async def stock_indicators(ctx: RunContext[ToolContext], stock_code: str) -> str
 ```
 
 - 入库文本 = `ToolBase.retrieval_text` = name + docstring + covers + aliases。
+- 工具的插件/SV 黑白名单、area、Bot 名单与 pm 同时参与召回过滤和 `call_tool` 执行复核；不要用工具内自判替代这两层门禁。
 - 能力节点 roster 会聚合所辖工具的 `covers` 写成「数据覆盖」行。
 - 实时行情返回体建议加 `[as_of=…\|source=…]`，避免被当成过时 web 摘要。
 - 完整参数表见 [gscore-ai-core-api §2](../../gscore-ai-core-api/references/02-ai-tools-decorator.md)。

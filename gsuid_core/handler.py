@@ -6,7 +6,7 @@ from typing import Dict, List, Tuple, Optional
 
 from msgspec import DecodeError, ValidationError, json as msgjson
 
-from gsuid_core.sv import SL, SV
+from gsuid_core.sv import SL, SV, is_sv_authorized
 from gsuid_core.bot import Bot, _Bot
 from gsuid_core.i18n import t
 from gsuid_core.config import core_config
@@ -276,56 +276,6 @@ async def _flush_user_buffer_on_shutdown():
     logger.info(t("log.handler.buffer_flushed"))
 
 
-def _sv_authorized(_sv: SV, event: Event, user_pm: int) -> bool:
-    """复刻命令循环中的 Plugins/SV 级联鉴权（pm / 黑白名单 / Bot 白名单 / area / enabled）。
-
-    全局 BlackList 由调用方在循环外统一判断，这里只做 plugin/sv 级。
-    命令路径与 meta 路径共用，保证两处鉴权口径一致、不漂移。
-    """
-    _plugins = _sv.plugins
-    if not _plugins.enabled:
-        return False
-    if user_pm > _plugins.pm:
-        return False
-    if event.group_id in _plugins.black_list or event.user_id in _plugins.black_list:
-        return False
-    _plugins_area = _plugins.area
-    if not (
-        _plugins_area == "SV"
-        or _plugins_area == "ALL"
-        or (event.user_type == "group" and _plugins_area == "GROUP")
-        or (event.user_type == "direct" and _plugins_area == "DIRECT")
-    ):
-        return False
-    if _plugins.white_list and _plugins.white_list != [""]:
-        if event.user_id not in _plugins.white_list and event.group_id not in _plugins.white_list:
-            return False
-    # 插件级 Bot 账号过滤：空项不生效，两个名单都填时黑名单优先
-    bot_black = [b for b in _plugins.bot_black_list if b]
-    if bot_black and event.bot_self_id in bot_black:
-        return False
-    bot_white = [b for b in _plugins.bot_white_list if b]
-    if bot_white and event.bot_self_id not in bot_white:
-        return False
-    if not _sv.enabled:
-        return False
-    if user_pm > _sv.pm:
-        return False
-    if event.group_id in _sv.black_list or event.user_id in _sv.black_list:
-        return False
-    if not (
-        _sv.area == "ALL"
-        or _plugins_area == "ALL"
-        or (event.user_type == "group" and _sv.area == "GROUP")
-        or (event.user_type == "direct" and _sv.area == "DIRECT")
-    ):
-        return False
-    if _sv.white_list and _sv.white_list != [""]:
-        if event.user_id not in _sv.white_list and event.group_id not in _sv.white_list:
-            return False
-    return True
-
-
 def _extract_meta_segment(msg: MessageReceive) -> Optional[Message]:
     """返回首个 type 以 'meta-' 开头的 content 段；无则 None。"""
     for seg in msg.content:
@@ -361,7 +311,7 @@ async def handle_meta_event(ws: _Bot, msg: MessageReceive) -> None:
         _sv = SL.lst[_sv_name]
         if "meta" not in _sv.TL:
             continue
-        if not _sv_authorized(_sv, event, user_pm):
+        if not is_sv_authorized(_sv, event, user_pm):
             continue
         for _trigger in _sv.TL["meta"].values():
             try:
@@ -839,7 +789,7 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
         for _sv in SL.lst.values():
             if not _sv.TL:
                 continue
-            if not _sv_authorized(_sv, event, user_pm):
+            if not is_sv_authorized(_sv, event, user_pm):
                 continue
             authorized[_sv] = _sv.priority
 

@@ -436,6 +436,7 @@ def mount_sub_helps(rec: WorkerRecord, sub_help_specs: List[SubHelpSpec]) -> Non
             sub_help=parsed,
             parent=sh.parent_name,
             prefix=sh.prefix,
+            plugin_name=rec.plugin_name,
         )
         rec.registered_sub_helps.append((sh.child_name, sh.parent_name))
 
@@ -450,7 +451,7 @@ def mount_remote_help_and_status(
 
     from PIL import Image
 
-    from gsuid_core.help.utils import plugins_help, register_help, clean_plugin_help
+    from gsuid_core.help.utils import plugins_help, register_help, clean_help_entry
     from gsuid_core.status.plugin_status import register_status
 
     prev_own_helps = set(rec.registered_help_names)
@@ -478,11 +479,11 @@ def mount_remote_help_and_status(
                 icon_img = Image.open(BytesIO(base64.b64decode(h.icon_png_b64)))
             except (ValueError, binascii.Error, OSError):
                 icon_img = None
-        register_help(h.name, h.help_cmd, icon_img)
+        register_help(h.name, h.help_cmd, icon_img, plugin_name=rec.plugin_name)
         rec.registered_help_names.add(h.name)
 
     for removed_h in prev_own_helps - rec.registered_help_names:
-        clean_plugin_help(removed_h)
+        clean_help_entry(removed_h)
 
     if catalog.sub_helps:
         mount_sub_helps(rec, catalog.sub_helps)
@@ -560,8 +561,6 @@ def unmount_worker_catalog(plugin_name: str, workers: Dict[str, WorkerRecord]) -
 
     rec = workers[plugin_name] if plugin_name in workers else None
     if rec is not None:
-        for h_name in list(rec.registered_help_names):
-            clean_plugin_help(h_name)
         rec.registered_help_names.clear()
         for child_n, parent_n in list(rec.registered_sub_helps):
             unregister_sub_help(child_n, parent=parent_n)

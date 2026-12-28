@@ -82,6 +82,7 @@ create_subagent(agent_profile="render_agent", task=完整事实包+版式要求)
 - `render_html_to_image` / `render_card` / `render_markdown_to_image` 属 **`media`**，
   由 `render_agent` 白名单持有；交互主人格经 **exclusive 剥离**后不应直调。
 - 其它能力代理默认 **禁止** render_*（契约文案）；`render_agent` 例外。
+- 插件注册的能力代理继承所属插件 ACL：未授权群/用户在花名册、`capability_map` 与 `create_subagent` 中均不可见或不可用。
 
 ## 14.4 Cookbook：写好一个业务能力代理
 

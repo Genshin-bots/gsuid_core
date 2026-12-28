@@ -100,7 +100,7 @@ def main() -> None:
 
         t_cfg = bench(read_pm_cfg)
 
-        # --- 阶段 3：鉴权（_sv_authorized 形态，按 #SV）---
+        # --- 阶段 3：鉴权（is_sv_authorized 形态，按 #SV）---
         svs = []
         for i in range(50):
             s = SV.__new__(SV, f"P{i}")
@@ -115,12 +115,12 @@ def main() -> None:
             s.plugins = Plugins(name=f"P{i}", pm=6, priority=5, area="SV", force=True)
             svs.append(s)
 
-        from gsuid_core.handler import _sv_authorized
+        from gsuid_core.sv import is_sv_authorized
 
         def auth() -> int:
             n = 0
             for s in svs:
-                if _sv_authorized(s, ev, 6):
+                if is_sv_authorized(s, ev, 6):
                     n += 1
             return n
 

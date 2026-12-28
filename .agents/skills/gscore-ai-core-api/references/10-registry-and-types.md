@@ -29,6 +29,7 @@ for name, tool_base in all_flat.items():
 | `description` | `str` | 工具描述（来自函数 `__doc__`） |
 | `plugin` | `str` | 工具来源（在 `plugins/` 下自动推断，核心工具为 `"core"`） |
 | `tool` | `Tool[ToolContext]` | PydanticAI Tool 对象 |
+| `access_resolver` | `Callable[[Event, int \| None], bool] \| None` | 仅 `to_ai` 触发器桥接设置的 SV 级访问判定 |
 
 ---
 
@@ -113,7 +114,10 @@ class ToolBase:
     description: str             # 工具描述
     plugin: str                  # 所属插件（"core" 或插件名）
     tool: Tool[ToolContext]       # PydanticAI Tool 对象
+    access_resolver: Callable[[Event, Optional[int]], bool] | None
 ```
+
+`allowed_for_event(event, user_pm=None)` 是服务归属统一判定：触发器工具走 `access_resolver` 精确到 SV，普通工具按 `plugin` 名称走插件 ACL；它不叠加 `ToolBase.pm` 本身的权限过滤。
 
 ## 10.9 `CheckFunc` 类型
 

@@ -176,6 +176,32 @@ def build_command_event(
     return event
 
 
+def autonomy_command_events(state: GuardState) -> list[Event]:
+    """为自主行动命令目录构造普通成员探测事件，覆盖观察对象会话、允许群与自身。"""
+    self_id = f"autonomy:{state.persona_name}"
+    probes: list[tuple[str, str | None, str, str, str]] = [
+        (uid, group_id, bot_id, bot_self_id, ws_bot_id)
+        for uid, (group_id, bot_id, bot_self_id, ws_bot_id) in state.sessions.items()
+    ]
+    probes += [
+        (self_id, gid, obs.bot_id or state.bot_id, obs.bot_self_id or state.bot_self_id, obs.ws_bot_id)
+        for gid, obs in state.allowed_groups.items()
+    ]
+    probes.append((self_id, None, state.bot_id, state.bot_self_id, state.ws_bot_id))
+    return [
+        build_command_event(
+            command_text="",
+            keyword="",
+            user_id=user_id,
+            group_id=group_id,
+            bot_id=bot_id,
+            bot_self_id=bot_self_id,
+            ws_bot_id=ws_bot_id,
+        )
+        for user_id, group_id, bot_id, bot_self_id, ws_bot_id in probes
+    ]
+
+
 async def run_guarded_command(
     command_text: str,
     *,
@@ -193,7 +219,17 @@ async def run_guarded_command(
     if target and target not in whitelist:
         return "拒绝：这个用户不在本轮观察名单里"
     user_id = target if target else f"autonomy:{persona_name}"
-    catalog = list(hits) if hits is not None else scan_plugin_commands()
+    probe_event = build_command_event(
+        command_text=command_text.strip(),
+        keyword="",
+        user_id=user_id,
+        group_id=group_id,
+        bot_id=bot_id,
+        bot_self_id=bot_self_id,
+        ws_bot_id=ws_bot_id,
+    )
+    # 保留管理命令交由 select_command 最长前缀拦截，防降级误触发短普通命令
+    catalog = list(hits) if hits is not None else scan_plugin_commands(events=(probe_event,), keep_privileged=True)
     choice = select_command(command_text, catalog)
     if choice.denied:
         return choice.reason or "拒绝：不能执行"
@@ -212,8 +248,11 @@ async def run_guarded_command(
     return await runner(choice.hit, event)
 
 
-def scan_plugin_commands() -> list[CommandHit]:
-    from gsuid_core.sv import SL
+def scan_plugin_commands(
+    events: Sequence[Event] = (),
+    keep_privileged: bool = False,
+) -> list[CommandHit]:
+    from gsuid_core.sv import SL, is_sv_authorized
 
     found: list[CommandHit] = []
     for sv in SL.lst.values():
@@ -227,6 +266,9 @@ def scan_plugin_commands() -> list[CommandHit]:
         plugin_name = plugin.name if isinstance(plugin.name, str) and plugin.name else sv.name
         sv_pm = sv.pm if isinstance(sv.pm, int) else 0
         plugin_pm = plugin.pm if isinstance(plugin.pm, int) else 0
+        if events and not any(is_sv_authorized(sv, item, item.user_pm, service_exempt=True) for item in events):
+            if not (keep_privileged and (sv_pm < USER_PM or plugin_pm < USER_PM)):
+                continue
         for _trigger_type, table in sv.TL.items():
             for key, trigger in table.items():
                 keyword = (

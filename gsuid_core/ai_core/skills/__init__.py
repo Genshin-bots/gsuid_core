@@ -30,6 +30,7 @@ from gsuid_core.ai_core.skills.operations import (
     is_skill_enabled,
     set_skill_enabled,
     get_enabled_skills,
+    is_skill_authorized,
     save_disabled_skills,
     readonly_skill_message,
     get_skill_markdown_path,
@@ -61,6 +62,7 @@ __all__ = [
     "get_skill_source",
     "readonly_skill_message",
     "is_skill_enabled",
+    "is_skill_authorized",
     "get_enabled_skills",
     "set_skill_enabled",
 ]

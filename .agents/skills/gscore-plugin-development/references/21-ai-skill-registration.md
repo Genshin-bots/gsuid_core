@@ -67,7 +67,7 @@ ai_skill(Path(__file__).parent / "skills")
 - `plugin` 参数可省略——框架自动从调用方模块路径推断插件名（用于 webconsole 来源标记）。
 - 与 `@ai_tools` 一致：AI 总开关 `enable` 关闭时 `ai_skill` 直接早退、不注册。
 
-注册成功后，主人格 / 能力代理（agentic + CapabilityAgent 会话）即可：
+注册成功后，主人格 / 能力代理（agentic + CapabilityAgent 会话）即可。插件 skill 继承所属插件 ACL；未授权会话在 `list_skills` / `load_skill` / 资源与脚本读取中不可见或不可用：
 
 ```
 list_skills()                         # 看到 my-skill

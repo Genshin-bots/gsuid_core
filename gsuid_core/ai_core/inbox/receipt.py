@@ -27,15 +27,14 @@ _EXCERPT_TOTAL_CAP = 1200
 
 
 def _plugin_commands_summary(plugin_name: str, event: Event) -> str:
-    """列出同插件中当前会话与权限可用的命令名（复用 _sv_authorized，按函数去重）。"""
+    """列出同插件中当前会话与权限可用的命令名（按函数去重）。"""
     if not plugin_name:
         return ""
-    from gsuid_core.sv import SL
-    from gsuid_core.handler import _sv_authorized
+    from gsuid_core.sv import SL, is_sv_authorized
 
     by_func: dict[int, list[str]] = {}
     for sv in SL.lst.values():
-        if sv.self_plugin_name != plugin_name or not _sv_authorized(sv, event, event.user_pm):
+        if sv.self_plugin_name != plugin_name or not is_sv_authorized(sv, event, event.user_pm, service_exempt=True):
             continue
         for ttype, triggers in sv.TL.items():
             if ttype not in _SHOW_TRIGGER_TYPES:
@@ -80,21 +79,28 @@ async def receipt_context_lines(turn: "InboxTurn") -> str:
         if ctx.advice_memory:
             out.append(f"  已有建议记忆：{ctx.advice_memory}")
         if (ctx.allow_tools or ctx.is_failure) and ctx.plugin_root is not None and not ctx.advice_memory:
-            from gsuid_core.ai_core.command_aside.source_lookup import find_receipt_excerpts
+            from gsuid_core.sv import is_plugin_name_authorized
 
-            excerpts = await asyncio.to_thread(find_receipt_excerpts, ctx.plugin_root, ctx.receipt_text, ctx.entry_rel)
-            rem = _EXCERPT_TOTAL_CAP
-            for rel, excerpt in excerpts:
-                if rem <= 80:
-                    break
-                trimmed = excerpt[:rem] + ("…" if len(excerpt) > rem else "")
-                out.append(f"  源码摘录 {rel}：{trimmed}")
-                rem -= len(trimmed)
+            if is_plugin_name_authorized(ctx.plugin_root.name, entry.event):
+                from gsuid_core.ai_core.command_aside.source_lookup import find_receipt_excerpts
+
+                excerpts = await asyncio.to_thread(
+                    find_receipt_excerpts, ctx.plugin_root, ctx.receipt_text, ctx.entry_rel
+                )
+                rem = _EXCERPT_TOTAL_CAP
+                for rel, excerpt in excerpts:
+                    if rem <= 80:
+                        break
+                    trimmed = excerpt[:rem] + ("…" if len(excerpt) > rem else "")
+                    out.append(f"  源码摘录 {rel}：{trimmed}")
+                    rem -= len(trimmed)
     return "\n".join(out)
 
 
 def receipt_tool_policy(turn: "InboxTurn") -> tuple[bool, tuple[Tool[ToolContext], ...]]:
     """回合工具策略：失败回执放行工具并挂载只读源码工具；成功回执按 allow_tools 判定。"""
+    from gsuid_core.sv import is_plugin_name_authorized
+
     roots: list[Path] = []
     seen_roots: set[Path] = set()
     allow = False
@@ -104,7 +110,11 @@ def receipt_tool_policy(turn: "InboxTurn") -> tuple[bool, tuple[Tool[ToolContext
             continue
         if ctx.is_failure or (ctx.allow_tools and not ctx.advice_memory):
             allow = True
-            if ctx.plugin_root is not None and ctx.plugin_root not in seen_roots:
+            if (
+                ctx.plugin_root is not None
+                and ctx.plugin_root not in seen_roots
+                and is_plugin_name_authorized(ctx.plugin_root.name, entry.event)
+            ):
                 seen_roots.add(ctx.plugin_root)
                 roots.append(ctx.plugin_root)
     if not allow or not roots:

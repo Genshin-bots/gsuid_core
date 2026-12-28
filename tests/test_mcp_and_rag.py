@@ -1256,12 +1256,13 @@ def test_qdrant_circuit_breaker_and_search_tools_bm25_fallback(monkeypatch: pyte
 
     admin_hits = asyncio.run(rag_tools.search_tools("管理员重签", limit=5, rerank=False, user_pm=2))
     assert any(t.name == "demo_admin_recheck" for t in admin_hits)
-    # 合批场景取批内最高权限（最小 user_pm）作召回上界
+    # 合批可见性按任一发言人放行：批内含主人时管理员工具可见
     from gsuid_core.models import Event
 
     ev_norm = Event(user_id="100000002", user_pm=6)
     ev_master = Event(user_id="100000001", user_pm=0)
-    assert rag_tools.effective_caller_pm(ev_norm, {1: ev_norm, 2: ev_master}) == 0
+    batch_vis = rag_tools.CallerVisibility.from_events(ev_norm, {1: ev_norm, 2: ev_master})
+    assert batch_vis.allows_tool(admin_tb)
     # 稀疏向量 tokenize 保持单字+二元语法向后兼容；工具专用 tokenize_tools 去单字噪声
     assert "图" in tool_lexical.tokenize("画张图吧") and "张图" in tool_lexical.tokenize("画张图吧")
     assert "图" not in tool_lexical.tokenize_tools("画张图吧") and "张图" in tool_lexical.tokenize_tools("画张图吧")

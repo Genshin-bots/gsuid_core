@@ -459,12 +459,13 @@ def _get_new_help(
     )
 
     img = img.convert("RGB")
-    img.save(
-        help_path,
-        "JPEG",
-        quality=pic_quality,
-        subsampling=0,
-    )
-    cache[plugin_name] = 1
+    if enable_cache:
+        img.save(
+            help_path,
+            "JPEG",
+            quality=pic_quality,
+            subsampling=0,
+        )
+        cache[plugin_name] = 1
 
     return convert_img_sync(img)

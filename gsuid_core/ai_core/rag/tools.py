@@ -3,6 +3,7 @@
 import uuid
 import asyncio
 from typing import TYPE_CHECKING, Any, Set, Dict, List, Tuple, Union, Mapping, Optional, Protocol, Sequence
+from dataclasses import dataclass
 
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
@@ -18,6 +19,7 @@ from gsuid_core.ai_core.rag.qmodels import (
 if TYPE_CHECKING:
     from pydantic_ai.tools import Tool
 
+    from gsuid_core.sv import SV, Plugins
     from gsuid_core.models import Event
     from gsuid_core.ai_core.agent_node.tool_scope import ToolScope
 from .base import (
@@ -412,17 +414,6 @@ async def _plugins_from_scope_ambiguity(route_text: str, scope_key: str) -> List
 _LOCKED_PLUGIN_FILL = 4
 
 
-def effective_caller_pm(
-    ev: Optional["Event"],
-    events_by_seq: Optional[Mapping[int, "Event"]] = None,
-) -> Optional[int]:
-    """群聊合批取批内最高权限（最小 user_pm）作召回上界，执行期仍按 source_seq 逐人严审。"""
-    pms = [item.user_pm for item in events_by_seq.values()] if events_by_seq else []
-    if ev is not None:
-        pms.append(ev.user_pm)
-    return min(pms) if pms else None
-
-
 def tool_allowed_for_user_pm(tb: ToolBase, user_pm: Optional[int]) -> bool:
     """按用户权限等级前置过滤高权限工具，避免管理员工具挤占普通用户召回名额。"""
     if user_pm is None:
@@ -434,6 +425,85 @@ def tool_allowed_for_user_pm(tb: ToolBase, user_pm: Optional[int]) -> bool:
     return user_pm <= tb.effective_pm()
 
 
+@dataclass(frozen=True)
+class CallerVisibility:
+    """单/合批触发者的统一可见性上下文，一次封装 pm 与插件黑白名单/范围校验。"""
+
+    events: tuple["Event", ...] = ()
+    user_pm: Optional[int] = None
+
+    @classmethod
+    def from_events(
+        cls,
+        ev: Optional["Event"] = None,
+        events_by_seq: Optional[Mapping[int, "Event"]] = None,
+    ) -> "CallerVisibility":
+        items = list(events_by_seq.values()) if events_by_seq else []
+        if ev is not None and all(item is not ev for item in items):
+            items.insert(0, ev)
+        return cls(events=tuple(items))
+
+    @classmethod
+    def from_deps(cls, deps: Optional[ToolContext]) -> "CallerVisibility":
+        if deps is None:
+            return cls()
+        return cls.from_events(deps.ev, deps.events_by_seq)
+
+    @property
+    def restricted(self) -> bool:
+        return bool(self.events) or self.user_pm is not None
+
+    def allows_plugin(self, plugin_name: str) -> bool:
+        if not self.events:
+            return True
+        from gsuid_core.sv import is_plugin_name_authorized
+
+        return any(is_plugin_name_authorized(plugin_name, item, item.user_pm) for item in self.events)
+
+    def allows_plugin_object(self, plugin: "Plugins", *, require_any_sv: bool = False) -> bool:
+        if not self.events:
+            return True
+        from gsuid_core.sv import is_plugin_available_for_event
+
+        return any(
+            is_plugin_available_for_event(
+                plugin,
+                item,
+                item.user_pm,
+                require_any_sv=require_any_sv,
+                service_exempt=True,
+            )
+            for item in self.events
+        )
+
+    def allows_sv(self, sv: "SV") -> bool:
+        if not self.events:
+            return True
+        from gsuid_core.sv import is_sv_authorized
+
+        return any(is_sv_authorized(sv, item, item.user_pm, service_exempt=True) for item in self.events)
+
+    def allows_tool_access(self, tb: ToolBase) -> bool:
+        if not self.events:
+            return True
+        return any(tb.allowed_for_event(item, item.user_pm) for item in self.events)
+
+    def allows_tool(self, tb: ToolBase) -> bool:
+        if not self.events:
+            return tool_allowed_for_user_pm(tb, self.user_pm)
+        return any(
+            tool_allowed_for_user_pm(tb, item.user_pm) and tb.allowed_for_event(item, item.user_pm)
+            for item in self.events
+        )
+
+
+def resolve_visibility(
+    visibility: Optional[CallerVisibility] = None,
+    user_pm: Optional[int] = None,
+) -> CallerVisibility:
+    return visibility if visibility is not None else CallerVisibility(user_pm=user_pm)
+
+
 async def align_seeds_to_context_plugin(
     found: ToolList,
     plugin: str,
@@ -443,6 +513,7 @@ async def align_seeds_to_context_plugin(
     hard: bool = True,
     deep_recall: Optional[bool] = None,
     user_pm: Optional[int] = None,
+    visibility: Optional[CallerVisibility] = None,
 ) -> ToolList:
     """按候选插件补齐至多 4 个该插件工具；调用方传 hard=False 可保留跨能力域工具。
 
@@ -452,6 +523,9 @@ async def align_seeds_to_context_plugin(
     """
     if not plugin:
         return found
+    vis = resolve_visibility(visibility, user_pm)
+    if not vis.allows_plugin(plugin):
+        return [tool for tool in found if vis.allows_plugin(_tool_plugin(tool.name))]
     if scope is not None and not scope.plugin_enabled(plugin):
         return [tool for tool in found if scope.tool_enabled(tool.name)]
     if hard:
@@ -460,6 +534,8 @@ async def align_seeds_to_context_plugin(
         kept = list(found)
     if scope is not None and not scope.is_open:
         kept = [tool for tool in kept if scope.tool_enabled(tool.name)]
+    if vis.events:
+        kept = [tool for tool in kept if vis.allows_plugin(_tool_plugin(tool.name))]
     have = {tool.name for tool in kept}
     plugin_count = sum(1 for tool in kept if _tool_plugin(tool.name) == plugin)
     if plugin_count >= _LOCKED_PLUGIN_FILL:
@@ -472,7 +548,7 @@ async def align_seeds_to_context_plugin(
             threshold=0.0,
             exclude_names=have,
             scope=scope,
-            user_pm=user_pm,
+            visibility=vis,
         )
     else:
         # 背景猜测只是先验：不撤阈值，只把语义对口的插件工具补进来。
@@ -481,7 +557,7 @@ async def align_seeds_to_context_plugin(
             limit=_ENTITY_ROUTE_DEEP_RECALL,
             exclude_names=have,
             scope=scope,
-            user_pm=user_pm,
+            visibility=vis,
         )
     for tool in deep:
         if _tool_plugin(tool.name) != plugin or tool.name in have:
@@ -505,6 +581,7 @@ async def search_tools_with_entity_routing(
     exclude_names: Optional[Set[str]] = None,
     scope: Optional["ToolScope"] = None,
     user_pm: Optional[int] = None,
+    visibility: Optional[CallerVisibility] = None,
 ) -> ToolList:
     """两级召回：实体身份**确定性**定插件，向量检索在插件内做细选（L0）。
 
@@ -520,10 +597,13 @@ async def search_tools_with_entity_routing(
     """
     from gsuid_core.ai_core.entity_index import strip_surfaces, plugins_in_text
 
+    vis = resolve_visibility(visibility, user_pm)
     scan = strip_surfaces(route_text, ignore_surfaces) if ignore_surfaces else route_text
     routed = plugins_in_text(scan)
     if not routed and scope_key:
         routed = await _plugins_from_scope_ambiguity(scan, scope_key)
+    if routed and vis.events:
+        routed = {p for p in routed if vis.allows_plugin(p)}
     if not routed:
         return await search_tools(
             query=query,
@@ -532,7 +612,7 @@ async def search_tools_with_entity_routing(
             threshold=threshold,
             exclude_names=exclude_names,
             scope=scope,
-            user_pm=user_pm,
+            visibility=vis,
         )
 
     wide = await search_tools(
@@ -542,7 +622,7 @@ async def search_tools_with_entity_routing(
         threshold=threshold,
         exclude_names=exclude_names,
         scope=scope,
-        user_pm=user_pm,
+        visibility=vis,
     )
     hits = [t for t in wide if _tool_plugin(t.name) in routed]
 
@@ -556,7 +636,7 @@ async def search_tools_with_entity_routing(
             threshold=0.0,
             exclude_names=exclude_names,
             scope=scope,
-            user_pm=user_pm,
+            visibility=vis,
         )
         hits = [t for t in deep if _tool_plugin(t.name) in routed]
 
@@ -589,6 +669,8 @@ def expand_tools_to_families(
     exclude_names: Optional[Set[str]] = None,
     max_tools: int = 16,
     seed_seats: int = _SEED_SEATS,
+    *,
+    visibility: Optional[CallerVisibility] = None,
 ) -> ToolList:
     """把召回到的"种子"工具按能力族（capability_domain）整族展开（L4）。
 
@@ -608,6 +690,7 @@ def expand_tools_to_families(
     from gsuid_core.ai_core.register import find_tool_base, get_family_members
 
     seen: Set[str] = set(exclude_names or set())
+    vis = resolve_visibility(visibility)
 
     # 按种子次序归组：同族只归一次，避免同一个族被多个种子重复展开。
     families: List[Tuple["Tool[ToolContext]", ToolList]] = []
@@ -617,12 +700,17 @@ def expand_tools_to_families(
         if seed.name in seen:
             continue
         tool_base = find_tool_base(seed.name)
+        if vis.restricted and tool_base is not None and not vis.allows_tool(tool_base):
+            seen.add(seed.name)
+            continue
         domain = tool_base.capability_domain if tool_base is not None else ""
         family_key = domain if domain else seed.name
         if family_key in grouped:
             continue
         grouped.add(family_key)
         members = get_family_members(seed.name)
+        if vis.restricted and members:
+            members = [tb for tb in members if vis.allows_tool(tb)]
         family_tools: ToolList = [tb.tool for tb in members] if members else [seed]
         families.append((seed, family_tools))
 
@@ -684,11 +772,13 @@ def trigger_keyword_hits(
     scope: Optional["ToolScope"] = None,
     user_pm: Optional[int] = None,
     exclude_names: Optional[Set[str]] = None,
+    visibility: Optional[CallerVisibility] = None,
 ) -> list[ToolBase]:
     """covers 整段出现在原话里则钉住（find_tools 含非核心 self/buildin）；先过权限/作用域再截断。"""
     utterance = text.strip()
     if not utterance or limit < 1:
         return []
+    vis = resolve_visibility(visibility, user_pm)
     allowed_cats = _FIND_PIN_CATEGORIES if include_builtin else _PIN_CATEGORIES
     registered = get_registered_tools()
     scored: list[tuple[int, str, ToolBase]] = []
@@ -702,7 +792,7 @@ def trigger_keyword_hits(
                 continue
             if scope is not None and not scope.tool_enabled(name):
                 continue
-            if not tool_allowed_for_user_pm(tb, user_pm):
+            if not vis.allows_tool(tb):
                 continue
             hit = _longest_cover_in_text((*tb.covers, *tb.aliases), utterance)
             if hit <= 0:
@@ -719,11 +809,13 @@ def pin_trigger_keyword_hits(
     limit: int = 4,
     scope: Optional["ToolScope"] = None,
     user_pm: Optional[int] = None,
+    visibility: Optional[CallerVisibility] = None,
 ) -> ToolList:
     """触发词命中插到种子队列最前，已在队列里的不重复。"""
     out: ToolList = []
     seen: set[str] = set()
-    for tb in trigger_keyword_hits(utterance, limit=limit, scope=scope, user_pm=user_pm):
+    vis = resolve_visibility(visibility, user_pm)
+    for tb in trigger_keyword_hits(utterance, limit=limit, scope=scope, visibility=vis):
         if tb.name in seen:
             continue
         seen.add(tb.name)
@@ -761,6 +853,7 @@ def collect_domain_tools(
     exclude_names: Optional[Set[str]] = None,
     scope: Optional["ToolScope"] = None,
     user_pm: Optional[int] = None,
+    visibility: Optional[CallerVisibility] = None,
 ) -> tuple[list[_NamedTool], int]:
     """触发词钉扎不占名额；无域种子共用 1 个名额；有域族按匹配分排序后截断。"""
     from gsuid_core.ai_core.register import find_tool_base
@@ -769,8 +862,9 @@ def collect_domain_tools(
     if scope is not None and not scope.is_open:
         # by_trigger 直连注册表、绕过 search_tools，须在此单独收口
         skip |= {name for name, tb in get_all_tools().items() if not scope.tool_enabled(name)}
-    if user_pm is not None:
-        skip |= {name for name, tb in get_all_tools().items() if not tool_allowed_for_user_pm(tb, user_pm)}
+    vis = resolve_visibility(visibility, user_pm)
+    if vis.restricted:
+        skip |= {name for name, tb in get_all_tools().items() if not vis.allows_tool(tb)}
     out: list[_NamedTool] = []
     seen: set[str] = set()
     for tb in trigger_keyword_hits(
@@ -778,8 +872,8 @@ def collect_domain_tools(
         limit=per_domain_limit,
         include_builtin=True,
         scope=scope,
-        user_pm=user_pm,
         exclude_names=skip,
+        visibility=vis,
     ):
         if tb.name in seen:
             continue
@@ -832,6 +926,7 @@ async def search_tools_by_domain(
     exclude_names: Optional[Set[str]] = None,
     scope: Optional["ToolScope"] = None,
     user_pm: Optional[int] = None,
+    visibility: Optional[CallerVisibility] = None,
 ) -> ToolList:
     """两段式·domain 粒度工具检索。
 
@@ -841,12 +936,13 @@ async def search_tools_by_domain(
     """
     from pydantic_ai.tools import Tool
 
+    vis = resolve_visibility(visibility, user_pm)
     seeds = await search_tools(
         query=query,
         limit=recall,
         exclude_names=exclude_names,
         scope=scope,
-        user_pm=user_pm,
+        visibility=vis,
     )
     collected, slots_used = collect_domain_tools(
         query,
@@ -855,7 +951,7 @@ async def search_tools_by_domain(
         per_domain_limit=per_domain_limit,
         exclude_names=exclude_names,
         scope=scope,
-        user_pm=user_pm,
+        visibility=vis,
     )
     out: ToolList = [item for item in collected if isinstance(item, Tool)]
     logger.info(
@@ -924,6 +1020,7 @@ async def search_tools(
     exclude_names: Optional[Set[str]] = None,
     scope: Optional["ToolScope"] = None,
     user_pm: Optional[int] = None,
+    visibility: Optional[CallerVisibility] = None,
 ) -> ToolList:
     """根据自然语言意图检索关联工具
 
@@ -1086,14 +1183,15 @@ async def search_tools(
             if hidden_name in exclude_names:
                 del all_tools_dict[hidden_name]
 
-    # 人格作用域与调用方权限过滤：被排除插件或超出 user_pm 的工具不进候选池
+    # 人格作用域与调用方权限/插件范围过滤：被排除插件或超出 user_pm 的工具不进候选池
     if scope is not None and not scope.is_open:
         for hidden_name in list(all_tools_dict.keys()):
             if not scope.tool_enabled(hidden_name):
                 del all_tools_dict[hidden_name]
-    if user_pm is not None:
+    vis = resolve_visibility(visibility, user_pm)
+    if vis.restricted:
         for hidden_name in list(all_tools_dict.keys()):
-            if not tool_allowed_for_user_pm(all_tools_dict[hidden_name], user_pm):
+            if not vis.allows_tool(all_tools_dict[hidden_name]):
                 del all_tools_dict[hidden_name]
 
     # 先按权限/作用域裁剪向量命中，避免全部被筛空时误判为「向量已有命中」而阻断词法兜底

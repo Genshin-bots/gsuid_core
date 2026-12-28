@@ -108,10 +108,11 @@ async def my_tool(ctx: RunContext[ToolContext], ...) -> str: ...
 
 `@sv.on_*(..., to_ai="...")` 在加载时经 `_register_trigger_as_ai_tool()` 注册入 `by_trigger`，支持透传 `covers`、`aliases`、`timeout`、`background`、`background_grace`。
 
-1. **双层实时权限**：召回期按 `ToolBase.effective_pm()` 动态读 `min(sv.pm, plugin.pm)` 过滤（群聊合批取 `effective_caller_pm` 批内最小 `user_pm`）；执行期 `call_tool(..., source_seq=...)` 复核开关与权限。内置 `@ai_tools` 复用 `check_pm` / `visible_to_admin` 自动对齐 `pm=0`。
-2. **多前缀触发器**：元组关键词自动追加 `command: Literal[(*keywords, "")] = ""`，留空按 `text` 前缀推断，非法非空值直接报错。
-3. **`MockBot` + `ai_return`**：逐段拦截媒体登记 `RM` 资源 ID 并收集文本，`receive_resp` 恒返 `None`。
-4. **分词隔离红线**：`rag/tool_lexical.py` 的 `tokenize()` 由 7 个 Qdrant `sparse_bm25_cjk_v1` 集合共享，**严禁静默修改**；工具内存 BM25 独立使用 `tokenize_tools()`（全集建索引，经 `lexical_scores(query, allowed)` 白名单过滤权限与作用域）。
+1. **双层实时权限**：召回期按 `ToolBase.effective_pm()` 动态读 `min(sv.pm, plugin.pm)` 过滤；`CallerVisibility` 逐个真实发言人事件复核插件/SV 的 enabled、pm、黑白名单、area 与 Bot 名单，合批中任一发言人可用即可见。执行期 `call_tool(..., source_seq=...)` 复核开关与权限。内置 `@ai_tools` 复用 `check_pm` / `visible_to_admin` 自动对齐 `pm=0`。
+2. **服务级访问解析器**：`ToolBase.access_resolver` 仅由 `to_ai` 触发器桥接设置，优先于插件名判定并精确到 SV；`ToolBase.allowed_for_event(ev, user_pm=None)` 是统一入口。触发器工具在 `call_tool` 模式跳过通用插件门，保留「该插件已禁用 / 权限不足 / 不在可用范围」等具体拒绝；`run_code` 模式仍先走通用门。
+3. **多前缀触发器**：元组关键词自动追加 `command: Literal[(*keywords, "")] = ""`，留空按 `text` 前缀推断，非法非空值直接报错。
+4. **`MockBot` + `ai_return`**：逐段拦截媒体登记 `RM` 资源 ID 并收集文本，`receive_resp` 恒返 `None`。
+5. **分词隔离红线**：`rag/tool_lexical.py` 的 `tokenize()` 由 7 个 Qdrant `sparse_bm25_cjk_v1` 集合共享，**严禁静默修改**；工具内存 BM25 独立使用 `tokenize_tools()`（全集建索引，经 `lexical_scores(query, allowed)` 白名单过滤权限与作用域）。
 
 ## 7.9 MCP 工具集成（`ai_core/mcp/`）
 

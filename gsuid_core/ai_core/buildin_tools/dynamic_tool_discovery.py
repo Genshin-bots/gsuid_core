@@ -471,17 +471,19 @@ async def find_tools(
             return stop_note
 
         from gsuid_core.ai_core.register import find_tool_base
-        from gsuid_core.ai_core.rag.tools import effective_caller_pm, tool_allowed_for_user_pm
-        from gsuid_core.ai_core.agent_node.registry import owning_nodes_of_tools
+        from gsuid_core.ai_core.rag.tools import CallerVisibility
+        from gsuid_core.ai_core.agent_node.registry import get_node, owning_nodes_of_tools, node_allowed_for_visibility
         from gsuid_core.ai_core.control.outbound_detectors import EXPOSED_TOOLS_EXTRA_KEY
 
-        caller_pm = effective_caller_pm(ctx.deps.ev, ctx.deps.events_by_seq)
+        vis = CallerVisibility.from_deps(ctx.deps)
 
         def _pm_ok(tname: str) -> bool:
-            if caller_pm is None:
-                return True
             tb_chk = find_tool_base(tname)
-            return tb_chk is None or tool_allowed_for_user_pm(tb_chk, caller_pm)
+            return tb_chk is None or vis.allows_tool(tb_chk)
+
+        def _node_allowed(node_id: str) -> bool:
+            node = get_node(node_id)
+            return node is None or node_allowed_for_visibility(node, visibility=vis)
 
         exclusive = set(ctx.deps.blocked_tool_names)
         offered_raw = ctx.deps.extra[EXPOSED_TOOLS_EXTRA_KEY] if EXPOSED_TOOLS_EXTRA_KEY in ctx.deps.extra else None
@@ -518,7 +520,7 @@ async def find_tools(
                 per_domain_limit=6,
                 exclude_names=search_exclude,
                 scope=ctx.deps.tool_scope,
-                user_pm=caller_pm,
+                visibility=vis,
             )
         except RuntimeError as e:
             if not pinned:
@@ -547,6 +549,8 @@ async def find_tools(
             _raw_route = ctx.deps.extra[ALIAS_ROUTE_TEXT_KEY]
             if isinstance(_raw_route, str) and _raw_route.strip():
                 _route = _raw_route.strip()
+        if _alias_plugin and not vis.allows_plugin(_alias_plugin):
+            _alias_plugin = ""
         merged = _prepend_tools(pinned, family_tools)
         if _alias_plugin:
             merged = await align_seeds_to_context_plugin(
@@ -556,7 +560,7 @@ async def find_tools(
                 ctx.deps.tool_scope,
                 hard=False,
                 deep_recall=_alias_explicit,
-                user_pm=caller_pm,
+                visibility=vis,
             )
         if _scope is not None and not _scope.is_open:
             merged = [tool for tool in merged if _scope.tool_enabled(tool.name)]
@@ -641,7 +645,7 @@ async def find_tools(
                     if node_id not in owner_ids:
                         owner_ids.append(node_id)
         for idx, node_id in enumerate(owner_ids):
-            if not agent_is_dedicated(node_id):
+            if not _node_allowed(node_id) or not agent_is_dedicated(node_id):
                 continue
             if not _node_on_topic(need, node_id):
                 continue
@@ -651,7 +655,7 @@ async def find_tools(
                 dedicated_agents.append(hit)
 
         for idx, node_id in enumerate(nodes_with_keyword_hit(need)):
-            if not agent_is_dedicated(node_id):
+            if not _node_allowed(node_id) or not agent_is_dedicated(node_id):
                 continue
             if not _node_on_topic(need, node_id):
                 continue
@@ -696,7 +700,7 @@ async def find_tools(
 
         matched_ids = await _matched_capability_node_ids(need)
         for idx, node_id in enumerate(matched_ids):
-            if agent_is_dedicated(node_id):
+            if not _node_allowed(node_id) or agent_is_dedicated(node_id):
                 continue
             hit = _node_hit(node_id, float(500 - idx))
             if hit is not None:
@@ -704,7 +708,7 @@ async def find_tools(
 
         dedicated_tools, mcp_owner_ids = _apply_mcp_tool_quota(dedicated_tools)
         for idx, node_id in enumerate(mcp_owner_ids):
-            if not agent_is_dedicated(node_id):
+            if not _node_allowed(node_id) or not agent_is_dedicated(node_id):
                 continue
             if any(a.name == node_id for a in dedicated_agents):
                 continue
@@ -792,15 +796,17 @@ async def capability_map(
         filter: 按能力域、插件名、工具名或能力代理（node_id / 名称 / 用途）过滤。
     """
     from gsuid_core.ai_core.register import get_all_tools, main_persona_roster_ok
+    from gsuid_core.ai_core.rag.tools import CallerVisibility
     from gsuid_core.ai_core.agent_node.models import AgentNode
     from gsuid_core.ai_core.agent_node.registry import list_persona_capability_nodes
     from gsuid_core.ai_core.buildin_tools.subagent import _caller_persona_name
 
     needle = (filter or "").strip().lower()
+    vis = CallerVisibility.from_deps(ctx.deps)
     tools = get_all_tools()
     grouped: dict[str, list[str]] = {}
     for _name, tb in tools.items():
-        if tb is None or not main_persona_roster_ok(tb):
+        if tb is None or not main_persona_roster_ok(tb) or not vis.allows_tool(tb):
             continue
         domain = tb.capability_domain or tb.plugin or "其他"
         plugin = tb.plugin
@@ -820,7 +826,7 @@ async def capability_map(
         grouped.setdefault(domain, []).append(f"{tb.name}：{cover}")
     agents: list[str] = []
     caller_persona = _caller_persona_name(ctx)
-    for node in list_persona_capability_nodes(caller_persona or None):
+    for node in list_persona_capability_nodes(caller_persona or None, visibility=vis):
         tools_part = " ".join(node.tool_names) if isinstance(node, AgentNode) else ""
         node_hay = f"{node.node_id} {node.display_name} {node.when_to_use} {tools_part}".lower()
         if needle and needle not in node_hay:

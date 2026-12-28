@@ -265,8 +265,9 @@ def test_tool_keywords_ranking_and_orchestration_prompt(monkeypatch: pytest.Monk
         exclude_names: set[str] | None = None,
         scope: object = None,
         user_pm: int | None = None,
+        visibility: object = None,
     ) -> list[Tool[object]]:
-        _ = (query, limit, scope, user_pm)
+        _ = (query, limit, scope, user_pm, visibility)
         thresholds.append(threshold)
         excluded = exclude_names or set()
         return [t for t in (t_alpha, t_beta) if t.name not in excluded]
@@ -3060,6 +3061,7 @@ def test_call_tool_authorization_boundaries(
     add_tool: str,
     scratch_tools: list[tuple[str, str]],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """call_tool 鉴权边界：核心禁套娃、封禁/门禁、旁白临时工具、主人格/子代理/裸工具权限与 Autonomy 白名单。"""
     import gsuid_core.ai_core.buildin_tools  # noqa: F401
@@ -3172,6 +3174,257 @@ def test_call_tool_authorization_boundaries(
     assert tb_sched is not None and is_call_tool_allowed(tb_sched, auto_ctx.deps)[0] is False
     auto_reply = asyncio.run(call_tool(auto_ctx, add_tool, '{"a": 1, "b": 2}'))
     assert isinstance(auto_reply, str) and "自主行动允许清单" in auto_reply
+
+    # 5) 插件白名单 / 黑名单隔离：源码读取、命令自省、目录/调用、代理、合批、自主行动与群前缀
+    from gsuid_core.sv import SL, SV, Plugins, config_plugins
+    from gsuid_core.config import core_config
+    from gsuid_core.ai_core.register import find_tool_base
+    from gsuid_core.ai_core.rag.tools import CallerVisibility, expand_tools_to_families
+    from gsuid_core.ai_core.agent_node import AgentNode, register_agent_node, unregister_agent_node
+    from gsuid_core.ai_core.inbox.turn import InboxTurn
+    from gsuid_core.ai_core.inbox.state import WakeItem, PendingEntry, ReceiptContext
+    from gsuid_core.ai_core.inbox.receipt import receipt_tool_policy
+    from gsuid_core.ai_core.autonomy.tools import run_guarded_command
+    from gsuid_core.ai_core.context_assembly import _session_scope_event
+    from gsuid_core.ai_core.agent_node.registry import format_capability_roster
+    from gsuid_core.ai_core.buildin_tools.subagent import create_subagent
+    from gsuid_core.ai_core.buildin_tools.self_info import get_core_runtime_info
+    from gsuid_core.ai_core.buildin_tools.control_tools import list_plugin_commands
+    from gsuid_core.ai_core.buildin_tools.dynamic_tool_discovery import capability_map
+
+    scoped_name = "demo_plugin"
+    scoped_plugin = Plugins(
+        name=scoped_name,
+        pm=6,
+        enabled=True,
+        area="SV",
+        white_list=["group_white"],
+        black_list=["user_black"],
+        force=True,
+    )
+    scoped_sv = SV(f"sv_{scoped_name}", pm=6, enabled=True, area="ALL", plugin_name=scoped_name, plugins=scoped_plugin)
+    scoped_admin_sv = SV(
+        f"sv_{scoped_name}_admin", pm=1, enabled=True, area="ALL", plugin_name=scoped_name, plugins=scoped_plugin
+    )
+
+    @scoped_sv.on_command("测试指令")
+    async def _scoped_cmd(bot: object, ev: object) -> None:
+        del bot, ev
+
+    @scoped_admin_sv.on_command("测试指令 重置")
+    async def _scoped_admin_cmd(bot: object, ev: object) -> None:
+        del bot, ev
+
+    @ai_tools(category="common", plugin=scoped_name, covers=["测试白名单插件工具"])
+    async def _test_scoped_plugin_tool() -> str:
+        """测试白名单插件工具。"""
+        return "scoped_ok"
+
+    @ai_tools(category="common", plugin=scoped_name, covers=["测试白名单管理插件工具"])
+    async def _test_scoped_admin_tool() -> str:
+        """测试白名单管理插件工具。"""
+        return "scoped_admin_ok"
+
+    scratch_tools.extend([("common", "_test_scoped_plugin_tool"), ("common", "_test_scoped_admin_tool")])
+
+    from gsuid_core.ai_core.trigger_bridge import _MCP_TRIGGER_REGISTRY, _register_trigger_as_ai_tool
+
+    async def _test_scoped_trigger_cmd(bot: object, ev: object) -> None:
+        del bot, ev
+
+    _register_trigger_as_ai_tool(_test_scoped_trigger_cmd, "测试指令", "测试触发器访问控制。", scoped_sv, "command")
+    scratch_tools.append(("by_trigger", "_test_scoped_trigger_cmd"))
+    scoped_node_id = "_test_scoped_plugin_agent"
+    register_agent_node(
+        AgentNode(
+            node_id=scoped_node_id,
+            display_name="白名单代理",
+            prompt="测试白名单代理提示词",
+            source="plugin",
+            plugin=scoped_name,
+            when_to_use="测试白名单插件代理",
+        )
+    )
+    ev_in = Event(user_id="100000001", group_id="group_white", user_type="group", user_pm=6)
+    ev_out = Event(user_id="100000001", group_id="group_other", user_type="group", user_pm=6)
+    ev_blk = Event(user_id="user_black", group_id="group_white", user_type="group", user_pm=6)
+    eph_extra: dict[str, object] = {EPHEMERAL_TOOLS_EXTRA_KEY: {eph_tool.name: eph_tool}}
+    ctx_in = make_run_ctx(ev=ev_in, allow_user_outbound=True, extra=dict(eph_extra))
+    ctx_out = make_run_ctx(ev=ev_out, allow_user_outbound=True, extra=dict(eph_extra))
+    ctx_blk = make_run_ctx(ev=ev_blk, allow_user_outbound=True, extra=dict(eph_extra))
+    try:
+        assert "VALUE = 42" in str(asyncio.run(call_tool(ctx_in, eph_tool.name, {"relative_path": "handler.py"})))
+        assert "无权访问" in str(asyncio.run(call_tool(ctx_out, eph_tool.name, {"relative_path": "handler.py"})))
+        assert "无权访问" in str(asyncio.run(call_tool(ctx_blk, eph_tool.name, {"relative_path": "handler.py"})))
+
+        # 多插件根只允许一个时仍保留 `<插件名>/` 前缀寻址，可读允许侧文件
+        from gsuid_core.ai_core.command_aside.plugin_read import make_plugin_source_tool
+
+        denied_root = tmp_path / "other_plugin"
+        denied_root.mkdir()
+        (denied_root / "handler.py").write_text("DENIED = 1\n", encoding="utf-8")
+        Plugins(name="other_plugin", white_list=["group_elsewhere"], force=True)
+        multi_read = make_plugin_source_tool([tmp_path / scoped_name, denied_root])
+        prefixed = asyncio.run(multi_read.function(ctx_in, f"{scoped_name}/handler.py"))
+        assert "VALUE = 42" in str(prefixed)
+        listed = asyncio.run(multi_read.function(ctx_in, ""))
+        assert f"{scoped_name}/handler.py" in str(listed) and "other_plugin/handler.py" not in str(listed)
+
+        assert "测试指令" in asyncio.run(list_plugin_commands(ctx_in, "测试指令"))
+        assert "测试指令" not in asyncio.run(list_plugin_commands(ctx_out, "测试指令"))
+        assert "测试指令" not in asyncio.run(list_plugin_commands(ctx_blk, "测试指令"))
+
+        assert scoped_name in asyncio.run(get_core_runtime_info(ctx_in, section="plugins", plugin_filter=scoped_name))
+        assert scoped_name not in asyncio.run(get_core_runtime_info(ctx_out, section="plugins"))
+        filtered_out = asyncio.run(get_core_runtime_info(ctx_out, section="plugins", plugin_filter=scoped_name))
+        assert "测试指令" not in filtered_out and ("未找到匹配" in filtered_out or "无可用插件" in filtered_out)
+
+        assert "_test_scoped_plugin_tool" in asyncio.run(capability_map(ctx_in, scope="plugin", filter=scoped_name))
+        assert "_test_scoped_plugin_tool" not in asyncio.run(
+            capability_map(ctx_out, scope="plugin", filter=scoped_name)
+        )
+        assert scoped_node_id in asyncio.run(capability_map(ctx_in, scope="all", filter=scoped_node_id))
+        assert scoped_node_id not in asyncio.run(capability_map(ctx_out, scope="all", filter=scoped_node_id))
+
+        assert asyncio.run(call_tool(ctx_in, "_test_scoped_plugin_tool", "{}")) == "scoped_ok"
+        assert "不可用" in str(asyncio.run(call_tool(ctx_out, "_test_scoped_plugin_tool", "{}")))
+        assert "不可用" in str(asyncio.run(call_tool(ctx_blk, "_test_scoped_plugin_tool", "{}")))
+        assert "不可用" in asyncio.run(create_subagent(ctx_out, task="测试任务", agent_profile=scoped_node_id))
+
+        # SV 黑名单/范围拒绝的触发器工具既不可见，也不被通用插件拒绝文案吞掉具体原因
+        tb_scoped_trigger = find_tool_base("_test_scoped_trigger_cmd")
+        assert tb_scoped_trigger is not None and tb_scoped_trigger.access_resolver is not None
+        assert not CallerVisibility.from_events(ev_out).allows_tool(tb_scoped_trigger)
+        trigger_reply = str(asyncio.run(call_tool(ctx_out, "_test_scoped_trigger_cmd", '{"text": "测试指令"}')))
+        assert "可用范围" in trigger_reply and "所属插件在当前群或用户不可用" not in trigger_reply
+
+        # 合批防跨人拼凑 + 族展开过滤 + 群级中性花名册
+        ev_master_blk = Event(user_id="user_black", group_id="group_white", user_type="group", user_pm=0)
+        batch_ev = {1: ev_master_blk, 2: ev_in}
+        tb_admin, tb_normal = find_tool_base("_test_scoped_admin_tool"), find_tool_base("_test_scoped_plugin_tool")
+        assert tb_admin is not None and tb_normal is not None
+        tb_admin.pm = 0
+        batch_vis = CallerVisibility.from_events(ev_in, batch_ev)
+        assert not batch_vis.allows_tool(tb_admin) and batch_vis.allows_tool(tb_normal)
+        assert expand_tools_to_families([tb_normal.tool], visibility=CallerVisibility.from_events(ev_out)) == []
+        assert [
+            t.name for t in expand_tools_to_families([tb_normal.tool], visibility=CallerVisibility.from_events(ev_in))
+        ] == ["_test_scoped_plugin_tool"]
+        vis_scope_out = CallerVisibility.from_events(_session_scope_event(ev_out))
+        vis_scope_in = CallerVisibility.from_events(_session_scope_event(ev_in))
+        assert scoped_name not in format_capability_roster(None, visibility=vis_scope_out)
+        assert scoped_name in format_capability_roster(None, visibility=vis_scope_in)
+
+        # 自主行动：管理长前缀必须拒绝，不得降级执行短普通命令；非白名单群不匹配
+        ran: list[str] = []
+
+        async def _fake_exec(hit: object, _ev: Event) -> str:
+            ran.append(str(hit))
+            return "ran"
+
+        for cmd, gid, expect in (("测试指令 重置", "group_white", "权限不足"), ("测试指令", "group_other", "没有匹配")):
+            res = asyncio.run(
+                run_guarded_command(
+                    cmd,
+                    target_user_id="100000001",
+                    whitelist=frozenset({"100000001"}),
+                    persona_name="默认",
+                    bot_id="onebot",
+                    bot_self_id="bot1",
+                    ws_bot_id="onebot",
+                    group_id=gid,
+                    executor=_fake_exec,
+                )
+            )
+            assert expect in res and not ran
+
+        # 自主行动守卫下用观察群构造普通成员事件：群白名单命令可列出，管理长命令仍只拦截不执行
+        from gsuid_core.ai_core.autonomy.tools import GuardState, bind_guard, reset_guard
+        from gsuid_core.ai_core.autonomy.models import GroupObservation
+
+        guard = GuardState(
+            persona_name="默认",
+            whitelist=frozenset(),
+            sessions={},
+            bot_id="onebot",
+            bot_self_id="bot1",
+            ws_bot_id="onebot",
+            allowed_groups={
+                "group_white": GroupObservation(
+                    group_id="group_white",
+                    summary="",
+                    recent_lines=[],
+                    last_human_ts=0.0,
+                    bot_id="onebot",
+                    bot_self_id="bot1",
+                    ws_bot_id="onebot",
+                    session_key="group:group_white",
+                )
+            },
+        )
+        token = bind_guard(guard)
+        try:
+            guarded_catalog = asyncio.run(list_plugin_commands(ctx_out, "测试指令"))
+            assert "测试指令" in guarded_catalog
+        finally:
+            reset_guard(token)
+
+        # 定时任务主人事件 pm=6：显式节点装配不按工具 pm/高危误剥 run_command
+        from gsuid_core.ai_core.capability_agents.runner import capability_tools
+
+        runner_node_id = "_test_runner_acl_node"
+        register_agent_node(
+            AgentNode(
+                node_id=runner_node_id,
+                display_name="运行节点",
+                prompt="测试",
+                tool_names=["run_command"],
+                source="builtin",
+            )
+        )
+        try:
+            real_get_config = core_config.get_config
+            monkeypatch.setattr(
+                core_config, "get_config", lambda key: ["100000001"] if key == "masters" else real_get_config(key)
+            )
+            ev_master_task = Event(user_id="100000001", user_pm=6, WS_BOT_ID="adapter_ws")
+            runner_names = {tool.name for tool in capability_tools(runner_node_id, ev_master_task)}
+            assert "run_command" in runner_names
+        finally:
+            unregister_agent_node(runner_node_id)
+
+        turn_out = InboxTurn(
+            session_id="group:group_other",
+            persona_name="默认",
+            from_seq=0,
+            head_seq=1,
+            entries=(
+                PendingEntry(
+                    item=WakeItem(seq=1, user_id="100000001", kind="receipt", strength="soft", created_at=0.0),
+                    event=ev_out,
+                    receipt=ReceiptContext(
+                        plugin_root=tmp_path / scoped_name,
+                        plugin_label=scoped_name,
+                        entry_rel="handler.py",
+                        receipt_text="失败",
+                        allow_tools=True,
+                        is_failure=True,
+                    ),
+                    persona_name="默认",
+                ),
+            ),
+        )
+        assert receipt_tool_policy(turn_out)[1] == ()
+    finally:
+        unregister_agent_node(scoped_node_id)
+        for sv_key in (scoped_sv.name, scoped_admin_sv.name):
+            SL.lst.pop(sv_key, None)
+        SL.detail_lst.pop(scoped_plugin, None)
+        SL.plugins.pop(scoped_name, None)
+        SL.plugins.pop("other_plugin", None)
+        config_plugins.pop(scoped_name, None)
+        config_plugins.pop("other_plugin", None)
+        _MCP_TRIGGER_REGISTRY.pop("_test_scoped_trigger_cmd", None)
 
 
 def test_call_tool_visibility_bypass_isolated_per_task(scratch_tools: list[tuple[str, str]]) -> None:
@@ -5211,6 +5464,25 @@ def test_chinese_skills_and_compact_roster_contracts(tmp_path: Path, monkeypatch
             assert res_on["status"] == 0 and "enabled" in res_on and res_on["enabled"] is True
             assert load_disabled_skills(state_file) == set()
             assert "demo-flow" in asyncio.run(list_skills(ctx_user))
+
+            # 合批第二发言人命中插件白名单时，技能可见性按任一真实发言人放行
+            from gsuid_core.sv import SL, Plugins, config_plugins
+
+            skill_acl_name = "_skill_acl_plugin"
+            Plugins(name=skill_acl_name, pm=6, enabled=True, area="SV", white_list=["group_white"], force=True)
+            skill_source_plugin["demo-flow"] = skill_acl_name
+            ev_primary_out = Event(
+                bot_id="b1", user_id="100000009", group_id="group_other", user_type="group", user_pm=6
+            )
+            ev_second_in = Event(bot_id="b1", user_id="100000010", group_id="group_white", user_type="group", user_pm=6)
+            ctx_batch = make_run_ctx(ev=ev_primary_out)
+            ctx_batch.deps.events_by_seq[2] = ev_second_in
+            try:
+                assert "步骤一：先核对数据" in asyncio.run(load_skill(ctx_batch, "demo-flow"))
+            finally:
+                skill_source_plugin.pop("demo-flow", None)
+                SL.plugins.pop(skill_acl_name, None)
+                config_plugins.pop(skill_acl_name, None)
 
             # 1c) 框架文档技能复用 ai_skill 接口注册：source="builtin"，不可删改但可启停
             from dataclasses import dataclass as _dc

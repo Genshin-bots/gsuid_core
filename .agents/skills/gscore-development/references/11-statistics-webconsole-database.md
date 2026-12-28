@@ -236,8 +236,9 @@ MySQL / PostgreSQL 不套这道预算。收尾宽限内协程若已正常返回�
 
 帮助系统让插件把命令登记成可视化帮助图/状态面板。给框架开发者的要点：
 
-- `register_help(name, help, icon=None, *, parent=None, sub_help=None, prefix=None)`：登记全局一览；传入 `parent` 与 `sub_help` 时挂入父插件帮助图并自动失效父缓存。
-- `unregister_sub_help(name, parent=None)` / `clean_plugin_help(plugin_name)`：摘除子帮助挂载并失效受影响缓存，热重载自动清理。
+- `register_help(name, help, icon=None, *, parent=None, sub_help=None, prefix=None, plugin_name=None)`：登记全局一览并自动经 `caller_resolve`（或显式 `plugin_name`）记录归属插件，供 `draw_core_help(pm, ev)` 按当前会话插件权限与黑白名单过滤；传入 `parent` 与 `sub_help` 时挂入父插件帮助图并自动失效父缓存。
+- `draw_core_help(pm, ev=None)`：带 `ev` 时按可见插件指纹走进程内 LRU 缓存（传 `enable_cache=False` 给 `get_new_help`，不覆写全局 `GsCore_{pm}.jpg` 磁盘缓存）。
+- `unregister_sub_help(name, parent=None)`：摘除子帮助挂载并失效受影响缓存。`clean_help_entry(name)` 只删一条；`clean_plugin_help(plugin_name)` 删除该插件名下全部条目，热重载自动调用。
 - `merge_sub_help(plugin_name, plugin_help)`：供 `get_new_help` 在渲染前浅拷贝合并子帮助，同名分类保留父插件定义。
 - `register_status(...)`：登记状态面板项。
 - 详细用法（给插件作者）见 `gscore-plugin-development` 的帮助系统章

@@ -169,6 +169,10 @@ def is_call_tool_allowed(
     if name in deps.blocked_tool_names:
         return False, f"⚠️ 工具 `{name}` 在当前会话被禁用。"
 
+    if deps.ev is not None and (caller_mode == "run_code" or tb.access_resolver is None):
+        if not tb.allowed_for_event(deps.ev):
+            return False, f"⚠️ 工具 `{name}` 所属插件在当前群或用户不可用。"
+
     scope = deps.tool_scope
     if scope is not None and not scope.is_open and not scope.tool_enabled(name):
         return False, f"⚠️ 当前人格作用域未启用工具 `{name}`。"
