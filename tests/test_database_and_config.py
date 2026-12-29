@@ -3199,6 +3199,54 @@ def test_global_val_restart_persistence_and_load_gate(
             finally:
                 all_config_list.pop(tmp_cfg_name, None)
 
+            # 10. 每日命令接口：已注册命令带插件名，未注册命令给空串
+            await CoreDataAnalysis.batch_insert_data_with_update(
+                [
+                    CoreDataAnalysis(
+                        data_type=DataType.USER,
+                        target_id="100000099",
+                        command_name="看板注册命令",
+                        command_count=3,
+                        date=today,
+                        bot_id="onebot",
+                        bot_self_id="900000099",
+                    ),
+                    CoreDataAnalysis(
+                        data_type=DataType.USER,
+                        target_id="100000099",
+                        command_name="看板未注册命令",
+                        command_count=2,
+                        date=today,
+                        bot_id="onebot",
+                        bot_self_id="900000099",
+                    ),
+                ],
+                ["command_count"],
+                ["date", "data_type", "target_id", "command_name", "bot_id", "bot_self_id"],
+            )
+            from starlette.requests import Request as StarletteRequest
+
+            import gsuid_core.webconsole.dashboard_api as dashboard_api_mod
+
+            monkeypatch.setattr(
+                dashboard_api_mod,
+                "keyword_plugin_map",
+                lambda: {"看板注册命令": "TestPlugin"},
+            )
+            request = StarletteRequest(
+                {"type": "http", "method": "GET", "path": "/api/dashboard/daily/commands", "headers": []}
+            )
+            response = await dashboard_api_mod.get_daily_commands(
+                request,
+                today.isoformat(),
+                "900000099:onebot",
+                {"user": "tester"},
+            )
+            assert response["status"] == 0
+            rows = {str(item["command"]): item for item in response["data"]}
+            assert rows["看板注册命令"]["plugin"] == "TestPlugin"
+            assert rows["看板未注册命令"]["plugin"] == ""
+
         _reset_gv_state()
 
     asyncio.run(_scenario())

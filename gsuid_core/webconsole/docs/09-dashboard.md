@@ -122,7 +122,23 @@ GET /api/dashboard/daily/command-counts?days=60&bot_id=all
 
 ---
 
-## 9.7 数据保留期限
+## 9.7 每日命令使用统计
+
+```
+GET /api/dashboard/daily/commands?date=2026-07-01&bot_id=all
+```
+
+返回指定日期各命令的调用次数排行。`data` 每项包含：
+
+- `command`：插件注册的原始命令关键字
+- `count`：当日调用次数
+- `plugin`：当前进程注册该命令的插件名；命令未注册或插件已卸载时为空字符串
+
+`plugin` 只表示当前注册关系，不反推历史插件改名。
+
+---
+
+## 9.8 数据保留期限
 
 每日 `00:02` 的清理任务动态读取配置「GsCore数据看板配置 → 数据看板数据保留天数」（`DataRetentionDays`，修改即时热生效，无需重启），按批删除过期的 `CoreDataSummary` 与 `CoreDataAnalysis` 数据：
 

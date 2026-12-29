@@ -14,6 +14,7 @@ from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.webconsole.app_app import app
 from gsuid_core.webconsole.web_api import TEMP_DICT, TEMP_DICT_MAX_ENTRIES, DailyCountCache, require_auth, set_temp_dict
+from gsuid_core.webconsole.plugin_usage import keyword_plugin_map
 from gsuid_core.utils.database.global_val_models import DataType, CoreDataSummary, CoreDataAnalysis
 
 from ._api_tags import DASHBOARD
@@ -376,7 +377,7 @@ async def get_daily_command_counts(
 @app.get("/api/dashboard/daily/commands", summary="每日命令使用统计", tags=DASHBOARD)
 async def get_daily_commands(
     request: Request, date: str, bot_id: str = "all", _user: Dict[str, Any] = Depends(require_auth)
-):
+) -> _DailyChartResponse:
     """
     获取指定日期的命令使用统计
 
@@ -390,7 +391,7 @@ async def get_daily_commands(
 
     Returns:
         status: 0成功
-        data: 命令统计列表，每项包含 command 和 count
+        data: 命令统计列表，每项包含 command、count 和 plugin（未注册插件时为空字符串）
     """
     # 解析bot_id参数，支持格式：bot_self_id:bot_id 或者 "all"
     _bot_id = None
@@ -439,8 +440,16 @@ async def get_daily_commands(
 
         payload: DailyCountCache = {"c_data": c_data, "g_data": g_data, "u_data": u_data}
         sorted_items = sorted(c_data.items(), key=lambda x: x[1], reverse=True)
+        plugin_map = keyword_plugin_map()
         # 键保持原始关键字，显示名交给前端统一简化（与插件配置页同一套规则）
-        result = [{"command": k, "count": v} for k, v in sorted_items]
+        result = [
+            {
+                "command": k,
+                "count": v,
+                "plugin": plugin_map[k[:100]] if k[:100] in plugin_map else "",
+            }
+            for k, v in sorted_items
+        ]
         await publish_daily_round(cache_key, version, payload)
         return {
             "status": 0,
