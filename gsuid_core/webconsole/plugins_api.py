@@ -1620,7 +1620,7 @@ def _build_local_only_store_entry(
 async def get_plugin_store_list(
     request: Request,
     _user: SessionRecord = Depends(require_auth),
-    tab: Optional[str] = Query(None, description="页签筛选：all / installed / updates / fun / tool / adapter"),
+    tab: Optional[str] = Query(None, description="页签筛选，可选 all/installed/updates/fun/tool/adapter/meta"),
     search: Optional[str] = Query(None, description="按插件名/描述/标签模糊匹配"),
     limit: Optional[int] = Query(None, ge=1, le=200, description="单页条数；不传=全量"),
     offset: int = Query(0, ge=0, description="偏移量"),
@@ -1824,26 +1824,35 @@ async def get_plugin_store_list(
             key: value for key, value in plugin_data.items() if key.endswith("_plugins") and isinstance(value, list)
         }
 
+        meta_plugins_list = [p for p in formatted_plugins if p["kind"] == "meta"]
+        regular_plugins = [p for p in formatted_plugins if p["kind"] != "meta"]
+
         counts = {
-            "all": len(formatted_plugins),
+            "all": len(regular_plugins),
             "installed": sum(1 for p in formatted_plugins if p["installed"]) + len(local_only_plugins),
             "updates": sum(1 for p in formatted_plugins if p["hasUpdate"]),
-            "fun": sum(1 for p in formatted_plugins if p["id"] in fun_ids),
-            "tool": sum(1 for p in formatted_plugins if p["id"] in tool_ids),
-            "adapter": sum(1 for p in formatted_plugins if p["id"] in adapter_ids),
+            "fun": sum(1 for p in regular_plugins if p["id"] in fun_ids),
+            "tool": sum(1 for p in regular_plugins if p["id"] in tool_ids),
+            "adapter": sum(1 for p in regular_plugins if p["id"] in adapter_ids),
+            "meta": len(meta_plugins_list),
         }
 
-        selected = formatted_plugins
-        if tab == "installed":
-            selected = [p for p in selected if p["installed"]] + local_only_plugins
+        if tab == "meta":
+            selected = meta_plugins_list
+        elif tab == "installed":
+            selected = [p for p in formatted_plugins if p["installed"]] + local_only_plugins
         elif tab == "updates":
-            selected = [p for p in selected if p["hasUpdate"]]
+            selected = [p for p in formatted_plugins if p["hasUpdate"]]
         elif tab == "fun":
-            selected = [p for p in selected if p["id"] in fun_ids]
+            selected = [p for p in regular_plugins if p["id"] in fun_ids]
         elif tab == "tool":
-            selected = [p for p in selected if p["id"] in tool_ids]
+            selected = [p for p in regular_plugins if p["id"] in tool_ids]
         elif tab == "adapter":
-            selected = [p for p in selected if p["id"] in adapter_ids]
+            selected = [p for p in regular_plugins if p["id"] in adapter_ids]
+        elif tab == "all":
+            selected = regular_plugins
+        else:
+            selected = formatted_plugins
 
         keyword = (search or "").strip().lower()
         if keyword:

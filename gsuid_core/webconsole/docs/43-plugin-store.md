@@ -32,7 +32,7 @@ GET /api/plugin-store/list
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| tab | string | 否 | 页签筛选：`all` / `installed` / `updates` / `fun` / `tool` / `adapter` |
+| tab | string | 否 | 页签筛选：`all` / `installed` / `updates` / `fun` / `tool` / `adapter` / `meta`；`all` 及各分类页签均不含元插件，**缺省返回全部条目（含元插件）** |
 | search | string | 否 | 按插件 ID / 描述 / 标签模糊匹配 |
 | limit | integer | 否 | 单页条数（1–200）；**不传则返回全量** |
 | offset | integer | 否 | 偏移量，默认 0 |
@@ -72,7 +72,7 @@ GET /api/plugin-store/list
         "tool_plugins": [],
         "count": 64,
         "total_count": 64,
-        "counts": {"all": 64, "installed": 12, "updates": 0, "fun": 3, "tool": 5},
+        "counts": {"all": 64, "installed": 12, "updates": 0, "fun": 3, "tool": 5, "adapter": 2, "meta": 1},
         "limit": 32,
         "offset": 0,
         "has_more": true,
@@ -98,12 +98,14 @@ GET /api/plugin-store/list
 | `data.tool_plugins` | `array` | 工具插件分类 |
 | `data.count` | `integer` | 命中筛选的插件总数（**不是本页条数**） |
 | `data.total_count` | `integer` | 全量插件数 |
-| `data.counts` | `object` | 各页签计数（`all`/`installed`/`updates`/`fun`/`tool`），对全量统计，**不随翻页或搜索变化** |
+| `data.counts` | `object` | 各页签计数（`all`/`installed`/`updates`/`fun`/`tool`/`adapter`/`meta`），对全量统计，**不随翻页或搜索变化** |
 | `data.limit` / `data.offset` | `integer` / `null` | 本次请求的分页参数；`limit` 为 null 表示未分页 |
 | `data.has_more` | `boolean` | 是否还有下一页 |
 | `data.order_seed` | `string` / `null` | 后端采用的随机排序种子；未传时为 null |
 | `data.sort` | `string` | 实际生效的排序方式：`default` / `stars_desc` / `stars_asc` / `listed_desc` / `listed_asc`（非法值自动回退为 `default`） |
 | `data.store_offline` | `boolean` | 远程商店不可达且在 `tab="installed"` 降级仅返回本地已安装插件时为 `true` |
+
+> 元插件（`kind: "meta"`）与 `all` / `fun` / `tool` / `adapter` 页签互斥：只出现在 `meta` 页签；已安装的元插件仍计入 `installed` / `updates` 页签，便于管理。
 
 > `tab="installed"` 会由后端统一合并非商店本地插件、单下划线禁用插件与加载失败插件（`in_store: false`，附带 `is_git` / `local_source_kind` / `local_upstream_url` / `local_upstream_host` / `load_status` / `last_error`），并计入 `counts.installed`。活跃本地插件同时按 `store_plugin_id` 与 `-dev` 基名对齐商店条目（附带 `local_plugin_name`），商店同名条目在本地为 Fork 时附带 `local_source_kind: "fork"` 与本地真实上游地址。
 

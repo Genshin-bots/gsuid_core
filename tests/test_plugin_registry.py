@@ -872,7 +872,8 @@ def test_store_installed_tab_merges_local_failed_and_degrades_offline(
                             "kind": "meta",
                             "provides": "meta_base",
                         },
-                    }
+                    },
+                    "tool_plugins": ["MetaBase"],
                 },
             )
         return httpx2.Response(404)
@@ -917,6 +918,7 @@ def test_store_installed_tab_merges_local_failed_and_degrades_offline(
         assert by_id["SingleTool"]["in_store"] is False
 
         # 未安装商店插件亦透出 kind/required_plugins/recommended_plugins 供商店卡片提前标注
+        # 元插件与 all/fun/tool/adapter 互斥：all 与 tool 不含 MetaBase，meta 页签独占
         all_res = await plugins_api.get_plugin_store_list(
             dummy_req,
             admin,
@@ -929,10 +931,55 @@ def test_store_installed_tab_merges_local_failed_and_degrades_offline(
         )
         assert all_res["status"] == 0 and isinstance(all_res["data"], dict)
         all_by_id = {str(p["id"]): p for p in all_res["data"]["plugins"]}
-        assert all_by_id["MetaBase"]["kind"] == "meta"
-        assert all_by_id["MetaBase"]["provides"] == "meta_base"
+        assert "MetaBase" not in all_by_id
         assert all_by_id["UninstalledApp"]["required_plugins"] == ["MetaBase"]
         assert all_by_id["UninstalledApp"]["recommended_plugins"] == ["OptMail"]
+
+        tool_res = await plugins_api.get_plugin_store_list(
+            dummy_req,
+            admin,
+            tab="tool",
+            search=None,
+            limit=32,
+            offset=0,
+            order_seed="s",
+            sort="default",
+        )
+        tool_by_id = {str(p["id"]): p for p in tool_res["data"]["plugins"]}
+        assert "MetaBase" not in tool_by_id
+
+        meta_res = await plugins_api.get_plugin_store_list(
+            dummy_req,
+            admin,
+            tab="meta",
+            search=None,
+            limit=32,
+            offset=0,
+            order_seed="s",
+            sort="default",
+        )
+        meta_data = meta_res["data"]
+        meta_by_id = {str(p["id"]): p for p in meta_data["plugins"]}
+        assert set(meta_by_id) == {"MetaBase"}
+        assert meta_by_id["MetaBase"]["kind"] == "meta"
+        assert meta_by_id["MetaBase"]["provides"] == "meta_base"
+        assert all_res["data"]["counts"]["all"] == len(all_by_id)
+        assert meta_data["counts"]["all"] == 3
+        assert meta_data["counts"]["tool"] == 0
+        assert meta_data["counts"]["meta"] == 1
+
+        none_res = await plugins_api.get_plugin_store_list(
+            dummy_req,
+            admin,
+            tab=None,
+            search=None,
+            limit=32,
+            offset=0,
+            order_seed="s",
+            sort="default",
+        )
+        none_by_id = {str(p["id"]): p for p in none_res["data"]["plugins"]}
+        assert "MetaBase" in none_by_id
 
         # 断网降级：installed 页签依然返回本地插件
         offline_flag["down"] = True
