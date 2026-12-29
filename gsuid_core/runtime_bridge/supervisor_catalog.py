@@ -33,6 +33,7 @@ from gscore_sdk.wire.rpc_frames import (
     RpcFrame,
     IpcBlobRef,
     LogBatchPush,
+    AiHostStateDTO,
     StatusCollectReq,
     StatusCollectResp,
     SessionWaitDeliver,
@@ -183,6 +184,8 @@ class WorkerRecord:
     stopping_intentionally: bool = False
     rm_blob_seq: int = 0
     extra_plugin_dir: Optional[Path] = None
+    last_ai_state: Optional[AiHostStateDTO] = None
+    ai_state_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 def _coerce_str_list(val: object, fallback: List[str]) -> List[str]:

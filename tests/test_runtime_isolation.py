@@ -55,7 +55,7 @@ def test_sdk_wire_rm_proxy_hmac_and_sdk_lifecycle(monkeypatch: pytest.MonkeyPatc
         assert gscore_sdk.Event is CoreEvent
         assert gscore_sdk.Message is CoreMessage
         assert gscore_sdk.Button is CoreButton
-        assert gscore_sdk.__version__ == "0.1.3"
+        assert gscore_sdk.__version__ == "0.1.4"
 
         # SDK 0.1.3 控制接口（kick + wait_result）离线夹具与宿主 supervisor / InProcessBackend 契约
         import json
@@ -807,9 +807,168 @@ def test_isolation_ast_checks_sv_guard_and_ai_bridge(tmp_path: Path, monkeypatch
         (scan_root / "vis_cb_plg").mkdir()
         (scan_root / "vis_cb_plg" / "__init__.py").write_text(
             "from gsuid_core.ai_core.register import ai_tools\n"
-            "@ai_tools(visible_when=lambda ctx: True)\n"
+            "@ai_tools(visible_when=lambda ctx: bool(ctx.messages))\n"
             "async def f(): return 'ok'\n",
             encoding="utf-8",
+        )
+        # 只读 ctx.deps 的自定义谓词、公开产物/识图门面、只读配置镜像、CLI 脚本 sys.exit、e2e 目录与必然失败导入均不拦
+        (scan_root / "vis_ok_plg" / "e2e").mkdir(parents=True)
+        (scan_root / "vis_ok_plg" / "e2e" / "fixture.py").write_text(
+            "from gsuid_core.ai_core.hooks import register_hook\n", encoding="utf-8"
+        )
+        (scan_root / "vis_ok_plg" / "cli.py").write_text(
+            "import sys\ndef main():\n    sys.exit(1)\nif __name__ == '__main__':\n    main()\n", encoding="utf-8"
+        )
+        (scan_root / "vis_ok_plg" / "__init__.py").write_text(
+            "from gsuid_core.ai_core.register import ai_tools\n"
+            "from gsuid_core.ai_core.configs.ai_config import ai_config\n"
+            "from gsuid_core.ai_core.startup import is_ai_core_ready\n"
+            "from gsuid_core.ai_core.rag import query\n"
+            "from gsuid_core.ai_core.image_understand import (\n"
+            "    understand, get_current_model_capabilities, ModelVisionCapabilities\n"
+            ")\n"
+            "from gsuid_core.ai_core.planning.workspace import put_artifact, read_artifact, ArtifactSnapshot\n"
+            "from gsuid_core.ai_core.trigger_bridge import MockBot\n"
+            "ENABLED = ai_config.get_config(key='enable').data and is_ai_core_ready()\n"
+            "async def _pred(ctx):\n"
+            "    if ctx is None or ctx.deps is None:\n"
+            "        return False\n"
+            "    return ctx.deps.ev is not None and ctx.deps.ev.user_pm == 0 and ctx.deps.extra.get('source') != 'x'\n"
+            "def _pred_alias(ctx):\n"
+            "    deps = ctx.deps\n"
+            "    if not deps:\n"
+            "        return False\n"
+            "    return not deps.extra.get('disable_direct_image_injection')\n"
+            "def _pred_boolop(ctx):\n"
+            "    if ctx and ctx.deps:\n"
+            "        return bool(ctx and ctx.deps and ctx.deps.ev)\n"
+            "    return False\n"
+            "@ai_tools(visible_when=_pred)\n"
+            "async def f(ctx):\n"
+            "    _is_mock = isinstance(ctx.deps.bot, MockBot)\n"
+            "    art = await read_artifact('res_1', ctx=ctx)\n"
+            "    if isinstance(art, ArtifactSnapshot):\n"
+            "        await put_artifact(payload='ok', set_as_output=True)\n"
+            "    caps = get_current_model_capabilities(parent_session_id=None)\n"
+            "    assert isinstance(caps, ModelVisionCapabilities)\n"
+            "    return f'{_is_mock}:{caps.provider}:{caps.supports_image}'\n"
+            "@ai_tools(visible_when=_pred_alias)\n"
+            "async def f_alias():\n"
+            "    return 'ok'\n"
+            "@ai_tools(visible_when=_pred_boolop)\n"
+            "async def f_boolop():\n"
+            "    return 'ok'\n"
+            "def probe():\n"
+            "    try:\n"
+            "        from gsuid_core.ai_core.resource import SKILLS_PATH\n"
+            "        from gsuid_core.ai_core.skills.operations import _gone_in_host_probe\n"
+            "    except ImportError:\n"
+            "        return None\n",
+            encoding="utf-8",
+        )
+        unproxied_src = (
+            "from gsuid_core.ai_core.agent_node import get_node\n"
+            "from gsuid_core.ai_core.configs.ai_config import ai_config\n"
+            "X = ai_config.get_config('multi_agent_length')\n"
+            "import sys\n"
+            "sys.exit(0)\n"
+            "try:\n"
+            "    from gsuid_core.ai_core.hooks import on_agent_hook\n"
+            "    from gsuid_core.ai_core.skills.operations import _gone_in_host_probe\n"
+            "except ImportError:\n"
+            "    pass\n"
+            "from gsuid_core.ai_core.planning.models import AIAgentTask\n"
+            "from gsuid_core.ai_core.planning.kanban_tools import _artifact_access_allowed\n"
+            "def gs_agent_probe():\n"
+            "    try:\n"
+            "        from gsuid_core.ai_core import gs_agent\n"
+            "        return getattr(gs_agent, 'recommend_model_nonexistent', None)\n"
+            "    except Exception:\n"
+            "        return None\n"
+            "def multi_imp_bypass():\n"
+            "    try:\n"
+            "        import gsuid_core.ai_core.hooks, gsuid_core.ai_core.not_a_module_xyz\n"
+            "    except ImportError:\n"
+            "        pass\n"
+            "    try:\n"
+            "        from gsuid_core.ai_core.hooks import on_agent_hook, not_a_sym_xyz\n"
+            "    except ImportError:\n"
+            "        pass\n"
+            "def runtime_exit_not_cli():\n"
+            "    sys.exit(1)\n"
+            "def shared_cli_helper():\n"
+            "    sys.exit(2)\n"
+            "def runtime_calls_shared():\n"
+            "    shared_cli_helper()\n"
+            "import gsuid_core.ai_core as ac_mod\n"
+            "_ = ac_mod.web_search\n"
+            "from gsuid_core.ai_core.trigger_bridge import MockBot\n"
+            "def direct_mock_bot(b, c):\n"
+            "    return MockBot(b, c)\n"
+            "def cli_only():\n"
+            "    return None\n"
+            "if __name__ == '__main__':\n"
+            "    cli_only()\n"
+            "    shared_cli_helper()\n"
+            "def sub_nonexistent_bypass():\n"
+            "    try:\n"
+            "        from gsuid_core.ai_core.hooks.nonexistent import x\n"
+            "    except ImportError:\n"
+            "        pass\n"
+            "    try:\n"
+            "        import gsuid_core.ai_core.hooks.nonexistent\n"
+            "    except ImportError:\n"
+            "        pass\n"
+            "    try:\n"
+            "        from gsuid_core.ai_core.web_search.nonexistent import x\n"
+            "    except ImportError:\n"
+            "        pass\n"
+            "    try:\n"
+            "        from gsuid_core.ai_core.planning import kanban_executor, _gone_in_host_probe\n"
+            "    except ImportError:\n"
+            "        pass\n"
+            "from gsuid_core.ai_core.register import ai_tools\n"
+            "@ai_tools(visible_when=lambda ctx: bool(ctx.deps.extra.get('secret_host_key')))\n"
+            "async def bad_extra_vis():\n"
+            "    return 'x'\n"
+            "@ai_tools(visible_when=lambda ctx: ctx or None)\n"
+            "async def bad_or_vis():\n"
+            "    return 'x'\n"
+            "@ai_tools(visible_when=lambda ctx: ctx and ctx.deps)\n"
+            "async def bad_and_ret_vis():\n"
+            "    return 'x'\n"
+            "def _bad_alias_vis(ctx):\n"
+            "    deps = ctx.deps\n"
+            "    return bool(deps.unknown_field)\n"
+            "@ai_tools(visible_when=_bad_alias_vis)\n"
+            "async def bad_alias_vis_tool():\n"
+            "    return 'y'\n"
+        )
+        (scan_root / "unproxied_sym_plg").mkdir()
+        (scan_root / "unproxied_sym_plg" / "__init__.py").write_text(unproxied_src, encoding="utf-8")
+        (scan_root / "core_mihoyo").mkdir()
+        (scan_root / "core_mihoyo" / "pyproject.toml").write_text(
+            '[project]\nname = "core-mihoyo"\n[tool.gsuid]\nkind = "meta"\nprovides = "core_mihoyo"\n',
+            encoding="utf-8",
+        )
+        (scan_root / "core_mihoyo" / "__init__.py").write_text("API = 3\n", encoding="utf-8")
+        (scan_root / "compat_user_plg").mkdir()
+        (scan_root / "compat_user_plg" / "__init__.py").write_text(
+            "from gsuid_core.webconsole.mount_app import CKAdmin\n"
+            "from gsuid_core.meta_plugins import import_api\n"
+            "def load_meta_api():\n"
+            "    for key in ('demo_cap', 'unknown_cap'):\n"
+            "        api = import_api(key)\n",
+            encoding="utf-8",
+        )
+        (scan_root / "kw_meta_plg").mkdir()
+        (scan_root / "kw_meta_plg" / "__init__.py").write_text(
+            "from gsuid_core.meta_plugins import import_api\nAPI = import_api(package='demo_cap')\n",
+            encoding="utf-8",
+        )
+        (scan_root / "subscribe_only_plg").mkdir()
+        (scan_root / "subscribe_only_plg" / "__init__.py").write_text(
+            "from gsuid_core.utils.database.models import Subscribe\n", encoding="utf-8"
         )
         (scan_root / "unshimmed_ai_plg").mkdir()
         (scan_root / "unshimmed_ai_plg" / "__init__.py").write_text(
@@ -830,7 +989,8 @@ def test_isolation_ast_checks_sv_guard_and_ai_bridge(tmp_path: Path, monkeypatch
         (scan_root / "from_plugins_target" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
         (scan_root / "from_plugins_plg").mkdir()
         (scan_root / "from_plugins_plg" / "__init__.py").write_text(
-            "from gsuid_core.plugins import from_plugins_target\n", encoding="utf-8"
+            "try:\n    from gsuid_core.plugins import from_plugins_target\nexcept ImportError:\n    pass\n",
+            encoding="utf-8",
         )
         (scan_root / "uses_meta_alias").mkdir()
         (scan_root / "uses_meta_alias" / "__init__.py").write_text("import demo_cap\n", encoding="utf-8")
@@ -851,6 +1011,49 @@ def test_isolation_ast_checks_sv_guard_and_ai_bridge(tmp_path: Path, monkeypatch
         assert reports["dyn_imp_plg"]["can_isolate"] is False
         assert reports["vis_cb_plg"]["can_isolate"] is False
         assert any(d["code"] == "B_SYNC_HOOK" for d in reports["vis_cb_plg"]["diagnostics"])
+        assert reports["vis_ok_plg"]["can_isolate"] is True, reports["vis_ok_plg"]["diagnostics"]
+        unproxied = reports["unproxied_sym_plg"]
+        assert unproxied["can_isolate"] is False
+        unproxied_lines = unproxied_src.splitlines()
+
+        def _loc_of(snippet: str) -> str:
+            lineno = next(idx for idx, line in enumerate(unproxied_lines, 1) if line.strip() == snippet)
+            return f"__init__.py:{lineno}"
+
+        expected_locs = {
+            _loc_of("from gsuid_core.ai_core.agent_node import get_node"),
+            _loc_of("X = ai_config.get_config('multi_agent_length')"),
+            _loc_of("sys.exit(0)"),
+            _loc_of("from gsuid_core.ai_core.hooks import on_agent_hook"),
+            _loc_of("from gsuid_core.ai_core.planning.models import AIAgentTask"),
+            _loc_of("from gsuid_core.ai_core.planning.kanban_tools import _artifact_access_allowed"),
+            _loc_of("from gsuid_core.ai_core import gs_agent"),
+            _loc_of("import gsuid_core.ai_core.hooks, gsuid_core.ai_core.not_a_module_xyz"),
+            _loc_of("from gsuid_core.ai_core.hooks import on_agent_hook, not_a_sym_xyz"),
+            _loc_of("sys.exit(1)"),
+            _loc_of("sys.exit(2)"),
+            _loc_of("_ = ac_mod.web_search"),
+            _loc_of("return MockBot(b, c)"),
+            _loc_of("from gsuid_core.ai_core.hooks.nonexistent import x"),
+            _loc_of("import gsuid_core.ai_core.hooks.nonexistent"),
+            _loc_of("from gsuid_core.ai_core.web_search.nonexistent import x"),
+            _loc_of("from gsuid_core.ai_core.planning import kanban_executor, _gone_in_host_probe"),
+            _loc_of("@ai_tools(visible_when=lambda ctx: bool(ctx.deps.extra.get('secret_host_key')))"),
+            _loc_of("@ai_tools(visible_when=lambda ctx: ctx or None)"),
+            _loc_of("@ai_tools(visible_when=lambda ctx: ctx and ctx.deps)"),
+            _loc_of("@ai_tools(visible_when=_bad_alias_vis)"),
+        }
+        assert {d["location"] for d in unproxied["diagnostics"]} >= expected_locs
+        assert reports["compat_user_plg"]["can_isolate"] is True
+        assert sorted(get_required_stateless_meta_plugins("compat_user_plg", plugins_root=scan_root)) == [
+            "core_mihoyo",
+            "demo_meta",
+        ]
+        assert get_required_stateless_meta_plugins("kw_meta_plg", plugins_root=scan_root) == ["demo_meta"]
+        from gsuid_core.runtime_bridge.isolation_probes import host_module_surface
+
+        assert "sign" in host_module_surface("gsuid_core.utils").names
+        assert get_required_stateless_meta_plugins("subscribe_only_plg", plugins_root=scan_root) == []
         assert reports["unshimmed_ai_plg"]["can_isolate"] is False
         assert any(d["code"] == "B_HOST_INTERNAL" for d in reports["unshimmed_ai_plg"]["diagnostics"])
 
@@ -952,6 +1155,9 @@ def test_isolation_ast_checks_sv_guard_and_ai_bridge(tmp_path: Path, monkeypatch
         try:
             denied = await handle_host_ai_service_rpc(HostAiServiceReq(service="query_knowledge", payload_json="{}"))
             assert denied.ok is False and "已关闭" in denied.error
+            # reload_skills 在 AI 关闸时静默放行且严禁反向导入重模块（§1.15）
+            reload_noop = await handle_host_ai_service_rpc(HostAiServiceReq(service="reload_skills", payload_json="{}"))
+            assert reload_noop.ok is True
             monkeypatch.setattr(ai_gate, "is_ai_enabled", lambda: True)
             esc_resp = await handle_host_ai_service_rpc(
                 HostAiServiceReq(
@@ -972,8 +1178,400 @@ def test_isolation_ast_checks_sv_guard_and_ai_bridge(tmp_path: Path, monkeypatch
                 plugin_name="DemoPlugin",
             )
             assert bad_tid_resp.ok is False
+            # 未验签 invoke_id 不允许调用 read_artifact
+            unverified_read = await handle_host_ai_service_rpc(
+                HostAiServiceReq(service="read_artifact", payload_json='{"res_id": "res_1"}'),
+                plugin_name="DemoPlugin",
+            )
+            assert unverified_read.ok is False
+
+            # AI 开启态下 reload_skills 必须真正触发宿主快照采集与主循环原子应用，且突刺频控生效
+            from gsuid_core.ai_core.skills import operations as skills_ops_mod
+            from gsuid_core.runtime_bridge import ai_bridge as ab_mod
+
+            reloaded_calls: list[str] = []
+            monkeypatch.setattr(skills_ops_mod, "_collect_skills_snapshot", lambda _dirs=None: ({}, {}))
+            monkeypatch.setattr(
+                skills_ops_mod,
+                "_apply_skills_snapshot",
+                lambda loaded, smap: reloaded_calls.append(f"{len(loaded)}:{len(smap)}"),
+            )
+            ab_mod._SKILLS_RELOAD_HISTORY.pop("rl_probe", None)
+            try:
+                reload_ok = await handle_host_ai_service_rpc(
+                    HostAiServiceReq(service="reload_skills", payload_json="{}"), plugin_name="rl_probe"
+                )
+                assert reload_ok.ok is True and reloaded_calls == ["0:0"]
+                for _ in range(4):
+                    assert (
+                        await handle_host_ai_service_rpc(
+                            HostAiServiceReq(service="reload_skills", payload_json="{}"), plugin_name="rl_probe"
+                        )
+                    ).ok is True
+                reload_rl = await handle_host_ai_service_rpc(
+                    HostAiServiceReq(service="reload_skills", payload_json="{}"), plugin_name="rl_probe"
+                )
+                assert reload_rl.ok is False and "rate limit" in reload_rl.error
+            finally:
+                ab_mod._SKILLS_RELOAD_HISTORY.pop("rl_probe", None)
+
+            # 空 plugin_name 即使持有效 invoke_id 也必须 fail-closed 拒绝 read_artifact
+            ab_mod._ACTIVE_HOST_INVOKES["inv_fc"] = ab_mod._ActiveHostInvoke(
+                plugin_name="DemoPlugin", run_ctx=dummy_rctx
+            )
+            try:
+                fc_read = await handle_host_ai_service_rpc(
+                    HostAiServiceReq(service="read_artifact", payload_json='{"res_id": "res_1"}', invoke_id="inv_fc"),
+                    plugin_name="",
+                )
+                assert fc_read.ok is False
+            finally:
+                ab_mod._ACTIVE_HOST_INVOKES.pop("inv_fc", None)
         finally:
             monkeypatch.setattr(ai_gate, "is_ai_enabled", orig_ai_enabled)
+
+        # AI 关闸且未加载 ai_config 时，snapshot_ai_host_state 不得反向导入 ai_config（守 §1.15）
+        from gsuid_core.runtime_bridge import supervisor as sup_mod
+
+        orig_sup_en = sup_mod.is_ai_enabled
+        orig_sup_loaded = sup_mod.is_module_loaded
+        monkeypatch.setattr(sup_mod, "is_ai_enabled", lambda: False)
+        monkeypatch.setattr(sup_mod, "is_module_loaded", lambda _m: False)
+        try:
+            snap_off = sup_mod.snapshot_ai_host_state()
+            assert snap_off.ai_enabled is False and snap_off.web_fetch_proxy == ""
+        finally:
+            monkeypatch.setattr(sup_mod, "is_ai_enabled", orig_sup_en)
+            monkeypatch.setattr(sup_mod, "is_module_loaded", orig_sup_loaded)
+
+        # 代理地址脱敏：含凭据、无 scheme、带 query/fragment 或非常规协议一律留空，合法本地代理透传
+        from gsuid_core.runtime_bridge.supervisor import PluginSupervisor, _WorkerRecord, _sanitize_worker_proxy
+
+        assert _sanitize_worker_proxy("http://admin:secret@proxy.example:8080") == ""
+        assert _sanitize_worker_proxy("user:pass@proxy.example:8080") == ""
+        assert _sanitize_worker_proxy("http://127.0.0.1:7890?token=secret") == ""
+        assert _sanitize_worker_proxy("http://127.0.0.1:7890#frag") == ""
+        assert _sanitize_worker_proxy("ftp://127.0.0.1:21") == ""
+        assert _sanitize_worker_proxy("http://127.0.0.1:7890") == "http://127.0.0.1:7890"
+        assert _sanitize_worker_proxy("socks5://127.0.0.1:10808") == "socks5://127.0.0.1:10808"
+
+        # 并发脏合并、飞行中 ai_entity 抑制与 (1, 0) 旧版 Worker 协议向后兼容门控
+        from gscore_sdk.wire.rpc_frames import (
+            RpcFrame,
+            ToolContextDTO,
+            SyncKnowledgeReq,
+            HostAiServiceResp,
+            SyncKnowledgeResp,
+            EvalToolVisibleReq,
+            EvalToolVisibleResp,
+        )
+        from gscore_sdk.runtime.ipc_transport import MultiplexedRpcChannel
+        from gsuid_core.runtime_bridge.worker_shim import WorkerRuntimeState
+
+        first_in_flight = asyncio.Event()
+        release_first = asyncio.Event()
+        seen_ent_counts: list[int] = []
+        seen_skill_reloads: list[int] = []
+        pushed_frames: list[RpcFrame] = []
+        requested_frames: list[RpcFrame] = []
+
+        class _FakeFlushChannel(MultiplexedRpcChannel):
+            def __init__(self) -> None:
+                self._closed = False
+
+            @property
+            def closed(self) -> bool:
+                return self._closed
+
+            async def push(self, frame: RpcFrame) -> None:
+                pushed_frames.append(frame)
+
+            async def request(self, frame: RpcFrame, *, timeout: float | None = 60.0) -> RpcFrame:
+                del timeout
+                requested_frames.append(frame)
+                if isinstance(frame, SyncKnowledgeReq):
+                    seen_ent_counts.append(len(frame.entities))
+                    if len(seen_ent_counts) == 1:
+                        first_in_flight.set()
+                        await release_first.wait()
+                    return SyncKnowledgeResp(ok=True)
+                if isinstance(frame, HostAiServiceReq) and frame.service == "reload_skills":
+                    seen_skill_reloads.append(1)
+                    if len(seen_skill_reloads) == 1:
+                        first_in_flight.set()
+                        await release_first.wait()
+                    return HostAiServiceResp(ok=True)
+                return SyncKnowledgeResp(ok=True)
+
+        # (1, 0) Worker 未协商 ai_host_state_v1 / eval_visible_v1：不得向其发送 1.1 新帧
+        v10_ch = _FakeFlushChannel()
+        sup_v10 = PluginSupervisor()
+        rec_v10 = _WorkerRecord(
+            plugin_name="v10_compat_plg",
+            state="running",
+            protocol_version=(1, 0),
+            capabilities={"ipc_spool_v1"},
+            channel=v10_ch,
+        )
+        sup_v10._workers["v10_compat_plg"] = rec_v10
+        await sup_v10._push_ai_state_if_changed(rec_v10)
+        vis_v10 = await sup_v10._request_worker(
+            "v10_compat_plg", EvalToolVisibleReq(tool_name="t_v10", tool_ctx=ToolContextDTO())
+        )
+        assert isinstance(vis_v10, EvalToolVisibleResp) and vis_v10.visible is True
+        assert pushed_frames == [] and requested_frames == []
+
+        # starting 阶段已握手的 (1, 1) Worker 也须收到广播，防 @on_core_start 等 wait_ai_core_ready() 超时
+        from gscore_sdk.wire.rpc_frames import AiHostStatePush
+        from gscore_sdk.runtime.ipc_transport import RpcRemoteError, RpcChannelClosedError
+
+        v11_ch = _FakeFlushChannel()
+        rec_v11 = _WorkerRecord(
+            plugin_name="v11_starting_plg",
+            state="starting",
+            protocol_version=(1, 1),
+            capabilities={"ai_host_state_v1"},
+            channel=v11_ch,
+        )
+        sup_v10._workers["v11_starting_plg"] = rec_v11
+        await sup_v10.broadcast_ai_host_state()
+        assert len(pushed_frames) == 1 and isinstance(pushed_frames[0], AiHostStatePush)
+        pushed_frames.clear()
+
+        # restarting 排队受调用方短 timeout 约束（EvalToolVisibleReq 不被 6s 默认排队时长放大）
+        import time as _time
+
+        rec_restarting = _WorkerRecord(
+            plugin_name="restarting_fast_to",
+            state="restarting",
+            protocol_version=(1, 1),
+            capabilities={"eval_visible_v1"},
+            channel=v11_ch,
+        )
+        sup_v10._workers["restarting_fast_to"] = rec_restarting
+        t0 = _time.monotonic()
+        with pytest.raises(RpcChannelClosedError):
+            await sup_v10._request_worker(
+                "restarting_fast_to",
+                EvalToolVisibleReq(tool_name="t_fast", tool_ctx=ToolContextDTO()),
+                timeout=0.05,
+            )
+        assert (_time.monotonic() - t0) < 1.0
+
+        # disable_direct_image_injection 透传、artifact 读路径沙箱边界、以及 AI 热关后局部实体重放不抹工具
+        import json as _json
+
+        from gsuid_core.runtime_bridge import ai_bridge as ab_reg_mod
+        from gsuid_core.ai_core.planning import workspace as plan_ws_mod
+        from gsuid_core.runtime_bridge.worker_proxies import (
+            get_worker_plan_ctx,
+            get_worker_model_caps,
+            worker_tool_call_scope,
+        )
+
+        ctx_no_direct = ToolContext(extra={"disable_direct_image_injection": True, "secret_x": "drop"})
+        dto_extra = _json.loads(ab_reg_mod.serialize_tool_context(ctx_no_direct).extra_json)
+        assert dto_extra == {"disable_direct_image_injection": True}
+
+        with pytest.raises(RuntimeError):
+            with worker_tool_call_scope(
+                ToolContextDTO(plan_task_id="t_sc", model_provider="gemini", model_supports_image=True)
+            ):
+                p_in = get_worker_plan_ctx()
+                assert p_in is not None and p_in.task_id == "t_sc"
+                assert get_worker_model_caps() == ("gemini", True)
+                raise RuntimeError("boom")
+        assert get_worker_plan_ctx() is None and get_worker_model_caps() == ("openai", False)
+
+        fake_art_root = tmp_path / "art_root_guard"
+        safe_cfg = fake_art_root / "r1" / "t1" / "workspace" / "config.json"
+        safe_cfg.parent.mkdir(parents=True)
+        safe_cfg.write_text("{}", encoding="utf-8")
+        secret_env = fake_art_root / "r1" / "t1" / "workspace" / ".env"
+        secret_env.write_text("K=V", encoding="utf-8")
+        outside_file = tmp_path / "outside.txt"
+        outside_file.write_text("out", encoding="utf-8")
+        monkeypatch.setattr(plan_ws_mod, "ARTIFACT_ROOT", fake_art_root)
+        assert ab_reg_mod._resolve_safe_artifact_read_path(str(safe_cfg)) == str(safe_cfg.resolve())
+        assert ab_reg_mod._resolve_safe_artifact_read_path(str(secret_env)) == ""
+        assert ab_reg_mod._resolve_safe_artifact_read_path(str(outside_file)) == ""
+
+        from gscore_sdk.wire.catalog import ToolSpec, EntitySpec
+        from gsuid_core.ai_core.register import _ENTITIES as _host_ents, _TOOL_REGISTRY as _host_tools
+
+        async def _noop_rpc_call(
+            frame: RpcFrame,
+            *,
+            timeout: float | None = 60.0,
+            bot: object | None = None,
+            allow_user_outbound: bool = True,
+        ) -> RpcFrame:
+            del frame, timeout, bot, allow_user_outbound
+            return SyncKnowledgeResp(ok=True)
+
+        monkeypatch.setattr(ai_gate, "is_ai_enabled", lambda: True)
+        try:
+            ab_reg_mod._mount_ai_state(
+                plugin_name="hot_toggle_plg",
+                tools=[ToolSpec(name="hot_keep_tool", plugin="hot_toggle_plg", description="keep")],
+                to_ai_triggers=[],
+                entities=[EntitySpec(id="ht_old", plugin="hot_toggle_plg", title="old", content="c")],
+                image_entities=[],
+                aliases=[],
+                agent_nodes=[],
+                skills=[],
+                rpc_call=_noop_rpc_call,
+                replace=True,
+            )
+            ab_reg_mod.pending_ai_catalog_store.replace_entities(
+                "hot_toggle_plg",
+                [EntitySpec(id="ht_new", plugin="hot_toggle_plg", title="new", content="c2")],
+                [],
+            )
+            replayed_cnt = ab_reg_mod.replay_pending_ai_catalogs(lambda _p: _noop_rpc_call)
+            assert replayed_cnt == 1
+            assert any("hot_keep_tool" in cat for cat in _host_tools.values())
+            ht_ids = [str(e["id"]) for e in _host_ents if "plugin" in e and e["plugin"] == "hot_toggle_plg"]
+            assert ht_ids == ["ht_new"]
+        finally:
+            ab_reg_mod.unmount_remote_ai_catalog("hot_toggle_plg")
+            monkeypatch.setattr(ai_gate, "is_ai_enabled", orig_ai_enabled)
+
+        fake_ch = _FakeFlushChannel()
+        rt = WorkerRuntimeState(
+            plugin_name="dirty_probe",
+            channel=fake_ch,
+            worker_secret="sec",
+            spool_dir=tmp_path / "dirty_spool",
+        )
+        rt.attach_loop(asyncio.get_running_loop())
+        rt.ready_sent = True
+        rt.entities_raw.append({"id": "e1", "plugin": "dirty_probe", "title": "t1", "content": "c1", "tags": []})
+        rt.mark_entity_partition_dirty()
+        await asyncio.wait_for(first_in_flight.wait(), timeout=2.0)
+        # 请求飞行期间并发 ai_entity：被 note_entity_mutation_during_partition_sync 吸收，不乱序 push delta
+        rt.entities_raw.clear()
+        rt.entities_raw.append({"id": "e2", "plugin": "dirty_probe", "title": "t2", "content": "c2", "tags": []})
+        rt.entities_raw.append({"id": "e3", "plugin": "dirty_probe", "title": "t3", "content": "c3", "tags": []})
+        assert rt.note_entity_mutation_during_partition_sync() is True
+        release_first.set()
+        if rt._entity_flush_task is not None:
+            await asyncio.wait_for(rt._entity_flush_task, timeout=2.0)
+        await rt.sync_entities(sync_vectors=False, only_if_dirty=True)
+        assert seen_ent_counts == [1, 2] and pushed_frames == []
+
+        # @on_ai_register 批量模式下先 ai_entity 再 unregister：禁止抢跑与回写旧 delta，末尾单次排空
+        from gscore_sdk.wire.catalog import EntitySpec
+        from gscore_sdk.wire.rpc_frames import CatalogDeltaUpdate
+
+        rt._delta_batch_mode = True
+        rt.entities_raw.clear()
+        rt.entities_raw.append({"id": "old_e", "plugin": "dirty_probe", "title": "old", "content": "c", "tags": []})
+        rt._emit_delta_if_ready(
+            CatalogDeltaUpdate(
+                plugin_name="dirty_probe",
+                entities=[EntitySpec(id="old_e", plugin="dirty_probe", title="old", content="c", tags=[])],
+            )
+        )
+        rt.entities_raw.clear()
+        rt.mark_entity_partition_dirty()
+        await asyncio.sleep(0)
+        assert seen_ent_counts == [1, 2]
+        requested_before_batch = len(requested_frames)
+        rt._delta_batch_mode = False
+        await rt.flush_batched_deltas()
+        new_reqs = requested_frames[requested_before_batch:]
+        assert not any(isinstance(f, CatalogDeltaUpdate) for f in new_reqs)
+        await rt.sync_entities(sync_vectors=False, only_if_dirty=True)
+        assert seen_ent_counts == [1, 2, 0]
+
+        # sync_entities(sync_vectors=True) 飞行期间并发 ai_entity 亦受 flushing 守卫并在首轮后补齐分区
+        first_in_flight.clear()
+        release_first.clear()
+        seen_vec_flags: list[bool] = []
+        orig_req = fake_ch.request
+
+        async def _vec_req(frame: RpcFrame, *, timeout: float | None = 60.0) -> RpcFrame:
+            if isinstance(frame, SyncKnowledgeReq):
+                seen_vec_flags.append(frame.sync_vectors)
+                if len(seen_vec_flags) == 1:
+                    first_in_flight.set()
+                    await release_first.wait()
+                return SyncKnowledgeResp(ok=True)
+            return await orig_req(frame, timeout=timeout)
+
+        monkeypatch.setattr(fake_ch, "request", _vec_req)
+        vec_task = asyncio.create_task(rt.sync_entities(sync_vectors=True))
+        await asyncio.wait_for(first_in_flight.wait(), timeout=2.0)
+        rt.entities_raw.append({"id": "e4", "plugin": "dirty_probe", "title": "t4", "content": "c4", "tags": []})
+        assert rt.note_entity_mutation_during_partition_sync() is True
+        release_first.set()
+        await asyncio.wait_for(vec_task, timeout=2.0)
+        await rt.sync_entities(sync_vectors=False, only_if_dirty=True)
+        assert seen_vec_flags == [True, False]
+
+        # 通道返回 RpcRemoteError 时，后台脏刷与 reload_skills 须静默记录告警而不泄漏未检索异常
+        async def _remote_err_req(frame: RpcFrame, *, timeout: float | None = 60.0) -> RpcFrame:
+            del frame, timeout
+            raise RpcRemoteError("RuntimeError", "simulated remote overload")
+
+        monkeypatch.setattr(fake_ch, "request", _remote_err_req)
+        rt._entity_partition_dirty = True
+        await rt.sync_entities(sync_vectors=False, only_if_dirty=True)
+        rt._pending_skills_reload = True
+        await rt.flush_pending_skills_reload()
+        monkeypatch.setattr(fake_ch, "request", orig_req)
+        rt._entity_partition_dirty = False
+
+        # reload_skills 撞限流时保留脏位并延迟尾随补刷，避免丢掉最后一次技能改动
+        from gsuid_core.runtime_bridge import worker_shim as ws_mod
+
+        rl_attempts: list[int] = []
+
+        async def _rl_then_ok(frame: RpcFrame, *, timeout: float | None = 60.0) -> RpcFrame:
+            del timeout
+            if isinstance(frame, HostAiServiceReq) and frame.service == "reload_skills":
+                rl_attempts.append(1)
+                if len(rl_attempts) == 1:
+                    return HostAiServiceResp(ok=False, error="reload_skills rate limit exceeded")
+                return HostAiServiceResp(ok=True)
+            return SyncKnowledgeResp(ok=True)
+
+        monkeypatch.setattr(fake_ch, "request", _rl_then_ok)
+        monkeypatch.setattr(ws_mod, "_SKILLS_RELOAD_RETRY_S", 0.02)
+        rt._pending_skills_reload = True
+        await rt.flush_pending_skills_reload()
+        await asyncio.sleep(0)
+        assert rt._pending_skills_reload is True and rt._skills_reload_retry_task is not None
+        await asyncio.wait_for(rt._skills_reload_retry_task, timeout=1.0)
+        await asyncio.sleep(0)
+        if rt._skills_reload_task is not None:
+            await asyncio.wait_for(rt._skills_reload_task, timeout=1.0)
+        assert rl_attempts == [1, 1] and rt._pending_skills_reload is False
+        monkeypatch.setattr(fake_ch, "request", orig_req)
+
+        # 通道断开时 _on_close 须立刻唤醒 wait_ai_core_ready()，避免阻塞到 300s 超时
+        from gscore_sdk.wire.rpc_frames import AiHostStateDTO
+        from gsuid_core.runtime_bridge.worker_host import WorkerProcessRunner
+
+        runner_probe = WorkerProcessRunner(
+            host="127.0.0.1", port=0, plugin_name="dirty_probe", worker_secret="sec", spool_dir=tmp_path
+        )
+        runner_probe._runtime = rt
+        rt.apply_ai_host_state(AiHostStateDTO(ai_enabled=True, ai_core_ready=False, ai_core_initializing=True))
+        changed_ev = rt.ai_state_changed
+        await runner_probe._on_close()
+        assert changed_ev.is_set() and rt.ai_host_state.ai_core_initializing is False
+
+        first_in_flight.clear()
+        release_first.clear()
+        rt.schedule_skills_reload()
+        await asyncio.wait_for(first_in_flight.wait(), timeout=2.0)
+        rt.schedule_skills_reload()
+        release_first.set()
+        if rt._skills_reload_task is not None:
+            await asyncio.wait_for(rt._skills_reload_task, timeout=2.0)
+        assert len(seen_skill_reloads) == 2
 
     asyncio.run(_scenario())
 
@@ -1503,6 +2101,8 @@ def test_isolated_worker_subprocess_e2e(tmp_path: Path, monkeypatch: pytest.Monk
             InvokeTriggerReq,
             CheckToolPermResp,
             InvokeTriggerDone,
+            EvalToolVisibleReq,
+            EvalToolVisibleResp,
         )
         from gsuid_core.webconsole.app_app import app as host_web_app
         from gsuid_core.webconsole.web_api import require_auth as host_require_auth
@@ -1618,6 +2218,11 @@ def test_isolated_worker_subprocess_e2e(tmp_path: Path, monkeypatch: pytest.Monk
                     "from gsuid_core.utils.resource_manager import RM\n"
                     "from gsuid_core.ai_core.register import ai_tools, ai_entity, on_ai_register\n"
                     "from gsuid_core.ai_core.tool_risk import check_pm, check_high_risk_operator\n"
+                    "from gsuid_core.ai_core.configs.ai_config import ai_config\n"
+                    "from gsuid_core.ai_core.startup import is_ai_core_ready\n"
+                    "from gsuid_core.ai_core.trigger_bridge import MockBot\n"
+                    "from gsuid_core.ai_core.control.lines import format_rm_resource_hint\n"
+                    "from gsuid_core.ai_core.planning.runtime import get_plan_context\n"
                     "from gsuid_core.webconsole.app_app import app\n"
                     "from gsuid_core.webconsole.web_api import require_auth\n"
                     "from gsuid_core.utils.plugins_config.gs_config import StringConfig\n"
@@ -1701,6 +2306,77 @@ def test_isolated_worker_subprocess_e2e(tmp_path: Path, monkeypatch: pytest.Monk
                     "        await ctx.deps.bot.send('should_be_blocked')\n"
                     "        return 'sent'\n"
                     "    return 'blocked_no_bot'\n"
+                    "async def _vis_plan(ctx):\n"
+                    "    pctx = get_plan_context()\n"
+                    "    ok_p = pctx is not None and pctx.agent_profile == 'probe_writer'\n"
+                    "    return ok_p and ctx.deps.ev.user_pm == 0\n"
+                    "@ai_tools(visible_when=_vis_plan, covers=['可见性探针'])\n"
+                    "async def iso_probe_vis() -> str:\n"
+                    "    '''验证自定义 visible_when 在独立进程求值。'''\n"
+                    "    return 'vis'\n"
+                    "@ai_tools(visible_when=lambda ctx: 1 / 0, covers=['可见性报错探针'])\n"
+                    "async def iso_probe_vis_err() -> str:\n"
+                    "    '''谓词报错时保持可见。'''\n"
+                    "    return 'vis_err'\n"
+                    "def _vis_vision(ctx):\n"
+                    "    from gsuid_core.ai_core.image_understand import get_current_model_capabilities\n"
+                    "    return get_current_model_capabilities(ctx.deps.parent_session_id).supports_image\n"
+                    "@ai_tools(visible_when=_vis_vision, covers=['识图可见探针'])\n"
+                    "async def iso_probe_vis_vision() -> str:\n"
+                    "    '''验证自定义 visible_when 中查询模型识图能力生效。'''\n"
+                    "    return 'vis_vision'\n"
+                    "@ai_tools(covers=['AI状态探针'])\n"
+                    "async def iso_probe_ai_state() -> str:\n"
+                    "    '''返回只读 AI 状态镜像与代理符号缺失清单。'''\n"
+                    "    import importlib\n"
+                    "    from gsuid_core.runtime_bridge.isolation_check import WORKER_AI_SYMBOLS\n"
+                    "    missing = []\n"
+                    "    for mod_name, names in WORKER_AI_SYMBOLS.items():\n"
+                    "        mod = importlib.import_module(mod_name)\n"
+                    "        for n in names or ():\n"
+                    "            if not hasattr(mod, n):\n"
+                    "                missing.append(f'{mod_name}.{n}')\n"
+                    "    from gsuid_core.ai_core.configs.ai_config import web_fetch_config\n"
+                    "    from gsuid_core.ai_core.resource import SKILLS_PATH\n"
+                    "    from gsuid_core.ai_core.skills.operations import _rebuild_skills\n"
+                    "    from gsuid_core.ai_core.register import unregister_entities_of_plugin\n"
+                    "    _rebuild_skills()\n"
+                    "    hint = format_rm_resource_hint('image', ['img_1'])\n"
+                    "    enabled = ai_config.get_config('enable').data\n"
+                    "    proxy = web_fetch_config.get_config('proxy').data\n"
+                    "    removed = unregister_entities_of_plugin(f'{__name__}_nonexistent')\n"
+                    "    has_img = 'img_1' in hint\n"
+                    "    parts = [enabled, is_ai_core_ready(), proxy, SKILLS_PATH.name, has_img, removed, missing]\n"
+                    "    return '|'.join(str(x) for x in parts)\n"
+                    "@ai_tools(covers=['产物与识图探针'])\n"
+                    "async def iso_probe_art_vision(ctx, res_ok: str, res_deny: str) -> str:\n"
+                    "    '''验证跨进程公开产物读写门面与模型识图能力查询。'''\n"
+                    "    from gsuid_core.ai_core.image_understand import (\n"
+                    "        ModelVisionCapabilities, get_current_model_capabilities\n"
+                    "    )\n"
+                    "    from gsuid_core.ai_core.planning.workspace import (\n"
+                    "        ArtifactSnapshot, put_artifact, read_artifact\n"
+                    "    )\n"
+                    "    caps = get_current_model_capabilities(parent_session_id=ctx.deps.parent_session_id)\n"
+                    "    caps_typed = isinstance(caps, ModelVisionCapabilities)\n"
+                    "    art_ok = await read_artifact(res_ok, ctx=ctx)\n"
+                    "    ok_is_snap = isinstance(art_ok, ArtifactSnapshot)\n"
+                    "    deny_raised = False\n"
+                    "    try:\n"
+                    "        await read_artifact(res_deny, ctx=ctx)\n"
+                    "    except PermissionError:\n"
+                    "        deny_raised = True\n"
+                    "    written = await put_artifact(payload='hello_out', summary='s', set_as_output=True)\n"
+                    "    ok_inline = art_ok.payload_inline if art_ok else ''\n"
+                    "    wrote_id = written.id if written else ''\n"
+                    "    vals = [\n"
+                    "        caps.provider, caps.supports_image, caps_typed,\n"
+                    "        ok_is_snap, ok_inline, deny_raised, wrote_id,\n"
+                    "    ]\n"
+                    "    return '|'.join(str(x) for x in vals)\n"
+                    "@sv_probe.on_command('e2emock')\n"
+                    "async def _cmd_mock(bot, ev):\n"
+                    "    await bot.send(f'is_mock={isinstance(bot, MockBot)}|{type(bot).__name__}')\n"
                     "@on_ai_register\n"
                     "async def _probe_ai_reg():\n"
                     "    ai_entity({\n"
@@ -1822,6 +2498,78 @@ def test_isolated_worker_subprocess_e2e(tmp_path: Path, monkeypatch: pytest.Monk
             )
             assert isinstance(pm_allow, CheckToolPermResp) and pm_allow.passed is True
 
+            # 自定义 visible_when 回调 Worker：读得到计划上下文的 agent_profile，谓词报错按可见
+            vis_ctx_on = ToolContextDTO(
+                ev=event_to_wire(admin_ev), plan_task_id="t_vis", plan_agent_profile="probe_writer"
+            )
+            vis_ctx_off = ToolContextDTO(ev=event_to_wire(admin_ev), plan_task_id="t_vis", plan_agent_profile="other")
+            vis_on = await sup._request_worker(
+                probe_name, EvalToolVisibleReq(tool_name="iso_probe_vis", tool_ctx=vis_ctx_on)
+            )
+            vis_off = await sup._request_worker(
+                probe_name, EvalToolVisibleReq(tool_name="iso_probe_vis", tool_ctx=vis_ctx_off)
+            )
+            vis_err = await sup._request_worker(
+                probe_name, EvalToolVisibleReq(tool_name="iso_probe_vis_err", tool_ctx=ToolContextDTO())
+            )
+            assert isinstance(vis_on, EvalToolVisibleResp) and vis_on.visible is True
+            assert isinstance(vis_off, EvalToolVisibleResp) and vis_off.visible is False
+            assert isinstance(vis_err, EvalToolVisibleResp) and vis_err.visible is True
+
+            # 只读 AI 配置 / 就绪状态镜像实时推送，且 WORKER_AI_SYMBOLS 白名单里的符号 Worker 都真实提供
+            from gsuid_core.runtime_bridge import supervisor as sup_mod
+            from gscore_sdk.wire.rpc_frames import AiHostStateDTO
+
+            orig_snap = sup_mod.snapshot_ai_host_state
+            monkeypatch.setattr(
+                sup_mod,
+                "snapshot_ai_host_state",
+                lambda: AiHostStateDTO(
+                    ai_enabled=True,
+                    ai_core_ready=True,
+                    ai_core_initializing=False,
+                    web_fetch_proxy="http://127.0.0.1:7890",
+                ),
+            )
+            try:
+                await sup.broadcast_ai_host_state()
+                expected_state = "True|True|http://127.0.0.1:7890|skills|True|0|[]"
+                got_state = ""
+                for _ in range(40):
+                    state_resp = await sup._request_worker(
+                        probe_name,
+                        InvokeToolReq(
+                            invoke_id="inv_state",
+                            tool_name="iso_probe_ai_state",
+                            kwargs_json="{}",
+                            tool_ctx=ToolContextDTO(),
+                        ),
+                    )
+                    assert isinstance(state_resp, InvokeToolDone)
+                    assert state_resp.ok is True, state_resp.error
+                    got_state = state_resp.result_text
+                    if got_state == expected_state:
+                        break
+                    await asyncio.sleep(0.05)
+                assert got_state == expected_state, got_state
+            finally:
+                monkeypatch.setattr(sup_mod, "snapshot_ai_host_state", orig_snap)
+
+            assert rec.catalog is not None
+            mock_tid = next(tr.trigger_id for sv in rec.catalog.svs for tr in sv.triggers if tr.keyword == "e2emock")
+            mock_resp = await sup._request_worker(
+                probe_name,
+                InvokeTriggerReq(
+                    invoke_id="inv_e2e_mock",
+                    sv_name=f"{probe_name}_sv",
+                    trigger_id=mock_tid,
+                    event=event_to_wire(admin_ev),
+                    mode="ai_mock",
+                ),
+            )
+            assert isinstance(mock_resp, InvokeTriggerDone) and mock_resp.ok is True
+            assert any("is_mock=True|MockBot" in s for s in (*mock_resp.ai_texts, *mock_resp.bot_messages))
+
             # AI 开启态全链路：验证 start_worker 自动挂载远程工具、@on_ai_register 同步实体与出站隔离
             from pydantic_ai import RunContext as AiRunCtx
             from pydantic_ai.usage import RunUsage as AiRunUsage
@@ -1841,6 +2589,104 @@ def test_isolated_worker_subprocess_e2e(tmp_path: Path, monkeypatch: pytest.Monk
             assert isinstance(img_mounted_res, str) and "生成内容成功" in img_mounted_res
             blocked_out = await mounted_tools["iso_probe_outbound"].tool.function(rctx_no_out)
             assert blocked_out == "blocked_no_bot"
+
+            from gsuid_core.ai_core.planning.runtime import PlanRunContext, bind_plan_context, reset_plan_context
+
+            vis_tool = mounted_tools["iso_probe_vis"].tool
+            assert vis_tool.prepare is not None
+            plan_tok = bind_plan_context(PlanRunContext(task_id="t_vis", agent_profile="probe_writer"))
+            try:
+                assert await vis_tool.prepare_tool_def(rctx_no_out) is not None
+            finally:
+                reset_plan_context(plan_tok)
+            assert await vis_tool.prepare_tool_def(rctx_no_out) is None
+
+            # 跨进程公开产物读写门面（read_artifact + put_artifact(set_as_output=True)）与识图能力透传
+            from gsuid_core.ai_core.planning import (
+                kanban as kanban_mod,
+                models as plan_models_mod,
+                workspace as plan_ws_mod,
+                kanban_tools as kanban_tools_mod,
+            )
+            from gsuid_core.ai_core.buildin_tools import image_reader as img_reader_mod
+
+            fake_ok_art = plan_models_mod.AIAgentArtifact(
+                id="res_ok_1",
+                root_task_id="t_vis",
+                task_id="t_vis",
+                payload_inline="secret_ok",
+                payload_path="",
+            )
+            fake_deny_art = plan_models_mod.AIAgentArtifact(
+                id="res_deny_1",
+                root_task_id="t_other",
+                task_id="t_other",
+                from_profile="other_profile",
+                summary="private_secret_summary",
+                payload_inline="must_not_leak",
+                payload_path="",
+            )
+            recorded_put_outputs: list[tuple[str, bool]] = []
+
+            async def _fake_art_get(res_id: str) -> object:
+                if res_id == "res_ok_1":
+                    return fake_ok_art
+                if res_id == "res_deny_1":
+                    return fake_deny_art
+                return None
+
+            async def _fake_art_allow(*, art: object, plan_ctx: object, ctx: object) -> bool:
+                del plan_ctx, ctx
+                return art is fake_ok_art
+
+            async def _fake_put_art(
+                payload: str = "",
+                summary: str = "",
+                mime: str = "",
+                *,
+                artifact_kind: str = "output",
+                plan_ctx: object = None,
+                file_path: object = None,
+                set_as_output: bool = False,
+            ) -> object:
+                del payload, summary, mime, artifact_kind, file_path
+                tid = plan_ctx.task_id if isinstance(plan_ctx, PlanRunContext) else ""
+                recorded_put_outputs.append((tid, set_as_output))
+                return plan_models_mod.AIAgentArtifact(
+                    id="res_written_1",
+                    root_task_id=tid or "t_vis",
+                    task_id=tid or "t_vis",
+                    payload_path="",
+                    size_bytes=9,
+                )
+
+            async def _fake_task_get(task_id: str) -> object:
+                return (
+                    plan_models_mod.AIAgentTask(id=task_id, goal="g", status="running") if task_id == "t_vis" else None
+                )
+
+            monkeypatch.setattr(img_reader_mod, "_current_provider", lambda _sid: "gemini")
+            monkeypatch.setattr(img_reader_mod, "_current_model_supports_image", lambda _sid: True)
+            monkeypatch.setattr(plan_models_mod.AIAgentArtifact, "get_by_id", _fake_art_get)
+            monkeypatch.setattr(kanban_tools_mod, "_artifact_access_allowed", _fake_art_allow)
+            monkeypatch.setattr(plan_ws_mod, "put_artifact", _fake_put_art)
+            monkeypatch.setattr(plan_models_mod.AIAgentTask, "get_by_id", _fake_task_get)
+            assert await kanban_mod.get_task_status("t_vis") == "running"
+            assert await kanban_mod.get_task_status("missing") is None
+            vis_vision_tool = mounted_tools["iso_probe_vis_vision"].tool
+            assert await vis_vision_tool.prepare_tool_def(rctx_no_out) is not None
+            monkeypatch.setattr(img_reader_mod, "_current_model_supports_image", lambda _sid: False)
+            assert await vis_vision_tool.prepare_tool_def(rctx_no_out) is None
+            monkeypatch.setattr(img_reader_mod, "_current_model_supports_image", lambda _sid: True)
+            plan_tok2 = bind_plan_context(PlanRunContext(task_id="t_vis", root_task_id="t_vis"))
+            try:
+                art_vis_res = await mounted_tools["iso_probe_art_vision"].tool.function(
+                    rctx_no_out, res_ok="res_ok_1", res_deny="res_deny_1"
+                )
+            finally:
+                reset_plan_context(plan_tok2)
+            assert art_vis_res == "gemini|True|True|True|secret_ok|True|res_written_1", art_vis_res
+            assert recorded_put_outputs == [("t_vis", True)]
 
             # 验证 LogBatchPush 在宿主按真实 ERROR 级别落盘并绑定 trace_id
             forwarded_errors: list[tuple[str, str]] = []

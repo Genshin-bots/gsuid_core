@@ -50,25 +50,52 @@ _BUILTIN_CORE_SKILL_NAMES: tuple[str, ...] = (
 )
 
 
-def _rebuild_source_map() -> None:
-    """根据当前 skills 与已注册插件目录，刷新 skill 名 -> 来源插件名 映射。
-
-    仅当 skill 的 uri 落在某个插件目录下（且不在 data 目录 SKILLS_PATH 下）才记入；
-    data 目录来源不入表。同名冲突时（data 放末位优先），胜出者 uri 在 data 下 → 不入表，
-    即被视为可编辑的 data skill（用户自定义覆盖插件默认）。
-    """
-    skill_source_plugin.clear()
+def _build_source_map(
+    loaded: dict[str, Skill],
+    dir_entries: list[tuple[Path, str]],
+) -> dict[str, str]:
+    """按给定技能表与目录清单构造 skill 名 -> 来源插件名 映射（纯局部计算，不改全局状态）。"""
+    out: dict[str, str] = {}
     data_root = SKILLS_PATH.resolve()
-    for name, skill in skills.items():
+    resolved_dirs = [(dir_path.resolve(), plugin) for dir_path, plugin in dir_entries]
+    for name, skill in loaded.items():
         if not skill.uri:
             continue
         skill_path = Path(skill.uri).resolve()
         if skill_path.is_relative_to(data_root):
             continue
-        for dir_path, plugin in plugin_skill_dirs:
-            if skill_path.is_relative_to(dir_path.resolve()):
-                skill_source_plugin[name] = plugin
+        for dir_root, plugin in resolved_dirs:
+            if skill_path.is_relative_to(dir_root):
+                out[name] = plugin
                 break
+    return out
+
+
+def _rebuild_source_map() -> None:
+    """根据当前 skills 与已注册插件目录，刷新 skill 名 -> 来源插件名 映射。"""
+    new_map = _build_source_map(skills, list(plugin_skill_dirs))
+    skill_source_plugin.clear()
+    skill_source_plugin.update(new_map)
+
+
+def _collect_skills_snapshot(
+    dir_entries: Optional[list[tuple[Path, str]]] = None,
+) -> Tuple[dict[str, Skill], dict[str, str]]:
+    """在工作线程执行磁盘扫描与来源解析，返回新快照供主事件循环原子切换。"""
+    entries = list(plugin_skill_dirs) if dir_entries is None else list(dir_entries)
+    directories: list[Path] = [dir_path for dir_path, _ in entries]
+    directories.append(SKILLS_PATH)
+    loaded = load_skills_from_directories(directories)
+    source_map = _build_source_map(loaded, entries)
+    return loaded, source_map
+
+
+def _apply_skills_snapshot(loaded: dict[str, Skill], source_map: dict[str, str]) -> None:
+    """在主事件循环同步替换全局字典内容，消除后台线程 clear() 期间的空窗与迭代竞态。"""
+    skills.clear()
+    skills.update(loaded)
+    skill_source_plugin.clear()
+    skill_source_plugin.update(source_map)
 
 
 def _rebuild_skills() -> None:
@@ -77,13 +104,8 @@ def _rebuild_skills() -> None:
     目录顺序把 data 目录放在末位：自研 loader 按顺序后写覆盖，故同名时用户放在
     data/ai_core/skills 的 skill 会覆盖插件默认。重建后刷新来源映射。
     """
-    directories: list[Path] = [dir_path for dir_path, _ in plugin_skill_dirs]
-    directories.append(SKILLS_PATH)
-    # 就地 clear+update 维持与 webconsole 等调用方导入的同一 dict 引用。
-    loaded = load_skills_from_directories(directories)
-    skills.clear()
-    skills.update(loaded)
-    _rebuild_source_map()
+    loaded, source_map = _collect_skills_snapshot()
+    _apply_skills_snapshot(loaded, source_map)
 
 
 class SkillToggleResult(TypedDict):

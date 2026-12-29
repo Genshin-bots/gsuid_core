@@ -6,11 +6,14 @@ import json
 import time
 import uuid
 import asyncio
+import datetime
 import threading
 import contextvars
 from typing import TYPE_CHECKING, Dict, List, Tuple, Union, Literal, Optional
 from pathlib import Path
+from contextlib import contextmanager
 from dataclasses import field as dc_field, dataclass as dc_dataclass
+from collections.abc import Iterator
 
 import msgspec
 
@@ -53,6 +56,9 @@ _MAX_FILE_BYTES = 10 * 1024 * 1024
 
 _CURRENT_INVOKE_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_worker_invoke_id", default="")
 _CURRENT_TRACE_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_worker_trace_id", default="")
+_CURRENT_MODEL_CAPS: contextvars.ContextVar[Tuple[str, bool]] = contextvars.ContextVar(
+    "_worker_model_caps", default=("openai", False)
+)
 _ACTIVE_WORKER_RUNTIME: Optional["WorkerRuntimeState"] = None
 
 
@@ -71,6 +77,7 @@ class WorkerPlanContext:
     allowed_write_roots: List[Path] = dc_field(default_factory=list)
     owner_user_id: str = ""
     scope_key: str = ""
+    agent_profile: str = ""
 
 
 _CURRENT_WORKER_PLAN: contextvars.ContextVar[Optional[WorkerPlanContext]] = contextvars.ContextVar(
@@ -130,6 +137,33 @@ class WorkerArtifactRef:
         raise KeyError(key)
 
 
+@dc_dataclass(frozen=True)
+class WorkerArtifact:
+    """只读任务产物快照（与宿主 ArtifactSnapshot 字段对齐，供 read_artifact 跨进程返回）。"""
+
+    id: str
+    root_task_id: str = ""
+    task_id: str = ""
+    parent_task_id: Optional[str] = None
+    from_profile: str = ""
+    artifact_kind: str = "output"
+    mime: str = "application/json"
+    summary: str = ""
+    payload_inline: Optional[str] = None
+    payload_path: str = ""
+    size_bytes: int = 0
+    created_at: Optional[datetime.datetime] = None
+    expires_at: Optional[datetime.datetime] = None
+
+
+@dc_dataclass(frozen=True)
+class WorkerModelVisionCapabilities:
+    """当前会话路由模型的多模态识图能力快照（与宿主 ModelVisionCapabilities 对齐）。"""
+
+    provider: str = "openai"
+    supports_image: bool = False
+
+
 def set_worker_invoke_ctx(invoke_id: str, trace_id: str = "") -> Tuple[contextvars.Token[str], contextvars.Token[str]]:
     return _CURRENT_INVOKE_ID.set(invoke_id), _CURRENT_TRACE_ID.set(trace_id)
 
@@ -139,8 +173,16 @@ def reset_worker_invoke_ctx(tokens: Tuple[contextvars.Token[str], contextvars.To
     _CURRENT_TRACE_ID.reset(tokens[1])
 
 
+def get_current_invoke_id() -> str:
+    return _CURRENT_INVOKE_ID.get()
+
+
 def get_current_trace_id() -> str:
     return _CURRENT_TRACE_ID.get()
+
+
+def get_worker_model_caps() -> Tuple[str, bool]:
+    return _CURRENT_MODEL_CAPS.get()
 
 
 def bind_worker_plan_ctx(ctx: Optional[WorkerPlanContext]) -> contextvars.Token[Optional[WorkerPlanContext]]:
@@ -153,6 +195,32 @@ def reset_worker_plan_ctx(token: contextvars.Token[Optional[WorkerPlanContext]])
 
 def get_worker_plan_ctx() -> Optional[WorkerPlanContext]:
     return _CURRENT_WORKER_PLAN.get()
+
+
+@contextmanager
+def worker_tool_call_scope(dto: ToolContextDTO) -> Iterator[None]:
+    """工具执行、权限校验与可见性判定共用：统一绑定并复位计划上下文与模型识图能力。"""
+    plan_tok: Optional[contextvars.Token[Optional[WorkerPlanContext]]] = None
+    if dto.plan_task_id:
+        ws_p = Path(dto.plan_workspace) if dto.plan_workspace else None
+        plan_tok = _CURRENT_WORKER_PLAN.set(
+            WorkerPlanContext(
+                task_id=dto.plan_task_id,
+                root_task_id=dto.plan_root_task_id or dto.plan_task_id,
+                artifact_workspace=ws_p,
+                allowed_write_roots=[ws_p] if ws_p is not None else [],
+                owner_user_id=dto.plan_owner_user_id or "",
+                scope_key=dto.plan_scope_key or "",
+                agent_profile=dto.plan_agent_profile or "",
+            )
+        )
+    caps_tok = _CURRENT_MODEL_CAPS.set((dto.model_provider or "openai", bool(dto.model_supports_image)))
+    try:
+        yield
+    finally:
+        _CURRENT_MODEL_CAPS.reset(caps_tok)
+        if plan_tok is not None:
+            _CURRENT_WORKER_PLAN.reset(plan_tok)
 
 
 class WorkerRmProxy:
@@ -887,6 +955,10 @@ class WorkerBotProxy:
         )
 
 
+class MockBot(WorkerBotProxy):
+    """AI 调用触发器时传给插件的 Bot；类名与宿主 trigger_bridge.MockBot 对齐供 isinstance / 名称判定。"""
+
+
 class _WorkerLowLevelBotProxy:
     """代理 gss.active_bot[ws_bot_id] 的 target_send。"""
 
@@ -976,9 +1048,12 @@ def build_worker_run_context(
 
 __all__ = [
     "ActiveBotProxyMap",
+    "MockBot",
+    "WorkerArtifact",
     "WorkerArtifactRef",
     "WorkerBotProxy",
     "WorkerGsLoggerProxy",
+    "WorkerModelVisionCapabilities",
     "WorkerPlanContext",
     "WorkerRmProxy",
     "WorkerRunContext",
@@ -988,11 +1063,14 @@ __all__ = [
     "bind_worker_plan_ctx",
     "build_worker_run_context",
     "current_ai_mock_ctx",
+    "get_current_invoke_id",
     "get_current_trace_id",
+    "get_worker_model_caps",
     "get_worker_plan_ctx",
     "reset_ai_mock_ctx",
     "reset_worker_invoke_ctx",
     "reset_worker_plan_ctx",
     "set_active_worker_runtime",
     "set_worker_invoke_ctx",
+    "worker_tool_call_scope",
 ]

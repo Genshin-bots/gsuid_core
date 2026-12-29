@@ -17,9 +17,10 @@ import re
 import shutil
 import asyncio
 import tempfile
-from typing import List, Tuple, Optional
+from typing import TYPE_CHECKING, List, Tuple, Optional
 from pathlib import Path
 from datetime import datetime, timedelta
+from dataclasses import dataclass
 from collections.abc import Mapping, Iterator, Sequence
 
 from gsuid_core.i18n import t
@@ -28,6 +29,11 @@ from gsuid_core.data_store import AI_CORE_PATH, core_path, get_res_path, gs_data
 
 from .models import AIAgentTask, AIAgentTaskLog, AIAgentArtifact
 from .runtime import PlanRunContext, get_plan_context
+
+if TYPE_CHECKING:
+    from pydantic_ai import RunContext
+
+    from gsuid_core.ai_core.models import ToolContext
 
 # 禁止作为产物登记的敏感文件后缀
 _BLOCKED_ARTIFACT_EXTS = {
@@ -534,6 +540,74 @@ _EXT_TO_MIME = {
 }
 
 
+@dataclass(frozen=True)
+class ArtifactSnapshot:
+    """任务产物只读快照（供插件在主进程与独立子进程统一安全读取，不暴露底层 ORM 表）。"""
+
+    id: str
+    root_task_id: str = ""
+    task_id: str = ""
+    parent_task_id: Optional[str] = None
+    from_profile: str = ""
+    artifact_kind: str = "output"
+    mime: str = "application/json"
+    summary: str = ""
+    payload_inline: Optional[str] = None
+    payload_path: str = ""
+    size_bytes: int = 0
+    created_at: Optional[datetime] = None
+    expires_at: Optional[datetime] = None
+
+
+async def read_artifact(
+    res_id: str,
+    *,
+    ctx: Optional["RunContext[ToolContext]"] = None,
+    plan_ctx: Optional[PlanRunContext] = None,
+) -> Optional[ArtifactSnapshot]:
+    """按 res_ 句柄读取任务产物；传入 ctx 时强制执行跨任务树/跨用户鉴权，越权抛 PermissionError。"""
+    rid = res_id.strip()
+    if not rid:
+        return None
+    art = await AIAgentArtifact.get_by_id(rid)
+    if art is None:
+        return None
+    if ctx is not None:
+        from .kanban_tools import _artifact_access_allowed
+
+        eff_plan = plan_ctx if plan_ctx is not None else get_plan_context()
+        if not await _artifact_access_allowed(art=art, plan_ctx=eff_plan, ctx=ctx):
+            raise PermissionError(f"无权读取跨任务树产物: {rid}")
+    return ArtifactSnapshot(
+        id=art.id,
+        root_task_id=art.root_task_id,
+        task_id=art.task_id,
+        parent_task_id=art.parent_task_id,
+        from_profile=art.from_profile,
+        artifact_kind=art.artifact_kind,
+        mime=art.mime,
+        summary=art.summary,
+        payload_inline=art.payload_inline,
+        payload_path=art.payload_path,
+        size_bytes=art.size_bytes,
+        created_at=art.created_at,
+        expires_at=art.expires_at,
+    )
+
+
+async def _bind_task_output_if_requested(
+    art: AIAgentArtifact,
+    plan_ctx: PlanRunContext,
+    set_as_output: bool,
+) -> None:
+    if not set_as_output:
+        return
+    tid = plan_ctx.task_id
+    if not tid or tid == "adhoc" or tid.startswith("adhoc_"):
+        return
+    await AIAgentTask.update_data_by_data(select_data={"id": tid}, update_data={"output_artifact_id": art.id})
+
+
 async def put_artifact(
     payload: str = "",
     summary: str = "",
@@ -542,6 +616,7 @@ async def put_artifact(
     artifact_kind: str = "output",
     plan_ctx: Optional[PlanRunContext] = None,
     file_path: Optional[Path] = None,
+    set_as_output: bool = False,
 ) -> Optional[AIAgentArtifact]:
     """在当前任务上下文里登记一个 artifact。
 
@@ -636,6 +711,7 @@ async def put_artifact(
 
         schedule_artifact_upsert([snapshot_from_artifact(art)])
         await _remember_and_index_artifact(art, plan_ctx, payload="")
+        await _bind_task_output_if_requested(art, plan_ctx, set_as_output)
         return art
 
     # ── 模式 2 / 3：inline 文本 / 大文本落盘 ──
@@ -670,6 +746,7 @@ async def put_artifact(
 
     schedule_artifact_upsert([snapshot_from_artifact(art, body_text_hint=payload)])
     await _remember_and_index_artifact(art, plan_ctx, payload=payload)
+    await _bind_task_output_if_requested(art, plan_ctx, set_as_output)
     return art
 
 

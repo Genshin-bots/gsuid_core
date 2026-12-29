@@ -47,9 +47,11 @@ from gscore_sdk.wire.rpc_frames import (
     HeartbeatPing,
     HeartbeatPong,
     TargetSendReq,
+    AiHostStateDTO,
     CoreRestartReq,
     TargetSendResp,
     WorkerReadyAck,
+    AiHostStatePush,
     ConfigPatchPush,
     CoreRestartResp,
     RmBatchFlushReq,
@@ -138,6 +140,54 @@ _HEALTH_PROBE_INTERVAL_S = 10.0
 _SPOOL_SWEEP_EVERY_TICKS = 60
 _PIPE_CHUNK_BYTES = 8192
 _MAX_PIPE_LINE_CHARS = 4096
+
+
+_ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+
+
+def _sanitize_worker_proxy(raw_proxy: object) -> str:
+    """只向 Worker 透传合法且不含账密/查询参数的代理地址，严禁外泄凭据。"""
+    if not isinstance(raw_proxy, str):
+        return ""
+    cleaned = raw_proxy.strip()
+    if not cleaned or "@" in cleaned:
+        return ""
+    from urllib.parse import urlsplit
+
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in _ALLOWED_PROXY_SCHEMES or not parsed.netloc:
+        return ""
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        return ""
+    return cleaned
+
+
+def snapshot_ai_host_state() -> AiHostStateDTO:
+    """下发给 Worker 的只读 AI 状态；AI 未开且未加载模块时不反向导入（守 §1.15）。"""
+    enabled = is_ai_enabled()
+    ready = False
+    initializing = False
+    if is_module_loaded("gsuid_core.ai_core.startup"):
+        from gsuid_core.ai_core.startup import is_ai_core_ready, is_ai_core_initializing
+
+        ready = is_ai_core_ready()
+        initializing = is_ai_core_initializing()
+    raw_proxy: object = ""
+    if enabled or is_module_loaded("gsuid_core.ai_core.configs.ai_config"):
+        from gsuid_core.ai_core.configs.ai_config import web_fetch_config
+
+        raw_proxy = web_fetch_config.get_config("proxy").data
+    return AiHostStateDTO(
+        ai_enabled=enabled,
+        ai_core_ready=ready,
+        ai_core_initializing=initializing,
+        web_fetch_proxy=_sanitize_worker_proxy(raw_proxy),
+    )
+
+
 _MAX_SERVICE_CALL_DEPTH = 4
 _SERVICE_CALL_DEPTH_VAR: contextvars.ContextVar[int] = contextvars.ContextVar("gscore_service_call_depth", default=0)
 
@@ -570,12 +620,14 @@ class PluginSupervisor:
                 rec.started_at = time.time()
                 await self._mount_worker_catalog(rec, catalog)
                 mounted = True
+                await self._push_ai_state_if_changed(rec)
                 if run_start_hooks:
                     await self.run_worker_phase(plugin_name, "before")
                     await self.run_worker_phase(plugin_name, "start")
                     if is_ai_enabled():
                         await self.run_worker_phase(plugin_name, "ai_register")
                 rec.state = "running"
+                await self._push_ai_state_if_changed(rec)
                 if rec.pid is not None:
                     mem = await asyncio.to_thread(sample_proc_memory, rec.pid)
                     if mem is not None:
@@ -1304,14 +1356,17 @@ class PluginSupervisor:
 
         from gsuid_core.gss import gss
 
+        ai_state = snapshot_ai_host_state()
+        rec.last_ai_state = ai_state
         welcome = HostWelcome(
             accepted=True,
             protocol_version=PROTOCOL_VERSION,
             negotiated_capabilities=negotiated,
             core_db_type=self._db_rpc.db_type,
-            ai_enabled=is_ai_enabled(),
+            ai_enabled=ai_state.ai_enabled,
             active_ws_bot_ids=list(gss.active_bot.keys()),
             worker_concurrency=rec.concurrency,
+            ai_state=ai_state,
         )
         try:
             await channel.write_raw_envelope(RpcEnvelope(req_id=hello_env.req_id, kind="resp", frame=welcome))
@@ -1339,6 +1394,7 @@ class PluginSupervisor:
 
         channel.set_handlers(on_request=_on_req, on_push=_on_push, on_close=_on_close)
         channel.start()
+        await self._push_ai_state_if_changed(rec)
         return True
 
     async def _dispatch_worker_request(
@@ -1893,6 +1949,54 @@ class PluginSupervisor:
             )
         )
 
+    async def _push_ai_state_if_changed(self, rec: _WorkerRecord) -> None:
+        # 仅向支持 ai_host_state_v1（>=1.1）的 Worker 推送，防旧版 (1, 0) Worker 解码断链
+        if rec.protocol_version < (1, 1) or "ai_host_state_v1" not in rec.capabilities:
+            return
+        async with rec.ai_state_lock:
+            state = snapshot_ai_host_state()
+            if rec.channel is None or rec.channel.closed or rec.last_ai_state == state:
+                return
+            try:
+                await rec.channel.push(AiHostStatePush(state=state))
+            except (RpcChannelClosedError, asyncio.TimeoutError, OSError):
+                rec.last_ai_state = None
+                return
+            rec.last_ai_state = state
+
+    def _connected_ai_state_workers(self) -> List[_WorkerRecord]:
+        """包含 starting/restarting 阶段已握手连接，防 @on_core_start 等 wait_ai_core_ready() 错失推送。"""
+        return [
+            rec
+            for rec in list(self._workers.values())
+            if rec.state in ("starting", "restarting", "running") and rec.channel is not None and not rec.channel.closed
+        ]
+
+    async def broadcast_ai_host_state(self) -> None:
+        """AI 开关、就绪状态或代理配置变化后立即同步到所有已连接的 Worker。"""
+        await asyncio.gather(*(self._push_ai_state_if_changed(rec) for rec in self._connected_ai_state_workers()))
+
+    def schedule_ai_host_state_broadcast(self) -> None:
+        """同步配置写入钩子入口：有已连接 Worker 时在宿主事件循环排程立即广播。"""
+        if not self._connected_ai_state_workers():
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        target_loop = self._server.get_loop() if self._server is not None else running_loop
+        if target_loop is None or target_loop.is_closed():
+            return
+
+        def _spawn() -> None:
+            if not self._shutting_down:
+                self._track_bg_task(self.broadcast_ai_host_state(), name="worker-ai-state-broadcast")
+
+        if running_loop is target_loop:
+            _spawn()
+        else:
+            target_loop.call_soon_threadsafe(_spawn)
+
     def replay_pending_ai_if_enabled(self) -> int:
         from gsuid_core.runtime_bridge.ai_bridge import RemoteRpcCaller, replay_pending_ai_catalogs
 
@@ -1949,13 +2053,20 @@ class PluginSupervisor:
         if rec is None:
             raise RpcChannelClosedError(f"Worker {plugin_name} is not connected")
         if rec.state in ("starting", "restarting"):
+            wait_s = min(_RESTART_QUEUE_TIMEOUT_S, timeout) if timeout is not None else _RESTART_QUEUE_TIMEOUT_S
             try:
-                await asyncio.wait_for(rec.ready_event.wait(), timeout=_RESTART_QUEUE_TIMEOUT_S)
+                await asyncio.wait_for(rec.ready_event.wait(), timeout=wait_s)
             except asyncio.TimeoutError as exc:
                 raise RpcChannelClosedError(f"Worker {plugin_name} restart wait timed out") from exc
         if rec.channel is None or rec.channel.closed or rec.state == "draining":
             raise RpcChannelClosedError(f"Worker {plugin_name} is not connected")
-        from gscore_sdk.wire.rpc_frames import InvokeToolReq
+        from gscore_sdk.wire.rpc_frames import InvokeToolReq, EvalToolVisibleReq, EvalToolVisibleResp
+
+        # 不向不支持 eval_visible_v1（<1.1）的旧版 Worker 发新帧，避免解码报错断链
+        if isinstance(frame, EvalToolVisibleReq) and (
+            rec.protocol_version < (1, 1) or "eval_visible_v1" not in rec.capabilities
+        ):
+            return EvalToolVisibleResp(visible=True)
 
         invoke_id = ""
         if isinstance(frame, (InvokeToolReq, InvokeTriggerReq)):
@@ -2056,6 +2167,7 @@ class PluginSupervisor:
                 rec.rss_mb, rec.uss_mb = proc_info
             pong = await rec.channel.request(HeartbeatPing(ts=now), timeout=5.0)
             rec.missed_heartbeats = 0
+            await self._push_ai_state_if_changed(rec)
             if rec.rapid_crash_count > 0 and rec.started_at > 0 and (now - rec.started_at) >= _STABILITY_WINDOW_S:
                 rec.rapid_crash_count = 0
             if isinstance(pong, HeartbeatPong) and rec.max_memory_mb > 0:

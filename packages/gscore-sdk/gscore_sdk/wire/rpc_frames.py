@@ -18,8 +18,8 @@ from .catalog import (
     ImageEntitySpec,
 )
 
-# 协议主次版本号：(major, minor)。major 不同拒绝握手；minor 仅追加带默认值字段。
-PROTOCOL_VERSION: Tuple[int, int] = (1, 0)
+# 协议版本：(major, minor)。major 不同拒绝握手；minor 新增帧须经 capabilities 协商门控。
+PROTOCOL_VERSION: Tuple[int, int] = (1, 1)
 ALL_CAPABILITIES: Tuple[str, ...] = (
     "ipc_spool_v1",
     "db_rpc_v1",
@@ -29,6 +29,8 @@ ALL_CAPABILITIES: Tuple[str, ...] = (
     "web_proxy_v1",
     "meta_service_v1",
     "rm_async_v1",
+    "ai_host_state_v1",
+    "eval_visible_v1",
 )
 IPC_MAX_FRAME_BYTES: int = 16 * 1024 * 1024
 
@@ -110,6 +112,18 @@ class ToolContextDTO(Struct):
     plan_owner_user_id: Optional[str] = None
     plan_scope_key: Optional[str] = None
     has_bot: bool = True
+    plan_agent_profile: Optional[str] = None
+    model_provider: str = ""
+    model_supports_image: bool = False
+
+
+class AiHostStateDTO(Struct, frozen=True):
+    """宿主下发给 Worker 的只读 AI 状态快照（仅白名单字段；含账密的代理地址自动留空，严禁外泄凭据）。"""
+
+    ai_enabled: bool = False
+    ai_core_ready: bool = False
+    ai_core_initializing: bool = False
+    web_fetch_proxy: str = ""
 
 
 class ToolReturnDTO(Struct, frozen=True):
@@ -129,7 +143,7 @@ class WorkerHello(Struct, tag="worker_hello"):
     auth_hmac: str
     protocol_version: Tuple[int, int] = PROTOCOL_VERSION
     capabilities: List[str] = msgspec.field(default_factory=lambda: list(ALL_CAPABILITIES))
-    sdk_version: str = "0.1.2"
+    sdk_version: str = "0.1.4"
 
 
 class HostWelcome(Struct, tag="host_welcome"):
@@ -141,6 +155,7 @@ class HostWelcome(Struct, tag="host_welcome"):
     ai_enabled: bool = False
     active_ws_bot_ids: List[str] = []
     worker_concurrency: int = 16
+    ai_state: AiHostStateDTO = msgspec.field(default_factory=AiHostStateDTO)
 
 
 class WorkerReady(Struct, tag="worker_ready"):
@@ -299,6 +314,19 @@ class CheckToolPermResp(Struct, tag="check_tool_perm_resp"):
     message: str = ""
 
 
+class EvalToolVisibleReq(Struct, tag="eval_tool_visible_req"):
+    tool_name: str
+    tool_ctx: ToolContextDTO
+
+
+class EvalToolVisibleResp(Struct, tag="eval_tool_visible_resp"):
+    visible: bool = True
+
+
+class AiHostStatePush(Struct, tag="ai_host_state_push"):
+    state: AiHostStateDTO
+
+
 class InvokeToolReq(Struct, tag="invoke_tool_req"):
     invoke_id: str
     tool_name: str
@@ -326,9 +354,12 @@ class HostAiServiceReq(Struct, tag="host_ai_service_req"):
         "understand_image",
         "query_knowledge",
         "put_artifact",
+        "reload_skills",
+        "read_artifact",
     ]
     payload_json: str = "{}"
     blobs: Dict[str, IpcBlobRef] = {}
+    invoke_id: str = ""
 
 
 class HostAiServiceResp(Struct, tag="host_ai_service_resp"):
@@ -341,6 +372,7 @@ class SyncKnowledgeReq(Struct, tag="sync_knowledge_req"):
     plugin_name: str
     entities: List[EntitySpec] = []
     image_entities: List[ImageEntitySpec] = []
+    sync_vectors: bool = True
 
 
 class SyncKnowledgeResp(Struct, tag="sync_knowledge_resp"):
@@ -551,6 +583,9 @@ RpcFrame = Union[
     SessionWaitCancel,
     CheckToolPermReq,
     CheckToolPermResp,
+    EvalToolVisibleReq,
+    EvalToolVisibleResp,
+    AiHostStatePush,
     InvokeToolReq,
     InvokeToolDone,
     HostAiServiceReq,

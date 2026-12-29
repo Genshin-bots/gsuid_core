@@ -52,9 +52,14 @@ from gscore_sdk.wire.catalog import (
 from gscore_sdk.wire.rpc_frames import (
     LogBatchPush,
     LogRecordDTO,
+    AiHostStateDTO,
     CoreRestartReq,
     CoreRestartResp,
+    HostAiServiceReq,
+    SyncKnowledgeReq,
+    HostAiServiceResp,
     SessionWaitCancel,
+    SyncKnowledgeResp,
     CatalogDeltaUpdate,
     SessionWaitDeliver,
 )
@@ -63,7 +68,7 @@ from gscore_sdk.runtime.ipc_worker import (
     bind_ai_mock_ctx,
     reset_ai_mock_ctx,
 )
-from gscore_sdk.runtime.ipc_transport import MultiplexedRpcChannel
+from gscore_sdk.runtime.ipc_transport import RpcRemoteError, MultiplexedRpcChannel
 from gsuid_core.runtime_bridge.proxy_auth import verify_internal_proxy_headers
 from gsuid_core.runtime_bridge.caller_resolve import WORKER_PLUGIN_ENV_KEY
 from gsuid_core.runtime_bridge.worker_ai_shim import (
@@ -90,13 +95,14 @@ from gsuid_core.runtime_bridge.worker_proxies import (
     build_worker_run_context,
     set_active_worker_runtime,
 )
-from gsuid_core.runtime_bridge.isolation_check import HOST_INTERNAL_MODULES
+from gsuid_core.runtime_bridge.isolation_symbols import HOST_INTERNAL_MODULES
 
 _BLOCKED_MODULE_PREFIXES: Tuple[str, ...] = (
     *HOST_INTERNAL_MODULES.keys(),
     "gsuid_core.ai_core.buildin_tools",
 )
 _LOG_FLUSH_INTERVAL_S = 2.0
+_SKILLS_RELOAD_RETRY_S = 10.5
 
 _SUPPRESS_CATALOG_CAPTURE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_worker_suppress_capture", default=False
@@ -235,6 +241,9 @@ class WorkerRuntimeState:
         self.tool_handlers: Dict[str, Callable[..., Awaitable[object]]] = {}
         self.tool_check_funcs: Dict[str, Callable[..., object]] = {}
         self.tool_check_kwargs: Dict[str, Dict[str, object]] = {}
+        self.tool_visible_funcs: Dict[str, Callable[..., object]] = {}
+        self.ai_host_state = AiHostStateDTO()
+        self.ai_state_changed = asyncio.Event()
 
         # 供插件原地修改 _ENTITIES / _IMAGE_ENTITIES 后调 sync_knowledge() 的真实可变列表
         self.entities_raw: List[Dict[str, object]] = []
@@ -261,6 +270,14 @@ class WorkerRuntimeState:
         self._delta_batch_mode: bool = False
         self._batched_deltas: List[CatalogDeltaUpdate] = []
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self.entity_sync_lock = asyncio.Lock()
+        self._entity_partition_dirty: bool = False
+        self._entity_partition_flushing: bool = False
+        self._entity_flush_task: Optional[asyncio.Task[None]] = None
+        self._skills_reload_lock = asyncio.Lock()
+        self._pending_skills_reload: bool = False
+        self._skills_reload_task: Optional[asyncio.Task[None]] = None
+        self._skills_reload_retry_task: Optional[asyncio.Task[None]] = None
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._log_lock = threading.Lock()
@@ -270,6 +287,150 @@ class WorkerRuntimeState:
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
+
+    def apply_ai_host_state(self, state: AiHostStateDTO) -> None:
+        self.ai_host_state = state
+        changed = self.ai_state_changed
+        self.ai_state_changed = asyncio.Event()
+        changed.set()
+
+    def note_entity_mutation_during_partition_sync(self) -> bool:
+        """分区替换待刷或飞行中时吸收并发 ai_entity/ai_image，防与 CatalogDeltaUpdate 乱序覆盖。"""
+        if not (self._entity_partition_dirty or self._entity_partition_flushing):
+            return False
+        self._entity_partition_dirty = True
+        if not self._entity_partition_flushing and not self._delta_batch_mode:
+            self._spawn_entity_partition_flush()
+        return True
+
+    def _spawn_entity_partition_flush(self) -> None:
+        if not self.ready_sent or self.channel.closed:
+            return
+        loop = self._resolve_loop()
+        if loop is None:
+            return
+
+        def _spawn() -> None:
+            if self._entity_flush_task is None or self._entity_flush_task.done():
+                task = loop.create_task(self._flush_entity_partition_if_dirty())
+                self._entity_flush_task = task
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+
+        loop.call_soon_threadsafe(_spawn)
+
+    def mark_entity_partition_dirty(self) -> None:
+        """合并 unregister + 随后批量 ai_entity 为单次分区替换，消除与 sync_knowledge 的乱序竞态。"""
+        for d in self._batched_deltas:
+            d.entities.clear()
+            d.image_entities.clear()
+        if not self.ready_sent or self.channel.closed:
+            return
+        self._entity_partition_dirty = True
+        # @on_ai_register 批量收集期内延后到 flush_batched_deltas() 末尾统一排空，防旧 delta 回写
+        if self._delta_batch_mode:
+            return
+        self._spawn_entity_partition_flush()
+
+    async def sync_entities(self, *, sync_vectors: bool, only_if_dirty: bool = False) -> None:
+        """串行同步实体分区（与后台脏刷共享锁与 flushing 守卫，失败保留脏位并防并发 delta 乱序）。"""
+        async with self.entity_sync_lock:
+            self._entity_partition_flushing = True
+            need_run = True if not only_if_dirty else self._entity_partition_dirty
+            pending_vectors = sync_vectors
+            try:
+                while (need_run or self._entity_partition_dirty) and not self.channel.closed:
+                    need_run = False
+                    was_dirty = self._entity_partition_dirty
+                    self._entity_partition_dirty = False
+                    req = SyncKnowledgeReq(
+                        plugin_name=self.plugin_name,
+                        entities=_convert_entities(self.entities_raw, self.plugin_name),
+                        image_entities=_convert_image_entities(self.image_entities_raw, self.plugin_name),
+                        sync_vectors=pending_vectors,
+                    )
+                    try:
+                        resp = await self.channel.request(req, timeout=60.0 if pending_vectors else 30.0)
+                    except (ConnectionError, OSError, asyncio.TimeoutError, RpcRemoteError) as exc:
+                        if was_dirty:
+                            self._entity_partition_dirty = True
+                        if pending_vectors:
+                            raise
+                        self.enqueue_log("WARNING", f"entity partition sync failed: {exc}")
+                        return
+                    if isinstance(resp, SyncKnowledgeResp) and not resp.ok:
+                        if was_dirty:
+                            self._entity_partition_dirty = True
+                        if pending_vectors:
+                            raise RuntimeError(resp.error)
+                        self.enqueue_log("WARNING", f"entity partition sync rejected: {resp.error}")
+                        return
+                    pending_vectors = False
+            finally:
+                self._entity_partition_flushing = False
+
+    async def _flush_entity_partition_if_dirty(self) -> None:
+        await self.sync_entities(sync_vectors=False, only_if_dirty=True)
+
+    def schedule_skills_reload(self) -> None:
+        """同步 _rebuild_skills 代理：导入期记标记待就绪补发，运行期循环合并派发至宿主。"""
+        self._pending_skills_reload = True
+        if not self.ready_sent or self.channel.closed:
+            return
+        loop = self._resolve_loop()
+        if loop is None:
+            return
+
+        def _spawn() -> None:
+            if self._skills_reload_retry_task is not None and not self._skills_reload_retry_task.done():
+                return
+            if self._skills_reload_task is None or self._skills_reload_task.done():
+                task = loop.create_task(self.flush_pending_skills_reload())
+                self._skills_reload_task = task
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+
+        loop.call_soon_threadsafe(_spawn)
+
+    def _schedule_skills_reload_retry(self) -> None:
+        if self.channel.closed:
+            return
+        loop = self._resolve_loop()
+        if loop is None:
+            return
+
+        def _spawn() -> None:
+            if self._skills_reload_retry_task is not None and not self._skills_reload_retry_task.done():
+                return
+
+            async def _retry() -> None:
+                await asyncio.sleep(_SKILLS_RELOAD_RETRY_S)
+                self._skills_reload_retry_task = None
+                if self._pending_skills_reload and not self.channel.closed:
+                    self.schedule_skills_reload()
+
+            task = loop.create_task(_retry())
+            self._skills_reload_retry_task = task
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+
+        loop.call_soon_threadsafe(_spawn)
+
+    async def flush_pending_skills_reload(self) -> None:
+        async with self._skills_reload_lock:
+            while self._pending_skills_reload and not self.channel.closed:
+                self._pending_skills_reload = False
+                try:
+                    resp = await self.channel.request(HostAiServiceReq(service="reload_skills"), timeout=30.0)
+                except (ConnectionError, OSError, asyncio.TimeoutError, RpcRemoteError) as exc:
+                    self.enqueue_log("WARNING", f"skills reload rpc failed: {exc}")
+                    return
+                if isinstance(resp, HostAiServiceResp) and not resp.ok:
+                    self.enqueue_log("WARNING", f"skills reload rpc rejected: {resp.error}")
+                    if "rate limit" in resp.error:
+                        self._pending_skills_reload = True
+                        self._schedule_skills_reload_retry()
+                    return
 
     def handle_session_wait_deliver(self, frame: SessionWaitDeliver) -> None:
         self.sdk_backend.deliver_session_wait(frame)
@@ -361,20 +522,34 @@ class WorkerRuntimeState:
         """将 @on_ai_register 阶段收集的增量以请求-回执方式一次性落位宿主，消除 RAG 启动竞态。"""
         items = list(self._batched_deltas)
         self._batched_deltas.clear()
-        if not items or self.channel.closed:
-            return
-        merged = CatalogDeltaUpdate(plugin_name=self.plugin_name)
-        for d in items:
-            merged.tools.extend(d.tools)
-            merged.entities.extend(d.entities)
-            merged.image_entities.extend(d.image_entities)
-            merged.aliases.extend(d.aliases)
-            merged.agent_nodes.extend(d.agent_nodes)
-            merged.sub_helps.extend(d.sub_helps)
-            merged.skills.extend(d.skills)
-            merged.migration_sqls.extend(d.migration_sqls)
-            merged.tool_packs.update(d.tool_packs)
-        await self.channel.request(merged, timeout=30.0)
+        if items and not self.channel.closed:
+            merged = CatalogDeltaUpdate(plugin_name=self.plugin_name)
+            for d in items:
+                merged.tools.extend(d.tools)
+                merged.entities.extend(d.entities)
+                merged.image_entities.extend(d.image_entities)
+                merged.aliases.extend(d.aliases)
+                merged.agent_nodes.extend(d.agent_nodes)
+                merged.sub_helps.extend(d.sub_helps)
+                merged.skills.extend(d.skills)
+                merged.migration_sqls.extend(d.migration_sqls)
+                merged.tool_packs.update(d.tool_packs)
+            has_payload = bool(
+                merged.tools
+                or merged.entities
+                or merged.image_entities
+                or merged.aliases
+                or merged.agent_nodes
+                or merged.sub_helps
+                or merged.skills
+                or merged.migration_sqls
+                or merged.tool_packs
+            )
+            if has_payload:
+                await self.channel.request(merged, timeout=30.0)
+        # 若 @on_ai_register 内调了 unregister_entities_of_plugin + ai_entity，须在此排空再返回宿主
+        if not self.channel.closed:
+            await self.sync_entities(sync_vectors=False, only_if_dirty=True)
 
     def register_ai_tool(
         self,
@@ -436,6 +611,8 @@ class WorkerRuntimeState:
         )
         self.tool_specs[spec.name] = spec
         self.tool_handlers[spec.name] = func
+        if vis_rule == "worker_predicate" and callable(visible_when):
+            self.tool_visible_funcs[spec.name] = visible_when
         if check_func is not None:
             self.tool_check_funcs[spec.name] = check_func
             if check_kwargs:
@@ -823,7 +1000,7 @@ def _classify_visible_rule(pred: object) -> VisibleRule:
         "context_has_url": "has_url",
         "visible_when_timeline_query": "timeline_query",
     }
-    return mapping[name] if name in mapping else "custom_fallback_visible"
+    return mapping[name] if name in mapping else "worker_predicate"
 
 
 def _serialize_gsc_field(key: str, cur: object, default: object) -> ConfigFieldSpec:

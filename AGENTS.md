@@ -24,7 +24,7 @@ GsCore（早柚核心 / `gsuid-core`）是 **FastAPI + WebSocket + APScheduler**
 ├── gsuid_core/               # 框架包
 │   ├── core.py / supervisor.py / app_life.py / server.py / gss.py / meta_plugins.py
 │   ├── handler.py / bot.py / sv.py / trigger.py / models.py / config.py
-│   ├── runtime_bridge/       # 独立插件子进程守护（supervisor / supervisor_catalog / isolation_check / db_rpc / db_admin_proxy / web_proxy / ai_bridge / worker_host / worker_shim / worker_proxies / worker_ai_shim）
+│   ├── runtime_bridge/       # 独立插件子进程守护（supervisor / supervisor_catalog / isolation_check / isolation_symbols / isolation_probes / db_rpc / db_admin_proxy / web_proxy / ai_bridge / worker_host / worker_shim / worker_proxies / worker_ai_shim）
 │   ├── utils/                # database / image / plugins_config / …
 │   ├── webconsole/           # 网页控制台 API + dist（禁止编译覆盖 dist，见 §1.12）
 │   ├── plugins/ / buildin_plugins/

@@ -50,8 +50,10 @@ from gscore_sdk.wire.rpc_frames import (
     HeartbeatPong,
     InvokeToolReq,
     ToolReturnDTO,
+    AiHostStateDTO,
     InvokeToolDone,
     WorkerReadyAck,
+    AiHostStatePush,
     ConfigPatchPush,
     SchedulerJobDTO,
     CheckToolPermReq,
@@ -64,9 +66,11 @@ from gscore_sdk.wire.rpc_frames import (
     SchedulerListResp,
     SessionWaitCancel,
     StatusCollectResp,
+    EvalToolVisibleReq,
     SchedulerActionReq,
     SessionWaitDeliver,
     DrainAndShutdownReq,
+    EvalToolVisibleResp,
     SchedulerActionResp,
     WorkerStartPhaseReq,
     CallPluginServiceReq,
@@ -358,6 +362,12 @@ class WorkerProcessRunner:
         )
         runtime.attach_loop(asyncio.get_running_loop())
         runtime.active_bot_map.sync_ids(welcome.active_ws_bot_ids)
+        init_ai_state = (
+            welcome.ai_state
+            if (welcome.protocol_version >= (1, 1) and "ai_host_state_v1" in welcome.negotiated_capabilities)
+            else AiHostStateDTO(ai_enabled=bool(welcome.ai_enabled))
+        )
+        runtime.apply_ai_host_state(init_ai_state)
         self._runtime = runtime
         set_active_worker_backend(runtime.sdk_backend)
 
@@ -402,6 +412,7 @@ class WorkerProcessRunner:
             await channel.close()
             return 4
         runtime.ready_sent = True
+        await runtime.flush_pending_skills_reload()
 
         # 5. 注册 POSIX 优雅终止信号并等待关闭事件
         loop = asyncio.get_running_loop()
@@ -500,6 +511,17 @@ class WorkerProcessRunner:
         self._uvicorn_task = None
 
     async def _on_close(self) -> None:
+        if self._runtime is not None:
+            cur = self._runtime.ai_host_state
+            if cur.ai_core_initializing:
+                self._runtime.apply_ai_host_state(
+                    AiHostStateDTO(
+                        ai_enabled=cur.ai_enabled,
+                        ai_core_ready=cur.ai_core_ready,
+                        ai_core_initializing=False,
+                        web_fetch_proxy=cur.web_fetch_proxy,
+                    )
+                )
         self._shutdown_ev.set()
 
     async def _on_push(self, env: RpcEnvelope) -> None:
@@ -515,6 +537,8 @@ class WorkerProcessRunner:
             self._apply_config_patch(frame)
         elif isinstance(frame, SvStatePatchPush):
             self._apply_sv_state_patch(runtime, frame)
+        elif isinstance(frame, AiHostStatePush):
+            runtime.apply_ai_host_state(frame.state)
 
     def _apply_config_patch(self, frame: ConfigPatchPush) -> None:
         sdk_plugins = get_registered_sdk_plugins()
@@ -648,6 +672,8 @@ class WorkerProcessRunner:
             return await self._handle_invoke_trigger(runtime, frame)
         if isinstance(frame, CheckToolPermReq):
             return await self._handle_check_tool_perm(runtime, frame)
+        if isinstance(frame, EvalToolVisibleReq):
+            return await self._handle_eval_tool_visible(runtime, frame)
         if isinstance(frame, InvokeToolReq):
             if self._draining:
                 return InvokeToolDone(invoke_id=frame.invoke_id, ok=False, error="Worker is draining")
@@ -755,6 +781,7 @@ class WorkerProcessRunner:
             set_worker_invoke_ctx,
             reset_worker_invoke_ctx,
         )
+        from gsuid_core.runtime_bridge.worker_proxies import MockBot
 
         cur_task = asyncio.current_task()
         if cur_task is not None:
@@ -787,7 +814,8 @@ class WorkerProcessRunner:
                                 invoke_id=frame.invoke_id, ok=False, error=f"Trigger not found: {frame.trigger_id}"
                             )
                         handler = runtime.trigger_handlers[frame.trigger_id]
-                        bot = WorkerBotProxy(runtime, ev, invoke_id=frame.invoke_id, is_command=frame.is_command)
+                        bot_cls = MockBot if frame.mode == "ai_mock" else WorkerBotProxy
+                        bot = bot_cls(runtime, ev, invoke_id=frame.invoke_id, is_command=frame.is_command)
                         res = handler(bot, ev)
                         if inspect.isawaitable(res):
                             await res
@@ -827,6 +855,7 @@ class WorkerProcessRunner:
         frame: CheckToolPermReq,
     ) -> CheckToolPermResp:
         from gsuid_core.runtime_bridge.worker_shim import build_worker_run_context
+        from gsuid_core.runtime_bridge.worker_proxies import worker_tool_call_scope
 
         if frame.tool_name not in runtime.tool_check_funcs:
             return CheckToolPermResp(passed=True)
@@ -834,15 +863,39 @@ class WorkerProcessRunner:
         run_ctx = build_worker_run_context(runtime, frame.tool_ctx, invoke_id=f"chk_{frame.tool_name}")
         extra_chk = runtime.tool_check_kwargs[frame.tool_name] if frame.tool_name in runtime.tool_check_kwargs else {}
         call_kw = _bind_tool_call_kwargs(check_fn, run_ctx, extra_chk)
-        try:
-            res = check_fn(**call_kw)
-            if inspect.isawaitable(res):
-                res = await res
-            if isinstance(res, tuple) and len(res) >= 2:
-                return CheckToolPermResp(passed=bool(res[0]), message=str(res[1]))
-            return CheckToolPermResp(passed=bool(res))
-        except Exception as exc:
-            return CheckToolPermResp(passed=False, message=f"{type(exc).__name__}: {exc}")
+        with worker_tool_call_scope(frame.tool_ctx):
+            try:
+                res = check_fn(**call_kw)
+                if inspect.isawaitable(res):
+                    res = await res
+                if isinstance(res, tuple) and len(res) >= 2:
+                    return CheckToolPermResp(passed=bool(res[0]), message=str(res[1]))
+                return CheckToolPermResp(passed=bool(res))
+            except Exception as exc:
+                return CheckToolPermResp(passed=False, message=f"{type(exc).__name__}: {exc}")
+
+    async def _handle_eval_tool_visible(
+        self,
+        runtime: WorkerRuntimeState,
+        frame: EvalToolVisibleReq,
+    ) -> EvalToolVisibleResp:
+        """执行插件自定义 visible_when；与主进程 register._prepare 一致，谓词报错一律视为可见。"""
+        from gsuid_core.runtime_bridge.worker_shim import build_worker_run_context
+        from gsuid_core.runtime_bridge.worker_proxies import worker_tool_call_scope
+
+        if frame.tool_name not in runtime.tool_visible_funcs:
+            return EvalToolVisibleResp(visible=True)
+        pred = runtime.tool_visible_funcs[frame.tool_name]
+        run_ctx = build_worker_run_context(runtime, frame.tool_ctx, invoke_id=f"vis_{frame.tool_name}")
+        with worker_tool_call_scope(frame.tool_ctx):
+            try:
+                res = pred(run_ctx)
+                if inspect.isawaitable(res):
+                    res = await res
+                return EvalToolVisibleResp(visible=bool(res))
+            except Exception as exc:
+                runtime.enqueue_log("DEBUG", f"visible_when of {frame.tool_name} errored, keep visible: {exc}")
+                return EvalToolVisibleResp(visible=True)
 
     async def _handle_invoke_tool(
         self,
@@ -850,13 +903,11 @@ class WorkerProcessRunner:
         frame: InvokeToolReq,
     ) -> InvokeToolDone:
         from gsuid_core.runtime_bridge.worker_shim import (
-            WorkerPlanContext,
-            bind_worker_plan_ctx,
-            reset_worker_plan_ctx,
             set_worker_invoke_ctx,
             reset_worker_invoke_ctx,
             build_worker_run_context,
         )
+        from gsuid_core.runtime_bridge.worker_proxies import worker_tool_call_scope
 
         cur_task = asyncio.current_task()
         if cur_task is not None:
@@ -865,50 +916,41 @@ class WorkerProcessRunner:
             async with self._concurrency_sem:
                 trace_id = frame.trace_ctx.trace_id if frame.trace_ctx is not None else frame.invoke_id
                 inv_toks = set_worker_invoke_ctx(frame.invoke_id, trace_id)
-                plan_tok = None
-                if frame.tool_ctx.plan_task_id:
-                    ws_p = Path(frame.tool_ctx.plan_workspace) if frame.tool_ctx.plan_workspace else None
-                    plan_tok = bind_worker_plan_ctx(
-                        WorkerPlanContext(
-                            task_id=frame.tool_ctx.plan_task_id,
-                            root_task_id=frame.tool_ctx.plan_root_task_id or frame.tool_ctx.plan_task_id,
-                            artifact_workspace=ws_p,
-                            allowed_write_roots=[ws_p] if ws_p is not None else [],
-                            owner_user_id=frame.tool_ctx.plan_owner_user_id or "",
-                            scope_key=frame.tool_ctx.plan_scope_key or "",
-                        )
-                    )
                 try:
-                    raw_kwargs: object = json.loads(frame.kwargs_json) if frame.kwargs_json else {}
-                    kwargs: Dict[str, object] = (
-                        {str(k): v for k, v in raw_kwargs.items()} if isinstance(raw_kwargs, dict) else {}
-                    )
-                    sdk_plugins = get_registered_sdk_plugins()
-                    extra_patch: Dict[str, object] = {}
-                    if self._plugin_name in sdk_plugins and frame.tool_name in sdk_plugins[self._plugin_name]._tools:
-                        ev = wire_to_event(frame.tool_ctx.ev) if frame.tool_ctx.ev is not None else Event()
-                        sdk_ctx = Context(runtime.sdk_backend, ev, invoke_id=frame.invoke_id)
-                        result = await sdk_plugins[self._plugin_name].dispatch_tool(
-                            frame.tool_name, kwargs, ctx=sdk_ctx
+                    with worker_tool_call_scope(frame.tool_ctx):
+                        raw_kwargs: object = json.loads(frame.kwargs_json) if frame.kwargs_json else {}
+                        kwargs: Dict[str, object] = (
+                            {str(k): v for k, v in raw_kwargs.items()} if isinstance(raw_kwargs, dict) else {}
                         )
-                    else:
-                        if frame.tool_name not in runtime.tool_handlers:
-                            return InvokeToolDone(
-                                invoke_id=frame.invoke_id, ok=False, error=f"Tool not found: {frame.tool_name}"
+                        sdk_plugins = get_registered_sdk_plugins()
+                        extra_patch: Dict[str, object] = {}
+                        if (
+                            self._plugin_name in sdk_plugins
+                            and frame.tool_name in sdk_plugins[self._plugin_name]._tools
+                        ):
+                            ev = wire_to_event(frame.tool_ctx.ev) if frame.tool_ctx.ev is not None else Event()
+                            sdk_ctx = Context(runtime.sdk_backend, ev, invoke_id=frame.invoke_id)
+                            result = await sdk_plugins[self._plugin_name].dispatch_tool(
+                                frame.tool_name, kwargs, ctx=sdk_ctx
                             )
-                        fn = runtime.tool_handlers[frame.tool_name]
-                        run_ctx = build_worker_run_context(runtime, frame.tool_ctx, invoke_id=frame.invoke_id)
-                        deps = run_ctx.deps
-                        before_extra = deepcopy(deps.extra)
-                        call_kw = _bind_tool_call_kwargs(fn, run_ctx, kwargs)
-                        res_obj = fn(**call_kw)
-                        result = await res_obj if inspect.isawaitable(res_obj) else res_obj
-                        for ek, ev_val in deps.extra.items():
-                            if ek not in before_extra or before_extra[ek] != ev_val:
-                                extra_patch[str(ek)] = ev_val
+                        else:
+                            if frame.tool_name not in runtime.tool_handlers:
+                                return InvokeToolDone(
+                                    invoke_id=frame.invoke_id, ok=False, error=f"Tool not found: {frame.tool_name}"
+                                )
+                            fn = runtime.tool_handlers[frame.tool_name]
+                            run_ctx = build_worker_run_context(runtime, frame.tool_ctx, invoke_id=frame.invoke_id)
+                            deps = run_ctx.deps
+                            before_extra = deepcopy(deps.extra)
+                            call_kw = _bind_tool_call_kwargs(fn, run_ctx, kwargs)
+                            res_obj = fn(**call_kw)
+                            result = await res_obj if inspect.isawaitable(res_obj) else res_obj
+                            for ek, ev_val in deps.extra.items():
+                                if ek not in before_extra or before_extra[ek] != ev_val:
+                                    extra_patch[str(ek)] = ev_val
 
-                    await runtime.rm_proxy.flush_pending()
-                    return await _encode_tool_result(runtime, frame.invoke_id, result, extra_patch)
+                        await runtime.rm_proxy.flush_pending()
+                        return await _encode_tool_result(runtime, frame.invoke_id, result, extra_patch)
                 except Exception as exc:
                     runtime.enqueue_log("ERROR", f"tool={frame.tool_name} failed:\n{traceback.format_exc()}")
                     return InvokeToolDone(
@@ -919,8 +961,6 @@ class WorkerProcessRunner:
                 finally:
                     await runtime.flush_logs()
                     runtime.sdk_backend.clear_invoke_buffer(frame.invoke_id)
-                    if plan_tok is not None:
-                        reset_worker_plan_ctx(plan_tok)
                     reset_worker_invoke_ctx(inv_toks)
         finally:
             if cur_task is not None:

@@ -4,15 +4,43 @@ from __future__ import annotations
 
 import os
 import ast
-import sys
 import tomllib
-from typing import Set, Dict, List, Tuple, Literal, Optional, TypedDict
+from typing import Set, Dict, List, Tuple, Union, Literal, Optional, FrozenSet, TypedDict
 from pathlib import Path
 from dataclasses import field, dataclass
 
 from gsuid_core.ai_core.gate import is_module_loaded
 from gsuid_core.plugin_registry import BUILDIN_PLUGINS_PATH, read_meta_plugin_info
 from gsuid_core.utils.plugins_update.api import PLUGINS_PATH
+from gsuid_core.runtime_bridge.isolation_probes import (
+    PredicateNode,
+    dotted_name,
+    uses_mihoyo_compat,
+    host_module_surface,
+    catches_import_error,
+    is_host_framework_module,
+    collect_module_predicates,
+    visible_predicate_problem,
+    is_main_or_type_checking_guard,
+    collect_cli_main_reachable_funcs,
+    has_existing_forbidden_host_prefix,
+)
+from gsuid_core.runtime_bridge.isolation_symbols import (
+    SKIP_DIRS as _SKIP_DIRS,
+    STDLIB_NAMES as _STDLIB_NAMES,
+    MIHOYO_PROVIDES as _MIHOYO_PROVIDES,
+    SYNC_HOOK_CALLS as _SYNC_HOOK_CALLS,
+    WORKER_AI_SYMBOLS as WORKER_AI_SYMBOLS,
+    AI_CORE_TOP_SYMBOLS as _AI_CORE_TOP_SYMBOLS,
+    FORWARDED_EXTRA_KEYS as FORWARDED_EXTRA_KEYS,
+    GLOBAL_PATCH_MODULES as _GLOBAL_PATCH_MODULES,
+    HOST_INTERNAL_MODULES as HOST_INTERNAL_MODULES,
+    WORKER_AI_CONFIG_KEYS as WORKER_AI_CONFIG_KEYS,
+    KNOWN_VISIBLE_WHEN_NAMES as _KNOWN_VISIBLE_WHEN_NAMES,
+    ALLOWED_WORKER_AI_MODULES as ALLOWED_WORKER_AI_MODULES,
+    ALLOWED_BUILDIN_TOOL_NAMES as _ALLOWED_BUILDIN_TOOL_NAMES,
+    ALLOWED_BUILDIN_TOOL_SUBMODULES as ALLOWED_BUILDIN_TOOL_SUBMODULES,
+)
 
 IsolationVerdict = Literal[
     "COMPATIBLE",
@@ -34,128 +62,6 @@ class IsolationCheckReport(TypedDict):
     can_isolate: bool
     can_hot_switch_without_restart: bool
     diagnostics: List[IsolationDiagnostic]
-
-
-_SKIP_DIRS = frozenset(
-    {
-        ".git",
-        "__pycache__",
-        ".venv",
-        "venv",
-        "tests",
-        "test",
-        "scripts",
-        "skills",
-        ".pytest_cache",
-        "node_modules",
-        "dist",
-        "build",
-    }
-)
-
-# 与 WorkerShimMetaFinder 共享的唯一事实源：所有仅限宿主主进程使用的内部模块
-HOST_INTERNAL_MODULES: Dict[str, str] = {
-    "gsuid_core.ai_core.hooks": "插件挂载了 AI 主环内部 Hook 总线，需保持主进程运行",
-    "gsuid_core.ai_core.kits": "插件占用或操作 AI 主环内核套件槽位，需保持主进程运行",
-    "gsuid_core.ai_core.session_registry": "插件直接读写宿主内存会话注册表，需保持主进程运行",
-    "gsuid_core.ai_core.inbox": "插件直接操作宿主收件箱调度对象，需保持主进程运行",
-    "gsuid_core.ai_core.proactive": "插件直接操纵宿主主动发言调度器，需保持主进程运行",
-    "gsuid_core.ai_core.handle_ai": "插件直接依赖宿主 AI 主对话入口，需保持主进程运行",
-    "gsuid_core.ai_core.gs_agent": "插件直接构造宿主进程内 AI Agent，需保持主进程运行",
-    "gsuid_core.ai_core.memory": "插件直接操作宿主内存/记忆图谱内核，需保持主进程运行",
-    "gsuid_core.ai_core.persona": "插件直接操作宿主内嵌人设运行时，需保持主进程运行",
-    "gsuid_core.ai_core.heartbeat": "插件直接操作宿主巡检心跳运行时，需保持主进程运行",
-    "gsuid_core.ai_core.output_gate": "插件直接操作宿主输出闸门内核，需保持主进程运行",
-    "gsuid_core.ai_core.approval": "插件直接操作宿主审批中心内存状态，需保持主进程运行",
-    "gsuid_core.ai_core.budget": "插件直接操作宿主预算配额内核，需保持主进程运行",
-    "gsuid_core.ai_core.rag.qlocal": "插件直接访问宿主本地 Qdrant 存储引擎，需保持主进程运行",
-    "gsuid_core.ai_core.rag.embed": "插件直接加载宿主本地嵌入推理引擎，需保持主进程运行",
-    "gsuid_core.ai_core.rag.image_rag": "插件直接访问宿主图片向量检索内部实现，需保持主进程运行",
-    "gsuid_core.ai_core.planning.kanban_executor": "插件直接操纵宿主看板执行器内存循环，需保持主进程运行",
-    "gsuid_core.ai_core.planning.recurring": "插件注册了宿主周期任务内存门控回调，需保持主进程运行",
-    "gsuid_core.ai_core.planning.models": "插件直接读写宿主 AI 规划内部表模型，需保持主进程运行",
-    "gsuid_core.ai_core.mcp.server": "插件直接接入宿主 MCP Server 内部同步钩子，需保持主进程运行",
-    "gsuid_core.webconsole.session_store": "插件直接读写宿主控制台会话存储，需保持主进程运行",
-    "gsuid_core.webconsole.auth_crypto": "插件直接访问宿主认证密钥环，需保持主进程运行",
-    "gsuid_core.utils.database.write_gate": "插件直接操作宿主全局数据库写闸门，需保持主进程运行",
-    "gsuid_core.utils.plugins_update.reload_plugin": "插件直接调用宿主热重载内核模块，需保持主进程运行",
-    "gsuid_core.shutdown": "插件直接监听宿主底层关机信号（内置适配器特征），需保持主进程运行",
-}
-
-# 与 worker_ai_shim.py 单源对齐：独立 Worker 实际提供了轻量代理的 ai_core 模块集合
-ALLOWED_WORKER_AI_MODULES = frozenset(
-    {
-        "gsuid_core.ai_core",
-        "gsuid_core.ai_core.gate",
-        "gsuid_core.ai_core.models",
-        "gsuid_core.ai_core.register",
-        "gsuid_core.ai_core.trigger_bridge",
-        "gsuid_core.ai_core.tool_risk",
-        "gsuid_core.ai_core.buildin_tools",
-        "gsuid_core.ai_core.buildin_tools.visibility",
-        "gsuid_core.ai_core.rag",
-        "gsuid_core.ai_core.rag.knowledge",
-        "gsuid_core.ai_core.rag.query",
-        "gsuid_core.ai_core.image_understand",
-        "gsuid_core.ai_core.image_understand.understand",
-        "gsuid_core.ai_core.planning",
-        "gsuid_core.ai_core.planning.runtime",
-        "gsuid_core.ai_core.planning.workspace",
-        "gsuid_core.ai_core.agent_node",
-        "gsuid_core.ai_core.agent_node.models",
-        "gsuid_core.ai_core.agent_node.registry",
-        "gsuid_core.ai_core.agent_node.tool_packs",
-    }
-)
-ALLOWED_BUILDIN_TOOL_SUBMODULES = frozenset({"gsuid_core.ai_core.buildin_tools.visibility"})
-_KNOWN_VISIBLE_WHEN_NAMES = frozenset(
-    {
-        "visible_to_admin",
-        "visible_to_master_operator",
-        "visible_to_capability_only",
-        "context_has_image",
-        "context_has_video",
-        "context_has_url",
-        "visible_when_timeline_query",
-    }
-)
-
-_SYNC_HOOK_CALLS: Dict[str, str] = {
-    "register_mcp_token_verifier": "注册了宿主同步 MCP Token 校验器，需保持主进程运行",
-    "register_mcp_export_filter": "注册了宿主同步 MCP 导出过滤器，需保持主进程运行",
-    "register_mcp_event_enricher": "注册了宿主同步 MCP 事件补全器，需保持主进程运行",
-    "register_attribution_resolver": "注册了宿主同步计费归因解析器，需保持主进程运行",
-    "register_embedding_provider": "注册了宿主本地 Embedding 提供方，需保持主进程运行",
-}
-
-_GLOBAL_PATCH_MODULES = frozenset({"segment", "handler", "gss", "data_store"})
-_STDLIB_NAMES = sys.stdlib_module_names
-
-
-def _is_main_or_type_checking_guard(node: ast.stmt) -> bool:
-    if not isinstance(node, ast.If):
-        return False
-    test = node.test
-    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
-        return True
-    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
-        return True
-    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq):
-        return False
-    if len(test.comparators) != 1:
-        return False
-    left, right = test.left, test.comparators[0]
-    return (
-        isinstance(left, ast.Name)
-        and left.id == "__name__"
-        and isinstance(right, ast.Constant)
-        and right.value == "__main__"
-    ) or (
-        isinstance(right, ast.Name)
-        and right.id == "__name__"
-        and isinstance(left, ast.Constant)
-        and left.value == "__main__"
-    )
 
 
 def _has_stateless_meta_manifest(plugin_dir: Path) -> Tuple[bool, Optional[str]]:
@@ -190,6 +96,9 @@ class _PluginFileVisitor(ast.NodeVisitor):
         file_path: Optional[Path] = None,
         plugin_root: Optional[Path] = None,
         plugins_root: Optional[Path] = None,
+        cli_main_funcs: Optional[FrozenSet[str]] = None,
+        module_predicates: Optional[Dict[str, PredicateNode]] = None,
+        meta_keys: Optional[Dict[str, str]] = None,
     ) -> None:
         self._rel = rel_path
         self._plugin = plugin_name
@@ -200,7 +109,12 @@ class _PluginFileVisitor(ast.NodeVisitor):
         self._file_path = file_path
         self._plugin_root = plugin_root
         self._plugins_root = plugins_root
+        self._cli_main_funcs = cli_main_funcs or frozenset()
+        self._module_predicates = module_predicates or {}
+        self._meta_keys = meta_keys or {}
+        self._dynamic_import_api_node: Optional[ast.AST] = None
         self._in_func_depth = 0
+        self._func_stack: List[Union[ast.FunctionDef, ast.AsyncFunctionDef]] = []
         self._alias_to_mod: Dict[str, str] = {}
         self._imported_symbols: Dict[str, str] = {}
 
@@ -219,6 +133,8 @@ class _PluginFileVisitor(ast.NodeVisitor):
         )
 
     def _check_single_mod(self, mod: str, node: ast.AST, imported_names: Optional[List[str]] = None) -> None:
+        if _MIHOYO_PROVIDES in self._known and uses_mihoyo_compat(mod, imported_names):
+            self._note_plugin_dependency(self._known[_MIHOYO_PROVIDES], node)
         for prefix, reason in HOST_INTERNAL_MODULES.items():
             if mod == prefix or mod.startswith(f"{prefix}."):
                 self._add("B_HOST_INTERNAL", "FORBIDDEN", reason, node)
@@ -229,7 +145,7 @@ class _PluginFileVisitor(ast.NodeVisitor):
                 if not (
                     mod == "gsuid_core.ai_core.buildin_tools"
                     and imported_names
-                    and all(n == "visibility" for n in imported_names)
+                    and all(n in _ALLOWED_BUILDIN_TOOL_NAMES for n in imported_names)
                 ):
                     self._add(
                         "B_HOST_INTERNAL",
@@ -344,37 +260,161 @@ class _PluginFileVisitor(ast.NodeVisitor):
             return f"{base}.{'.'.join(parts[1:])}" if len(parts) > 1 else base
         return dotted
 
+    def _note_plugin_dependency(self, target_name: str, node: ast.AST) -> None:
+        if target_name.lstrip("_").lower() == self._plugin_low:
+            return
+        if target_name not in self._scan.imported_plugins:
+            self._scan.imported_plugins[target_name] = self._loc(node)
+
+    def finalize_dynamic_import_api(self, tree: ast.Module) -> None:
+        """import_api(变量) 无法静态取值：同文件非 docstring 的元插件名 / provides 字面量都算依赖。"""
+        if self._dynamic_import_api_node is None:
+            return
+        doc_ids: Set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+                first = node.body[0]
+                if (
+                    isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)
+                ):
+                    doc_ids.add(id(first.value))
+        for sub in ast.walk(tree):
+            if (
+                id(sub) not in doc_ids
+                and isinstance(sub, ast.Constant)
+                and isinstance(sub.value, str)
+                and len(sub.value) <= 64
+            ):
+                key = sub.value.lstrip("_").lower()
+                if key in self._meta_keys:
+                    self._note_plugin_dependency(self._meta_keys[key], self._dynamic_import_api_node)
+
+    def _check_worker_symbol(self, dotted: str, node: ast.AST) -> None:
+        """已代理模块上的属性 / 符号必须在 WORKER_AI_SYMBOLS 白名单内，否则 Worker 里会缺失。"""
+        if any(dotted == p or dotted.startswith(f"{p}.") for p in HOST_INTERNAL_MODULES):
+            return
+        owner = max((m for m in WORKER_AI_SYMBOLS if dotted.startswith(f"{m}.")), key=len, default="")
+        if not owner:
+            return
+        allowed = WORKER_AI_SYMBOLS[owner]
+        sym = dotted[len(owner) + 1 :].split(".", 1)[0]
+        if allowed is not None and sym not in allowed:
+            self._add(
+                "B_HOST_INTERNAL",
+                "FORBIDDEN",
+                f"插件使用的 {owner}.{sym} 未代理到独立进程，需保持主进程运行",
+                node,
+            )
+
+    def _bind_and_check_import_alias(self, alias: ast.alias, node: ast.Import) -> None:
+        bound = alias.asname or alias.name.split(".", 1)[0]
+        self._alias_to_mod[bound] = alias.name if alias.asname else alias.name.split(".", 1)[0]
+        self._check_single_mod(alias.name, node)
+
+    def _bind_and_check_import_from_alias(self, mod: str, alias: ast.alias, node: ast.ImportFrom) -> None:
+        bound = alias.asname or alias.name
+        full_sym = f"{mod}.{alias.name}"
+        self._imported_symbols[bound] = full_sym
+        if alias.name in _SYNC_HOOK_CALLS:
+            self._add("B_SYNC_HOOK", "FORBIDDEN", _SYNC_HOOK_CALLS[alias.name], node)
+        if mod == "gsuid_core" and alias.name in _GLOBAL_PATCH_MODULES:
+            self._alias_to_mod[bound] = full_sym
+        # 覆盖 from gsuid_core.ai_core import hooks 等子模块导入形式，避免与 _check_worker_symbol 重复报
+        if alias.name != "*":
+            if mod == "gsuid_core.ai_core":
+                if alias.name not in _AI_CORE_TOP_SYMBOLS:
+                    self._check_single_mod(full_sym, node)
+                    return
+            elif full_sym in HOST_INTERNAL_MODULES or mod == "gsuid_core.ai_core.buildin_tools":
+                self._check_single_mod(full_sym, node)
+                return
+        self._check_worker_symbol(full_sym, node)
+
+    def _visit_try_import_from(self, stmt: ast.ImportFrom) -> bool:
+        """在 try/except ImportError 中按 Python 求值序处理 from-import；返回 True 表示在宿主必失败。"""
+        if stmt.level != 0 or not stmt.module or not is_host_framework_module(stmt.module):
+            self.visit(stmt)
+            return False
+        if has_existing_forbidden_host_prefix(stmt.module):
+            self.visit(stmt)
+            return False
+        surface = host_module_surface(stmt.module)
+        if not surface.exists:
+            return True
+        if surface.dynamic:
+            self.visit(stmt)
+            return False
+        fail_idx = next(
+            (i for i, a in enumerate(stmt.names) if a.name != "*" and a.name not in surface.names),
+            None,
+        )
+        if fail_idx is None:
+            self.visit(stmt)
+            return False
+        # 失败项之前的符号在主进程会先按序导入，须先校验再终止
+        prior = stmt.names[:fail_idx]
+        if prior:
+            self._check_single_mod(stmt.module, stmt, imported_names=[a.name for a in prior])
+            for a in prior:
+                self._bind_and_check_import_from_alias(stmt.module, a, stmt)
+        return True
+
+    def visit_Try(self, node: ast.Try) -> None:
+        if any(catches_import_error(h) for h in node.handlers):
+            for stmt in node.body:
+                if isinstance(stmt, ast.Import):
+                    failed = False
+                    for alias in stmt.names:
+                        if (
+                            is_host_framework_module(alias.name)
+                            and not has_existing_forbidden_host_prefix(alias.name)
+                            and not host_module_surface(alias.name).exists
+                        ):
+                            failed = True
+                            break
+                        self._bind_and_check_import_alias(alias, stmt)
+                    if failed:
+                        break
+                    continue
+                if isinstance(stmt, ast.ImportFrom):
+                    if self._visit_try_import_from(stmt):
+                        break
+                    continue
+                self.visit(stmt)
+            for stmt in [*node.handlers, *node.orelse, *node.finalbody]:
+                self.visit(stmt)
+            return
+        self.generic_visit(node)
+
     def visit_If(self, node: ast.If) -> None:
-        if _is_main_or_type_checking_guard(node):
+        if is_main_or_type_checking_guard(node):
             # 仅跳过 TYPE_CHECKING / __main__ 分支，仍须扫描 else 分支的真实运行期导入
             for stmt in node.orelse:
                 self.visit(stmt)
             return
         self.generic_visit(node)
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+    def _visit_func(self, node: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> None:
         for dec in node.decorator_list:
-            dec_name = _dotted_name(dec)
-            if dec_name.endswith("on_core_shutdown"):
+            if dotted_name(dec).endswith("on_core_shutdown"):
                 self._scan.has_shutdown_hook = True
         self._in_func_depth += 1
+        self._func_stack.append(node)
         self.generic_visit(node)
+        self._func_stack.pop()
         self._in_func_depth -= 1
 
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_func(node)
+
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        for dec in node.decorator_list:
-            dec_name = _dotted_name(dec)
-            if dec_name.endswith("on_core_shutdown"):
-                self._scan.has_shutdown_hook = True
-        self._in_func_depth += 1
-        self.generic_visit(node)
-        self._in_func_depth -= 1
+        self._visit_func(node)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            bound = alias.asname or alias.name.split(".", 1)[0]
-            self._alias_to_mod[bound] = alias.name if alias.asname else alias.name.split(".", 1)[0]
-            self._check_single_mod(alias.name, node)
+            self._bind_and_check_import_alias(alias, node)
 
     def _check_relative_cross_plugin(self, node: ast.ImportFrom) -> None:
         if self._file_path is None or self._plugins_root is None or node.level <= 0:
@@ -409,47 +449,26 @@ class _PluginFileVisitor(ast.NodeVisitor):
             return
         if not node.module:
             return
-        names = [a.name for a in node.names]
-        self._check_single_mod(node.module, node, imported_names=names)
+        self._check_single_mod(node.module, node, imported_names=[a.name for a in node.names])
         for a in node.names:
-            bound = a.asname or a.name
-            full_sym = f"{node.module}.{a.name}"
-            self._imported_symbols[bound] = full_sym
-            if a.name in _SYNC_HOOK_CALLS:
-                self._add("B_SYNC_HOOK", "FORBIDDEN", _SYNC_HOOK_CALLS[a.name], node)
-            if node.module == "gsuid_core" and a.name in _GLOBAL_PATCH_MODULES:
-                self._alias_to_mod[bound] = full_sym
-            # 覆盖 from gsuid_core.ai_core import hooks 等子模块导入形式
-            if a.name != "*":
-                if node.module == "gsuid_core.ai_core":
-                    if a.name not in (
-                        "register",
-                        "models",
-                        "rag",
-                        "trigger_bridge",
-                        "image_understand",
-                        "planning",
-                        "agent_node",
-                        "tool_risk",
-                        "buildin_tools",
-                        "gate",
-                        "ai_tools",
-                        "ai_entity",
-                        "ai_image",
-                        "ai_alias",
-                        "ai_skill",
-                        "on_ai_register",
-                        "ai_return",
-                        "query_knowledge",
-                        "sync_knowledge",
-                        "understand_image",
-                    ):
-                        self._check_single_mod(full_sym, node)
-                elif full_sym in HOST_INTERNAL_MODULES or full_sym.startswith("gsuid_core.ai_core.buildin_tools."):
-                    self._check_single_mod(full_sym, node)
+            self._bind_and_check_import_from_alias(node.module, a, node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        resolved = self._resolve_dotted(_dotted_name(node))
+        resolved = self._resolve_dotted(dotted_name(node))
+        if resolved.startswith("gsuid_core."):
+            self._check_worker_symbol(resolved, node)
+            for cfg_path in WORKER_AI_CONFIG_KEYS:
+                if resolved.startswith(f"{cfg_path}.") and resolved[len(cfg_path) + 1 :].split(".")[0] != "get_config":
+                    self._add(
+                        "B_HOST_INTERNAL",
+                        "FORBIDDEN",
+                        f"插件对 {cfg_path} 做了只读 get_config 以外的操作，独立进程只提供只读镜像",
+                        node,
+                    )
+            if _MIHOYO_PROVIDES in self._known:
+                head, _, tail = resolved.rpartition(".")
+                if uses_mihoyo_compat(head, [tail]):
+                    self._note_plugin_dependency(self._known[_MIHOYO_PROVIDES], node)
         for prefix, reason in HOST_INTERNAL_MODULES.items():
             if resolved == prefix or resolved.startswith(f"{prefix}."):
                 self._add("B_HOST_INTERNAL", "FORBIDDEN", reason, node)
@@ -479,7 +498,7 @@ class _PluginFileVisitor(ast.NodeVisitor):
 
     def _check_global_patch_target(self, target: ast.AST, node: ast.AST) -> None:
         if isinstance(target, ast.Attribute):
-            parent_dotted = self._resolve_dotted(_dotted_name(target.value))
+            parent_dotted = self._resolve_dotted(dotted_name(target.value))
             if parent_dotted in {f"gsuid_core.{m}" for m in _GLOBAL_PATCH_MODULES}:
                 self._add(
                     "B_GLOBAL_MONKEY_PATCH",
@@ -498,7 +517,7 @@ class _PluginFileVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
-        raw_dotted = _dotted_name(node.func)
+        raw_dotted = dotted_name(node.func)
         resolved = self._resolve_dotted(raw_dotted)
         tail = resolved.rsplit(".", 1)[-1] if resolved else ""
 
@@ -514,7 +533,7 @@ class _PluginFileVisitor(ast.NodeVisitor):
                 self._check_single_mod(first_arg.value, node)
 
         if raw_dotted == "setattr" and len(node.args) >= 2:
-            target_mod = self._resolve_dotted(_dotted_name(node.args[0]))
+            target_mod = self._resolve_dotted(dotted_name(node.args[0]))
             if target_mod in {f"gsuid_core.{m}" for m in _GLOBAL_PATCH_MODULES}:
                 attr_repr = (
                     str(node.args[1].value)
@@ -534,10 +553,57 @@ class _PluginFileVisitor(ast.NodeVisitor):
             "os.execv",
             "os.execve",
         ):
+            is_cli_exit = (
+                (resolved or raw_dotted) == "sys.exit"
+                and bool(self._func_stack)
+                and self._func_stack[0].name in self._cli_main_funcs
+                and not self._func_stack[-1].decorator_list
+            )
+            if not is_cli_exit:
+                self._add(
+                    "B_HOST_INTERNAL",
+                    "FORBIDDEN",
+                    f"插件在运行期直接调用 {resolved or raw_dotted}，需保持受控主进程管理",
+                    node,
+                )
+
+        if resolved == "gsuid_core.meta_plugins.import_api":
+            api_arg: Optional[ast.expr] = node.args[0] if node.args else None
+            if api_arg is None:
+                for kw in node.keywords:
+                    if kw.arg == "package":
+                        api_arg = kw.value
+                        break
+            if api_arg is not None:
+                if isinstance(api_arg, ast.Constant) and isinstance(api_arg.value, str):
+                    api_key = api_arg.value.lstrip("_").lower()
+                    if api_key in self._meta_keys:
+                        self._note_plugin_dependency(self._meta_keys[api_key], node)
+                else:
+                    self._dynamic_import_api_node = node
+
+        for cfg_path, cfg_keys in WORKER_AI_CONFIG_KEYS.items():
+            if resolved != f"{cfg_path}.get_config":
+                continue
+            key_arg: Optional[ast.expr] = node.args[0] if node.args else None
+            if key_arg is None:
+                for kw in node.keywords:
+                    if kw.arg == "key":
+                        key_arg = kw.value
+                        break
+            if not (isinstance(key_arg, ast.Constant) and isinstance(key_arg.value, str) and key_arg.value in cfg_keys):
+                self._add(
+                    "B_HOST_INTERNAL",
+                    "FORBIDDEN",
+                    f"插件读取的 {cfg_path} 配置项不在独立进程只读白名单 {sorted(cfg_keys)} 内",
+                    node,
+                )
+
+        if resolved == "gsuid_core.ai_core.trigger_bridge.MockBot":
             self._add(
                 "B_HOST_INTERNAL",
                 "FORBIDDEN",
-                f"插件在运行期直接调用 {resolved or raw_dotted}，需保持受控主进程管理",
+                "独立进程内 MockBot 仅用于 isinstance 判定，不可直接构造宿主 MockBot 实例",
                 node,
             )
 
@@ -556,14 +622,12 @@ class _PluginFileVisitor(ast.NodeVisitor):
         if tail == "ai_tools":
             for kw in node.keywords:
                 if kw.arg == "visible_when":
-                    if isinstance(kw.value, ast.Constant) and kw.value.value is None:
-                        continue
-                    vname = _dotted_name(kw.value).rsplit(".", 1)[-1]
-                    if not vname or vname not in _KNOWN_VISIBLE_WHEN_NAMES:
+                    problem = self._custom_visible_when_problem(kw.value)
+                    if problem is not None:
                         self._add(
                             "B_SYNC_HOOK",
                             "FORBIDDEN",
-                            "ai_tools 使用了自定义 Python visible_when 回调，跨进程无法执行，需保持主进程运行",
+                            f"{problem}，跨进程无法等价执行，需保持主进程运行",
                             node,
                         )
 
@@ -591,11 +655,24 @@ class _PluginFileVisitor(ast.NodeVisitor):
 
         self.generic_visit(node)
 
+    def _custom_visible_when_problem(self, value: ast.expr) -> Optional[str]:
+        """自定义 visible_when 由宿主回调 Worker 求值；只有能证明只读 ctx.deps 的谓词才放行。"""
+        if isinstance(value, ast.Constant) and value.value is None:
+            return None
+        if isinstance(value, ast.Lambda):
+            return visible_predicate_problem(value, self._resolve_dotted)
+        vname = dotted_name(value).rsplit(".", 1)[-1]
+        if vname in _KNOWN_VISIBLE_WHEN_NAMES:
+            return None
+        if isinstance(value, ast.Name) and value.id in self._module_predicates:
+            return visible_predicate_problem(self._module_predicates[value.id], self._resolve_dotted)
+        return f"visible_when 回调 {vname or '<表达式>'} 不在本文件定义，无法确认只读 ctx.deps"
+
     def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
         session_vars: Set[str] = set()
         for item in node.items:
             if isinstance(item.context_expr, ast.Call):
-                cname = _dotted_name(item.context_expr.func)
+                cname = dotted_name(item.context_expr.func)
                 if cname.endswith("async_maker"):
                     if isinstance(item.optional_vars, ast.Name):
                         session_vars.add(item.optional_vars.id)
@@ -615,17 +692,6 @@ class _PluginFileVisitor(ast.NodeVisitor):
                     node,
                 )
         self.generic_visit(node)
-
-
-def _dotted_name(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        prefix = _dotted_name(node.value)
-        return f"{prefix}.{node.attr}" if prefix else node.attr
-    if isinstance(node, ast.Call):
-        return _dotted_name(node.func)
-    return ""
 
 
 def _collect_local_subpackages(plugin_path: Path) -> Set[str]:
@@ -651,6 +717,7 @@ def _scan_single_plugin_ast(
     known_plugin_keys: Dict[str, str],
     *,
     plugins_root: Optional[Path] = None,
+    meta_keys: Optional[Dict[str, str]] = None,
 ) -> _PluginAstScan:
     scan = _PluginAstScan(plugin_name=plugin_name)
     local_subpackages = _collect_local_subpackages(plugin_path)
@@ -699,8 +766,12 @@ def _scan_single_plugin_ast(
             file_path=py_file,
             plugin_root=plugin_path if plugin_path.is_dir() else plugin_path.parent,
             plugins_root=plugins_root,
+            cli_main_funcs=collect_cli_main_reachable_funcs(tree),
+            module_predicates=collect_module_predicates(tree),
+            meta_keys=meta_keys,
         )
         visitor.visit(tree)
+        visitor.finalize_dynamic_import_api(tree)
 
     if scan.thread_locations and not scan.has_shutdown_hook:
         scan.diagnostics.append(
@@ -753,6 +824,35 @@ def _is_non_sqlite_core_db() -> bool:
     return core_db.db_type != "sqlite"
 
 
+def _collect_meta_plugin_keys(
+    active_plugins: Dict[str, Path],
+    *,
+    exclude: Optional[str] = None,
+) -> Tuple[Dict[str, str], Dict[str, str], Set[str], Dict[str, str]]:
+    """统一收集已知插件键、无状态元插件键/候选集及损坏 TOML 清单错误（避免重复解析）。"""
+    known_keys: Dict[str, str] = {name.lstrip("_").lower(): name for name in active_plugins}
+    meta_keys: Dict[str, str] = {}
+    meta_candidates: Set[str] = set()
+    manifest_errors: Dict[str, str] = {}
+    for name, p in active_plugins.items():
+        if name == exclude or not p.is_dir():
+            continue
+        is_meta, manifest_err = _has_stateless_meta_manifest(p)
+        if manifest_err is not None:
+            manifest_errors[name] = manifest_err
+            continue
+        if not is_meta:
+            continue
+        meta_candidates.add(name)
+        meta_keys[name.lstrip("_").lower()] = name
+        meta_info = read_meta_plugin_info(p)
+        if meta_info is not None and meta_info.provides:
+            prov_key = meta_info.provides.lstrip("_").lower()
+            known_keys[prov_key] = name
+            meta_keys[prov_key] = name
+    return known_keys, meta_keys, meta_candidates, manifest_errors
+
+
 def check_all_plugins_isolation(
     *,
     plugins_root: Optional[Path] = None,
@@ -764,39 +864,25 @@ def check_all_plugins_isolation(
     non_sqlite_db = plugins_root is None and _is_non_sqlite_core_db()
 
     active_plugins = _collect_active_plugins(p_root)
-    known_keys: Dict[str, str] = {name.lstrip("_").lower(): name for name in active_plugins}
-    # 同步登记元插件的 provides 短别名，确保按短别名导入的依赖关系被纳入依赖图
-    for name, p in active_plugins.items():
-        if not p.is_dir():
-            continue
-        is_meta, manifest_err = _has_stateless_meta_manifest(p)
-        if is_meta and manifest_err is None:
-            meta_info = read_meta_plugin_info(p)
-            if meta_info is not None and meta_info.provides:
-                known_keys[meta_info.provides.lstrip("_").lower()] = name
+    known_keys, meta_keys, meta_candidates, manifest_errors = _collect_meta_plugin_keys(active_plugins)
 
     scans: Dict[str, _PluginAstScan] = {}
     for pname, ppath in active_plugins.items():
-        scans[pname] = _scan_single_plugin_ast(pname, ppath, known_keys, plugins_root=p_root)
+        scans[pname] = _scan_single_plugin_ast(pname, ppath, known_keys, plugins_root=p_root, meta_keys=meta_keys)
 
     # 仅将具备真实 [tool.gsuid.meta_plugin] 清单且无 FORBIDDEN 诊断的元插件视为共享库；TOML 损坏 fail-closed。
-    rpc_meta_set: Set[str] = set()
-    for name, p in active_plugins.items():
-        if not p.is_dir():
-            continue
-        is_meta, manifest_err = _has_stateless_meta_manifest(p)
-        if manifest_err is not None:
-            scans[name].diagnostics.append(
-                {
-                    "code": "B_INVALID_MANIFEST",
-                    "level": "FORBIDDEN",
-                    "reason": manifest_err,
-                    "location": "pyproject.toml",
-                }
-            )
-            continue
-        if is_meta and not any(d["level"] == "FORBIDDEN" for d in scans[name].diagnostics):
-            rpc_meta_set.add(name)
+    for name, manifest_err in manifest_errors.items():
+        scans[name].diagnostics.append(
+            {
+                "code": "B_INVALID_MANIFEST",
+                "level": "FORBIDDEN",
+                "reason": manifest_err,
+                "location": "pyproject.toml",
+            }
+        )
+    rpc_meta_set: Set[str] = {
+        name for name in meta_candidates if not any(d["level"] == "FORBIDDEN" for d in scans[name].diagnostics)
+    }
 
     forward_edges: Dict[str, Dict[str, str]] = {name: {} for name in active_plugins}
     reverse_edges: Dict[str, Dict[str, str]] = {name: {} for name in active_plugins}
@@ -947,19 +1033,7 @@ def get_required_stateless_meta_plugins(
     if canonical_target is None:
         return []
 
-    known_keys: Dict[str, str] = {name.lstrip("_").lower(): name for name in active_plugins}
-    meta_candidates: Set[str] = set()
-    for name, p in active_plugins.items():
-        if name == canonical_target or not p.is_dir():
-            continue
-        is_meta, manifest_err = _has_stateless_meta_manifest(p)
-        if not is_meta or manifest_err is not None:
-            continue
-        meta_candidates.add(name)
-        meta_info = read_meta_plugin_info(p)
-        if meta_info is not None and meta_info.provides:
-            known_keys[meta_info.provides.lstrip("_").lower()] = name
-
+    known_keys, meta_keys, meta_candidates, _ = _collect_meta_plugin_keys(active_plugins, exclude=canonical_target)
     if not meta_candidates:
         return []
 
@@ -967,7 +1041,9 @@ def get_required_stateless_meta_plugins(
 
     def _get_scan(name: str) -> _PluginAstScan:
         if name not in scans_cache:
-            scans_cache[name] = _scan_single_plugin_ast(name, active_plugins[name], known_keys, plugins_root=p_root)
+            scans_cache[name] = _scan_single_plugin_ast(
+                name, active_plugins[name], known_keys, plugins_root=p_root, meta_keys=meta_keys
+            )
         return scans_cache[name]
 
     eligible_meta: Set[str] = {

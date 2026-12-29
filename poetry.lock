@@ -1925,7 +1925,7 @@ protobuf = ["grpcio-tools (>=1.85.4)"]
 
 [[package]]
 name = "gscore-sdk"
-version = "0.1.3"
+version = "0.1.4"
 description = "Lightweight dual-mode plugin SDK and wire protocol for GsCore."
 optional = false
 python-versions = ">=3.11,<4.0"
@@ -6998,4 +6998,4 @@ type = ["pytest-mypy (>=1.0.1) ; platform_python_implementation != \"PyPy\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<4.0"
-content-hash = "541181ea5e0109fda2b920ede134cf32894964e43d7ec3fe0031cb8c32a0a6ff"
+content-hash = "668438654d4ac728be5f5f36b068223a32d98c7284fae63f2dab95138064858c"

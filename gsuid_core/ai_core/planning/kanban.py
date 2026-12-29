@@ -1772,6 +1772,15 @@ async def recover_zombie_subtasks(stale_minutes: int = 15) -> int:
     return len(zombies)
 
 
+async def get_task_status(task_id: str) -> Optional[str]:
+    """按任务 ID 查询当前状态字符串（任务不存在时返回 None），免除插件直引底层 ORM。"""
+    tid = task_id.strip()
+    if not tid:
+        return None
+    task = await AIAgentTask.get_by_id(tid)
+    return task.status if task is not None else None
+
+
 # 查询辅助：列出全部根任务（看板视图）
 
 

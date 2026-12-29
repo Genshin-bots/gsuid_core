@@ -1,3 +1,4 @@
+import sys
 import json
 import datetime
 from abc import ABC
@@ -42,6 +43,24 @@ from .dashboard_config import DASHBOARD_CONFIG
 from .pic_server_config import PIC_UPLOAD_CONIFG
 from .message_cache_config import MESSAGE_CACHE_CONIFG
 from .buttons_and_markdown_config import BM_CONIFG_DEFAULT
+
+_MIRRORED_AI_CONFIG_KEYS = frozenset(
+    {
+        ("GsCore AI AI配置", "enable"),
+        ("GsCore AI WebFetch抓取配置", "proxy"),
+    }
+)
+
+
+def _notify_worker_ai_state_if_needed(config_name: str, key: str) -> None:
+    """AI 总开关或抓取代理在线修改时立即推送至运行中独立 Worker，不反向导入重模块。"""
+    if (config_name, key) not in _MIRRORED_AI_CONFIG_KEYS:
+        return
+    if "gsuid_core.runtime_bridge.supervisor" not in sys.modules:
+        return
+    from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+    get_plugin_supervisor().schedule_ai_host_state_broadcast()
 
 
 def reconcile_config(
@@ -422,6 +441,7 @@ class StringConfig:
                 self.config[key].data = value  # type: ignore
                 # 重新写回
                 self.write_config()
+                _notify_worker_ai_state_if_needed(self.config_name, key)
                 return True
             elif isinstance(item, GsTimeRConfig) and isinstance(value, list):
                 # GsTimeRConfig 接受 list 类型并转换为 tuple

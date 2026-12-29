@@ -16,6 +16,7 @@ Image Understand 公共 API 模块
 import time
 import hashlib
 from typing import Literal, Optional
+from dataclasses import dataclass
 
 from pydantic_ai.messages import ImageUrl
 
@@ -38,6 +39,27 @@ from gsuid_core.ai_core.configs.models import (
 )
 from gsuid_core.ai_core.configs.ai_config import ai_config
 from gsuid_core.ai_core.configs.task_kinds import TASK_IMAGE_UNDERSTAND
+
+
+@dataclass(frozen=True)
+class ModelVisionCapabilities:
+    """当前会话路由激活模型的多模态识图能力快照。"""
+
+    provider: str = "openai"
+    supports_image: bool = False
+
+
+def get_current_model_capabilities(parent_session_id: Optional[str] = None) -> ModelVisionCapabilities:
+    """查询当前运行模型所属 provider 与原生识图支持状态，供插件决定直投多模态图或降级文字转述。"""
+    from gsuid_core.ai_core.buildin_tools.image_reader import (
+        _current_provider,
+        _current_model_supports_image,
+    )
+
+    return ModelVisionCapabilities(
+        provider=_current_provider(parent_session_id),
+        supports_image=_current_model_supports_image(parent_session_id),
+    )
 
 
 def _get_provider() -> str:

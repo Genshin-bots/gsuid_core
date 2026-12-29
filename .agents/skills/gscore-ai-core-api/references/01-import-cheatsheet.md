@@ -120,15 +120,32 @@ from gsuid_core.ai_core.mcp.mcp_tools_config import (
 
 详见 [§11.1 MCP 工具集成](./11-mcp-image-search-and-meme.md)。
 
-## 1.8 Image Understand 图片理解
+## 1.8 Image Understand 图片理解与模型识图能力
 
 ```python
 from gsuid_core.ai_core.image_understand import (
-    understand_image,        # 统一图片理解接口
+    understand_image,                # 统一图片理解接口（纯文本模型降级转述）
+    get_current_model_capabilities,  # 查询当前模型 provider 与是否支持原生识图
+    ModelVisionCapabilities,         # 返回值只读快照（provider, supports_image）
 )
 ```
 
 详见 [§11.2 Image Understand](./11-mcp-image-search-and-meme.md)。
+
+## 1.8b Planning 任务产物与状态门面
+
+```python
+from gsuid_core.ai_core.planning.workspace import (
+    put_artifact,        # 登记任务产物（set_as_output=True 时同时绑定当前任务输出）
+    read_artifact,       # 按 res_ 句柄读取产物（传 ctx 时内置跨树鉴权，越权抛 PermissionError）
+    ArtifactSnapshot,    # 产物只读快照（主进程与独立子进程通用，勿直连 planning.models ORM）
+)
+from gsuid_core.ai_core.planning.kanban import (
+    get_task_status,     # 按 task_id 查询任务状态字符串（不存在返回 None）
+)
+```
+
+详见 [§7.7 Kanban 任务编排工具](./07-builtin-tools.md)。
 
 ## 1.9 Web Search / Web Fetch
 

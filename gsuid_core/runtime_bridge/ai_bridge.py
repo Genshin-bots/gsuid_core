@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import json
+import time
 import uuid
 import base64
 import asyncio
@@ -45,6 +46,8 @@ from gscore_sdk.wire.rpc_frames import (
     HostAiServiceResp,
     InvokeTriggerDone,
     SyncKnowledgeResp,
+    EvalToolVisibleReq,
+    EvalToolVisibleResp,
 )
 from gsuid_core.utils.path_safety import is_under_root
 from gsuid_core.runtime_bridge.spool import (
@@ -54,11 +57,13 @@ from gsuid_core.runtime_bridge.spool import (
     read_and_unlink_spool_blob,
 )
 from gsuid_core.utils.plugins_update.api import PLUGINS_PATH
+from gsuid_core.runtime_bridge.isolation_symbols import FORWARDED_EXTRA_KEYS as _FORWARDED_EXTRA_KEYS
 
 if TYPE_CHECKING:
     from pydantic_ai import RunContext
 
     from gsuid_core.ai_core.models import ToolContext
+    from gsuid_core.ai_core.planning.runtime import PlanRunContext
 
 _T = TypeVar("_T")
 _K = TypeVar("_K")
@@ -73,7 +78,19 @@ class _VerifiedHostPlanSlot:
     refcount: int = 1
 
 
+@dataclass(frozen=True)
+class _ActiveHostInvoke:
+    plugin_name: str
+    run_ctx: "RunContext[ToolContext]"
+    plan_ctx: Optional["PlanRunContext"] = None
+
+
 _ACTIVE_HOST_PLAN_CTXS: Dict[Tuple[str, str], _VerifiedHostPlanSlot] = {}
+_ACTIVE_HOST_INVOKES: Dict[str, _ActiveHostInvoke] = {}
+_SKILLS_RELOAD_LOCK = asyncio.Lock()
+_SKILLS_RELOAD_WINDOW_S = 10.0
+_SKILLS_RELOAD_MAX_PER_WINDOW = 5
+_SKILLS_RELOAD_HISTORY: Dict[str, List[float]] = {}
 
 
 def _enter_active_plan_slot(plugin_name: str, dto: ToolContextDTO) -> Optional[Tuple[str, str]]:
@@ -170,14 +187,12 @@ def _is_path_outside_other_plugin_spool(candidate: Path, plugin_name: str) -> bo
     return is_under_root(candidate, own_spool) and candidate != own_spool
 
 
-# 宿主 → Worker 透传的 deps.extra 最小白名单（防止私密会话键外泄至子进程）
-_FORWARDED_EXTRA_KEYS = frozenset(
-    {"source", "act_as_user_id", "mcp_image_ids", "direct_user_sent", "run_sent_texts", "async_dispatch_uids"}
-)
 # Worker → 宿主允许回写到 ctx.deps.extra 的白名单键
 ALLOWED_EXTRA_PATCH_KEYS = frozenset({"mcp_image_ids", "direct_user_sent", "run_sent_texts", "async_dispatch_uids"})
 _SET_EXTRA_KEYS = frozenset({"run_sent_texts", "async_dispatch_uids"})
 _SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+# visible_when 每步都会求值，卡住时快速按可见放行，不拖慢主对话
+_REMOTE_VISIBLE_TIMEOUT_S = 3.0
 
 
 class RemoteRpcCaller(Protocol):
@@ -210,6 +225,8 @@ class _PendingPluginAiState:
     agent_nodes: List[AgentNodeSpec] = field(default_factory=list)
     skills: List[SkillMetaSpec] = field(default_factory=list)
     tool_packs: Dict[str, List[str]] = field(default_factory=dict)
+    replace_on_replay: bool = True
+    replace_entities_on_replay: bool = False
 
 
 def _merge_by_key(existing: List[_T], incoming: List[_T], key_fn: Callable[[_T], _K]) -> List[_T]:
@@ -252,6 +269,7 @@ class PendingAiCatalogStore:
                 agent_nodes=list(catalog.agent_nodes),
                 skills=list(catalog.skills),
                 tool_packs=dict(catalog.tool_packs),
+                replace_on_replay=replace,
             )
             return
 
@@ -267,6 +285,27 @@ class PendingAiCatalogStore:
 
     def remove_plugin(self, plugin_name: str) -> None:
         self._items.pop(plugin_name, None)
+
+    def replace_entities(
+        self,
+        plugin_name: str,
+        entities: List[EntitySpec],
+        image_entities: List[ImageEntitySpec],
+    ) -> None:
+        if plugin_name in self._items:
+            cur = self._items[plugin_name]
+            cur.entities = list(entities)
+            cur.image_entities = list(image_entities)
+            cur.replace_entities_on_replay = True
+        else:
+            # AI 热关后仅变动实体时标记局部覆盖，重放严禁 replace_on_replay=True 清空已挂工具
+            self._items[plugin_name] = _PendingPluginAiState(
+                plugin_name=plugin_name,
+                entities=list(entities),
+                image_entities=list(image_entities),
+                replace_on_replay=False,
+                replace_entities_on_replay=True,
+            )
 
     def pop_all(self) -> List[_PendingPluginAiState]:
         items = list(self._items.values())
@@ -439,7 +478,7 @@ def _resolve_visible_predicate(rule: VisibleRule) -> Optional[Callable[[RunConte
     return mapping[rule] if rule in mapping else (lambda _ctx: False)
 
 
-def serialize_tool_context(ctx: object) -> ToolContextDTO:
+def serialize_tool_context(ctx: object, *, include_model_caps: bool = False) -> ToolContextDTO:
     from gsuid_core.ai_core.models import ToolContext
 
     deps: Optional[ToolContext] = None
@@ -470,6 +509,7 @@ def serialize_tool_context(ctx: object) -> ToolContextDTO:
     plan_ws: Optional[str] = None
     plan_owner: Optional[str] = None
     plan_scope: Optional[str] = None
+    plan_profile: Optional[str] = None
     if is_module_loaded("gsuid_core.ai_core.planning.runtime"):
         from gsuid_core.ai_core.planning.runtime import get_plan_context
 
@@ -480,6 +520,18 @@ def serialize_tool_context(ctx: object) -> ToolContextDTO:
             plan_ws = str(pctx.artifact_workspace) if pctx.artifact_workspace is not None else None
             plan_owner = pctx.owner_user_id
             plan_scope = pctx.scope_key
+            plan_profile = pctx.agent_profile or None
+
+    model_provider = ""
+    model_supports_image = False
+    if include_model_caps:
+        from gsuid_core.ai_core.buildin_tools.image_reader import (
+            _current_provider,
+            _current_model_supports_image,
+        )
+
+        model_provider = _current_provider(deps.parent_session_id)
+        model_supports_image = _current_model_supports_image(deps.parent_session_id)
 
     return ToolContextDTO(
         ev=event_to_wire(deps.ev) if deps.ev is not None else None,
@@ -493,6 +545,9 @@ def serialize_tool_context(ctx: object) -> ToolContextDTO:
         plan_owner_user_id=plan_owner,
         plan_scope_key=plan_scope,
         has_bot=(deps.bot is not None),
+        plan_agent_profile=plan_profile,
+        model_provider=model_provider,
+        model_supports_image=model_supports_image,
     )
 
 
@@ -570,6 +625,10 @@ def replay_pending_ai_catalogs(rpc_lookup: Callable[[str], Optional[RemoteRpcCal
         if caller is None:
             deferred.append(state)
             continue
+        if not state.replace_on_replay and state.replace_entities_on_replay:
+            from gsuid_core.ai_core.register import unregister_entities_of_plugin
+
+            unregister_entities_of_plugin(state.plugin_name)
         _mount_ai_state(
             plugin_name=state.plugin_name,
             tools=state.tools,
@@ -581,7 +640,7 @@ def replay_pending_ai_catalogs(rpc_lookup: Callable[[str], Optional[RemoteRpcCal
             skills=state.skills,
             tool_packs=dict(state.tool_packs),
             rpc_call=caller,
-            replace=True,
+            replace=state.replace_on_replay,
         )
         replayed += 1
     for item in deferred:
@@ -646,7 +705,7 @@ def _mount_ai_state(
         note_service_changed,
     )
     from gsuid_core.ai_core.agent_node import AgentNode, register_tool_pack, register_agent_node
-    from gscore_sdk.runtime.ipc_transport import RpcChannelClosedError
+    from gscore_sdk.runtime.ipc_transport import RpcRemoteError, RpcChannelClosedError
     from gsuid_core.ai_core.trigger_bridge import (
         _MCP_TRIGGER_REGISTRY,
         build_trigger_sv_access,
@@ -707,7 +766,7 @@ def _mount_ai_state(
             dict(json_schema),
             allow_extra=(has_var_kw or has_var_pos),
         )
-        vis_pred = _resolve_visible_predicate(spec.visible_rule)
+        vis_pred = None if spec.visible_rule == "worker_predicate" else _resolve_visible_predicate(spec.visible_rule)
 
         async def _prepare(
             ctx: RunContext[ToolContext],
@@ -718,13 +777,37 @@ def _mount_ai_state(
                 return tool_def
             return tool_def if _pred(ctx) else None
 
+        async def _remote_visible(
+            ctx: RunContext[ToolContext],
+            tool_def: ToolDefinition,
+            _tname: str = spec.name,
+        ) -> Optional[ToolDefinition]:
+            # 与主进程 register._prepare 一致：谓词报错、超时或进程不可用时一律保持可见
+            try:
+                resp = await rpc_call(
+                    EvalToolVisibleReq(
+                        tool_name=_tname,
+                        tool_ctx=serialize_tool_context(ctx, include_model_caps=True),
+                    ),
+                    timeout=_REMOTE_VISIBLE_TIMEOUT_S,
+                )
+            except (RpcChannelClosedError, RpcRemoteError, asyncio.TimeoutError, OSError) as exc:
+                logger.debug(t("log.register.name_visible_check_errored", _name=_tname, e=exc))
+                return tool_def
+            if isinstance(resp, EvalToolVisibleResp) and not resp.visible:
+                return None
+            return tool_def
+
         async def _remote_check(
             ctx: RunContext[ToolContext],
             _tname: str = spec.name,
         ) -> Tuple[bool, str]:
             try:
                 resp = await rpc_call(
-                    CheckToolPermReq(tool_name=_tname, tool_ctx=serialize_tool_context(ctx)),
+                    CheckToolPermReq(
+                        tool_name=_tname,
+                        tool_ctx=serialize_tool_context(ctx, include_model_caps=True),
+                    ),
                     timeout=10.0,
                 )
             except (RpcChannelClosedError, asyncio.TimeoutError, OSError) as exc:
@@ -753,8 +836,18 @@ def _mount_ai_state(
 
             async def _invoke_worker(run_ctx: RunContext[ToolContext]) -> Union[str, bytes, Message, ToolReturn]:
                 invoke_id = f"rt_{uuid.uuid4().hex[:12]}"
-                tctx_dto = serialize_tool_context(run_ctx)
+                tctx_dto = serialize_tool_context(run_ctx, include_model_caps=True)
                 plan_slot_key = _enter_active_plan_slot(_pname, tctx_dto)
+                cur_plan_ctx: Optional[PlanRunContext] = None
+                if is_module_loaded("gsuid_core.ai_core.planning.runtime"):
+                    from gsuid_core.ai_core.planning.runtime import get_plan_context
+
+                    cur_plan_ctx = get_plan_context()
+                _ACTIVE_HOST_INVOKES[invoke_id] = _ActiveHostInvoke(
+                    plugin_name=_pname,
+                    run_ctx=run_ctx,
+                    plan_ctx=cur_plan_ctx,
+                )
                 req = InvokeToolReq(
                     invoke_id=invoke_id,
                     tool_name=_spec.name,
@@ -772,6 +865,7 @@ def _mount_ai_state(
                 except (RpcChannelClosedError, OSError) as exc:
                     return f"❌ 远程插件进程暂不可用，无法执行 {_spec.name}（{exc}）"
                 finally:
+                    _ACTIVE_HOST_INVOKES.pop(invoke_id, None)
                     _exit_active_plan_slot(plan_slot_key)
                 if not isinstance(resp, InvokeToolDone):
                     return f"⚠️ 远程工具 {_spec.name} 返回了未知响应帧"
@@ -875,7 +969,9 @@ def _mount_ai_state(
             takes_ctx=True,
         )
         tool_obj.function_schema.validator = validator
-        if vis_pred is not None:
+        if spec.visible_rule == "worker_predicate":
+            tool_obj.prepare = _remote_visible
+        elif vis_pred is not None:
             tool_obj.prepare = _prepare
 
         reg_cat = "common" if (plugin_name != "core" and spec.category in _CORE_ONLY_CATEGORIES) else spec.category
@@ -1356,6 +1452,23 @@ def _validate_artifact_file_path_sync(plugin_name: str, raw_file_path: str, work
     raise PermissionError(f"Artifact file_path outside allowed plugin/workspace scope: {raw_file_path}")
 
 
+def _resolve_safe_artifact_read_path(raw_path: str) -> str:
+    """在工作线程校验 artifact 落盘路径位于 ARTIFACT_ROOT 内且未指向敏感文件（守 §4.1/4.2）。"""
+    from gsuid_core.ai_core.planning.workspace import (
+        ARTIFACT_ROOT,
+        is_protected_host_path,
+        validate_raw_path_syntax,
+    )
+
+    if validate_raw_path_syntax(raw_path):
+        return ""
+    cand_p = Path(raw_path).resolve()
+    art_root = ARTIFACT_ROOT.resolve()
+    if not is_under_root(cand_p, art_root):
+        return ""
+    return "" if is_protected_host_path(cand_p, for_write=False, artifact_root=art_root) else str(cand_p)
+
+
 def _extract_str_list(payload: Dict[str, object], key: str) -> Optional[List[str]]:
     if key not in payload or payload[key] is None:
         return None
@@ -1376,6 +1489,27 @@ async def handle_host_ai_service_rpc(
     """Worker → Host 反向 AI 服务 RPC（全入口强制 require_ai_enabled 硬闸，守 §1.15）。"""
     consumed_blobs: set[str] = set()
     try:
+        if req.service == "reload_skills":
+            # 串行化刷新 + 滑窗限流：主循环拷贝目录清单，工作线程扫描磁盘，回主循环原子替换字典
+            if is_ai_enabled() and is_module_loaded("gsuid_core.ai_core.skills.operations"):
+                from gsuid_core.ai_core.skills.resource import plugin_skill_dirs
+                from gsuid_core.ai_core.skills.operations import _apply_skills_snapshot, _collect_skills_snapshot
+
+                async with _SKILLS_RELOAD_LOCK:
+                    now = time.monotonic()
+                    rkey = plugin_name or "__global__"
+                    prev_ts = _SKILLS_RELOAD_HISTORY[rkey] if rkey in _SKILLS_RELOAD_HISTORY else []
+                    recent = [ts for ts in prev_ts if now - ts < _SKILLS_RELOAD_WINDOW_S]
+                    if len(recent) >= _SKILLS_RELOAD_MAX_PER_WINDOW:
+                        _SKILLS_RELOAD_HISTORY[rkey] = recent
+                        return HostAiServiceResp(ok=False, error="reload_skills rate limit exceeded")
+                    recent.append(now)
+                    _SKILLS_RELOAD_HISTORY[rkey] = recent
+                    dir_snapshot = list(plugin_skill_dirs)
+                    loaded_skills, source_map = await asyncio.to_thread(_collect_skills_snapshot, dir_snapshot)
+                    _apply_skills_snapshot(loaded_skills, source_map)
+            return HostAiServiceResp(ok=True, result_json="null")
+
         require_ai_enabled(f"worker_ai_rpc:{req.service}")
         payload_raw: object = json.loads(req.payload_json) if req.payload_json else {}
         payload: Dict[str, object] = (
@@ -1446,6 +1580,7 @@ async def handle_host_ai_service_rpc(
             raw_tid = (
                 str(payload["plan_task_id"]).strip() if "plan_task_id" in payload and payload["plan_task_id"] else ""
             )
+            has_verified_task = False
             if raw_tid and raw_tid != "adhoc":
                 slot_key = (plugin_name, raw_tid)
                 if slot_key not in _ACTIVE_HOST_PLAN_CTXS:
@@ -1455,6 +1590,7 @@ async def handle_host_ai_service_rpc(
                 root_tid = verified.root_task_id
                 owner_uid = verified.owner_user_id
                 scope_key = verified.scope_key
+                has_verified_task = True
             else:
                 scoped_adhoc = f"adhoc_{sanitize_plugin_slug(plugin_name)}" if plugin_name else "adhoc"
                 tid = scoped_adhoc
@@ -1480,6 +1616,9 @@ async def handle_host_ai_service_rpc(
 
             raw_kind = str(payload["artifact_kind"]) if "artifact_kind" in payload else "output"
             art_kind = raw_kind if raw_kind in ("output", "draft", "summary") else "output"
+            set_as_output = (
+                bool(payload["set_as_output"]) if "set_as_output" in payload and has_verified_task else False
+            )
             pctx = PlanRunContext(
                 task_id=tid,
                 root_task_id=root_tid,
@@ -1495,6 +1634,7 @@ async def handle_host_ai_service_rpc(
                 artifact_kind=art_kind,
                 plan_ctx=pctx,
                 file_path=file_path,
+                set_as_output=set_as_output,
             )
             out = (
                 {"id": art.id, "payload_path": art.payload_path, "size_bytes": art.size_bytes}
@@ -1502,6 +1642,42 @@ async def handle_host_ai_service_rpc(
                 else None
             )
             return HostAiServiceResp(ok=True, result_json=json.dumps(out, ensure_ascii=False))
+
+        if req.service == "read_artifact":
+            from gsuid_core.ai_core.planning.workspace import read_artifact
+
+            res_id = str(payload["res_id"]).strip() if "res_id" in payload and payload["res_id"] else ""
+            if not res_id or not _SAFE_TASK_ID_RE.match(res_id):
+                raise PermissionError(f"Invalid artifact id for read_artifact: {res_id}")
+            inv = _ACTIVE_HOST_INVOKES[req.invoke_id] if req.invoke_id in _ACTIVE_HOST_INVOKES else None
+            if not plugin_name or inv is None or inv.plugin_name != plugin_name:
+                raise PermissionError("read_artifact requires an active verified tool invocation")
+            try:
+                art = await read_artifact(res_id, ctx=inv.run_ctx, plan_ctx=inv.plan_ctx)
+            except PermissionError:
+                # 鉴权失败时不返回 summary 或任何元数据，避免跨任务树泄密
+                return HostAiServiceResp(ok=True, result_json=json.dumps({"denied": True}))
+            if art is None:
+                return HostAiServiceResp(ok=True, result_json="null")
+            safe_path = (
+                await asyncio.to_thread(_resolve_safe_artifact_read_path, art.payload_path) if art.payload_path else ""
+            )
+            out_art: Dict[str, object] = {
+                "id": art.id,
+                "root_task_id": art.root_task_id,
+                "task_id": art.task_id,
+                "parent_task_id": art.parent_task_id,
+                "from_profile": art.from_profile,
+                "artifact_kind": art.artifact_kind,
+                "mime": art.mime,
+                "summary": art.summary,
+                "payload_inline": art.payload_inline,
+                "payload_path": safe_path,
+                "size_bytes": art.size_bytes,
+                "created_at": art.created_at.isoformat() if art.created_at is not None else None,
+                "expires_at": art.expires_at.isoformat() if art.expires_at is not None else None,
+            }
+            return HostAiServiceResp(ok=True, result_json=json.dumps(out_art, ensure_ascii=False))
 
         return HostAiServiceResp(ok=False, error=f"Unsupported HostAiServiceRpc: {req.service}")
     except Exception as exc:
@@ -1525,7 +1701,6 @@ async def handle_sync_knowledge_rpc(
 ) -> SyncKnowledgeResp:
     """强制以认证身份覆盖该插件在宿主 _ENTITIES / _IMAGE_ENTITIES 的分区并触发同步入库。"""
     try:
-        require_ai_enabled("worker_sync_knowledge")
         if len(req.entities) > _MAX_SYNC_ENTITIES_PER_PLUGIN or len(req.image_entities) > _MAX_SYNC_IMAGES_PER_PLUGIN:
             return SyncKnowledgeResp(
                 ok=False,
@@ -1534,6 +1709,10 @@ async def handle_sync_knowledge_rpc(
                     f"(max {_MAX_SYNC_ENTITIES_PER_PLUGIN} entities / {_MAX_SYNC_IMAGES_PER_PLUGIN} images)"
                 ),
             )
+        if not req.sync_vectors and not is_ai_enabled():
+            pending_ai_catalog_store.replace_entities(authenticated_plugin, req.entities, req.image_entities)
+            return SyncKnowledgeResp(ok=True)
+        require_ai_enabled("worker_sync_knowledge")
         from gsuid_core.ai_core.models import ImageEntity, KnowledgePoint
         from gsuid_core.ai_core.register import (
             _ENTITIES,
@@ -1542,7 +1721,6 @@ async def handle_sync_knowledge_rpc(
             ai_entity,
             unregister_entities_of_plugin,
         )
-        from gsuid_core.ai_core.rag.knowledge import sync_knowledge
 
         owner = authenticated_plugin
         unregister_entities_of_plugin(owner)
@@ -1577,7 +1755,10 @@ async def handle_sync_knowledge_rpc(
                 "_hash": None,
             }
             ai_image(ie)
-        await sync_knowledge()
+        if req.sync_vectors:
+            from gsuid_core.ai_core.rag.knowledge import sync_knowledge
+
+            await sync_knowledge()
         return SyncKnowledgeResp(ok=True)
     except Exception as exc:
         return SyncKnowledgeResp(ok=False, error=str(exc))

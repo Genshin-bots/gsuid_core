@@ -7,6 +7,14 @@ Image Understand 模块
 当 LLM 模型不支持图片输入时，可调用本模块将图片转述为文本后再发送给 LLM。
 """
 
-from gsuid_core.ai_core.image_understand.understand import understand_image
+from gsuid_core.ai_core.image_understand.understand import (
+    ModelVisionCapabilities,
+    understand_image,
+    get_current_model_capabilities,
+)
 
-__all__ = ["understand_image"]
+__all__ = [
+    "ModelVisionCapabilities",
+    "get_current_model_capabilities",
+    "understand_image",
+]

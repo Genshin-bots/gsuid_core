@@ -5,6 +5,9 @@ from __future__ import annotations
 import sys
 import json
 import types
+import asyncio
+import datetime
+import importlib.util
 from typing import TYPE_CHECKING, Dict, List, Tuple, Union, Optional, Protocol, Sequence, runtime_checkable
 from pathlib import Path
 from dataclasses import field as dc_field, dataclass as dc_dataclass
@@ -20,22 +23,26 @@ from gscore_sdk.wire.catalog import (
 from gscore_sdk.wire.messages import Event
 from gscore_sdk.wire.rpc_frames import (
     IpcBlobRef,
+    AiHostStateDTO,
     HostAiServiceReq,
-    SyncKnowledgeReq,
     HostAiServiceResp,
-    SyncKnowledgeResp,
     CatalogDeltaUpdate,
 )
 from gsuid_core.runtime_bridge.spool import write_spool_blob
 from gsuid_core.runtime_bridge.worker_proxies import (
+    MockBot,
+    WorkerArtifact,
     WorkerRunContext,
     WorkerArtifactRef,
     WorkerPlanContext,
     WorkerScoredPoint,
     WorkerToolContext,
+    WorkerModelVisionCapabilities,
     current_ai_mock_ctx,
     get_worker_plan_ctx,
     bind_worker_plan_ctx,
+    get_current_invoke_id,
+    get_worker_model_caps,
     reset_worker_plan_ctx,
 )
 
@@ -142,6 +149,35 @@ def _is_master_user_id(user_id: str) -> bool:
     if isinstance(masters, list):
         return uid in {str(m).strip() for m in masters}
     return False
+
+
+@dc_dataclass(frozen=True)
+class _WorkerConfigValue:
+    data: object
+
+
+class _WorkerReadOnlyConfig:
+    """宿主 AI 配置的只读镜像：只暴露白名单字段，值来自宿主推送的 AiHostStateDTO。"""
+
+    def __init__(self, config_name: str, readers: Dict[str, Callable[[], object]]) -> None:
+        self.config_name = config_name
+        self._readers = readers
+
+    def get_config(self, key: str, default_value: object = None) -> _WorkerConfigValue:
+        del default_value
+        if key not in self._readers:
+            raise KeyError(f"{self.config_name}.{key} 未代理到独立进程（仅白名单字段可读）")
+        return _WorkerConfigValue(self._readers[key]())
+
+
+def _load_real_leaf_module(fullname: str, file_path: Path) -> types.ModuleType:
+    """按文件加载只依赖标准库的宿主叶子模块，不经过真实 ai_core 包的 __init__。"""
+    spec = importlib.util.spec_from_file_location(fullname, file_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load leaf module {fullname} from {file_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def install_worker_ai_shims(
@@ -320,12 +356,13 @@ def install_worker_ai_shims(
                 "entity": entity,
             }
         runtime.entities_raw.append(entry)
-        runtime._emit_delta_if_ready(
-            CatalogDeltaUpdate(
-                plugin_name=runtime.plugin_name,
-                entities=convert_entities([entry], runtime.plugin_name),
+        if not runtime.note_entity_mutation_during_partition_sync():
+            runtime._emit_delta_if_ready(
+                CatalogDeltaUpdate(
+                    plugin_name=runtime.plugin_name,
+                    entities=convert_entities([entry], runtime.plugin_name),
+                )
             )
-        )
 
     def _shim_ai_image(
         entity_obj: Optional[Dict[str, object]] = None,
@@ -355,12 +392,13 @@ def install_worker_ai_shims(
                 "source": "plugin",
             }
         runtime.image_entities_raw.append(entry)
-        runtime._emit_delta_if_ready(
-            CatalogDeltaUpdate(
-                plugin_name=runtime.plugin_name,
-                image_entities=convert_image_entities([entry], runtime.plugin_name),
+        if not runtime.note_entity_mutation_during_partition_sync():
+            runtime._emit_delta_if_ready(
+                CatalogDeltaUpdate(
+                    plugin_name=runtime.plugin_name,
+                    image_entities=convert_image_entities([entry], runtime.plugin_name),
+                )
             )
-        )
 
     def _shim_ai_alias(
         name: str,
@@ -399,15 +437,7 @@ def install_worker_ai_shims(
         return func
 
     async def _shim_sync_knowledge() -> None:
-        resp = await runtime.channel.request(
-            SyncKnowledgeReq(
-                plugin_name=runtime.plugin_name,
-                entities=convert_entities(runtime.entities_raw, runtime.plugin_name),
-                image_entities=convert_image_entities(runtime.image_entities_raw, runtime.plugin_name),
-            )
-        )
-        if isinstance(resp, SyncKnowledgeResp) and not resp.ok:
-            raise RuntimeError(resp.error)
+        await runtime.sync_entities(sync_vectors=True)
 
     ai_reg_mod.__dict__["ai_tools"] = _shim_ai_tools
     ai_reg_mod.__dict__["ai_entity"] = _shim_ai_entity
@@ -416,6 +446,23 @@ def install_worker_ai_shims(
     ai_reg_mod.__dict__["ai_skill"] = _shim_ai_skill
     ai_reg_mod.__dict__["on_ai_register"] = _shim_on_ai_register
     ai_reg_mod.__dict__["sync_knowledge"] = _shim_sync_knowledge
+
+    def _shim_unregister_entities_of_plugin(plugin_name: str) -> int:
+        def _keep(item: Dict[str, object]) -> bool:
+            return not ("plugin" in item and str(item["plugin"] or "") == plugin_name)
+
+        before = len(runtime.entities_raw)
+        before_img = len(runtime.image_entities_raw)
+        runtime.entities_raw[:] = [e for e in runtime.entities_raw if _keep(e)]
+        runtime.image_entities_raw[:] = [e for e in runtime.image_entities_raw if _keep(e)]
+        removed = before - len(runtime.entities_raw)
+        removed_img = before_img - len(runtime.image_entities_raw)
+        # 宿主侧同步摘除（只替换内存分区、不触发向量同步），与主进程原地修改一致
+        if plugin_name == runtime.plugin_name or removed > 0 or removed_img > 0:
+            runtime.mark_entity_partition_dirty()
+        return removed
+
+    ai_reg_mod.__dict__["unregister_entities_of_plugin"] = _shim_unregister_entities_of_plugin
     shimmed["gsuid_core.ai_core.register"] = ai_reg_mod
 
     tb_mod = types.ModuleType("gsuid_core.ai_core.trigger_bridge")
@@ -426,7 +473,78 @@ def install_worker_ai_shims(
             ctx["texts"].append(text)
 
     tb_mod.__dict__["ai_return"] = _shim_ai_return
+    tb_mod.__dict__["MockBot"] = MockBot
     shimmed["gsuid_core.ai_core.trigger_bridge"] = tb_mod
+
+    def _read_state() -> AiHostStateDTO:
+        return runtime.ai_host_state
+
+    configs_pkg = types.ModuleType("gsuid_core.ai_core.configs")
+    configs_pkg.__path__ = []
+    ai_cfg_mod = types.ModuleType("gsuid_core.ai_core.configs.ai_config")
+    ai_cfg_mod.__dict__["ai_config"] = _WorkerReadOnlyConfig(
+        "GsCore AI AI配置", {"enable": lambda: _read_state().ai_enabled}
+    )
+    ai_cfg_mod.__dict__["web_fetch_config"] = _WorkerReadOnlyConfig(
+        "GsCore AI WebFetch抓取配置", {"proxy": lambda: _read_state().web_fetch_proxy}
+    )
+    configs_pkg.__dict__["ai_config"] = ai_cfg_mod
+    shimmed["gsuid_core.ai_core.configs"] = configs_pkg
+    shimmed["gsuid_core.ai_core.configs.ai_config"] = ai_cfg_mod
+
+    startup_mod = types.ModuleType("gsuid_core.ai_core.startup")
+
+    def _shim_is_ai_core_ready() -> bool:
+        return _read_state().ai_core_ready
+
+    def _shim_is_ai_core_initializing() -> bool:
+        return _read_state().ai_core_initializing
+
+    async def _shim_wait_ai_core_ready(timeout: float = 300.0) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            state = _read_state()
+            if state.ai_core_ready:
+                return True
+            if not state.ai_core_initializing:
+                return False
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            try:
+                await asyncio.wait_for(runtime.ai_state_changed.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return _read_state().ai_core_ready
+
+    startup_mod.__dict__["is_ai_core_ready"] = _shim_is_ai_core_ready
+    startup_mod.__dict__["is_ai_core_initializing"] = _shim_is_ai_core_initializing
+    startup_mod.__dict__["wait_ai_core_ready"] = _shim_wait_ai_core_ready
+    shimmed["gsuid_core.ai_core.startup"] = startup_mod
+
+    control_pkg = types.ModuleType("gsuid_core.ai_core.control")
+    control_pkg.__path__ = []
+    lines_mod = _load_real_leaf_module(
+        "gsuid_core.ai_core.control.lines",
+        Path(__file__).resolve().parent.parent / "ai_core" / "control" / "lines.py",
+    )
+    control_pkg.__dict__["lines"] = lines_mod
+    shimmed["gsuid_core.ai_core.control"] = control_pkg
+    shimmed["gsuid_core.ai_core.control.lines"] = lines_mod
+
+    from gsuid_core.data_store import AI_CORE_PATH, get_res_path
+
+    resource_mod = types.ModuleType("gsuid_core.ai_core.resource")
+    resource_mod.__dict__["SKILLS_PATH"] = get_res_path(AI_CORE_PATH / "skills")
+    shimmed["gsuid_core.ai_core.resource"] = resource_mod
+
+    skills_pkg = types.ModuleType("gsuid_core.ai_core.skills")
+    skills_pkg.__path__ = []
+    skills_ops_mod = types.ModuleType("gsuid_core.ai_core.skills.operations")
+    skills_ops_mod.__dict__["_rebuild_skills"] = runtime.schedule_skills_reload
+    skills_pkg.__dict__["operations"] = skills_ops_mod
+    shimmed["gsuid_core.ai_core.skills"] = skills_pkg
+    shimmed["gsuid_core.ai_core.skills.operations"] = skills_ops_mod
 
     rag_pkg = types.ModuleType("gsuid_core.ai_core.rag")
     rag_pkg.__path__ = []
@@ -485,6 +603,7 @@ def install_worker_ai_shims(
     rag_pkg.__dict__["query_knowledge"] = _shim_query_knowledge
     rag_pkg.__dict__["sync_knowledge"] = _shim_sync_knowledge
     rag_pkg.__dict__["knowledge"] = rag_k_mod
+    rag_pkg.__dict__["query"] = rag_k_mod
     shimmed["gsuid_core.ai_core.rag.knowledge"] = rag_k_mod
     shimmed["gsuid_core.ai_core.rag.query"] = rag_k_mod
 
@@ -516,7 +635,17 @@ def install_worker_ai_shims(
             raise RuntimeError(resp.error if isinstance(resp, HostAiServiceResp) else "understand_image failed")
         return str(json.loads(resp.result_json))
 
+    def _shim_get_current_model_capabilities(
+        parent_session_id: Optional[str] = None,
+    ) -> WorkerModelVisionCapabilities:
+        del parent_session_id
+        prov, supports_img = get_worker_model_caps()
+        return WorkerModelVisionCapabilities(provider=prov or "openai", supports_image=supports_img)
+
     iu_mod.__dict__["understand_image"] = _shim_understand_image
+    iu_mod.__dict__["get_current_model_capabilities"] = _shim_get_current_model_capabilities
+    iu_mod.__dict__["ModelVisionCapabilities"] = WorkerModelVisionCapabilities
+    iu_mod.__dict__["understand"] = iu_mod
     shimmed["gsuid_core.ai_core.image_understand"] = iu_mod
     shimmed["gsuid_core.ai_core.image_understand.understand"] = iu_mod
 
@@ -541,6 +670,7 @@ def install_worker_ai_shims(
         artifact_kind: str = "output",
         plan_ctx: Optional[WorkerPlanContext] = None,
         file_path: Optional[Path] = None,
+        set_as_output: bool = False,
         **_kwargs: object,
     ) -> Optional[WorkerArtifactRef]:
         eff_ctx = plan_ctx if plan_ctx is not None else get_worker_plan_ctx()
@@ -550,6 +680,7 @@ def install_worker_ai_shims(
             "mime": mime,
             "artifact_kind": artifact_kind,
             "file_path": str(file_path) if file_path is not None else None,
+            "set_as_output": bool(set_as_output),
         }
         if eff_ctx is not None:
             req_payload["plan_task_id"] = eff_ctx.task_id
@@ -575,8 +706,61 @@ def install_worker_ai_shims(
             size_bytes=raw_sz,
         )
 
+    def _parse_iso_dt(raw: object) -> Optional[datetime.datetime]:
+        if isinstance(raw, str) and raw:
+            try:
+                return datetime.datetime.fromisoformat(raw)
+            except ValueError:
+                return None
+        return None
+
+    async def _shim_read_artifact(
+        res_id: str,
+        *,
+        ctx: object = None,
+        plan_ctx: object = None,
+    ) -> Optional[WorkerArtifact]:
+        del ctx, plan_ctx
+        resp = await runtime.channel.request(
+            HostAiServiceReq(
+                service="read_artifact",
+                invoke_id=get_current_invoke_id(),
+                payload_json=json.dumps({"res_id": str(res_id)}, ensure_ascii=False),
+            )
+        )
+        if not isinstance(resp, HostAiServiceResp) or not resp.ok:
+            raise RuntimeError(resp.error if isinstance(resp, HostAiServiceResp) else "read_artifact failed")
+        parsed: object = json.loads(resp.result_json)
+        if not isinstance(parsed, dict):
+            return None
+        if "denied" in parsed and parsed["denied"] is True:
+            raise PermissionError(f"无权读取跨任务树产物: {res_id}")
+        raw_inline = parsed["payload_inline"] if "payload_inline" in parsed else None
+        raw_parent = parsed["parent_task_id"] if "parent_task_id" in parsed else None
+        raw_sz = parsed["size_bytes"] if "size_bytes" in parsed and isinstance(parsed["size_bytes"], int) else 0
+        return WorkerArtifact(
+            id=str(parsed["id"]) if "id" in parsed else str(res_id),
+            root_task_id=str(parsed["root_task_id"]) if "root_task_id" in parsed else "",
+            task_id=str(parsed["task_id"]) if "task_id" in parsed else "",
+            parent_task_id=str(raw_parent) if raw_parent is not None else None,
+            from_profile=str(parsed["from_profile"]) if "from_profile" in parsed else "",
+            artifact_kind=str(parsed["artifact_kind"]) if "artifact_kind" in parsed else "output",
+            mime=str(parsed["mime"]) if "mime" in parsed else "application/json",
+            summary=str(parsed["summary"]) if "summary" in parsed else "",
+            payload_inline=str(raw_inline) if raw_inline is not None else None,
+            payload_path=str(parsed["payload_path"]) if "payload_path" in parsed else "",
+            size_bytes=raw_sz,
+            created_at=_parse_iso_dt(parsed["created_at"] if "created_at" in parsed else None),
+            expires_at=_parse_iso_dt(parsed["expires_at"] if "expires_at" in parsed else None),
+        )
+
     ws_mod.__dict__["put_artifact"] = _shim_put_artifact
+    ws_mod.__dict__["read_artifact"] = _shim_read_artifact
+    ws_mod.__dict__["ArtifactSnapshot"] = WorkerArtifact
     shimmed["gsuid_core.ai_core.planning.workspace"] = ws_mod
+
+    plan_pkg.__dict__["runtime"] = plan_rt_mod
+    plan_pkg.__dict__["workspace"] = ws_mod
 
     an_mod = types.ModuleType("gsuid_core.ai_core.agent_node")
 
@@ -653,6 +837,9 @@ def install_worker_ai_shims(
         runtime._emit_delta_if_ready(CatalogDeltaUpdate(plugin_name=runtime.plugin_name, tool_packs={name: names_list}))
 
     an_mod.__dict__["register_tool_pack"] = _shim_register_tool_pack
+    an_mod.__dict__["models"] = an_mod
+    an_mod.__dict__["registry"] = an_mod
+    an_mod.__dict__["tool_packs"] = an_mod
     shimmed["gsuid_core.ai_core.agent_node"] = an_mod
     shimmed["gsuid_core.ai_core.agent_node.models"] = an_mod
     shimmed["gsuid_core.ai_core.agent_node.registry"] = an_mod
@@ -667,6 +854,11 @@ def install_worker_ai_shims(
     ai_core_pkg.__dict__["agent_node"] = an_mod
     ai_core_pkg.__dict__["tool_risk"] = tr_mod
     ai_core_pkg.__dict__["buildin_tools"] = bt_pkg
+    ai_core_pkg.__dict__["configs"] = configs_pkg
+    ai_core_pkg.__dict__["startup"] = startup_mod
+    ai_core_pkg.__dict__["control"] = control_pkg
+    ai_core_pkg.__dict__["resource"] = resource_mod
+    ai_core_pkg.__dict__["skills"] = skills_pkg
     ai_core_pkg.__dict__["ai_tools"] = _shim_ai_tools
     ai_core_pkg.__dict__["ai_entity"] = _shim_ai_entity
     ai_core_pkg.__dict__["ai_image"] = _shim_ai_image

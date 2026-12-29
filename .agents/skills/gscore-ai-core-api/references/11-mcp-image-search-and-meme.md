@@ -224,13 +224,23 @@ register_mcp_export_filter(_export_mcp_tool)
 ### 11.2.2 核心函数
 
 ```python
-from gsuid_core.ai_core.image_understand import understand_image
+from gsuid_core.ai_core.image_understand import (
+    understand_image,
+    get_current_model_capabilities,
+    ModelVisionCapabilities,
+)
 
 async def understand_image(
-    image_url: str,           # 图片来源（HTTP URL 或 base64 DataURI）
+    image_url: str,             # 图片来源（HTTP URL 或 base64 DataURI）
     prompt: str | None = None,  # 对图片的提问，默认为通用描述
-) -> str:                     # 图片内容的文本描述
+) -> str:                       # 图片内容的文本描述
+
+def get_current_model_capabilities(
+    parent_session_id: str | None = None,  # 当前会话 parent_session_id
+) -> ModelVisionCapabilities:              # (provider: str, supports_image: bool)，主进程与独立子进程通用
 ```
+
+> 切勿直接导入内部函数 `gsuid_core.ai_core.buildin_tools.image_reader._current_provider` / `_current_model_supports_image`；工具需判断“直接返图（`ToolReturn`）还是降级 `understand_image` 文字转述”时，统一调用 `get_current_model_capabilities(ctx.deps.parent_session_id)`。
 
 ### 11.2.3 配置
 

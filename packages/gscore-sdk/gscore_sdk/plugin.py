@@ -262,7 +262,7 @@ def _make_nullable_schema(base: Dict[str, object]) -> Dict[str, object]:
 
 
 def _resolve_in_process_visible_when(rule: VisibleRule) -> Optional[Callable[..., bool]]:
-    if rule in ("always", "custom_fallback_visible"):
+    if rule in ("always", "custom_fallback_visible", "worker_predicate"):
         return None
     from gsuid_core.ai_core.tool_risk import visible_to_master_operator
     from gsuid_core.ai_core.buildin_tools.visibility import (

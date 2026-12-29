@@ -232,6 +232,15 @@ async def wait_ai_core_ready(timeout: float = 300.0) -> bool:
         return False
 
 
+async def _broadcast_ai_state_to_workers() -> None:
+    """就绪状态变化时立即同步给独立进程插件，免得它们在心跳间隔内误判「未初始化」。"""
+    if not is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
+        return
+    from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
+
+    await get_plugin_supervisor().broadcast_ai_host_state()
+
+
 async def _init_sparse_bm25_migration() -> None:
     from gsuid_core.ai_core.migrations.sparse_bm25_v1 import migrate_sparse_bm25_vectors
 
@@ -296,11 +305,13 @@ async def init_ai_core():
         _AI_CORE_INITIALIZING = False
         _get_ready_event().set()
         logger.info(t("log.ai.core_init_skip_import_ai_master"))
+        await _broadcast_ai_state_to_workers()
         return
 
     _AI_CORE_READY = False
     _AI_CORE_INITIALIZING = True
     _get_ready_event().clear()
+    await _broadcast_ai_state_to_workers()
     start = time.time()
     logger.info(t("log.ai.ai_core_background_initialization_start"))
 
@@ -313,6 +324,7 @@ async def init_ai_core():
         logger.exception(t("log.ai.core_init_fail_import_ai_heavy", e=e))
         _AI_CORE_INITIALIZING = False
         _get_ready_event().set()
+        await _broadcast_ai_state_to_workers()
         return
 
     logger.debug(t("log.ai.ai_core_heavy_dependency_import", p0=time.time() - import_start))
@@ -361,6 +373,7 @@ async def init_ai_core():
         _AI_CORE_READY = True
         _AI_CORE_INITIALIZING = False
         _get_ready_event().set()
+        await _broadcast_ai_state_to_workers()
         # 挂载不进 _INIT_STEPS：READY 之后后台跑，失败不得把就绪改回 false。
         try:
             from gsuid_core.ai_core.cognition.hub import spawn_cognition_mount

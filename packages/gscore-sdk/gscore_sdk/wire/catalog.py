@@ -16,6 +16,7 @@ VisibleRule = Literal[
     "has_url",
     "timeline_query",
     "custom_fallback_visible",
+    "worker_predicate",
 ]
 
 TriggerKind = Literal[

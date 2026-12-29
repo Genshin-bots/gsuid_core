@@ -16,6 +16,27 @@ MIHOYO_DEPRECATION_DEADLINE = "2027-01-15"
 _LEGACY_MODELS_MOD = "gsuid_core.utils.database._legacy_mihoyo_models"
 _LEGACY_TABLE_NAMES = ("gsbind", "gsuser", "gscache", "gspush", "gsuid")
 
+# 单真值源：转发至 core_mihoyo.api 的 30 天兼容模块与符号表，供隔离预检复用、到期随本文件一并清理
+MIHOYO_COMPAT_MODULE_PREFIXES: tuple[str, ...] = (
+    "gsuid_core.utils.api.mys",
+    "gsuid_core.utils.api.mys_api",
+    "gsuid_core.utils.api.enka",
+    "gsuid_core.utils.api.minigg",
+    "gsuid_core.utils.api.ambr",
+    "gsuid_core.utils.api.hakush",
+    "gsuid_core.utils.api.hhw",
+    "gsuid_core.utils.api.akashadata",
+    "gsuid_core.utils.cookie_manager",
+    "gsuid_core.utils.sign",
+    "gsuid_core.utils.image.mys",
+    "gsuid_core.utils.database.utils",
+)
+MIHOYO_COMPAT_SYMBOLS: dict[str, frozenset[str]] = {
+    "gsuid_core.utils.database.models": frozenset({"GsBind", "GsUser", "GsCache", "GsPush", "GsUID"}),
+    "gsuid_core.utils.plugins_config.gs_config": frozenset({"pass_config"}),
+    "gsuid_core.webconsole.mount_app": frozenset({"CKAdmin", "PushAdmin", "CacheAdmin", "BindAdmin"}),
+}
+
 _WARNED_KEYS: set[tuple[str, str, str]] = set()
 _legacy_tables_ensured: bool = False
 

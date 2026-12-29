@@ -408,6 +408,10 @@ async def _get_current_date(
 | `artifact_get_recent` | 读取根任务最近一份 artifact 原文，供主人格追问溯源 |
 
 - **核心约束**：① `task_id` / `root_task_id` 由框架代管，绝不作为工具参数暴露给 LLM（任务引用走自然语言句柄，产物走 `res_xxx`）；② Kanban 纯事件驱动无定时器，定时触发须先用 `schedule_task` 到点唤醒主人格再建树；③ 子任务由 `run_capability_agent` 派给对应 `agent_profile` 无人格节点，结果回灌主会话统一交付。
+- **插件公开门面（主进程 & 独立子进程通用，禁直连 `planning.models` ORM 或私有 `_artifact_access_allowed`）**：
+  - `await put_artifact(..., set_as_output=True)`（`gsuid_core.ai_core.planning.workspace`）：登记产物并在 `set_as_output=True` 时自动绑定当前任务的 `output_artifact_id`。
+  - `await read_artifact(res_id, ctx=ctx)`（`gsuid_core.ai_core.planning.workspace`）：返回只读 `ArtifactSnapshot | None`；传入 `ctx` 时强制做跨任务树/跨用户鉴权，越权抛 `PermissionError`（独立子进程要求处于活跃 `@ai_tools` 调用内）。
+  - `await get_task_status(task_id)`（`gsuid_core.ai_core.planning.kanban`）：只读查询任务状态字符串（不存在返回 `None`）。
 
 ---
 

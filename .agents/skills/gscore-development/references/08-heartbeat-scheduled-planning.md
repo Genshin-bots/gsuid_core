@@ -147,6 +147,10 @@ MIN_INTERVAL_SECONDS = 300        # 循环最小间隔 5 分钟
   `step_failed`/`decision`/`approval`/`workspace_violation`），崩溃恢复/审计依据。
 - `AIAgentArtifact`（`aiagentartifact`）：节点产出登记——`payload_inline` ≤4KB / 超过走
   `payload_path` 落盘；按 `root_task_id` 严格隔离跨树读取。
+- **插件公开门面**（严禁插件直连 `planning.models` ORM 或私有 `_artifact_access_allowed`）：
+  `planning.workspace.put_artifact(..., set_as_output=True)`（写产物并绑定当前任务输出）、
+  `planning.workspace.read_artifact(res_id, ctx=ctx)`（内置鉴权，越权抛 `PermissionError`，跨进程兼容）与
+  `planning.kanban.get_task_status(task_id)`（只读任务状态查询）。
 
 ### 约束：真实 ID 绝不暴露给 LLM
 
