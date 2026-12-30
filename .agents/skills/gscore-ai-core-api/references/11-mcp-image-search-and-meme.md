@@ -123,7 +123,7 @@ from gsuid_core.models import Event
 ```
 
 对应卸载：`unregister_mcp_token_verifier` / `unregister_mcp_event_enricher` /
-`unregister_mcp_export_filter`（测试 / 关闭用）。
+`unregister_mcp_export_filter`（测试 / 关闭用）；插件热重载或切入独立进程时框架也会按调用归属自动注销（跨插件封装注册时可显式传 `plugin_name=...`）。
 
 #### Bearer 校验器
 

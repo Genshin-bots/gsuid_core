@@ -13,6 +13,7 @@ from typing import Dict, List
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.runtime_bridge.caller_resolve import PluginOwner, capture_plugin_owner
 
 DYNAMIC_PACK = "dynamic"
 TASK_BASICS_PACK = "task_basics"
@@ -72,13 +73,50 @@ _STATIC_PACKS: Dict[str, List[str]] = {
 }
 
 
-def register_tool_pack(pack_name: str, tool_names: List[str]) -> None:
+_BUILTIN_STATIC_PACKS: frozenset[str] = frozenset({TASK_BASICS_PACK, INTERNAL_DATA_PACK})
+_STATIC_PACK_OWNERS: Dict[str, PluginOwner] = {}
+
+
+def is_builtin_tool_pack(pack_name: str) -> bool:
+    return pack_name in _BUILTIN_STATIC_PACKS
+
+
+def tool_pack_owner_plugin(pack_name: str) -> str | None:
+    if pack_name not in _STATIC_PACK_OWNERS:
+        return None
+    return _STATIC_PACK_OWNERS[pack_name].plugin
+
+
+def register_tool_pack(
+    pack_name: str,
+    tool_names: List[str],
+    *,
+    plugin_name: str | None = None,
+) -> None:
     """注册 / 覆盖一个静态能力族（插件可注册自己的族，同名后写覆盖）。"""
     if not pack_name or pack_name == DYNAMIC_PACK:
         logger.warning(t("log.ai.toolpack_invalid_capability_pack_skip", pack_name=repr(pack_name)))
         return
     _STATIC_PACKS[pack_name] = list(tool_names)
+    owner = capture_plugin_owner(plugin_name, is_core=(pack_name in _BUILTIN_STATIC_PACKS))
+    if not owner.is_core and owner.plugin:
+        _STATIC_PACK_OWNERS[pack_name] = owner
+    else:
+        _STATIC_PACK_OWNERS.pop(pack_name, None)
     logger.info(t("log.ai.toolpack_registered_capability_pack_register", pack_name=pack_name, p0=len(tool_names)))
+
+
+def unregister_tool_packs_of_plugin(plugin_name: str) -> int:
+    """注销插件注册的静态能力族（不移除内置族，热重载用）。"""
+    matched = [
+        pack_name
+        for pack_name, owner in list(_STATIC_PACK_OWNERS.items())
+        if pack_name not in _BUILTIN_STATIC_PACKS and owner.matches(plugin_name)
+    ]
+    for pack_name in matched:
+        _STATIC_PACK_OWNERS.pop(pack_name, None)
+        _STATIC_PACKS.pop(pack_name, None)
+    return len(matched)
 
 
 def list_static_packs() -> Dict[str, List[str]]:

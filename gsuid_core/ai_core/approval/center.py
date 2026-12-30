@@ -24,6 +24,11 @@ from dataclasses import dataclass
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.runtime_bridge.caller_resolve import (
+    PluginOwner,
+    capture_plugin_owner,
+    resolve_callable_module,
+)
 
 from .models import (
     APPROVAL_HOLD_MARK,
@@ -84,7 +89,9 @@ class ApprovalCategory:
     ttl_seconds: int = 1800
 
 
+_BUILTIN_CATEGORIES: frozenset[str] = frozenset({"tool_call", "agent_request", "command_exec", "kanban_subtask"})
 _CATEGORIES: Dict[str, ApprovalCategory] = {}
+_CATEGORY_OWNERS: Dict[str, PluginOwner] = {}
 
 # 内存待审批标记（visible_when 谓词的廉价内存判定；允许略微过可见）
 _PENDING_OPERATORS: set[str] = set()
@@ -96,6 +103,7 @@ _FULL_ACCESS_USERS: set[str] = set()
 # 「完全访问」可插拔解析器：插件可按会话上下文提供更细粒度的判定
 # （如按 user × 会话键存储授权模式）。返回 None = 不表态，回落默认名单。
 _FULL_ACCESS_RESOLVER: Optional[Callable[[str, Optional[Event]], Optional[bool]]] = None
+_FULL_ACCESS_RESOLVER_OWNER: Optional[PluginOwner] = None
 
 
 class ApprovalPayload(TypedDict, total=False):
@@ -126,9 +134,20 @@ _TOOL_GRANTS: Dict[Tuple[str, str, str], float] = {}
 _TOOL_GRANT_TTL = 600.0
 
 
-def register_approval_category(name: str, on_resolve: ResolveHandler, ttl_seconds: int = 1800) -> None:
+def register_approval_category(
+    name: str,
+    on_resolve: ResolveHandler,
+    ttl_seconds: int = 1800,
+    *,
+    plugin_name: Optional[str] = None,
+) -> None:
     """注册一个审批领域（同名后写覆盖）。"""
     _CATEGORIES[name] = ApprovalCategory(name=name, on_resolve=on_resolve, ttl_seconds=ttl_seconds)
+    _CATEGORY_OWNERS[name] = capture_plugin_owner(
+        plugin_name,
+        fallback_callable=on_resolve,
+        is_core=(name in _BUILTIN_CATEGORIES),
+    )
     logger.debug(t("log.ai.approval_registered_domain_name", name=name, ttl_seconds=ttl_seconds))
 
 
@@ -147,14 +166,48 @@ def set_full_access(user_id: str, enabled: bool) -> None:
         _FULL_ACCESS_USERS.discard(str(user_id))
 
 
-def set_full_access_resolver(fn: Optional[Callable[[str, Optional[Event]], Optional[bool]]]) -> None:
+def set_full_access_resolver(
+    fn: Optional[Callable[[str, Optional[Event]], Optional[bool]]],
+    *,
+    plugin_name: Optional[str] = None,
+) -> None:
     """注册「完全访问」解析器（同步、廉价内存判定；返回 None 回落默认名单）。
 
     供需要比"全局按用户"更细粒度的调用方使用——例如插件按
     user × 会话键（ev.group_id）存储授权模式。传 None 可注销。
     """
-    global _FULL_ACCESS_RESOLVER
+    global _FULL_ACCESS_RESOLVER, _FULL_ACCESS_RESOLVER_OWNER
     _FULL_ACCESS_RESOLVER = fn
+    _FULL_ACCESS_RESOLVER_OWNER = None if fn is None else capture_plugin_owner(plugin_name, fallback_callable=fn)
+
+
+def unregister_approval_of_plugin(plugin_name: str) -> int:
+    """注销插件注册的审批领域与完全访问解析器（不移除框架内置领域，热重载用）。"""
+    global _FULL_ACCESS_RESOLVER, _FULL_ACCESS_RESOLVER_OWNER
+    removed = 0
+    for cat_name, cat in list(_CATEGORIES.items()):
+        if cat_name in _BUILTIN_CATEGORIES:
+            continue
+        owner = (
+            _CATEGORY_OWNERS[cat_name]
+            if cat_name in _CATEGORY_OWNERS
+            else PluginOwner(fallback_module=resolve_callable_module(cat.on_resolve))
+        )
+        if owner.matches(plugin_name):
+            _CATEGORIES.pop(cat_name, None)
+            _CATEGORY_OWNERS.pop(cat_name, None)
+            removed += 1
+    if _FULL_ACCESS_RESOLVER is not None:
+        r_owner = (
+            _FULL_ACCESS_RESOLVER_OWNER
+            if _FULL_ACCESS_RESOLVER_OWNER is not None
+            else PluginOwner(fallback_module=resolve_callable_module(_FULL_ACCESS_RESOLVER))
+        )
+        if r_owner.matches(plugin_name):
+            _FULL_ACCESS_RESOLVER = None
+            _FULL_ACCESS_RESOLVER_OWNER = None
+            removed += 1
+    return removed
 
 
 def is_full_access(user_id: str, ev: Optional[Event] = None) -> bool:

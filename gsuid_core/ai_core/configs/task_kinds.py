@@ -10,6 +10,8 @@ from __future__ import annotations
 from typing import Final, Literal
 from dataclasses import dataclass
 
+from gsuid_core.runtime_bridge.caller_resolve import PluginOwner, capture_plugin_owner
+
 TaskLevel = Literal["high", "low"]
 TaskGroup = Literal["conversation", "agent", "proactive", "memory", "multimodal", "plugin"]
 
@@ -40,12 +42,32 @@ class AITaskKind:
 
 
 _REGISTRY: dict[str, AITaskKind] = {}
+_BUILTIN_IDS: set[str] = set()
+_PLUGIN_OWNERS: dict[str, PluginOwner] = {}
 
 
-def register_ai_task_kind(kind: AITaskKind) -> AITaskKind:
+def register_ai_task_kind(kind: AITaskKind, *, plugin_name: str | None = None) -> AITaskKind:
     """登记任务类型；同 id 重复登记以后者为准（插件热重载时会再次登记）。"""
     _REGISTRY[kind.id] = kind
+    owner = capture_plugin_owner(plugin_name, is_core=(kind.id in _BUILTIN_IDS))
+    if not owner.is_core and owner.plugin:
+        _PLUGIN_OWNERS[kind.id] = owner
+    else:
+        _PLUGIN_OWNERS.pop(kind.id, None)
     return kind
+
+
+def unregister_ai_task_kinds_of_plugin(plugin_name: str) -> int:
+    """注销插件注册的 AI 任务类型（不移除框架内置类型，热重载用）。"""
+    matched = [
+        kind_id
+        for kind_id, owner in list(_PLUGIN_OWNERS.items())
+        if kind_id not in _BUILTIN_IDS and owner.matches(plugin_name)
+    ]
+    for kind_id in matched:
+        _PLUGIN_OWNERS.pop(kind_id, None)
+        _REGISTRY.pop(kind_id, None)
+    return len(matched)
 
 
 def get_ai_task_kind(kind_id: str) -> AITaskKind | None:
@@ -76,6 +98,7 @@ def _builtin(
     fast: bool = False,
     stats: tuple[str, ...] = (),
 ) -> str:
+    _BUILTIN_IDS.add(kind_id)
     register_ai_task_kind(AITaskKind(kind_id, title, desc, group, level, follows_caller, fast, stats))
     return kind_id
 

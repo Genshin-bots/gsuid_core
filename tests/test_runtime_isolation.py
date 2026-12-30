@@ -994,10 +994,28 @@ def test_isolation_ast_checks_sv_guard_and_ai_bridge(tmp_path: Path, monkeypatch
         )
         (scan_root / "uses_meta_alias").mkdir()
         (scan_root / "uses_meta_alias" / "__init__.py").write_text("import demo_cap\n", encoding="utf-8")
+        (scan_root / "bad_btn_plg").mkdir()
+        (scan_root / "bad_btn_plg" / "__init__.py").write_text(
+            "from gsuid_core.utils.plugins_config.button_action import register_config_button\n"
+            "BAD_EP = '/api/other_space/sync'\n"
+            "async def _h(r): del r\n"
+            "register_config_button(BAD_EP, _h)\n",
+            encoding="utf-8",
+        )
+        (scan_root / "ok_btn_plg").mkdir()
+        (scan_root / "ok_btn_plg" / "__init__.py").write_text(
+            "from gsuid_core.utils.plugins_config.button_action import register_config_button\n"
+            "async def _h(r): del r\n"
+            "register_config_button('/api/ok_btn_plg/sync', _h)\n",
+            encoding="utf-8",
+        )
 
         reports = check_all_plugins_isolation(plugins_root=scan_root, buildin_root=tmp_path / "empty_buildin")
         assert reports["clean_plg"]["can_isolate"] is True
         assert reports["clean_plg"]["can_hot_switch_without_restart"] is True
+        assert reports["bad_btn_plg"]["can_isolate"] is False
+        assert any(d["code"] == "B_ROUTE_NAMESPACE" for d in reports["bad_btn_plg"]["diagnostics"])
+        assert reports["ok_btn_plg"]["can_isolate"] is True
         assert reports["from_plugins_target"]["can_isolate"] is False
         assert reports["from_plugins_plg"]["can_isolate"] is False
         assert reports["demo_meta"]["can_isolate"] is False
@@ -2105,7 +2123,10 @@ def test_isolated_worker_subprocess_e2e(tmp_path: Path, monkeypatch: pytest.Monk
             EvalToolVisibleResp,
         )
         from gsuid_core.webconsole.app_app import app as host_web_app
-        from gsuid_core.webconsole.web_api import require_auth as host_require_auth
+        from gsuid_core.webconsole.web_api import (
+            require_auth as host_require_auth,
+            require_admin as host_require_admin,
+        )
         from gscore_sdk.runtime.ipc_transport import MultiplexedRpcChannel, compute_worker_hmac
         from gsuid_core.utils.resource_manager import RM
         from gsuid_core.runtime_bridge.supervisor import PluginSupervisor
@@ -2226,11 +2247,19 @@ def test_isolated_worker_subprocess_e2e(tmp_path: Path, monkeypatch: pytest.Monk
                     "from gsuid_core.webconsole.app_app import app\n"
                     "from gsuid_core.webconsole.web_api import require_auth\n"
                     "from gsuid_core.utils.plugins_config.gs_config import StringConfig\n"
+                    "from gsuid_core.utils.plugins_config.button_action import register_config_button\n"
+                    "from gsuid_core.status.plugin_status import register_status\n"
+                    "from gsuid_core.ai_core.agent_node.tool_packs import register_tool_pack\n"
                     "from gsuid_core.utils.plugins_config.models import (\n"
-                    "    GsStrConfig, GsListConfig, GsDictConfig, GsDateConfig, GsTimeRConfig, GsTimeRangeConfig\n"
+                    "    ButtonState, GsButtonConfig, GsStrConfig, GsListConfig, GsDictConfig,\n"
+                    "    GsDateConfig, GsTimeRConfig, GsTimeRangeConfig,\n"
                     ")\n"
                     "from gsuid_core.data_store import get_res_path\n"
                     f"Plugins(name={probe_name!r}, prefix=['/'])\n"
+                    f"register_tool_pack('{probe_name}_pack', ['iso_probe_sum'], plugin_name={probe_name!r})\n"
+                    "async def _probe_status_cnt():\n"
+                    "    return 1\n"
+                    f"register_status(Image.new('RGBA', (8, 8)), {probe_name!r}, {{'计数': _probe_status_cnt}})\n"
                     f"sv_probe = SV('{probe_name}_sv')\n"
                     f"CFG = StringConfig('{probe_name}Cfg', get_res_path('{probe_name}') / 'cfg.json', {{\n"
                     "    'tag': GsStrConfig('标签', '测试', 'v1'),\n"
@@ -2239,7 +2268,13 @@ def test_isolated_worker_subprocess_e2e(tmp_path: Path, monkeypatch: pytest.Monk
                     "    'day': GsDateConfig('日期', '测试', datetime.date(2026, 12, 25)),\n"
                     "    'tm': GsTimeRConfig('时刻', '测试', (9, 30)),\n"
                     "    'tr': GsTimeRangeConfig('时段', '测试', ((8, 0), (20, 0))),\n"
+                    "    'sync_btn': GsButtonConfig(\n"
+                    f"        '同步', '按钮测试', ButtonState(), endpoint='/api/{probe_name}/btn_sync', label='执行'\n"
+                    "    ),\n"
                     "})\n"
+                    "async def _probe_btn(report):\n"
+                    "    report.update(phase='success', progress=100, message=f'iso_btn@{os.getpid()}')\n"
+                    f"register_config_button('/api/{probe_name}/btn_sync', _probe_btn)\n"
                     f"@app.get('/api/{probe_name}/secret')\n"
                     "async def _probe_api(request: Request, user = Depends(require_auth)):\n"
                     "    return {\n"
@@ -2413,6 +2448,7 @@ def test_isolated_worker_subprocess_e2e(tmp_path: Path, monkeypatch: pytest.Monk
             cn_sess = make_session_record("admin")
             cn_sess["user"]["name"] = "中文测试管理员"
             host_web_app.dependency_overrides[host_require_auth] = lambda: cn_sess
+            host_web_app.dependency_overrides[host_require_admin] = lambda: cn_sess
             try:
                 proxy_resp = TestClient(host_web_app, client=("198.51.100.42", 54321)).get(f"/api/{probe_name}/secret")
                 assert proxy_resp.status_code == 200
@@ -2420,8 +2456,25 @@ def test_isolated_worker_subprocess_e2e(tmp_path: Path, monkeypatch: pytest.Monk
                 assert body["ok"] is True and body["who"] == "中文测试管理员"
                 assert body["client_ip"] == "198.51.100.42"
                 assert body["bad_ip"] == "unknown"
+
+                btn_routes = [r for r in rec.catalog.routes if r.path == f"/api/{probe_name}/btn_sync"]
+                assert len(btn_routes) == 2 and all(r.require_admin and r.require_auth for r in btn_routes)
+                tc = TestClient(host_web_app)
+                btn_post = tc.post(f"/api/{probe_name}/btn_sync")
+                assert btn_post.status_code == 200 and btn_post.json()["status"] == 0
+                btn_msg = ""
+                for _ in range(30):
+                    btn_get = tc.get(f"/api/{probe_name}/btn_sync")
+                    assert btn_get.status_code == 200
+                    btn_data = btn_get.json()["data"]
+                    if btn_data["phase"] == "success":
+                        btn_msg = btn_data["message"]
+                        break
+                    await asyncio.sleep(0.05)
+                assert btn_msg == f"iso_btn@{rec.pid}", btn_msg
             finally:
                 host_web_app.dependency_overrides.pop(host_require_auth, None)
+                host_web_app.dependency_overrides.pop(host_require_admin, None)
 
             remote_cfg = all_config_list[f"{probe_name}Cfg"]
             assert isinstance(remote_cfg.config["nums"], GsListConfig)
@@ -2430,7 +2483,14 @@ def test_isolated_worker_subprocess_e2e(tmp_path: Path, monkeypatch: pytest.Monk
             assert isinstance(remote_cfg.config["tm"], GsTimeRConfig)
             assert isinstance(remote_cfg.config["tr"], GsTimeRangeConfig)
             assert remote_cfg.set_config("tag", "v2_persisted") is True
-            assert cfg_file_path.is_file() and "v2_persisted" in cfg_file_path.read_text(encoding="utf-8")
+            persisted_txt = cfg_file_path.read_text(encoding="utf-8")
+            assert cfg_file_path.is_file() and "v2_persisted" in persisted_txt
+            assert f"iso_btn@{rec.pid}" in persisted_txt
+            from gsuid_core.status.plugin_status import _status_owners, plugins_status
+            from gsuid_core.ai_core.agent_node.tool_packs import list_static_packs
+
+            assert f"{probe_name}_pack" in list_static_packs()
+            assert probe_name in plugins_status and probe_name in _status_owners
 
             tool_resp = await sup._request_worker(
                 probe_name,
@@ -3014,6 +3074,8 @@ def test_isolated_worker_subprocess_e2e(tmp_path: Path, monkeypatch: pytest.Monk
             await sup.stop_worker(probe_name, keep_triggers=False)
             assert probe_name not in SL.plugins and f"{probe_name}_sv" not in SL.lst
             assert f"{probe_name}Cfg" not in all_config_list
+            assert f"{probe_name}_pack" not in list_static_packs()
+            assert probe_name not in plugins_status and probe_name not in _status_owners
         finally:
             await sup.shutdown_all()
             config_plugins.pop(probe_name, None)

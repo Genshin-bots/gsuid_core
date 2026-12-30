@@ -31,7 +31,7 @@ import base64
 import asyncio
 import inspect
 import contextlib
-from typing import Dict, List, Literal, Mapping, Callable, Iterable, Optional, Awaitable, TypeGuard
+from typing import Dict, List, Literal, Mapping, TypeVar, Callable, Iterable, Optional, Awaitable, TypeGuard
 from dataclasses import dataclass
 from urllib.parse import urljoin
 
@@ -80,6 +80,11 @@ from gsuid_core.ai_core.mcp.server_http import (
     _respond_mcp_unavailable,
     _finish_open_http_response,
 )
+from gsuid_core.runtime_bridge.caller_resolve import (
+    PluginOwner,
+    capture_plugin_owner,
+    resolve_callable_module,
+)
 
 # ─── 常量 ───────────────────────────────────────────────────────────────────
 
@@ -111,14 +116,17 @@ _MSG_TYPE_LABELS: Dict[str, str] = {
 # 插件注册的 Bearer 校验器：成功返回 claims（须含 user_id），失败返回 None。
 McpTokenVerifier = Callable[[str], Awaitable[Optional[Mapping[str, object]]]]
 _mcp_token_verifiers: List[McpTokenVerifier] = []
+_mcp_verifier_owners: List[tuple[McpTokenVerifier, PluginOwner]] = []
 
 #: 插件在构造 MCP Event 后补会话字段（如 group_id / user_pm）。同步、廉价。
 McpEventEnricher = Callable[[Event], None]
 _mcp_event_enrichers: List[McpEventEnricher] = []
+_mcp_enricher_owners: List[tuple[McpEventEnricher, PluginOwner]] = []
 
 #: 导出白名单：任一过滤器返回 True 即导出；一个都不注册则导出全部（兼容旧部署）。
 McpExportFilter = Callable[[str, str, ToolBase], bool]
 _mcp_export_filters: List[McpExportFilter] = []
+_mcp_filter_owners: List[tuple[McpExportFilter, PluginOwner]] = []
 
 
 def _callable_label(fn: Callable[..., object]) -> str:
@@ -128,11 +136,16 @@ def _callable_label(fn: Callable[..., object]) -> str:
     return repr(fn)
 
 
-def register_mcp_token_verifier(verifier: McpTokenVerifier) -> None:
+def register_mcp_token_verifier(
+    verifier: McpTokenVerifier,
+    *,
+    plugin_name: Optional[str] = None,
+) -> None:
     """注册 MCP Bearer 校验器（由插件调用；可多次注册，按序短路成功）。"""
     if verifier in _mcp_token_verifiers:
         return
     _mcp_token_verifiers.append(verifier)
+    _mcp_verifier_owners.append((verifier, capture_plugin_owner(plugin_name, fallback_callable=verifier)))
     logger.info(t("log.mcp.mcp_server_token_verifier_register", p0=_callable_label(verifier)))
 
 
@@ -140,37 +153,97 @@ def unregister_mcp_token_verifier(verifier: McpTokenVerifier) -> None:
     """移除已注册的校验器。"""
     if verifier in _mcp_token_verifiers:
         _mcp_token_verifiers.remove(verifier)
+    _mcp_verifier_owners[:] = [(fn, owner) for fn, owner in _mcp_verifier_owners if fn != verifier]
 
 
 def clear_mcp_token_verifiers() -> None:
     """清空全部插件校验器（测试 / 关闭用）。"""
     _mcp_token_verifiers.clear()
+    _mcp_verifier_owners.clear()
 
 
-def register_mcp_event_enricher(fn: McpEventEnricher) -> None:
+def register_mcp_event_enricher(
+    fn: McpEventEnricher,
+    *,
+    plugin_name: Optional[str] = None,
+) -> None:
     """注册 MCP Event 补全器：每次 tools/call 构造 Event 后由插件补会话字段。"""
     if fn in _mcp_event_enrichers:
         return
     _mcp_event_enrichers.append(fn)
+    _mcp_enricher_owners.append((fn, capture_plugin_owner(plugin_name, fallback_callable=fn)))
     logger.info(t("log.mcp.mcp_server_event_enricher_register", p0=_callable_label(fn)))
 
 
 def unregister_mcp_event_enricher(fn: McpEventEnricher) -> None:
     if fn in _mcp_event_enrichers:
         _mcp_event_enrichers.remove(fn)
+    _mcp_enricher_owners[:] = [(item, owner) for item, owner in _mcp_enricher_owners if item != fn]
 
 
-def register_mcp_export_filter(fn: McpExportFilter) -> None:
+def register_mcp_export_filter(
+    fn: McpExportFilter,
+    *,
+    plugin_name: Optional[str] = None,
+) -> None:
     """注册 MCP 工具导出过滤器。任一过滤器 True 即导出；全未注册则导出全部。"""
     if fn in _mcp_export_filters:
         return
     _mcp_export_filters.append(fn)
+    _mcp_filter_owners.append((fn, capture_plugin_owner(plugin_name, fallback_callable=fn)))
     logger.info(t("log.mcp.mcp_server_export_filter_register", p0=_callable_label(fn)))
 
 
 def unregister_mcp_export_filter(fn: McpExportFilter) -> None:
     if fn in _mcp_export_filters:
         _mcp_export_filters.remove(fn)
+    _mcp_filter_owners[:] = [(item, owner) for item, owner in _mcp_filter_owners if item != fn]
+
+
+_HookFnT = TypeVar("_HookFnT")
+
+
+def _lookup_hook_owner(
+    fn: _HookFnT,
+    owners: List[tuple[_HookFnT, PluginOwner]],
+) -> PluginOwner:
+    for item, owner in owners:
+        if item is fn:
+            return owner
+    for item, owner in owners:
+        if item == fn:
+            return owner
+    return PluginOwner(fallback_module=resolve_callable_module(fn))
+
+
+def _prune_mcp_hook_list(
+    hooks: List[_HookFnT],
+    owners: List[tuple[_HookFnT, PluginOwner]],
+    plugin_name: str,
+) -> int:
+    kept: List[_HookFnT] = []
+    kept_owners: List[tuple[_HookFnT, PluginOwner]] = []
+    removed = 0
+    for fn in list(hooks):
+        owner = _lookup_hook_owner(fn, owners)
+        if owner.matches(plugin_name):
+            removed += 1
+        else:
+            kept.append(fn)
+            kept_owners.append((fn, owner))
+    if removed or len(kept_owners) != len(owners):
+        hooks[:] = kept
+        owners[:] = kept_owners
+    return removed
+
+
+def unregister_mcp_hooks_of_plugin(plugin_name: str) -> int:
+    """注销插件注册的全部 MCP 校验器 / Event 补全器 / 导出过滤器（热重载用）。"""
+    return (
+        _prune_mcp_hook_list(_mcp_token_verifiers, _mcp_verifier_owners, plugin_name)
+        + _prune_mcp_hook_list(_mcp_event_enrichers, _mcp_enricher_owners, plugin_name)
+        + _prune_mcp_hook_list(_mcp_export_filters, _mcp_filter_owners, plugin_name)
+    )
 
 
 def _should_export_tool(export_name: str, category: str, tool_base: ToolBase) -> bool:

@@ -21,6 +21,7 @@ from gsuid_core.ai_core.kits import (
     load_enabled_kits,
     register_agent_kit,
     resolve_slot_config,
+    unregister_kits_of_plugin,
 )
 from gsuid_core.ai_core.hooks import (
     AgentHookPoint,
@@ -144,8 +145,14 @@ def test_slot_exclusivity_sealing_and_config(isolated: None, monkeypatch: pytest
 
     x = register_agent_kit(_FakeKit(kit_id="x.obs", slot="inbound_observe", display_name="X"))
     y = register_agent_kit(_FakeKit(kit_id="y.obs", slot="inbound_observe", display_name="Y"))
+    register_agent_kit(_FakeKit(kit_id="gscore.meme", slot="inbound_observe", display_name="DefaultObs"))
     assert enable_kit(x.kit_id) and enable_kit(y.kit_id)
     assert set(occupants_of("inbound_observe")) == {"x.obs", "y.obs"}
+    # 非互斥槽卸载一个插件后仍有其余占用者时，不强拉默认套件；全部清空时才回落默认套件
+    assert unregister_kits_of_plugin("x") == 1
+    assert occupants_of("inbound_observe") == ("y.obs",)
+    assert unregister_kits_of_plugin("y") == 1
+    assert occupants_of("inbound_observe") == ("gscore.meme",)
 
     default = register_agent_kit(
         _FakeKit(kit_id="gscore.identity", slot="persona_identity", display_name="D", sealed=True)

@@ -11,6 +11,7 @@ from dataclasses import field, dataclass
 
 from gsuid_core.ai_core.gate import is_module_loaded
 from gsuid_core.plugin_registry import BUILDIN_PLUGINS_PATH, read_meta_plugin_info
+from gsuid_core.runtime_bridge.state import is_valid_plugin_route_path
 from gsuid_core.utils.plugins_update.api import PLUGINS_PATH
 from gsuid_core.runtime_bridge.isolation_probes import (
     PredicateNode,
@@ -117,6 +118,7 @@ class _PluginFileVisitor(ast.NodeVisitor):
         self._func_stack: List[Union[ast.FunctionDef, ast.AsyncFunctionDef]] = []
         self._alias_to_mod: Dict[str, str] = {}
         self._imported_symbols: Dict[str, str] = {}
+        self._str_consts: Dict[str, str] = {}
 
     def _loc(self, node: ast.AST) -> str:
         lineno = node.lineno if isinstance(node, (ast.stmt, ast.expr)) else 1
@@ -510,10 +512,24 @@ class _PluginFileVisitor(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign) -> None:
         for target in node.targets:
             self._check_global_patch_target(target, node)
+            if (
+                self._in_func_depth == 0
+                and isinstance(target, ast.Name)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                self._str_consts[target.id] = node.value.value
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         self._check_global_patch_target(node.target, node)
+        if (
+            self._in_func_depth == 0
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            self._str_consts[node.target.id] = node.value.value
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -630,6 +646,32 @@ class _PluginFileVisitor(ast.NodeVisitor):
                             f"{problem}，跨进程无法等价执行，需保持主进程运行",
                             node,
                         )
+
+        if tail == "register_config_button" and (
+            resolved == "gsuid_core.utils.plugins_config.button_action.register_config_button"
+            or resolved == "register_config_button"
+        ):
+            ep_node: Optional[ast.expr] = node.args[0] if node.args else None
+            if ep_node is None:
+                for kw in node.keywords:
+                    if kw.arg == "endpoint":
+                        ep_node = kw.value
+                        break
+            ep_str: Optional[str] = None
+            if isinstance(ep_node, ast.Constant) and isinstance(ep_node.value, str):
+                ep_str = ep_node.value
+            elif isinstance(ep_node, ast.Name) and ep_node.id in self._str_consts:
+                ep_str = self._str_consts[ep_node.id]
+            if ep_str is not None and not is_valid_plugin_route_path(self._plugin, ep_str):
+                self._add(
+                    "B_ROUTE_NAMESPACE",
+                    "FORBIDDEN",
+                    (
+                        f"register_config_button 地址 {ep_str!r} 不在插件命名空间 "
+                        f"/api/{self._plugin_low}/... 下，独立进程反代会拒绝挂载"
+                    ),
+                    node,
+                )
 
         if tail == "AgentNode":
             for kw in node.keywords:
@@ -805,13 +847,17 @@ def _collect_active_plugins(
 
 
 def _is_kit_slot_occupant(plugin_name: str) -> bool:
-    if not is_module_loaded("gsuid_core.ai_core.kits"):
+    if not is_module_loaded("gsuid_core.ai_core.kits.registry"):
         return False
-    from gsuid_core.ai_core.kits import KIT_SLOTS, occupants_of
+    from gsuid_core.ai_core.kits.base import KIT_SLOTS
+    from gsuid_core.ai_core.kits.registry import _KIT_OWNERS, occupants_of
 
+    prefix = f"{plugin_name.strip().lower()}."
     for slot in KIT_SLOTS:
         for kit_id in occupants_of(slot.name):
-            if kit_id.startswith(f"{plugin_name}."):
+            if kit_id.lower().startswith(prefix):
+                return True
+            if kit_id in _KIT_OWNERS and _KIT_OWNERS[kit_id].matches(plugin_name):
                 return True
     return False
 

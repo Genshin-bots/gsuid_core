@@ -44,6 +44,11 @@ if TYPE_CHECKING:
 from gsuid_core.aps import scheduler
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.runtime_bridge.caller_resolve import (
+    PluginOwner,
+    capture_plugin_owner,
+    resolve_callable_module,
+)
 
 _JOB_PREFIX = "kanban_recurring_"
 # 子任务 not_before 唤醒的 APScheduler job id 前缀；与 recurring 模板共享调度器
@@ -58,9 +63,15 @@ _REMOVED_BUILTIN_PROFILES: frozenset[str] = frozenset({"code_agent", "plugin_dev
 # 周期触发前置门（recurring gate）：按 agent_profile 注册的业务日历谓词，
 # 到点后先问 gate 再克隆/派代理。注册入口与完整语义见 register_recurring_gate。
 _RECURRING_GATES: dict[str, Callable[[], object]] = {}
+_RECURRING_GATE_OWNERS: dict[str, PluginOwner] = {}
 
 
-def register_recurring_gate(agent_profile: str, gate: Callable[[], object]) -> None:
+def register_recurring_gate(
+    agent_profile: str,
+    gate: Callable[[], object],
+    *,
+    plugin_name: str | None = None,
+) -> None:
     """为某个能力代理画像注册周期触发前置门。
 
     动机：cron 表达式只能表达"星期几/几点"，表达不了"行业营业日 / 节假日休息"
@@ -79,9 +90,33 @@ def register_recurring_gate(agent_profile: str, gate: Callable[[], object]) -> N
     Args:
         agent_profile: 能力代理画像 id（须为已注册的 node_id）。
         gate: 无参谓词，返回 bool（可为 async）。True=放行本次触发。
+        plugin_name: 跨插件封装注册时显式指定归属插件名。
     """
     _RECURRING_GATES[agent_profile] = gate
+    _RECURRING_GATE_OWNERS[agent_profile] = capture_plugin_owner(plugin_name, fallback_callable=gate)
     logger.info(t("log.ai.kanban_recurring_trigger_gate_register", agent_profile=agent_profile))
+
+
+def unregister_recurring_gate(agent_profile: str) -> bool:
+    """注销单个能力代理画像的周期触发前置门。"""
+    _RECURRING_GATE_OWNERS.pop(agent_profile, None)
+    return _RECURRING_GATES.pop(agent_profile, None) is not None
+
+
+def unregister_recurring_gates_of_plugin(plugin_name: str) -> int:
+    """注销插件注册的全部周期触发前置门（热重载用）。"""
+    matched: list[str] = []
+    for profile, gate in list(_RECURRING_GATES.items()):
+        owner = (
+            _RECURRING_GATE_OWNERS[profile]
+            if profile in _RECURRING_GATE_OWNERS
+            else PluginOwner(fallback_module=resolve_callable_module(gate))
+        )
+        if owner.matches(plugin_name):
+            matched.append(profile)
+    for profile in matched:
+        unregister_recurring_gate(profile)
+    return len(matched)
 
 
 async def _gate_allows(agent_profile: str) -> bool:

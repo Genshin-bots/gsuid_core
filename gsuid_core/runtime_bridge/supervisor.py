@@ -16,7 +16,6 @@ from collections.abc import Callable, Awaitable
 
 from gsuid_core.i18n import t
 from gscore_sdk.plugin import (
-    unregister_sdk_plugin,
     get_local_meta_service,
     get_registered_sdk_plugins,
 )
@@ -935,8 +934,6 @@ class PluginSupervisor:
         from gsuid_core.server import _module_cache
         from gsuid_core.trigger import bump_registry_version
         from gsuid_core.trigger_index import reset_trigger_index
-        from gsuid_core.status.plugin_status import plugins_status
-        from gsuid_core.utils.plugins_config.gs_config import all_config_list
         from gsuid_core.utils.plugins_update.reload_plugin import (
             _belongs_to_plugin,
             _clean_plugin_global_state,
@@ -955,17 +952,6 @@ class PluginSupervisor:
         for sv_name in [name for name, sv in SL.lst.items() if sv.self_plugin_name.lower() == low]:
             SL.lst.pop(sv_name, None)
 
-        # 卸载该插件在主进程登记的 StringConfig，确保切入独立进程后 RemoteStringConfigProxy 能正常挂载
-        for cfg_key in list(all_config_list):
-            cfg_obj = all_config_list[cfg_key]
-            if cfg_obj.plugin_name and str(cfg_obj.plugin_name).lower() == low:
-                all_config_list.pop(cfg_key, None)
-
-        for st_key in list(plugins_status):
-            if st_key.lower() == low:
-                plugins_status.pop(st_key, None)
-
-        unregister_sdk_plugin(plugin_name)
         from gsuid_core.utils.html_render import unregister_html_fonts
         from gsuid_core.utils.backup.hints import unregister_backup_paths
         from gsuid_core.utils.database.bind import iter_database_binds, unregister_plugin_database
@@ -977,6 +963,7 @@ class PluginSupervisor:
         await _cancel_and_wait_start_task(plugin_name)
         await _drain_pending_shutdown_task(plugin_name)
 
+        # 统一复用 _clean_plugin_global_state 摘除路由/按钮/状态/配置/多语言/SDK/图床/平台/AI 扩展
         shutdown_hooks = _clean_plugin_global_state(plugin_name)
         for h in shutdown_hooks:
             try:
@@ -998,14 +985,6 @@ class PluginSupervisor:
 
         unregister_backup_paths(plugin_name)
         unregister_html_fonts(plugin_name)
-        if is_module_loaded("gsuid_core.utils.upload.registry"):
-            from gsuid_core.utils.upload.registry import unregister_media_hosts_of_plugin
-
-            unregister_media_hosts_of_plugin(plugin_name)
-        if is_module_loaded("gsuid_core.utils.plugins_config.platform_registry"):
-            from gsuid_core.utils.plugins_config.platform_registry import unregister_bot_platforms_of_plugin
-
-            unregister_bot_platforms_of_plugin(plugin_name)
         if is_module_loaded("gsuid_core.meta_plugins"):
             from gsuid_core.meta_plugins import unregister_meta_plugin
 

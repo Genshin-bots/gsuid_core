@@ -9,8 +9,14 @@ from typing import Dict, List, Tuple, Optional
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.kits.base import OFF, AgentKit, slot_of, is_known_slot
+from gsuid_core.runtime_bridge.caller_resolve import (
+    PluginOwner,
+    capture_plugin_owner,
+    resolve_callable_module,
+)
 
 _KITS: Dict[str, AgentKit] = {}
+_KIT_OWNERS: Dict[str, PluginOwner] = {}
 _OCCUPANTS: Dict[str, List[str]] = {}
 
 
@@ -18,13 +24,18 @@ class KitSlotError(RuntimeError):
     """槽位违规：未知槽名 / 未注册 kit_id / 拒绝替换密封槽。"""
 
 
-def register_agent_kit(kit: AgentKit) -> AgentKit:
+def register_agent_kit(kit: AgentKit, *, plugin_name: Optional[str] = None) -> AgentKit:
     """登记一个套件（不等于启用）。可直接当类装饰器用于 ``AgentKit`` 子类实例。"""
     if not is_known_slot(kit.slot):
         raise KitSlotError(f"未知槽名 {kit.slot!r}（须在 KIT_SLOTS 内）")
     if kit.kit_id in _KITS and _KITS[kit.kit_id] is not kit:
         logger.debug(t("log.agent.kits_overwrite_registration", kit=kit.kit_id))
     _KITS[kit.kit_id] = kit
+    _KIT_OWNERS[kit.kit_id] = capture_plugin_owner(
+        plugin_name,
+        fallback_callable=kit,
+        is_core=kit.kit_id.startswith("gscore."),
+    )
     return kit
 
 
@@ -118,7 +129,48 @@ def resolve_slot_config(slot: str) -> Tuple[str, ...]:
     return ids[:1] if spec.exclusive else ids
 
 
+def unregister_kits_of_plugin(plugin_name: str) -> int:
+    """卸载插件注册的全部套件（槽位被掏空时回落默认占用者，并清理候选表 _KITS）。"""
+    from gsuid_core.ai_core.kits.base import KIT_SLOTS
+
+    target = plugin_name.strip()
+    if not target:
+        return 0
+    prefix = f"{target.lower()}."
+    matched: list[str] = []
+    for kit_id, kit in list(_KITS.items()):
+        if kit_id.startswith("gscore."):
+            continue
+        owner = (
+            _KIT_OWNERS[kit_id] if kit_id in _KIT_OWNERS else PluginOwner(fallback_module=resolve_callable_module(kit))
+        )
+        if kit_id.lower().startswith(prefix) or owner.matches(target):
+            matched.append(kit_id)
+    if not matched:
+        return 0
+    matched_set = set(matched)
+    for slot in KIT_SLOTS:
+        removed_any = False
+        for kit_id in occupants_of(slot.name):
+            if kit_id not in matched_set:
+                continue
+            if disable_kit(kit_id):
+                removed_any = True
+        if (
+            removed_any
+            and not occupants_of(slot.name)
+            and slot.default_kit_id not in matched_set
+            and get_kit(slot.default_kit_id) is not None
+        ):
+            enable_kit(slot.default_kit_id)
+    for kit_id in matched:
+        _KITS.pop(kit_id, None)
+        _KIT_OWNERS.pop(kit_id, None)
+    return len(matched)
+
+
 def clear_kits() -> None:
     """仅供测试：清空注册表与占用表。"""
     _KITS.clear()
+    _KIT_OWNERS.clear()
     _OCCUPANTS.clear()

@@ -30,7 +30,8 @@ from .credential_store import (
     render_client_kwargs,
 )
 
-sv_mcp_bind = SV("MCP凭据绑定", pm=6)
+# 归属内置 core_command，避免核心帧回退成幽灵插件 unknown；命令显式 prefix=False 跳过 core 前缀
+sv_mcp_bind = SV("MCP凭据绑定", pm=6, plugin_name="core_command")
 
 
 def _resolve_config(text: str) -> tuple[Optional[MCPConfig], Optional[str], str]:
@@ -170,7 +171,7 @@ async def _verify_and_store(
     await bot.send(i18n_t("log.mcp.bind_ok", name=config.name, masked=masked))
 
 
-@sv_mcp_bind.on_command("mcp绑定", block=True)
+@sv_mcp_bind.on_command("mcp绑定", block=True, prefix=False)
 async def mcp_bind_cmd(bot: Bot, ev: Event) -> None:
     if not _is_private_chat(ev):
         await bot.send(i18n_t("log.mcp.bind_private_only"))
@@ -213,7 +214,7 @@ async def mcp_bind_cmd(bot: Bot, ev: Event) -> None:
     await _verify_and_store(bot, ev, config, config_id, creds)
 
 
-@sv_mcp_bind.on_command("mcp解绑", block=True)
+@sv_mcp_bind.on_command("mcp解绑", block=True, prefix=False)
 async def mcp_unbind_cmd(bot: Bot, ev: Event) -> None:
     if not _is_private_chat(ev):
         await bot.send(i18n_t("log.mcp.bind_private_only"))
@@ -240,7 +241,7 @@ async def mcp_unbind_cmd(bot: Bot, ev: Event) -> None:
         await bot.send(i18n_t("log.mcp.unbind_none"))
 
 
-@sv_mcp_bind.on_command("mcp绑定列表", block=True)
+@sv_mcp_bind.on_command("mcp绑定列表", block=True, prefix=False)
 async def mcp_bind_list_cmd(bot: Bot, ev: Event) -> None:
     if not _is_private_chat(ev):
         await bot.send(i18n_t("log.mcp.bind_private_only"))

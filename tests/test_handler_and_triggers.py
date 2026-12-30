@@ -1840,8 +1840,23 @@ class _ReloadPluginHarness:
         multi_priority_gated: bool = False,
         slow_start: bool = False,
         with_hooks: bool = True,
+        button_endpoint: str | None = None,
+        extra_registrations: bool = False,
     ) -> None:
         self.state_file.write_text(f"VERSION = {version}\n", encoding="utf-8")
+        if extra_registrations:
+            import json as _json
+
+            loc_dir = self.plugin_dir / "locales" / "zh-cn"
+            loc_dir.mkdir(parents=True, exist_ok=True)
+            loc_payload = {
+                f"reload_probe.v{version}": f"版本{version}",
+                "reload_probe.shared": f"共享v{version}",
+            }
+            (loc_dir / "reload_probe.json").write_text(
+                _json.dumps(loc_payload, ensure_ascii=False),
+                encoding="utf-8",
+            )
         if fail:
             half_body = [
                 "from pathlib import Path",
@@ -1853,8 +1868,30 @@ class _ReloadPluginHarness:
                 "async def _half_cmd(bot, ev): return None",
                 "@on_core_shutdown",
                 f'async def _half_stop(): _log("shutdown:{version}:half")',
-                'raise RuntimeError("reload_boom")',
             ]
+            if button_endpoint is not None:
+                half_body.extend(
+                    [
+                        "from gsuid_core.utils.plugins_config.button_action import register_config_button",
+                        "async def _half_btn(report): return None",
+                        f"register_config_button({button_endpoint!r}, _half_btn)",
+                    ]
+                )
+            if extra_registrations:
+                half_body.extend(
+                    [
+                        "from PIL import Image",
+                        "from gsuid_core.status.plugin_status import register_status",
+                        "from gsuid_core.utils.plugins_config.gs_config import StringConfig",
+                        "from gsuid_core.utils.plugins_config.models import GsStrConfig",
+                        f"StringConfig({f'{self.plugin_name}OwnedCfgV{version}'!r}, "
+                        f"Path({str(self.plugin_dir / f'owned_v{version}.json')!r}), "
+                        "{'k': GsStrConfig('键', '测', 'v')})",
+                        "async def _half_st(): return 1",
+                        f"register_status(Image.new('RGBA', (8, 8)), {f'展示状态v{version}'!r}, {{'项': _half_st}})",
+                    ]
+                )
+            half_body.append('raise RuntimeError("reload_boom")')
             self.init_file.write_text("\n".join(half_body) + "\n", encoding="utf-8")
             return
         body = [
@@ -1868,6 +1905,79 @@ class _ReloadPluginHarness:
             f"@sv.on_fullmatch({command!r})",
             "async def _cmd(bot, ev): return None",
         ]
+        if button_endpoint is not None:
+            body.extend(
+                [
+                    "from gsuid_core.utils.plugins_config.button_action import register_config_button",
+                    f"async def _btn_v{version}(report):",
+                    f'    report.update(phase="success", progress=100, message="v{version}")',
+                    f"register_config_button({button_endpoint!r}, _btn_v{version})",
+                ]
+            )
+        if extra_registrations:
+            body.extend(
+                [
+                    "from PIL import Image",
+                    "from gsuid_core.status.plugin_status import register_status",
+                    "from gsuid_core.utils.plugins_config.gs_config import StringConfig",
+                    "from gsuid_core.utils.plugins_config.models import ButtonState, GsButtonConfig, GsStrConfig",
+                    "from gsuid_core.ai_core.configs.provider_config_manager import provider_manager",
+                    "from gsuid_core.ai_core.mcp.server import (",
+                    "    register_mcp_token_verifier,",
+                    "    register_mcp_event_enricher,",
+                    "    register_mcp_export_filter,",
+                    ")",
+                    "from gsuid_core.ai_core.configs.attribution import register_attribution_resolver",
+                    "from gsuid_core.ai_core.configs.task_kinds import AITaskKind, register_ai_task_kind",
+                    "from gsuid_core.ai_core.planning.recurring import register_recurring_gate",
+                    "from gsuid_core.ai_core.approval.center import (",
+                    "    register_approval_category,",
+                    "    set_full_access_resolver,",
+                    ")",
+                    "from gsuid_core.ai_core.agent_node.tool_packs import register_tool_pack",
+                    "from gsuid_core.ai_core.kits.base import AgentKit",
+                    "from gsuid_core.ai_core.kits.registry import register_agent_kit",
+                    "from gsuid_core.ai_core.rag.embedding_registry import (",
+                    "    EmbeddingProviderEntry,",
+                    "    register_embedding_provider,",
+                    ")",
+                    "provider_manager('openai').get_config('reload_probe_core_cfg')",
+                    f"StringConfig({f'{self.plugin_name}OwnedCfgV{version}'!r}, "
+                    f"Path({str(self.plugin_dir / f'owned_v{version}.json')!r}), "
+                    "{'k': GsStrConfig('键', '测', 'v'), "
+                    + (
+                        "'act': GsButtonConfig('动作', '测', ButtonState(), "
+                        f"endpoint={button_endpoint!r}, label='执行')"
+                        if button_endpoint is not None
+                        else ""
+                    )
+                    + "})",
+                    f"async def _st_v{version}(): return {version}",
+                    f"register_status(Image.new('RGBA', (8, 8)), {f'展示状态v{version}'!r}, {{'项': _st_v{version}}})",
+                    f"async def _mcp_ver_v{version}(tok):",
+                    f"    return {{'user_id': 'u{version}'}} if tok == 't{version}' else None",
+                    f"def _mcp_enr_v{version}(ev): del ev",
+                    f"def _mcp_flt_v{version}(name, cat, tb): return True",
+                    f"register_mcp_token_verifier(_mcp_ver_v{version})",
+                    f"register_mcp_event_enricher(_mcp_enr_v{version})",
+                    f"register_mcp_export_filter(_mcp_flt_v{version})",
+                    f"def _attr_v{version}(req): return None",
+                    f"register_attribution_resolver(_attr_v{version})",
+                    f"register_ai_task_kind(AITaskKind('reload_tk_v{version}', '测任务', '测', 'plugin', 'low'))",
+                    f"register_recurring_gate('reload_prof_v{version}', lambda: True)",
+                    f"async def _appr_v{version}(req, approved, note): return 'ok'",
+                    f"register_approval_category('reload_cat_v{version}', _appr_v{version})",
+                    "set_full_access_resolver(lambda uid, ev: None)",
+                    f"register_tool_pack('reload_pack_v{version}', ['dummy_tool'])",
+                    "class _ProbeKit(AgentKit):",
+                    "    def register(self): pass",
+                    "    def unregister(self): pass",
+                    f"register_agent_kit(_ProbeKit(kit_id='reload_kit_v{version}', slot='mood', display_name='测'))",
+                    "register_embedding_provider(EmbeddingProviderEntry(",
+                    f"    name='reload_emb_v{version}', factory=lambda: object(), kind='remote', display_name='测'",
+                    "))",
+                ]
+            )
         if with_hooks:
             if slow_start:
                 body.extend(
@@ -1975,6 +2085,8 @@ class _ReloadPluginHarness:
         sync_shutdown_gated: bool = False,
         multi_priority_gated: bool = False,
         with_hooks: bool = True,
+        button_endpoint: str | None = None,
+        extra_registrations: bool = False,
     ) -> str:
         from gsuid_core.utils.plugins_update import reload_plugin as reload_mod
 
@@ -1985,6 +2097,8 @@ class _ReloadPluginHarness:
             sync_shutdown_gated=sync_shutdown_gated,
             multi_priority_gated=multi_priority_gated,
             with_hooks=with_hooks,
+            button_endpoint=button_endpoint,
+            extra_registrations=extra_registrations,
         )
         res = await reload_mod.reload_plugin_async(self.plugin_name)
         assert res.startswith("✨"), res
@@ -2040,6 +2154,7 @@ class _ReloadPluginHarness:
             plugin_config_store._dirty.discard(pname)
             server_mod._import_memory_mb.pop(pname, None)
             site.unregister_plugin_admins(pname, lambda obj, p=pname: reload_mod._belongs_to_plugin(obj.__module__, p))
+            reload_mod._clean_plugin_global_state(pname)
             for mod_key in [k for k in sys.modules if reload_mod._belongs_to_plugin(k, pname)]:
                 sys.modules.pop(mod_key, None)
             for cache_key in [k for k in list(server_mod._module_cache) if pname in k]:
@@ -2084,19 +2199,224 @@ def test_reload_plugin_lifecycle_and_cleanup(tmp_path: Path, monkeypatch: pytest
     _DummyExternalSingleFileAdmin.__module__ = "external_pkg.shared_admin"
 
     async def scenario() -> None:
+        from fastapi.routing import APIRoute
+
+        from gsuid_core.i18n import (
+            t as i18n_t,
+            register_plugin_locales,
+            unregister_plugin_locales,
+        )
+        from gsuid_core.web_app import app as web_app
+        from gsuid_core.ai_core.mcp import server as mcp_srv
+        from gsuid_core.ai_core.rag import embedding_registry as emb_reg
+        from gsuid_core.ai_core.kits import registry as kits_reg
+        from gsuid_core.ai_core.configs import (
+            ai_config as ai_cfg_mod,
+            task_kinds as tk_mod,
+            attribution as attr_mod,
+        )
+        from gsuid_core.ai_core.approval import center as appr_mod
+        from gsuid_core.ai_core.planning import recurring as rec_mod
+        from gsuid_core.ai_core.agent_node import tool_packs as tp_mod
+        from gsuid_core.status.plugin_status import plugins_status
+        from gsuid_core.utils.plugins_config import button_action
+        from gsuid_core.utils.plugins_config.models import ButtonState, GsButtonConfig
+        from gsuid_core.runtime_bridge.caller_resolve import module_belongs_to_plugin
+        from gsuid_core.utils.plugins_config.gs_config import StringConfig, all_config_list
+        from gsuid_core.ai_core.configs.provider_config_manager import provider_manager
+
+        oai_mgr = provider_manager("openai")
+        monkeypatch.setattr(oai_mgr, "_base_path", tmp_path / "oai_probe")
+        core_probe_cfg_key = "ConfigSetManagerOpenAI_reload_probe_core_cfg"
+
+        base_mcp_verifiers = len(mcp_srv._mcp_token_verifiers)
+        base_mcp_verifier_owners = len(mcp_srv._mcp_verifier_owners)
+        base_mcp_enrichers = len(mcp_srv._mcp_event_enrichers)
+        base_mcp_filters = len(mcp_srv._mcp_export_filters)
+        prev_attr_resolver = attr_mod.get_attribution_resolver()
+        prev_full_access_resolver = appr_mod._FULL_ACCESS_RESOLVER
+
+        # 回归：同名插件不得误匹配内核模块或删除内核内置审批领域；绑定方法注销不留孤儿归属
+        assert module_belongs_to_plugin("gsuid_core.ai_core.approval.center", "approval") is False
+        assert module_belongs_to_plugin("gsuid_core.runtime_bridge.supervisor_catalog", "supervisor_catalog") is False
+        appr_mod.register_builtin_categories()
+        assert appr_mod.unregister_approval_of_plugin("approval") == 0
+        assert appr_mod.unregister_approval_of_plugin("center") == 0
+        assert "tool_call" in appr_mod._CATEGORIES and "agent_request" in appr_mod._CATEGORIES
+
+        class _BoundMcpVerifier:
+            async def verify(self, tok: str) -> dict[str, object] | None:
+                del tok
+                return None
+
+        bv = _BoundMcpVerifier()
+        mcp_srv.register_mcp_token_verifier(bv.verify)
+        assert len(mcp_srv._mcp_verifier_owners) == base_mcp_verifier_owners + 1
+        mcp_srv.unregister_mcp_token_verifier(bv.verify)
+        assert len(mcp_srv._mcp_token_verifiers) == base_mcp_verifiers
+        assert len(mcp_srv._mcp_verifier_owners) == base_mcp_verifier_owners
+
+        # 回归：register_plugin_locales(..., reload=True) 对插件名大小写不敏感
+        case_loc_dir = tmp_path / "case_locales"
+        (case_loc_dir / "zh-cn").mkdir(parents=True, exist_ok=True)
+        (case_loc_dir / "zh-cn" / "c.json").write_text('{"case_probe.k1": "甲"}', encoding="utf-8")
+        register_plugin_locales("ReloadCasePlg", case_loc_dir, reload=True)
+        assert i18n_t("case_probe.k1", lang="zh-CN") == "甲"
+        (case_loc_dir / "zh-cn" / "c.json").write_text('{"case_probe.k2": "乙"}', encoding="utf-8")
+        register_plugin_locales("reloadcaseplg", case_loc_dir, reload=True)
+        assert i18n_t("case_probe.k1", lang="zh-CN") == "case_probe.k1"
+        assert i18n_t("case_probe.k2", lang="zh-CN") == "乙"
+        unregister_plugin_locales("RELOADCASEPLG")
+        assert i18n_t("case_probe.k2", lang="zh-CN") == "case_probe.k2"
+
+        btn_endpoint = "/api/test_reload_lifecycle/action"
+        other_btn_endpoint = "/api/test_reload_lifecycle/other_action"
+        other_plugin_name = f"{harness.plugin_name}Other"
+        btn_cfg_name = f"{harness.plugin_name}BtnCfg"
+        StringConfig(
+            btn_cfg_name,
+            tmp_path / f"{btn_cfg_name}.json",
+            {
+                "other": GsButtonConfig("其他", "测试", ButtonState(), endpoint=other_btn_endpoint, label="执行"),
+            },
+        )
+
+        def _button_routes(ep: str = btn_endpoint) -> list[APIRoute]:
+            return [r for r in web_app.router.routes if isinstance(r, APIRoute) and r.path == ep]
+
+        def _route_indices(ep: str) -> list[int]:
+            return [i for i, r in enumerate(web_app.router.routes) if isinstance(r, APIRoute) and r.path == ep]
+
+        async def _wait_button_idle(ep: str) -> None:
+            task = button_action.running_task(ep)
+            if task is not None:
+                await task
+
+        async def _conflict_handler(report: button_action.ButtonReport) -> None:
+            del report
+
+        async def _shared_other_handler(report: button_action.ButtonReport) -> None:
+            del report
+            await asyncio.sleep(5)
+
+        _shared_other_handler.__module__ = f"plugins.{harness.plugin_name}.shared"
+
+        catchall_path = "/api/test_reload_lifecycle/{rest:path}"
+        before_catchall = len(web_app.router.routes)
+        catchall_routes: list[object] = []
+
         try:
-            await harness.reload_and_await_start(1, "测重指令一")
+            await harness.reload_and_await_start(
+                1,
+                "测重指令一",
+                button_endpoint=btn_endpoint,
+                extra_registrations=True,
+            )
             assert harness.read_events() == ["import:1", "start:1:state=1"]
             assert harness.matches_command("测重指令一") is True
+            assert len(_button_routes()) == 2
+            assert i18n_t("reload_probe.v1", lang="zh-CN") == "版本1"
+            assert i18n_t("reload_probe.shared", lang="zh-CN") == "共享v1"
+            assert f"{harness.plugin_name}OwnedCfgV1" in all_config_list
+            assert core_probe_cfg_key in all_config_list and all_config_list[core_probe_cfg_key].plugin_name is None
+            assert "展示状态v1" in plugins_status
+            assert len(mcp_srv._mcp_token_verifiers) == base_mcp_verifiers + 1
+            assert len(mcp_srv._mcp_event_enrichers) == base_mcp_enrichers + 1
+            assert len(mcp_srv._mcp_export_filters) == base_mcp_filters + 1
+            assert attr_mod.get_attribution_resolver() is not None
+            assert tk_mod.get_ai_task_kind("reload_tk_v1") is not None
+            assert "reload_prof_v1" in rec_mod._RECURRING_GATES
+            assert "reload_cat_v1" in appr_mod._CATEGORIES
+            assert appr_mod._FULL_ACCESS_RESOLVER is not None
+            assert "reload_pack_v1" in tp_mod.list_static_packs()
+            assert kits_reg.get_kit("reload_kit_v1") is not None
+            assert emb_reg.get_external_provider("reload_emb_v1") is not None
+            assert "reload_emb_v1" in ai_cfg_mod.ai_config.get_config("embedding_provider").options
+            res_v1 = await button_action.start_button(btn_endpoint)
+            assert res_v1["status"] == 0
+            await _wait_button_idle(btn_endpoint)
+            read_v1 = await button_action.read_button(btn_endpoint)
+            assert "data" in read_v1 and read_v1["data"]["message"] == "v1"
+            with pytest.raises(ValueError, match="按钮回调地址已注册"):
+                button_action.register_config_button(btn_endpoint, _conflict_handler)
+
+            # 在按钮路由后挂载 catch-all 路由，并注册显式归属另一插件但复用本插件模块回调的按钮
+            before_catchall = len(web_app.router.routes)
+
+            @web_app.get(catchall_path)
+            async def _dummy_catchall(rest: str) -> dict[str, str]:
+                return {"rest": rest}
+
+            catchall_routes = list(web_app.router.routes[before_catchall:])
+            button_action.register_config_button(
+                other_btn_endpoint,
+                _shared_other_handler,
+                plugin_name=other_plugin_name,
+            )
+            other_start = await button_action.start_button(other_btn_endpoint)
+            assert other_start["status"] == 0
+            other_task = button_action.running_task(other_btn_endpoint)
+            assert other_task is not None
 
             site.plugins_page[harness.plugin_name] = [_DummyAdmin]
             site.plugins_page[f"{harness.plugin_name}.py"] = [_DummyExternalSingleFileAdmin]
             site.register_admin(_DummyRegisteredAdmin, _ADD=True)
-            harness.write_plugin(2, "测重指令二", shutdown_delay=0.03)
+            harness.write_plugin(
+                2,
+                "测重指令二",
+                shutdown_delay=0.03,
+                button_endpoint=btn_endpoint,
+                extra_registrations=True,
+            )
+            # 回归：_prepare_reload 预检不得提前污染运行中的全局 locales 词典
+            prep_v2 = reload_mod._prepare_reload(harness.plugin_name)
+            assert not isinstance(prep_v2, str)
+            assert i18n_t("reload_probe.v1", lang="zh-CN") == "版本1"
+            assert i18n_t("reload_probe.v2", lang="zh-CN") == "reload_probe.v2"
             assert (await reload_mod.reload_plugin_async(harness.plugin_name)).startswith("✨")
             assert harness.plugin_name not in site.plugins_page
             assert f"{harness.plugin_name}.py" not in site.plugins_page
             assert _DummyRegisteredAdmin not in site._registered
+            assert len(_button_routes()) == 2
+            catchall_indices = _route_indices(catchall_path)
+            assert catchall_indices and max(_route_indices(btn_endpoint)) < catchall_indices[0]
+            # 验证 v1 状态/配置/i18n/MCP/AI 扩展全部清旧换新，无累积残留
+            assert i18n_t("reload_probe.v1", lang="zh-CN") == "reload_probe.v1"
+            assert i18n_t("reload_probe.v2", lang="zh-CN") == "版本2"
+            assert i18n_t("reload_probe.shared", lang="zh-CN") == "共享v2"
+            assert f"{harness.plugin_name}OwnedCfgV1" not in all_config_list
+            assert f"{harness.plugin_name}OwnedCfgV2" in all_config_list
+            assert core_probe_cfg_key in all_config_list
+            assert "展示状态v1" not in plugins_status and "展示状态v2" in plugins_status
+            assert len(mcp_srv._mcp_token_verifiers) == base_mcp_verifiers + 1
+            assert len(mcp_srv._mcp_event_enrichers) == base_mcp_enrichers + 1
+            assert len(mcp_srv._mcp_export_filters) == base_mcp_filters + 1
+            assert (
+                tk_mod.get_ai_task_kind("reload_tk_v1") is None and tk_mod.get_ai_task_kind("reload_tk_v2") is not None
+            )
+            assert tk_mod.get_ai_task_kind("chat") is not None
+            assert "reload_prof_v1" not in rec_mod._RECURRING_GATES and "reload_prof_v2" in rec_mod._RECURRING_GATES
+            assert "reload_cat_v1" not in appr_mod._CATEGORIES and "reload_cat_v2" in appr_mod._CATEGORIES
+            assert "reload_pack_v1" not in tp_mod.list_static_packs() and "reload_pack_v2" in tp_mod.list_static_packs()
+            assert tp_mod.TASK_BASICS_PACK in tp_mod.list_static_packs()
+            assert kits_reg.get_kit("reload_kit_v1") is None and kits_reg.get_kit("reload_kit_v2") is not None
+            assert emb_reg.get_external_provider("reload_emb_v1") is None
+            assert emb_reg.get_external_provider("reload_emb_v2") is not None
+            emb_opts_v2 = ai_cfg_mod.ai_config.get_config("embedding_provider").options
+            assert "reload_emb_v1" not in emb_opts_v2 and "reload_emb_v2" in emb_opts_v2
+            res_v2 = await button_action.start_button(btn_endpoint)
+            assert res_v2["status"] == 0
+            await _wait_button_idle(btn_endpoint)
+            read_v2 = await button_action.read_button(btn_endpoint)
+            assert "data" in read_v2 and read_v2["data"]["message"] == "v2"
+            # 重载本插件不得误删显式归属其他插件的按钮与其在途任务
+            assert len(_button_routes(other_btn_endpoint)) == 2
+            assert button_action.running_task(other_btn_endpoint) is other_task
+            assert button_action.unregister_config_buttons_of_plugin(other_plugin_name) == 1
+            await asyncio.sleep(0)
+            assert other_task.cancelled()
+            assert _button_routes(other_btn_endpoint) == []
+            assert (await button_action.start_button(other_btn_endpoint))["status"] == 1
             await harness.await_start()
             assert harness.read_events() == [
                 "import:1",
@@ -2109,9 +2429,34 @@ def test_reload_plugin_lifecycle_and_cleanup(tmp_path: Path, monkeypatch: pytest
             assert harness.matches_command("测重指令一") is False and harness.matches_command("测重指令二") is True
 
             before_fail = len(harness.read_events())
-            harness.write_plugin(3, "测重指令三", fail=True)
+            harness.write_plugin(
+                3,
+                "测重指令三",
+                fail=True,
+                button_endpoint=btn_endpoint,
+                extra_registrations=True,
+            )
             assert (await reload_mod.reload_plugin_async(harness.plugin_name)).startswith("❌")
             assert harness.matches_command("测重指令二") is False and harness.matches_command("测重指令三半残") is False
+            assert (await button_action.start_button(btn_endpoint))["status"] == 1
+            assert _button_routes() == []
+            assert i18n_t("reload_probe.v2", lang="zh-CN") == "reload_probe.v2"
+            assert i18n_t("reload_probe.shared", lang="zh-CN") == "reload_probe.shared"
+            assert f"{harness.plugin_name}OwnedCfgV2" not in all_config_list
+            assert f"{harness.plugin_name}OwnedCfgV3" not in all_config_list
+            assert "展示状态v2" not in plugins_status and "展示状态v3" not in plugins_status
+            assert len(mcp_srv._mcp_token_verifiers) == base_mcp_verifiers
+            assert len(mcp_srv._mcp_event_enrichers) == base_mcp_enrichers
+            assert len(mcp_srv._mcp_export_filters) == base_mcp_filters
+            assert attr_mod.get_attribution_resolver() is None
+            assert tk_mod.get_ai_task_kind("reload_tk_v2") is None
+            assert "reload_prof_v2" not in rec_mod._RECURRING_GATES
+            assert "reload_cat_v2" not in appr_mod._CATEGORIES
+            assert appr_mod._FULL_ACCESS_RESOLVER is None
+            assert "reload_pack_v2" not in tp_mod.list_static_packs()
+            assert kits_reg.get_kit("reload_kit_v2") is None
+            assert emb_reg.get_external_provider("reload_emb_v2") is None
+            assert "reload_emb_v2" not in ai_cfg_mod.ai_config.get_config("embedding_provider").options
             assert harness.read_events()[before_fail:] == ["shutdown:2:state=2:begin", "shutdown:2:state=2:done"]
 
             before_meta = len(harness.read_events())
@@ -2276,7 +2621,18 @@ def test_reload_plugin_lifecycle_and_cleanup(tmp_path: Path, monkeypatch: pytest
                 new_help.cache.clear()
                 new_help.cache.update(saved_new_cache)
         finally:
+            button_action.unregister_config_buttons_of_plugin(other_plugin_name)
+            if catchall_routes:
+                stale_ca = {id(r) for r in catchall_routes}
+                web_app.router.routes[:] = [r for r in web_app.router.routes if id(r) not in stale_ca]
+            all_config_list.pop(btn_cfg_name, None)
+            all_config_list.pop(core_probe_cfg_key, None)
+            oai_mgr._cache.pop("reload_probe_core_cfg", None)
             await harness.cleanup()
+            if prev_attr_resolver is not None:
+                attr_mod.register_attribution_resolver(prev_attr_resolver)
+            if prev_full_access_resolver is not None:
+                appr_mod.set_full_access_resolver(prev_full_access_resolver)
 
     asyncio.run(scenario())
 

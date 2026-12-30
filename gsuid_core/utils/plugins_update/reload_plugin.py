@@ -14,6 +14,10 @@ from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
 from gsuid_core.server import GsServer, PluginKindMeta, _DefHook, _module_cache
 from gsuid_core.trigger_index import reset_trigger_index
+from gsuid_core.runtime_bridge.caller_resolve import (
+    resolve_callable_module,
+    module_belongs_to_plugin,
+)
 
 
 @dataclass
@@ -52,23 +56,13 @@ def _hook_label(func: object) -> str:
 
 
 def _belongs_to_plugin(module_name: str, plugin_name: str) -> bool:
-    """判断某模块名是否属于该插件的模块命名空间, 严格 4 模式, 与 sys.modules 清理保持一致。"""
-    return (
-        module_name == plugin_name  # 顶层包名
-        or module_name.startswith(f"{plugin_name}.")  # 子模块
-        or f".{plugin_name}." in module_name  # plugins.MajsoulUID.xxx 形式
-        or module_name.endswith(f".{plugin_name}")
-    )
+    """判断某模块名是否属于该插件的模块命名空间（复用 caller_resolve 单源四模式匹配）。"""
+    return module_belongs_to_plugin(module_name, plugin_name)
 
 
 def _resolve_func_module(func: object) -> str:
-    """取目标可调用对象的 __module__, 依次解包 functools.partial / 绑定方法 / 装饰器包裹。"""
-    for attr in (None, "func", "__func__", "__wrapped__"):
-        target = func if attr is None else getattr(func, attr, None)
-        mod = getattr(target, "__module__", "") or ""
-        if mod:
-            return mod
-    return ""
+    """取目标可调用对象的 __module__（复用 caller_resolve 递归解包）。"""
+    return resolve_callable_module(func)
 
 
 def _route_owner_module(route: object) -> str:
@@ -183,6 +177,8 @@ def _clean_plugin_global_state(plugin_name: str) -> list[_DefHook]:
 
     # ③ FastAPI web 路由 / 挂载
     try:
+        from fastapi import FastAPI
+
         from gsuid_core.web_app import app
 
         original = list(app.router.routes)
@@ -196,6 +192,8 @@ def _clean_plugin_global_state(plugin_name: str) -> list[_DefHook]:
                 )
             )
             app.router.routes[:] = kept  # 原地替换, 保留列表引用; 无 .endpoint/.app 归属的条目自动保留
+            if isinstance(app, FastAPI):
+                app.openapi_schema = None
     except Exception as e:
         logger.warning(i18n_t("log.plugin.gscore_fail_web_routes", plugin_name=plugin_name, e=e))
 
@@ -286,6 +284,30 @@ def _clean_plugin_global_state(plugin_name: str) -> list[_DefHook]:
 
         unregister_bot_platforms_of_plugin(plugin_name)
 
+    # ⑫ 清理插件注册的配置按钮回调与挂载路由（避免热重载冲突或遗留重复路由）
+    if "gsuid_core.utils.plugins_config.button_action" in sys.modules:
+        from gsuid_core.utils.plugins_config.button_action import unregister_config_buttons_of_plugin
+
+        unregister_config_buttons_of_plugin(plugin_name)
+
+    # ⑬ 清理插件状态面板回调（避免旧展示名/删减项或重载失败后残留旧闭包）
+    if "gsuid_core.status.plugin_status" in sys.modules:
+        from gsuid_core.status.plugin_status import unregister_status_of_plugin
+
+        unregister_status_of_plugin(plugin_name)
+
+    # ⑭ 清理插件在 all_config_list 的内存配置实例（不删磁盘 JSON，重导入自动恢复）
+    if "gsuid_core.utils.plugins_config.gs_config" in sys.modules:
+        from gsuid_core.utils.plugins_config.gs_config import unregister_configs_of_plugin
+
+        unregister_configs_of_plugin(plugin_name)
+
+    # ⑮ 清理插件多语言词条（重导入阶段自动重新扫描 locales/）
+    if "gsuid_core.i18n" in sys.modules:
+        from gsuid_core.i18n import unregister_plugin_locales
+
+        unregister_plugin_locales(plugin_name)
+
     return shutdown_hooks
 
 
@@ -300,18 +322,10 @@ def _clean_plugin_agent_state(plugin_name: str) -> None:
 
         dropped = 0
         tools = 0
-        if is_module_loaded("gsuid_core.ai_core.kits"):
-            from gsuid_core.ai_core.kits import KIT_SLOTS, get_kit, enable_kit, disable_kit, occupants_of
+        if is_module_loaded("gsuid_core.ai_core.kits.registry"):
+            from gsuid_core.ai_core.kits.registry import unregister_kits_of_plugin
 
-            # 槽位回落：插件套件被卸掉后按配置重新装默认占用者，否则该槽静默变 off
-            for slot in KIT_SLOTS:
-                for kit_id in occupants_of(slot.name):
-                    kit = get_kit(kit_id)
-                    if kit is None or not kit_id.startswith(f"{plugin_name}."):
-                        continue
-                    disable_kit(kit_id)
-                    if get_kit(slot.default_kit_id) is not None:
-                        enable_kit(slot.default_kit_id)
+            unregister_kits_of_plugin(plugin_name)
 
         if is_module_loaded("gsuid_core.ai_core.hooks"):
             from gsuid_core.ai_core.hooks import drop_hooks_for_module
@@ -351,6 +365,34 @@ def _clean_plugin_agent_state(plugin_name: str) -> None:
             from gsuid_core.ai_core.agent_node import unregister_nodes_of_plugin
 
             unregister_nodes_of_plugin(plugin_name)
+        if is_module_loaded("gsuid_core.ai_core.agent_node.tool_packs"):
+            from gsuid_core.ai_core.agent_node.tool_packs import unregister_tool_packs_of_plugin
+
+            unregister_tool_packs_of_plugin(plugin_name)
+        if is_module_loaded("gsuid_core.ai_core.mcp.server"):
+            from gsuid_core.ai_core.mcp.server import unregister_mcp_hooks_of_plugin
+
+            unregister_mcp_hooks_of_plugin(plugin_name)
+        if is_module_loaded("gsuid_core.ai_core.configs.attribution"):
+            from gsuid_core.ai_core.configs.attribution import unregister_attribution_resolver_of_plugin
+
+            unregister_attribution_resolver_of_plugin(plugin_name)
+        if is_module_loaded("gsuid_core.ai_core.configs.task_kinds"):
+            from gsuid_core.ai_core.configs.task_kinds import unregister_ai_task_kinds_of_plugin
+
+            unregister_ai_task_kinds_of_plugin(plugin_name)
+        if is_module_loaded("gsuid_core.ai_core.planning.recurring"):
+            from gsuid_core.ai_core.planning.recurring import unregister_recurring_gates_of_plugin
+
+            unregister_recurring_gates_of_plugin(plugin_name)
+        if is_module_loaded("gsuid_core.ai_core.approval.center"):
+            from gsuid_core.ai_core.approval.center import unregister_approval_of_plugin
+
+            unregister_approval_of_plugin(plugin_name)
+        if is_module_loaded("gsuid_core.ai_core.rag.embedding_registry"):
+            from gsuid_core.ai_core.rag.embedding_registry import unregister_embedding_providers_of_plugin
+
+            unregister_embedding_providers_of_plugin(plugin_name)
         if dropped or tools:
             logger.info(
                 i18n_t(
@@ -364,6 +406,14 @@ def _clean_plugin_agent_state(plugin_name: str) -> None:
         logger.warning(i18n_t("log.plugin.gscore_fail_agent_hooks", plugin_name=plugin_name, e=e))
 
 
+def _plugin_button_route_ids(plugin_name: str) -> set[int]:
+    if "gsuid_core.utils.plugins_config.button_action" not in sys.modules:
+        return set()
+    from gsuid_core.utils.plugins_config.button_action import button_route_ids_of_plugin
+
+    return button_route_ids_of_plugin(plugin_name)
+
+
 def _snapshot_plugin_route_anchor(plugin_name: str) -> Optional[int]:
     """记录该插件在 app.router.routes 中最早一条路由的位置, 供重导入后回插用。
 
@@ -372,8 +422,9 @@ def _snapshot_plugin_route_anchor(plugin_name: str) -> Optional[int]:
     try:
         from gsuid_core.web_app import app
 
+        button_ids = _plugin_button_route_ids(plugin_name)
         for i, r in enumerate(app.router.routes):
-            if _belongs_to_plugin(_route_owner_module(r), plugin_name):
+            if id(r) in button_ids or _belongs_to_plugin(_route_owner_module(r), plugin_name):
                 return i
     except Exception:
         pass
@@ -398,7 +449,12 @@ def _restore_plugin_routes_position(plugin_name: str, anchor: Optional[int]) -> 
         from gsuid_core.web_app import app
 
         routes = app.router.routes
-        owned_idx_set = {i for i, r in enumerate(routes) if _belongs_to_plugin(_route_owner_module(r), plugin_name)}
+        button_ids = _plugin_button_route_ids(plugin_name)
+        owned_idx_set = {
+            i
+            for i, r in enumerate(routes)
+            if id(r) in button_ids or _belongs_to_plugin(_route_owner_module(r), plugin_name)
+        }
         if not owned_idx_set:
             return
         if min(owned_idx_set) <= anchor:
@@ -870,7 +926,7 @@ def _prepare_reload(plugin_name: str) -> tuple[PluginKindMeta | None, list[tuple
     from gsuid_core.server import read_meta_plugin_info
 
     meta_info = read_meta_plugin_info(plugin_path)
-    module_list = gss.load_plugin(plugin_path)
+    module_list = gss.load_plugin(plugin_path, register_locales=False)
     if module_list is None:
         return f"❌ 未知的插件类型 {plugin_name}"
     if isinstance(module_list, str):
@@ -952,6 +1008,13 @@ def _import_plugin_modules(
         from gsuid_core.buildin_plugins.core_command.user_login import deactivate_legacy_mihoyo_commands
 
         deactivate_legacy_mihoyo_commands()
+
+    # 重新摄入目录级 locales/（与 server.load_plugin 保持同序：先于模块导入，失败随回滚卸载）
+    plugin_path = GsServer.resolve_plugin_path(plugin_name)
+    if plugin_path is not None and plugin_path.is_dir():
+        from gsuid_core.i18n import discover_and_register_plugin_locales
+
+        discover_and_register_plugin_locales(plugin_path, plugin_path.stem)
 
     import_error: Optional[str] = None
     for module_name, filepath, _type in module_list:

@@ -46,6 +46,11 @@ from dataclasses import dataclass
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.runtime_bridge.caller_resolve import (
+    PluginOwner,
+    capture_plugin_owner,
+    resolve_callable_module,
+)
 
 if TYPE_CHECKING:
     from gsuid_core.ai_core.rag.embedding import EmbeddingProvider
@@ -90,6 +95,7 @@ class EmbeddingProviderEntry:
 
 
 _EXTERNAL_PROVIDERS: Dict[str, EmbeddingProviderEntry] = {}
+_PROVIDER_OWNERS: Dict[str, PluginOwner] = {}
 
 
 def _append_provider_option(name: str) -> None:
@@ -108,6 +114,20 @@ def _append_provider_option(name: str) -> None:
             cfg.options.append(name)
 
 
+def _remove_provider_option(name: str) -> None:
+    from gsuid_core.ai_core.gate import is_module_loaded
+
+    if not is_module_loaded("gsuid_core.ai_core.configs.ai_config"):
+        return
+    from gsuid_core.ai_core.configs.ai_config import AI_CONFIG, ai_config
+    from gsuid_core.utils.plugins_config.models import GsStrConfig
+
+    running = ai_config.get_config("embedding_provider")
+    for cfg in (running, AI_CONFIG["embedding_provider"]):
+        if isinstance(cfg, GsStrConfig) and name in cfg.options:
+            cfg.options.remove(name)
+
+
 def register_embedding_provider(entry: EmbeddingProviderEntry) -> None:
     """注册一个插件嵌入 Provider（覆盖式写入，插件 reload 幂等）
 
@@ -116,16 +136,53 @@ def register_embedding_provider(entry: EmbeddingProviderEntry) -> None:
     """
     if entry.name in BUILTIN_PROVIDERS:
         raise ValueError(t("嵌入 Provider 注册名 '{p0}' 与内置 provider 冲突", p0=entry.name))
+    owner = capture_plugin_owner(entry.plugin.strip() or None, fallback_callable=entry.factory)
     _EXTERNAL_PROVIDERS[entry.name] = entry
+    _PROVIDER_OWNERS[entry.name] = owner
     _append_provider_option(entry.name)
     logger.info(
         t(
             "log.rag.embedding_registered_plugin_provider",
             p0=entry.name,
             p1=entry.kind,
-            p2=entry.plugin or "未知",
+            p2=entry.plugin or owner.plugin or "未知",
         )
     )
+
+
+def unregister_embedding_providers_of_plugin(plugin_name: str) -> int:
+    """注销插件注册的嵌入 Provider 与配置选项；若当前单例正使用则重置。"""
+    from gsuid_core.ai_core.gate import is_module_loaded
+
+    matched: list[str] = []
+    for name, entry in list(_EXTERNAL_PROVIDERS.items()):
+        if name in _PROVIDER_OWNERS:
+            owner = _PROVIDER_OWNERS[name]
+        else:
+            explicit = entry.plugin.strip() or None
+            owner = PluginOwner(
+                plugin=explicit,
+                fallback_module="" if explicit is not None else resolve_callable_module(entry.factory),
+            )
+        if owner.matches(plugin_name):
+            matched.append(name)
+    if not matched:
+        return 0
+    for name in matched:
+        _EXTERNAL_PROVIDERS.pop(name, None)
+        _PROVIDER_OWNERS.pop(name, None)
+        _remove_provider_option(name)
+    if is_module_loaded("gsuid_core.ai_core.rag.embedding.factory"):
+        active_name = ""
+        if is_module_loaded("gsuid_core.ai_core.configs.ai_config"):
+            from gsuid_core.ai_core.configs.ai_config import ai_config
+
+            active_name = str(ai_config.get_config("embedding_provider").data or "")
+        if not active_name or active_name in matched:
+            from gsuid_core.ai_core.rag.embedding.factory import reset_embedding_provider
+
+            reset_embedding_provider()
+    return len(matched)
 
 
 def get_external_provider(name: str) -> Optional[EmbeddingProviderEntry]:

@@ -829,7 +829,13 @@ def install_worker_ai_shims(
     an_mod.__dict__["INTERNAL_DATA_PACK"] = "internal_data"
     an_mod.__dict__["DELIVERY_BOUNDARY"] = ""
 
-    def _shim_register_tool_pack(name: str, tool_names: Sequence[str]) -> None:
+    def _shim_register_tool_pack(
+        name: str,
+        tool_names: Sequence[str],
+        *,
+        plugin_name: Optional[str] = None,
+    ) -> None:
+        del plugin_name
         if is_suppressed() or not name:
             return
         names_list = [str(t) for t in tool_names]

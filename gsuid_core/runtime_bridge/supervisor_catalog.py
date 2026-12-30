@@ -528,7 +528,7 @@ def mount_remote_help_and_status(
         status_map: Dict[str, Callable[..., Awaitable[Union[str, int, float]]]] = {
             k: _make_fetcher(k, rec.plugin_name) for k in catalog.status_keys
         }
-        register_status(st_icon, rec.plugin_name, status_map)
+        register_status(st_icon, rec.plugin_name, status_map, owner_plugin=rec.plugin_name)
 
 
 def unmount_worker_catalog(plugin_name: str, workers: Dict[str, WorkerRecord]) -> None:
@@ -536,7 +536,7 @@ def unmount_worker_catalog(plugin_name: str, workers: Dict[str, WorkerRecord]) -
     from gsuid_core.trigger import bump_registry_version
     from gsuid_core.help.utils import clean_plugin_help, unregister_sub_help
     from gsuid_core.trigger_index import reset_trigger_index
-    from gsuid_core.status.plugin_status import plugins_status
+    from gsuid_core.status.plugin_status import unregister_status_of_plugin
     from gsuid_core.runtime_bridge.ai_bridge import unmount_remote_ai_catalog
     from gsuid_core.runtime_bridge.web_proxy import (
         unmount_remote_pages,
@@ -569,7 +569,7 @@ def unmount_worker_catalog(plugin_name: str, workers: Dict[str, WorkerRecord]) -
             unregister_sub_help(child_n, parent=parent_n)
         rec.registered_sub_helps.clear()
     clean_plugin_help(plugin_name)
-    plugins_status.pop(plugin_name, None)
+    unregister_status_of_plugin(plugin_name)
     bump_registry_version()
     reset_trigger_index()
 
