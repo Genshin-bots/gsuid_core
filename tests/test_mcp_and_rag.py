@@ -487,6 +487,30 @@ def test_mcp_pii_credentials_and_client_transport(tmp_path: Path, monkeypatch: p
     ):
         assert _parse_bind_args(raw, keys) == expected
 
+    # bind_command 归属 core_command 且跳过 core 前缀，不能向 SL.plugins 泄漏 unknown 插件
+    import importlib
+
+    import gsuid_core.buildin_plugins.core_command  # noqa: F401
+    from gsuid_core.sv import SL, is_sv_authorized
+    from gsuid_core.models import Event
+    from gsuid_core.ai_core.mcp import bind_command as bind_cmd_mod
+
+    assert "unknown" not in SL.plugins
+    old_sv = SL.lst.pop("MCP凭据绑定", None)
+    if old_sv is not None and old_sv.plugins in SL.detail_lst and old_sv in SL.detail_lst[old_sv.plugins]:
+        SL.detail_lst[old_sv.plugins].remove(old_sv)
+    importlib.reload(bind_cmd_mod)
+    assert "unknown" not in SL.plugins
+    core_plugin = SL.plugins["core_command"]
+    assert core_plugin.force_prefix == ["core", "Core", "CORE"] and core_plugin.allow_empty_prefix is False
+    assert bind_cmd_mod.sv_mcp_bind.self_plugin_name == "core_command"
+    assert bind_cmd_mod.sv_mcp_bind.plugins is core_plugin
+    assert set(bind_cmd_mod.sv_mcp_bind.TL["command"].keys()) == {"mcp绑定", "mcp解绑", "mcp绑定列表"}
+    assert all(trig.prefix == "" for trig in bind_cmd_mod.sv_mcp_bind.TL["command"].values())
+    dm_ev = Event("OneBot", "900000001", "m1", "direct", None, "100000001", {}, 6, raw_text="mcp绑定 演示服务 tok123")
+    assert bind_cmd_mod.sv_mcp_bind.TL["command"]["mcp绑定"].check_command(dm_ev) is True
+    assert is_sv_authorized(bind_cmd_mod.sv_mcp_bind, dm_ev) is True
+
     cfg = MCPConfig(
         name="gezhe",
         transport="streamable_http",
