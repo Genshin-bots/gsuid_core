@@ -708,7 +708,7 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
             "zai-org/glm-5.2",
             "qwen/qwen3.5-397b-a17b",
         ],
-        key_prefix_hint="",
+        key_prefix_hint="apikey-",
         icon_model_hint="atlascloud",
         note="Atlas Cloud 模型聚合平台，OpenAI 兼容接口",
     ),
