@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import asyncio
 from copy import deepcopy
-from typing import TYPE_CHECKING, Dict, List, Tuple, Literal, Optional, TypedDict
+from typing import TYPE_CHECKING, Dict, List, Tuple, Literal, Optional, Sequence, TypedDict
 
 from gscore_sdk.wire.rpc_frames import PROTOCOL_VERSION
 
@@ -62,6 +63,76 @@ def invalidate_readonly_isolation_cache() -> None:
     _READONLY_ISO_EPOCH += 1
     _READONLY_ISO_CACHE.clear()
     _READONLY_ISO_POPULATED = False
+
+
+_PLUGIN_SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_RESERVED_PLUGIN_SLUGS = frozenset({"_sdk", "_hub", "api"})
+RESERVED_HOST_ROUTE_PREFIXES: Tuple[str, ...] = (
+    "/api/auth",
+    "/api/core",
+    "/api/plugins",
+    "/api/plugin-store",
+    "/api/scheduler",
+    "/api/send_msg",
+    "/api/eval",
+    "/api/system",
+    "/api/backup",
+    "/api/ai",
+    "/api/mcp",
+    "/api/assets",
+    "/api/framework-config",
+    "/api/database",
+    "/ws",
+    "/app",
+    "/plugin-pages",
+)
+
+
+def _slugify_plugin_segment(name: str) -> Optional[str]:
+    raw = name.strip().strip("_").lower()
+    out = [ch if (ch.isalnum() or ch in "_-") else "-" for ch in raw]
+    slug = re.sub(r"-{2,}", "-", "".join(out)).strip("-")
+    if not slug:
+        return None
+    if slug[0].isdigit():
+        slug = f"p-{slug}"
+    if not _PLUGIN_SLUG_RE.match(slug) or slug in _RESERVED_PLUGIN_SLUGS:
+        return None
+    return slug
+
+
+def allowed_plugin_api_prefixes(plugin_name: str) -> Tuple[str, ...]:
+    candidates: List[str] = []
+    slug = _slugify_plugin_segment(plugin_name)
+    if slug is not None:
+        candidates.extend((slug, slug.replace("_", "-"), slug.replace("-", "_")))
+    low = plugin_name.strip().lower()
+    if low:
+        candidates.extend((low, low.replace("_", "-"), low.replace("-", "_")))
+    prefixes: List[str] = []
+    for seg in candidates:
+        p = f"/api/{seg}/"
+        if seg and p not in prefixes:
+            prefixes.append(p)
+    return tuple(prefixes)
+
+
+def is_valid_plugin_route_path(
+    plugin_name: str,
+    raw_path: str,
+    *,
+    extra_reserved_prefixes: Sequence[str] = (),
+) -> bool:
+    """仅允许插件在其命名空间 /api/<plugin_slug>/... 下注册路由，阻断宿主路由劫持。"""
+    path = raw_path.strip()
+    if not path.startswith("/") or ".." in path or "\\" in path:
+        return False
+    low = path.lower()
+    for reserved in (*RESERVED_HOST_ROUTE_PREFIXES, *extra_reserved_prefixes):
+        if low == reserved or low.startswith(f"{reserved}/"):
+            return False
+    allowed = allowed_plugin_api_prefixes(plugin_name)
+    return any(low.startswith(prefix) or low == prefix.rstrip("/") for prefix in allowed)
 
 
 def normalize_plugin_key(name: str) -> str:

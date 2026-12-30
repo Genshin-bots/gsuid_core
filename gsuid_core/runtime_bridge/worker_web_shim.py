@@ -290,6 +290,8 @@ def install_worker_web_shims(
     admin_fns: frozenset[object] = frozenset({_shim_require_admin, _shim_require_admin_header})
     header_only_fns: frozenset[object] = frozenset({_shim_require_auth_header, _shim_require_admin_header})
 
+    route_spec_map: Dict[int, List[RouteSpec]] = {}
+
     def _capture_new_routes(before_len: int) -> None:
         if is_suppressed():
             return
@@ -303,6 +305,7 @@ def install_worker_web_shims(
             )
             if specs:
                 runtime.local_app = local_app
+                route_spec_map[id(route)] = specs
                 runtime.routes.extend(specs)
 
     class _WorkerAppProxy:
@@ -437,6 +440,15 @@ def install_worker_web_shims(
         @property
         def router(self) -> APIRouter:
             return local_app.router
+
+        def remove_routes(self, routes: Iterable[object]) -> None:
+            stale_spec_ids: set[int] = set()
+            for route in routes:
+                specs = route_spec_map.pop(id(route), None)
+                if specs:
+                    stale_spec_ids.update(id(s) for s in specs)
+            if stale_spec_ids:
+                runtime.routes[:] = [s for s in runtime.routes if id(s) not in stale_spec_ids]
 
     app_proxy = _WorkerAppProxy()
     web_app_mod = types.ModuleType("gsuid_core.web_app")

@@ -361,7 +361,7 @@ class GsServer:
                 return single
         return fallback
 
-    def load_plugin(self, plugin: Union[str, Path], dev_mode: bool = False):
+    def load_plugin(self, plugin: Union[str, Path], dev_mode: bool = False, *, register_locales: bool = True):
         if isinstance(plugin, str):
             resolved = self.resolve_plugin_path(plugin)
             if resolved is None:
@@ -382,7 +382,7 @@ class GsServer:
         try:
             # 插件一等公民 i18n：在 import 前摄入 plugins/<Name>/locales/
             # 词条不得进入框架 gsuid_core/locales，仅运行时合并。
-            if plugin.is_dir():
+            if register_locales and plugin.is_dir():
                 n_loc = discover_and_register_plugin_locales(plugin, plugin.stem)
                 if n_loc:
                     logger.debug(

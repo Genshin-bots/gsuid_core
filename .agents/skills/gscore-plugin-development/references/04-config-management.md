@@ -157,7 +157,7 @@ from gsuid_core.utils.plugins_config.models import (
 | `GsButtonConfig` | 按钮回调 | `ButtonState` | `endpoint`, `label`, `status_fields`, `show_progress`, `poll_ms` |
 | `GsRepeatGroupConfig` | 可重复配置组 | `List[Dict[str, GSC]]` | `template: Dict[str, GSC]`, `secret` |
 
-> 所有配置类型继承自 `GsConfig(msgspec.Struct)`，必须包含 `title`、`desc` 字段。除 `GsDivider`、`GsColorConfig` 和 `GsButtonConfig` 外，均支持 `secret: bool` 字段用于敏感信息脱敏。按钮回调用 `register_config_button(endpoint, handler)`，框架会给这个地址加上管理员鉴权。
+> 所有配置类型继承自 `GsConfig(msgspec.Struct)`，必须包含 `title`、`desc` 字段。除 `GsDivider`、`GsColorConfig` 和 `GsButtonConfig` 外，均支持 `secret: bool` 字段用于敏感信息脱敏。按钮回调用 `register_config_button(endpoint, handler, *, plugin_name=None)`，框架自动挂管理员鉴权并在插件热重载或切入独立进程时注销回调、取消在途任务并摘除路由（跨插件封装注册时需显式传 `plugin_name`；独立进程模式下 `endpoint` 须位于 `/api/<plugin_slug>/...`，否则静态预检 `B_ROUTE_NAMESPACE` 会拦截；手动注销可调 `unregister_config_button(endpoint)`）。
 
 ## 4.6 可重复配置组 `GsRepeatGroupConfig`
 

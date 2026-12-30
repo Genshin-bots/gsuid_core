@@ -33,6 +33,7 @@ from gsuid_core.ai_core.kits.registry import (
     kits_for_slot,
     register_agent_kit,
     resolve_slot_config,
+    unregister_kits_of_plugin,
 )
 
 __all__ = [
@@ -59,6 +60,7 @@ __all__ = [
     "slot_health",
     "slot_of",
     "unload_all_kits",
+    "unregister_kits_of_plugin",
 ]
 
 

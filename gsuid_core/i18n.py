@@ -373,7 +373,7 @@ def register_plugin_locales(
     插件词条**不得**提交进 ``gsuid_core/locales``；仅放在插件目录下由本函数摄入。
     """
     root = Path(locales_root)
-    if reload and plugin_name in _plugin_keys:
+    if reload:
         unregister_plugin_locales(plugin_name)
 
     written = 0
@@ -410,13 +410,26 @@ def register_plugin_locales(
 
 
 def unregister_plugin_locales(plugin_name: str) -> None:
-    """移除某插件贡献的全部 key（重载/卸载用）。"""
-    keys = _plugin_keys.pop(plugin_name, None)
-    _plugin_locale_roots.pop(plugin_name, None)
-    if not keys:
+    """移除某插件贡献的全部 key（重载/卸载用，插件名忽略大小写）。"""
+    target = plugin_name.strip().lower()
+    if not target:
+        return
+    matched = [name for name in list(_plugin_keys) if name.lower() == target]
+    if not matched:
+        for name in list(_plugin_locale_roots):
+            if name.lower() == target:
+                _plugin_locale_roots.pop(name, None)
+        return
+    all_keys: Set[str] = set()
+    for name in matched:
+        keys = _plugin_keys.pop(name, None)
+        _plugin_locale_roots.pop(name, None)
+        if keys:
+            all_keys.update(keys)
+    if not all_keys:
         return
     for lang, cat in _catalogs.items():
-        for k in keys:
+        for k in all_keys:
             cat.pop(k, None)
         _rebuild_aliases_for_lang(lang)
 

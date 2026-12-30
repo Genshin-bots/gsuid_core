@@ -34,6 +34,11 @@ from pydantic_ai.settings import ModelSettings
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.runtime_bridge.caller_resolve import (
+    PluginOwner,
+    capture_plugin_owner,
+    resolve_callable_module,
+)
 
 from .provider_config_manager import PROVIDER_CONFIG_SEPARATOR, provider_manager
 
@@ -82,23 +87,45 @@ class CallAttribution:
 AttributionResolver = Callable[[AttributionRequest], Optional[CallAttribution]]
 
 _resolver: Optional[AttributionResolver] = None
+_resolver_owner: Optional[PluginOwner] = None
 
 
-def register_attribution_resolver(resolver: AttributionResolver) -> None:
+def register_attribution_resolver(
+    resolver: AttributionResolver,
+    *,
+    plugin_name: Optional[str] = None,
+) -> None:
     """注册归属解析器，接管默认的「按配置模式取归属 user_id」行为。
 
     同一时刻只有一个解析器生效，重复注册覆盖前者。解析器须是纯粹的同步旁路逻辑
     （建议只做映射与缓存查询），返回 ``None`` 即本次不透传。
     """
-    global _resolver
+    global _resolver, _resolver_owner
     _resolver = resolver
+    _resolver_owner = capture_plugin_owner(plugin_name, fallback_callable=resolver)
     logger.info(t("log.ai.attribution_resolver_registered"))
 
 
 def unregister_attribution_resolver() -> None:
     """移除已注册的解析器，回落到默认解析行为。"""
-    global _resolver
+    global _resolver, _resolver_owner
     _resolver = None
+    _resolver_owner = None
+
+
+def unregister_attribution_resolver_of_plugin(plugin_name: str) -> bool:
+    """仅当当前解析器归属指定插件时注销（热重载 / 进程切换用）。"""
+    if _resolver is None:
+        return False
+    owner = (
+        _resolver_owner
+        if _resolver_owner is not None
+        else PluginOwner(fallback_module=resolve_callable_module(_resolver))
+    )
+    if owner.matches(plugin_name):
+        unregister_attribution_resolver()
+        return True
+    return False
 
 
 def get_attribution_resolver() -> Optional[AttributionResolver]:

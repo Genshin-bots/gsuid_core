@@ -712,13 +712,25 @@ def _mount_ai_state(
         _assemble_trigger_output,
     )
     from gsuid_core.ai_core.agent_node.registry import get_node as get_agent_node
+    from gsuid_core.ai_core.agent_node.tool_packs import is_builtin_tool_pack, tool_pack_owner_plugin
     from gsuid_core.runtime_bridge.supervisor_catalog import decode_one_segment
     from gsuid_core.ai_core.buildin_tools.find_tools_rank import covers_from_trigger_keywords
 
     if tool_packs:
         for pack_name, pack_tools in tool_packs.items():
-            if pack_name and pack_tools:
-                register_tool_pack(pack_name, pack_tools)
+            if not pack_name or not pack_tools or is_builtin_tool_pack(pack_name):
+                continue
+            existing_pack_owner = tool_pack_owner_plugin(pack_name)
+            if existing_pack_owner is not None and existing_pack_owner.lower() != plugin_name.lower():
+                logger.warning(
+                    t(
+                        "log.runtime.worker_trigger_error",
+                        plugin=plugin_name,
+                        error=f"Denied overwriting existing tool pack owned by another plugin: {pack_name}",
+                    )
+                )
+                continue
+            register_tool_pack(pack_name, pack_tools, plugin_name=plugin_name)
 
     def _tool_owned_by_other(tname: str) -> bool:
         for cat_tools in _TOOL_REGISTRY.values():
@@ -1380,6 +1392,10 @@ def unmount_remote_ai_catalog(plugin_name: str) -> None:
         from gsuid_core.ai_core.agent_node import unregister_nodes_of_plugin
 
         unregister_nodes_of_plugin(plugin_name)
+    if is_module_loaded("gsuid_core.ai_core.agent_node.tool_packs"):
+        from gsuid_core.ai_core.agent_node.tool_packs import unregister_tool_packs_of_plugin
+
+        unregister_tool_packs_of_plugin(plugin_name)
 
 
 # ─── Worker → Host 反向 AI 服务 RPC 处理 ──────────────────────────────────────

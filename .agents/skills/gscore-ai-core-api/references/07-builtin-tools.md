@@ -464,7 +464,7 @@ register_agent_node(
 |-----|------|
 | `register_agent_node(node)` / `unregister_agent_node(node_id)` | 注册（同名覆盖）或移除节点（严禁直接改内部字典） |
 | `resolve_node(hint, default)` / `get_node(node_id)` / `list_nodes(include_persona=False)` | 自然语言解析 `node_id` 与查询节点 |
-| `register_tool_pack(name, tool_names)` | 注册可被 `tool_packs` 挂载的静态工具能力族 |
+| `register_tool_pack(name, tool_names, *, plugin_name=None)` | 注册可被 `tool_packs` 挂载的静态工具能力族（热重载与独立进程卸载自动清理；跨插件封装须传 `plugin_name`） |
 | `run_capability_agent(node_id, task, ev, bot, ...)` | task-mode 运行入口（位于 `capability_agents`，由调度器调用） |
 
 ---
@@ -518,5 +518,5 @@ async def generate_video(ctx: RunContext[ToolContext], prompt: str) -> str:
 | `set_full_access(user_id, enabled)` / `is_full_access(user_id)` | 读写 user 级「完全访问」豁免开关 |
 | `submit(category, title, ev=..., audience=..., ref_key=..., payload=...)` | 提交审批/提问请求，返回含 `short_id` 的记录行 |
 | `resolve(request_ref, approved, resolver_user_id, note, via)` | 校验裁决权并触发领域回调 |
-| `register_approval_category(name, on_resolve, ttl_seconds)` | 注册自定义审批域（避开内置 `command_exec` / `kanban_subtask` / `tool_call` / `agent_request`） |
+| `register_approval_category(name, on_resolve, ttl_seconds, *, plugin_name=None)` | 注册自定义审批域（避开受保护内置 `command_exec` / `kanban_subtask` / `tool_call` / `agent_request`，热重载自动注销） |
 | `has_pending(user_id)` | 内存快判是否有待审项（供 `visible_when` 使用） |

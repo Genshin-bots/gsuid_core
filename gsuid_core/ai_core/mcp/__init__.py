@@ -39,6 +39,7 @@ if TYPE_CHECKING:
         unregister_mcp_export_filter,
         unregister_mcp_event_enricher,
         unregister_mcp_token_verifier,
+        unregister_mcp_hooks_of_plugin,
     )
     from gsuid_core.ai_core.mcp.startup import (
         unregister_mcp_server,
@@ -99,6 +100,7 @@ _EXPORTS: dict[str, str] = {
     "unregister_mcp_event_enricher": "gsuid_core.ai_core.mcp.server",
     "register_mcp_export_filter": "gsuid_core.ai_core.mcp.server",
     "unregister_mcp_export_filter": "gsuid_core.ai_core.mcp.server",
+    "unregister_mcp_hooks_of_plugin": "gsuid_core.ai_core.mcp.server",
     "MCP_PROVIDER": "gsuid_core.ai_core.mcp.utils",
     "get_mcp_tool_id": "gsuid_core.ai_core.mcp.utils",
     "get_mcp_tool_id_optional": "gsuid_core.ai_core.mcp.utils",
@@ -147,6 +149,7 @@ __all__ = [
     "unregister_mcp_event_enricher",
     "register_mcp_export_filter",
     "unregister_mcp_export_filter",
+    "unregister_mcp_hooks_of_plugin",
     "MCP_PROVIDER",
     "get_mcp_tool_id",
     "get_mcp_tool_id_optional",

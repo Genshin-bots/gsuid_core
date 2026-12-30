@@ -12,6 +12,7 @@ from urllib.parse import quote as url_quote, parse_qsl, urlencode
 from collections.abc import Mapping, Callable, Iterable, Iterator, Awaitable, AsyncIterator
 
 import httpx
+import msgspec
 import msgspec.json as msgjson
 from fastapi import Depends, Request, Response, WebSocket, HTTPException, WebSocketDisconnect
 from boltons.fileutils import atomic_save
@@ -41,6 +42,7 @@ from gsuid_core.runtime_bridge.state import (
     parse_time_pair as _parse_time_pair,
     coerce_bool_value as _coerce_bool_value,
     normalize_plugin_key as _norm_plugin_dir_key,
+    is_valid_plugin_route_path as _is_valid_plugin_route_path,
 )
 from gsuid_core.webconsole.plugin_page import (
     _PAGES,
@@ -103,25 +105,6 @@ _PROTECTED_ROOT_CONFIG_FILENAMES = frozenset(
     }
 )
 _PROTECTED_DATA_SUBDIRS = frozenset({"ai_core", "runtime_bridge", "webconsole", "gscore_backup_path", "logs"})
-_RESERVED_HOST_ROUTE_PREFIXES: Tuple[str, ...] = (
-    "/api/auth",
-    "/api/core",
-    "/api/plugins",
-    "/api/plugin-store",
-    "/api/scheduler",
-    "/api/send_msg",
-    "/api/eval",
-    "/api/system",
-    "/api/backup",
-    "/api/ai",
-    "/api/mcp",
-    "/api/assets",
-    "/api/framework-config",
-    "/api/database",
-    "/ws",
-    "/app",
-    "/plugin-pages",
-)
 
 _PROXY_CLIENT: Optional[httpx.AsyncClient] = None
 _PROXY_CLIENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
@@ -157,42 +140,6 @@ async def close_proxy_http_client() -> None:
         return
     if loop is cur_loop and not cur_loop.is_closed():
         await client.aclose()
-
-
-def _allowed_plugin_api_prefixes(plugin_name: str) -> Tuple[str, ...]:
-    candidates: List[str] = []
-    try:
-        slug = slugify_plugin_id(plugin_name)
-        candidates.extend((slug, slug.replace("_", "-"), slug.replace("-", "_")))
-    except ValueError:
-        pass
-    low = plugin_name.strip().lower()
-    if low:
-        candidates.extend((low, low.replace("_", "-"), low.replace("-", "_")))
-    prefixes: List[str] = []
-    for seg in candidates:
-        p = f"/api/{seg}/"
-        if seg and p not in prefixes:
-            prefixes.append(p)
-    return tuple(prefixes)
-
-
-def _is_valid_plugin_route_path(
-    plugin_name: str,
-    raw_path: str,
-    *,
-    extra_reserved_prefixes: Sequence[str] = (),
-) -> bool:
-    """仅允许插件在其命名空间 /api/<plugin_slug>/... 下注册路由，阻断宿主路由劫持。"""
-    path = raw_path.strip()
-    if not path.startswith("/") or ".." in path or "\\" in path:
-        return False
-    low = path.lower()
-    for reserved in (*_RESERVED_HOST_ROUTE_PREFIXES, *extra_reserved_prefixes):
-        if low == reserved or low.startswith(f"{reserved}/"):
-            return False
-    allowed = _allowed_plugin_api_prefixes(plugin_name)
-    return any(low.startswith(prefix) or low == prefix.rstrip("/") for prefix in allowed)
 
 
 def _validate_plugin_config_path(raw_path: str, *, plugin_name: Optional[str] = None) -> Optional[Path]:
@@ -427,6 +374,18 @@ def _safe_json_loads(raw: str, fallback: object) -> object:
         return fallback
 
 
+def _parse_button_state(raw: object) -> ButtonState:
+    if not isinstance(raw, dict):
+        return ButtonState()
+    phase = str(raw["phase"]) if "phase" in raw and isinstance(raw["phase"], str) else "idle"
+    raw_prog = raw["progress"] if "progress" in raw else 0
+    progress = int(raw_prog) if isinstance(raw_prog, (int, float)) and not isinstance(raw_prog, bool) else 0
+    message = str(raw["message"]) if "message" in raw and raw["message"] is not None else ""
+    raw_fields = raw["fields"] if "fields" in raw and isinstance(raw["fields"], dict) else {}
+    fields = {str(k): str(v) for k, v in raw_fields.items()}
+    return ButtonState(phase=phase, progress=progress, message=message, fields=fields)
+
+
 def _field_spec_to_gsc(
     spec: ConfigFieldSpec,
     *,
@@ -450,7 +409,7 @@ def _field_spec_to_gsc(
         return GsButtonConfig(
             title=spec.title,
             desc=spec.desc,
-            data=ButtonState(),
+            data=_parse_button_state(raw_val),
             endpoint=safe_ep,
             label=btn.label if btn else spec.title,
             level=btn_level,
@@ -628,6 +587,17 @@ class RemoteStringConfigProxy(StringConfig):
             return
         try:
             self.CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            # 保存非按钮配置前先回读磁盘最新按钮状态，防止覆盖隔离 Worker 写盘的按钮进度
+            if self.CONFIG_PATH.exists() and any(isinstance(v, GsButtonConfig) for v in self.config.values()):
+                try:
+                    raw_disk = msgjson.decode(self.CONFIG_PATH.read_bytes(), type=Dict[str, GSC])
+                except (OSError, msgspec.ValidationError):
+                    raw_disk = {}
+                for k, item in self.config.items():
+                    if isinstance(item, GsButtonConfig) and k in raw_disk:
+                        disk_item = raw_disk[k]
+                        if isinstance(disk_item, GsButtonConfig):
+                            item.data = disk_item.data
             payload = msgjson.format(msgjson.encode(self.config), indent=4)
             with atomic_save(
                 str(self.CONFIG_PATH),

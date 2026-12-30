@@ -40,6 +40,7 @@ from .tool_packs import (
     register_tool_pack,
     list_capability_domains,
     resolve_pack_tool_names,
+    unregister_tool_packs_of_plugin,
 )
 from .tool_scope import (
     NEUTRAL_PLUGINS,
@@ -77,6 +78,7 @@ __all__ = [
     "TASK_BASICS_PACK",
     "INTERNAL_DATA_PACK",
     "register_tool_pack",
+    "unregister_tool_packs_of_plugin",
     "resolve_pack_tool_names",
     "has_dynamic_pack",
     "list_static_packs",

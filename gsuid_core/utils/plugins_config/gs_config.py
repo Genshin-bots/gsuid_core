@@ -547,6 +547,22 @@ class StringConfig:
 
 all_config_list: Dict[str, StringConfig] = {}
 
+
+def unregister_configs_of_plugin(plugin_name: str) -> int:
+    """注销插件登记到 all_config_list 的配置实例（不删除磁盘文件，重载后自动重读）。"""
+    target = plugin_name.strip().lower()
+    if not target:
+        return 0
+    matched = [
+        cfg_key
+        for cfg_key, cfg_obj in list(all_config_list.items())
+        if isinstance(cfg_obj.plugin_name, str) and cfg_obj.plugin_name.strip().lower() == target
+    ]
+    for cfg_key in matched:
+        all_config_list.pop(cfg_key, None)
+    return len(matched)
+
+
 core_plugins_config = StringConfig(
     "GsCore",
     [
@@ -667,6 +683,7 @@ def _get_legacy_pass_config() -> StringConfig:
             CONFIGS_PATH / "pass_config.json",
             PASS_CONIFG_DEFAULT,
         )
+        _legacy_pass_config.plugin_name = None
         _legacy_pass_config.migrate_from(core_plugins_config)
     return _legacy_pass_config
 
@@ -721,6 +738,10 @@ class ConfigSetManager(ABC):
         self._config_template = config_template
         self._name_suffix = name_suffix
         self._cache: Dict[str, StringConfig] = {}
+        from gsuid_core.runtime_bridge.caller_resolve import resolve_caller_plugin_name
+
+        # 在管理器构造期锁定归属，防止内核 ConfigSetManager 被插件首次懒查时误归属插件
+        self._owner_plugin: str | None = resolve_caller_plugin_name()
 
     def _get_config_path(self, config_name: str) -> Path:
         """
@@ -767,11 +788,13 @@ class ConfigSetManager(ABC):
         config_path = self._get_config_path(config_name)
         # 确保父目录存在
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        return StringConfig(
+        cfg = StringConfig(
             f"{self.__class__.__name__}{self._name_suffix}_{config_name}",
             config_path,
             self._config_template.copy(),
         )
+        cfg.plugin_name = self._owner_plugin
+        return cfg
 
     def get_config(self, config_name: str) -> StringConfig:
         """
