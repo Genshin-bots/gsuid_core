@@ -23,7 +23,13 @@ _WRAPPER_FILENAMES = frozenset(
         "plugin.py",
     }
 )
-_WRAPPER_REL_PATHS = frozenset({("help", "utils.py")})
+_WRAPPER_REL_PATHS = frozenset(
+    {
+        ("help", "utils.py"),
+        ("utils", "upload", "registry.py"),
+        ("utils", "plugins_config", "platform_registry.py"),
+    }
+)
 
 
 def _extract_from_parts(parts: Sequence[str], *, require_core_parent: bool) -> Optional[str]:

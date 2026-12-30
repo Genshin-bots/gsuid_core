@@ -183,6 +183,9 @@ SYNC_HOOK_CALLS: Dict[str, str] = {
     "register_mcp_event_enricher": "注册了宿主同步 MCP 事件补全器，需保持主进程运行",
     "register_attribution_resolver": "注册了宿主同步计费归因解析器，需保持主进程运行",
     "register_embedding_provider": "注册了宿主本地 Embedding 提供方，需保持主进程运行",
+    "register_image_host": "注册了宿主标准图床驱动，需保持主进程运行",
+    "register_media_host": "注册了宿主标准媒体托管驱动，需保持主进程运行",
+    "register_bot_platform": "注册了宿主全局 Bot 平台策略，需保持主进程运行",
 }
 
 GLOBAL_PATCH_MODULES = frozenset({"segment", "handler", "gss", "data_store"})

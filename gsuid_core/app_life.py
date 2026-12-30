@@ -54,6 +54,11 @@ async def lifespan(app: FastAPI):
 
     await start_scheduler()
 
+    # 图床延迟删除巡检：台账落库，重启后继续删上次没删完的文件
+    from gsuid_core.utils.upload.manager import start_media_host_cleanup
+
+    start_media_host_cleanup()
+
     # 日志缓冲不再需要周期性清空：内存已由 LOG_HISTORY_MAXLEN + LOG_HISTORY_MAX_CHARS
     # 在 append 时按需淘汰保证有界；清空只会抹掉网页控制台的回放积压（见 logger.clean_log）
     asyncio.create_task(clean_trace_collector())
@@ -64,6 +69,10 @@ async def lifespan(app: FastAPI):
     shutdown_event.set()
 
     await shutdown_scheduler()
+    if is_module_loaded("gsuid_core.utils.upload.manager"):
+        from gsuid_core.utils.upload.manager import stop_media_host_cleanup
+
+        await stop_media_host_cleanup()
     if is_module_loaded("gsuid_core.runtime_bridge.supervisor"):
         from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
 

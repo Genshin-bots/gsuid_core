@@ -37,6 +37,7 @@ def _import_webconsole_apis() -> None:
         git_mirror_api,
         git_update_api,
         http_trace_api,
+        image_host_api,
         core_config_api,
         github_auth_api,
         plugin_icon_api,

@@ -684,6 +684,14 @@ async def get_framework_config_list(
     return {"status": 0, "msg": "ok", "data": tasks}
 
 
+@app.get("/api/framework-config/platforms", summary="获取已注册 Bot 平台列表", tags=FRAMEWORK_CONFIG)
+async def get_framework_bot_platforms(_user: Dict[str, Any] = Depends(require_auth)):
+    """返回内置与插件通过 register_bot_platform 注册的全部 Bot 平台元数据（只读，禁止前端自建）。"""
+    from gsuid_core.utils.plugins_config.platform_registry import get_bot_platform_registry
+
+    return {"status": 0, "msg": "ok", "data": get_bot_platform_registry().serialize_all()}
+
+
 @app.get("/api/framework-config/{config_name}", summary="获取框架配置详情", tags=FRAMEWORK_CONFIG)
 async def get_framework_config_detail(
     request: Request, config_name: str, _user: Dict[str, Any] = Depends(require_admin_header)
@@ -755,6 +763,33 @@ async def _validate_git_mirror_config_write(
     return None, norm_prefix, is_builtin_or_empty
 
 
+async def _notify_media_hosts_for_config(
+    config_names: set[str],
+    *,
+    legacy_uploader: str | None = None,
+) -> None:
+    """配置变更后双向通知绑定了该 StringConfig 的图床驱动热重载连接池。"""
+    import sys
+
+    if "gsuid_core.utils.upload.registry" not in sys.modules:
+        return
+    from gsuid_core.utils.upload.manager import get_media_host_manager
+    from gsuid_core.utils.upload.protocol import DEFAULT_PROFILE_ID, format_instance_id
+
+    mgr = get_media_host_manager()
+    if legacy_uploader is not None:
+        mgr.store.sync_legacy_pic_uploader(legacy_uploader)
+    elif "GsCore图片上传" in config_names:
+        mgr.store.ensure_legacy_active_if_empty()
+    for entry in mgr.registry.list_all():
+        src = entry.default_config_source
+        if src is not None and src.config_name in config_names:
+            await mgr.notify_profile_updated(
+                format_instance_id(entry.driver_key, DEFAULT_PROFILE_ID),
+                reset_open_circuit=True,
+            )
+
+
 @app.post("/api/framework-config/{config_name}", summary="更新框架配置", tags=FRAMEWORK_CONFIG)
 async def update_framework_config(
     request: Request,
@@ -813,6 +848,15 @@ async def update_framework_config(
     if not is_success:
         return {"status": 1, "msg": "部分或全部配置项保存失败"}
 
+    legacy_up = (
+        normalized_data["PicUploader"]
+        if full_config_name == "GsCore图片上传"
+        and "PicUploader" in normalized_data
+        and isinstance(normalized_data["PicUploader"], str)
+        else None
+    )
+    await _notify_media_hosts_for_config({full_config_name}, legacy_uploader=legacy_up)
+
     return {"status": 0, "msg": "配置已保存"}
 
 
@@ -862,6 +906,12 @@ async def update_framework_config_item(
         if result:
             if should_reset_mode and "GitMirrorMode" in config_obj.config_list:
                 _write_config_item(config_obj, "GitMirrorMode", "auto")
+            legacy_up = (
+                norm_value
+                if full_config_name == "GsCore图片上传" and item_name == "PicUploader" and isinstance(norm_value, str)
+                else None
+            )
+            await _notify_media_hosts_for_config({full_config_name}, legacy_uploader=legacy_up)
             return {"status": 0, "msg": "配置项已保存"}
         else:
             logger.warning(
@@ -901,6 +951,7 @@ async def update_plugin_config(
     """
     name = plugin_name.lower()
     is_success = False
+    touched_config_names: set[str] = set()
 
     # 检查是否包含新的 config_groups 格式
     if "config_groups" in data:
@@ -920,6 +971,7 @@ async def update_plugin_config(
                     for key, value in group_config.items():
                         if _write_config_item(config_obj, key, value):
                             is_success = True
+                            touched_config_names.add(config_obj.config_name)
     else:
         # 原有的平铺格式处理
         # 查找该插件的所有配置对象
@@ -937,16 +989,19 @@ async def update_plugin_config(
 
                     if _write_config_item(config_obj, actual_key, value):
                         is_success = True
+                        touched_config_names.add(config_obj.config_name)
 
             # 兼容旧逻辑：如果 config_key 直接匹配 plugin_name
             elif config_key.lower() in [name, name.rstrip("uid")]:
                 for key, value in data.items():
                     if _write_config_item(config_obj, key, value):
                         is_success = True
+                        touched_config_names.add(config_obj.config_name)
 
     if not is_success:
         return {"status": 1, "msg": "未找到可更新的配置项"}
 
+    await _notify_media_hosts_for_config(touched_config_names)
     await record_recent_plugin(plugin_name, True)
     return {"status": 0, "msg": "配置已保存"}
 
@@ -990,6 +1045,7 @@ async def update_plugin_config_item(
             if item_name in config_obj.config_list:
                 try:
                     if _write_config_item(config_obj, item_name, value):
+                        await _notify_media_hosts_for_config({config_obj.config_name})
                         await record_recent_plugin(plugin_name, True)
                         return {"status": 0, "msg": "配置项已保存"}
                     return {"status": 1, "msg": "配置项写入失败"}

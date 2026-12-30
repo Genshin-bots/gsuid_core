@@ -825,6 +825,779 @@ def test_inbound_image_link_conversion_and_video_guard(monkeypatch: pytest.Monke
     assert isinstance(v_multi[1], str) and "无法读取该视频内容" in v_multi[1]
 
 
+def _verify_media_host_system_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证标准图床/媒体托管隔离、老 S3 兼容、原子写、脱敏、多账户熔断容灾、视频路由与 HTTP 接口。"""
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from gsuid_core import segment
+    from tests._support import make_session_record
+    from gsuid_core.webconsole import message_api, image_host_api
+    from gsuid_core.utils.upload.store import InstancePolicy, MediaHostStore
+    from gsuid_core.webconsole.app_app import app
+    from gsuid_core.webconsole.web_api import require_auth, require_admin_header
+    from gsuid_core.utils.upload.manager import MediaHostManager
+    from gsuid_core.utils.upload.protocol import (
+        MediaHostContext,
+        MediaUploadResult,
+        MediaUploadRequest,
+        BaseMediaHostDriver,
+        MediaHostCapabilities,
+        MediaHostRejectedError,
+        MediaHostAllFailedError,
+        MediaHostTransientError,
+        detect_media_meta,
+        sanitize_host_error,
+    )
+    from gsuid_core.utils.upload.registry import MediaHostRegistry
+    from gsuid_core.utils.upload.builtins.s3 import BuiltinS3Driver, _parse_settings
+    from gsuid_core.utils.plugins_config.models import GsStrConfig
+    from gsuid_core.utils.plugins_config.gs_config import StringConfig
+
+    # 1) 插件/名称隔离防冲突 + 禁止冒充 GsCore + 旧公开符号兼容 + 老 S3 自动推断兼容
+    reg = MediaHostRegistry()
+    reg.ensure_builtins()
+    assert reg.get("GsCore/s3") is not None
+    assert reg.get("GsCore/smms") is not None
+    assert reg.get("GsCore/local") is not None
+
+    from gsuid_core.utils.upload.utils import is_auto_delete as legacy_auto_delete
+
+    assert isinstance(legacy_auto_delete, bool)
+
+    s3_drv = BuiltinS3Driver()
+    # 缺 provider 的老 COS/AWS 配置须保留原 region 且不强制改写为 auto
+    cos_cfg = {
+        "endpoint": "https://cos.ap-shanghai.myqcloud.com",
+        "region": "ap-shanghai",
+        "bucket": "demo-bucket",
+        "access_key": "ak",
+        "secret_key": "sk",
+    }
+    cos_s = _parse_settings(cos_cfg)
+    assert cos_s.provider == "s3" and cos_s.region == "ap-shanghai" and cos_s.force_path_style is False
+    assert s3_drv.is_configured(MediaHostContext("GsCore/s3#default", "GsCore/s3", "default", True, cos_cfg))[0]
+    # R2 域名自动推断 provider=r2 & region=auto
+    r2_s = _parse_settings(
+        {
+            "endpoint": "https://demo.r2.cloudflarestorage.com",
+            "region": "",
+            "bucket": "b",
+            "access_key": "ak",
+            "secret_key": "sk",
+        }
+    )
+    assert r2_s.provider == "r2" and r2_s.region == "auto"
+    # 局域网/回环 http:// MinIO 自动放行并启用 path-style；公网 http:// 拒绝
+    minio_cfg = {
+        "endpoint": "http://127.0.0.1:9000",
+        "bucket": "b",
+        "access_key": "ak",
+        "secret_key": "sk",
+    }
+    minio_s = _parse_settings(minio_cfg)
+    assert minio_s.provider == "minio" and minio_s.force_path_style is True
+    assert s3_drv.is_configured(MediaHostContext("GsCore/s3#m", "GsCore/s3", "m", False, minio_cfg))[0]
+    pub_http_cfg = {
+        "endpoint": "http://s3.example.invalid",
+        "bucket": "b",
+        "access_key": "ak",
+        "secret_key": "sk",
+    }
+    assert not s3_drv.is_configured(MediaHostContext("GsCore/s3#p", "GsCore/s3", "p", False, pub_http_cfg))[0]
+    # 链路本地 169.254.169.254 与未指定地址 0.0.0.0 / [::] 均禁止作为明文 http 放行
+    for blocked_ep in ("http://169.254.169.254", "http://0.0.0.0", "http://[::]"):
+        blocked_cfg = {**pub_http_cfg, "endpoint": blocked_ep}
+        assert not s3_drv.is_configured(MediaHostContext("GsCore/s3#blk", "GsCore/s3", "blk", False, blocked_cfg))[0]
+
+    # S3 ClientError 区分配置/鉴权错误与瞬时故障 + safe_media_ext 过滤非法后缀
+    from botocore.exceptions import ClientError
+
+    from gsuid_core.utils.upload.protocol import MediaHostConfigError, safe_media_ext
+    from gsuid_core.utils.upload.builtins.s3 import _classify_sdk_error
+
+    cfg_err_flag, cfg_err = _classify_sdk_error(
+        ClientError({"Error": {"Code": "AccessDenied"}, "ResponseMetadata": {"HTTPStatusCode": 403}}, "PutObject"),
+        "S3",
+    )
+    assert cfg_err_flag is True and isinstance(cfg_err, MediaHostConfigError)
+    tmp_err_flag, tmp_err = _classify_sdk_error(
+        ClientError({"Error": {"Code": "SlowDown"}, "ResponseMetadata": {"HTTPStatusCode": 503}}, "PutObject"),
+        "S3",
+    )
+    assert tmp_err_flag is False and isinstance(tmp_err, MediaHostTransientError)
+    assert safe_media_ext("evil.png?x=1") == ".bin" and safe_media_ext("photo.WEBP") == ".webp"
+
+    # X-Amz-* / access_key / secret_key / sig 脱敏 + HEIC/AVIF ftyp 识别为图片而非视频
+    sanitized = sanitize_host_error(
+        "https://b.s3.example.invalid/k?X-Amz-Signature=sig123&X-Amz-Security-Token=sts_secret_999"
+        "&token=abc&access_key=ak999&secret_key=sk888&sig=hmac777"
+    )
+    for leaked in ("sig123", "sts_secret_999", "abc", "ak999", "sk888", "hmac777"):
+        assert leaked not in sanitized
+    assert detect_media_meta(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00")[0] == "image"
+    assert detect_media_meta(b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00")[0] == "image"
+
+    reloaded_ids: list[str] = []
+    removed_ids: list[str] = []
+    fail_mode: dict[str, str] = {}
+    calls_by_inst: list[str] = []
+    seen_purposes: list[str] = []
+    cancel_gate: asyncio.Event | None = None
+
+    class _MockDriver(BaseMediaHostDriver):
+        def is_configured(self, ctx: MediaHostContext) -> tuple[bool, str]:
+            tok = str(ctx.config["api_key"] or "").strip() if "api_key" in ctx.config else ""
+            return (True, "") if tok else (False, "缺少 api_key")
+
+        async def upload(self, req: MediaUploadRequest, ctx: MediaHostContext) -> MediaUploadResult:
+            calls_by_inst.append(ctx.instance_id)
+            seen_purposes.append(req.purpose)
+            mode = fail_mode[ctx.instance_id] if ctx.instance_id in fail_mode else ""
+            if mode == "hang":
+                if cancel_gate is not None:
+                    cancel_gate.set()
+                await asyncio.sleep(30)
+            if mode == "transient":
+                raise MediaHostTransientError(f"{ctx.instance_id} upstream 503?token=secret123")
+            if mode == "rejected":
+                raise MediaHostRejectedError("超过单文件限制")
+            return MediaUploadResult(
+                url=f"https://cdn.example.invalid/{ctx.profile_id}/{req.filename}",
+                delete_token=f"tok-{ctx.profile_id}",
+            )
+
+        async def delete(self, delete_token: str, ctx: MediaHostContext) -> bool:
+            return bool(delete_token)
+
+        async def on_profile_updated(self, ctx: MediaHostContext) -> None:
+            reloaded_ids.append(ctx.instance_id)
+
+        async def on_profile_removed(self, instance_id: str) -> None:
+            removed_ids.append(instance_id)
+
+    plugin_cfg_a = StringConfig(
+        "TestHostPluginAlphaCfg",
+        tmp_path / "plugin_alpha.json",
+        {
+            "api_key": GsStrConfig("API Key", "测试密钥", "alpha-secret-key", secret=True),
+            "unrelated_flag": GsStrConfig("无关项", "不在白名单", "keep"),
+        },
+    )
+    plugin_cfg_b = StringConfig(
+        "TestHostPluginBetaCfg",
+        tmp_path / "plugin_beta.json",
+        {"api_key": GsStrConfig("API Key", "测试密钥", "beta-secret-key", secret=True)},
+    )
+    legacy_pic_cfg = StringConfig(
+        "TestLegacyPicUploadCfg",
+        tmp_path / "legacy_pic.json",
+        {
+            "EnablePicSrv": GsStrConfig("flag", "d", "1"),
+            "PicUploader": GsStrConfig("up", "d", "smms"),
+        },
+    )
+
+    drv = _MockDriver()
+    key_a = reg.register(
+        name="r2",
+        display_name="Alpha R2",
+        driver=drv,
+        plugin_name="PluginAlpha",
+        capabilities=MediaHostCapabilities(
+            kind="remote",
+            supported_media_kinds=("image", "video", "file"),
+            supports_delete=True,
+        ),
+        config_schema={"api_key": GsStrConfig("API Key", "密钥", "", secret=True)},
+        default_config_source=plugin_cfg_a,
+        default_config_keys=("api_key",),
+    )
+    key_b = reg.register(
+        name="r2",
+        display_name="Beta R2",
+        driver=drv,
+        plugin_name="PluginBeta",
+        capabilities=MediaHostCapabilities(kind="remote", supported_media_kinds=("image",), supports_delete=True),
+        config_schema={"api_key": GsStrConfig("API Key", "密钥", "", secret=True)},
+        default_config_source=plugin_cfg_b,
+        default_config_keys=("api_key",),
+    )
+    assert key_a == "PluginAlpha/r2" and key_b == "PluginBeta/r2"
+    with pytest.raises(ValueError):
+        reg.register(name="fake", display_name="Fake", driver=drv, plugin_name="GsCore")
+    with pytest.raises(ValueError):
+        reg.register(name="fake", display_name="Fake", driver=drv, plugin_name="gscore")
+
+    # 2) 旧配置迁移 + 未配置本地不误启用 + 克隆不存在源报错 + 两阶段原子写
+    fresh_local_cfg = StringConfig(
+        "TestFreshLocalPicCfg",
+        tmp_path / "fresh_local.json",
+        {
+            "EnablePicSrv": GsBoolConfig("flag", "d", False),
+            "PicUploader": GsStrConfig("up", "d", "local"),
+            "PicSrv": GsStrConfig("srv", "d", ""),
+        },
+    )
+    fresh_store = MediaHostStore(tmp_path / "fresh_hosts", legacy_config=fresh_local_cfg)
+    assert "GsCore/local#default" not in fresh_store.get_policy().instances
+    assert not (tmp_path / "fresh_hosts" / "policy.json").exists()
+    # 后续开启 EnablePicSrv 并填 PicSrv 时自动补迁移 GsCore/local#default
+    fresh_local_cfg.set_config("EnablePicSrv", True)
+    fresh_local_cfg.set_config("PicSrv", "http://127.0.0.1:8765")
+    fresh_store.ensure_legacy_active_if_empty()
+    assert fresh_store.get_policy().instances["GsCore/local#default"].enabled is True
+
+    # 损坏的 policy.json 自动备份而非静默覆盖
+    corrupt_dir = tmp_path / "corrupt_hosts"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / "policy.json").write_text("{bad json", encoding="utf-8")
+    corrupt_store = MediaHostStore(corrupt_dir, legacy_config=fresh_local_cfg)
+    _ = corrupt_store.get_policy()
+    assert list(corrupt_dir.glob("policy.json.corrupt.*"))
+
+    store = MediaHostStore(tmp_path / "image_hosts", legacy_config=legacy_pic_cfg)
+    pol = store.get_policy()
+    assert "GsCore/smms#default" in pol.instances and pol.instances["GsCore/smms#default"].enabled is True
+
+    entry_a = reg.get(key_a)
+    assert entry_a is not None
+    with pytest.raises(ValueError):
+        store.create_profile(entry_a, label="非法克隆", incoming_values={}, clone_from_profile_id="no_such_id")
+    with pytest.raises(ValueError):
+        store.create_profile(entry_a, label="非法字段", incoming_values={"typo_field": "x"})
+    with pytest.raises(ValueError):
+        store.update_instance_config(
+            entry_a,
+            "default",
+            incoming_values={"api_key": "should-rollback", "unrelated_flag": "hack"},
+        )
+    assert store.resolve_instance_values(entry_a, "default")["api_key"] == "alpha-secret-key"
+
+    acc2 = store.create_profile(
+        entry_a,
+        label="Alpha 备用账户",
+        incoming_values={"api_key": "al****ey"},
+        clone_from_profile_id="default",
+    )
+    assert store.resolve_instance_values(entry_a, acc2.profile_id)["api_key"] == "alpha-secret-key"
+    with pytest.raises(ValueError):
+        store.update_instance_config(
+            entry_a,
+            acc2.profile_id,
+            label="半写入脏名",
+            incoming_values={"api_key": "dirty-val", "unknown_field": "x"},
+        )
+    unchanged_rec = store.get_profile(key_a, acc2.profile_id)
+    assert unchanged_rec is not None and unchanged_rec.label == "Alpha 备用账户"
+    assert unchanged_rec.values["api_key"] == "alpha-secret-key"
+
+    inst_a1 = f"{key_a}#default"
+    inst_a2 = f"{key_a}#{acc2.profile_id}"
+    inst_b1 = f"{key_b}#default"
+
+    mgr = MediaHostManager(registry=reg, store=store)
+    pol.routing.strategy = "priority"
+    pol.routing.failover_enabled = True
+    pol.routing.max_attempts = 3
+    pol.circuit_breaker.enabled = True
+    pol.circuit_breaker.failure_threshold = 2
+    pol.circuit_breaker.cooldown_sec = 60
+    pol.instances["GsCore/smms#default"].enabled = False
+    pol.instances[inst_a1] = InstancePolicy(enabled=True, priority=10, weight=70)
+    pol.instances[inst_a2] = InstancePolicy(enabled=True, priority=10, weight=30)
+    pol.instances[inst_b1] = InstancePolicy(enabled=True, priority=20, weight=50)
+    store.save_policy(pol)
+
+    # 3) 多账户独立熔断与降级 + 异常分级不误熔断 + 视频路由 + SWRR + 半开防惊群
+    img_req = MediaUploadRequest(data=b"\x89PNG\r\n\x1a\n1234", filename="demo.png", content_type="image/png")
+    fail_mode[inst_a1] = "transient"
+    r1 = asyncio.run(mgr.upload(img_req, scope="remote"))
+    assert r1.instance_id == inst_a2
+    assert mgr.circuit_breakers.snapshot(inst_a1)["consecutive_failures"] == 1
+    assert mgr.circuit_breakers.snapshot(inst_a2)["circuit_state"] == "closed"
+    last_err = mgr.circuit_breakers.snapshot(inst_a1)["last_error"] or ""
+    assert "secret123" not in last_err and "****" in last_err
+
+    calls_by_inst.clear()
+    for _ in range(3):
+        assert asyncio.run(mgr.upload(img_req, scope="remote")).instance_id == inst_a2
+    assert mgr.circuit_breakers.snapshot(inst_a1)["circuit_state"] == "open"
+    assert mgr.circuit_breakers.snapshot(inst_a2)["circuit_state"] == "closed"
+
+    fail_mode[inst_a2] = "transient"
+    assert asyncio.run(mgr.upload(img_req, scope="remote")).instance_id == inst_b1
+
+    # RejectedError 不计入熔断、不消耗 max_attempts（即便关闭 failover 也应切到兼容源）
+    fail_mode[inst_b1] = "rejected"
+    b1_fails_before = mgr.circuit_breakers.snapshot(inst_b1)["total_failures"]
+    with pytest.raises(MediaHostAllFailedError):
+        asyncio.run(mgr.upload(img_req, scope="remote", allow_fallback=False))
+    assert mgr.circuit_breakers.snapshot(inst_b1)["total_failures"] == b1_fails_before
+
+    fail_mode.clear()
+    asyncio.run(mgr.notify_profile_updated(inst_a1, reset_open_circuit=True))
+    assert mgr.circuit_breakers.snapshot(inst_a1)["circuit_state"] == "closed"
+    assert mgr.circuit_breakers.snapshot(inst_a2)["circuit_state"] == "open"
+    assert inst_a1 in reloaded_ids
+    mgr.circuit_breakers.reset(inst_a2)
+
+    pol.routing.failover_enabled = False
+    store.save_policy(pol)
+    fail_mode[inst_a1] = "rejected"
+    assert asyncio.run(mgr.upload(img_req, scope="remote")).instance_id == inst_a2
+    fail_mode.clear()
+    pol.routing.failover_enabled = True
+    store.save_policy(pol)
+
+    # final_fallback="local" 不得越过 scope="remote" 边界
+    pol.routing.final_fallback = "local"
+    store.save_policy(pol)
+    fail_mode[inst_a1] = "transient"
+    fail_mode[inst_a2] = "transient"
+    fail_mode[inst_b1] = "transient"
+    with pytest.raises(MediaHostAllFailedError):
+        asyncio.run(mgr.upload(img_req, scope="remote", allow_fallback=True))
+    fail_mode.clear()
+    mgr.circuit_breakers.reset_all()
+    pol.routing.final_fallback = "base64"
+    store.save_policy(pol)
+
+    # 视频自动跳过仅支持图片的 PluginBeta，且宽泛 octet-stream 不覆盖精准嗅探的 video/mp4
+    vid_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00"
+    vid_kind, vid_name, vid_mime, _ = detect_media_meta(
+        vid_bytes, filename="clip", content_type="application/octet-stream"
+    )
+    assert vid_kind == "video" and vid_mime == "video/mp4" and vid_name.endswith(".mp4")
+    vid_req = MediaUploadRequest(data=vid_bytes, filename=vid_name, content_type=vid_mime, media_kind="video")
+    pol.routing.strategy = "weighted_round_robin"
+    store.save_policy(pol)
+    calls_by_inst.clear()
+    vid_hits: dict[str, int] = {}
+    for _ in range(10):
+        vr = asyncio.run(mgr.upload(vid_req, scope="remote"))
+        vid_hits[vr.instance_id] = (vid_hits[vr.instance_id] if vr.instance_id in vid_hits else 0) + 1
+    assert inst_b1 not in vid_hits and vid_hits[inst_a1] > vid_hits[inst_a2]
+
+    # 半开探测防惊群 + CancelledError 自动释放 probe_in_flight 防死锁
+    cb_cfg = store.circuit_config()
+    mgr.circuit_breakers.record_failure(inst_b1, "err1", cb_cfg, now=1000.0)
+    mgr.circuit_breakers.record_failure(inst_b1, "err2", cb_cfg, now=1001.0)
+    ok_first, is_probe_1, _ = mgr.circuit_breakers.try_acquire(inst_b1, cb_cfg, now=2000.0)
+    ok_second, _, reason_2 = mgr.circuit_breakers.try_acquire(inst_b1, cb_cfg, now=2000.1)
+    assert ok_first is True and is_probe_1 is True and ok_second is False and "半开" in reason_2
+    mgr.circuit_breakers.record_success(inst_b1, 25, is_probe=True)
+    assert mgr.circuit_breakers.snapshot(inst_b1, now=2000.3)["circuit_state"] == "closed"
+
+    async def _verify_probe_cancel_unlock() -> None:
+        nonlocal cancel_gate
+        cancel_gate = asyncio.Event()
+        mgr.circuit_breakers.record_failure(inst_b1, "err1", cb_cfg, now=1000.0)
+        mgr.circuit_breakers.record_failure(inst_b1, "err2", cb_cfg, now=1001.0)
+        ok_p, is_p, _ = mgr.circuit_breakers.try_acquire(inst_b1, cb_cfg, now=2000.0)
+        assert ok_p is True and is_p is True
+        fail_mode[inst_b1] = "hang"
+        resolved_b1 = mgr.get_resolved_instance(inst_b1)
+        assert resolved_b1 is not None
+        task = asyncio.create_task(
+            mgr._attempt_single(resolved_b1, img_req, timeout_sec=10.0, is_probe=True, record_metrics=True)
+        )
+        await cancel_gate.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        fail_mode.pop(inst_b1, None)
+        ok_after, is_p_after, _ = mgr.circuit_breakers.try_acquire(inst_b1, cb_cfg, now=2001.0)
+        assert ok_after is True and is_p_after is True
+        mgr.circuit_breakers.record_success(inst_b1, 10, is_probe=True)
+
+    asyncio.run(_verify_probe_cancel_unlock())
+
+    # 4) segment.to_markdown 外链渲染与 purpose="markdown" 透传 + 旧符号平滑代理
+    monkeypatch.setattr("gsuid_core.utils.upload.manager._DEFAULT_MANAGER", mgr)
+    monkeypatch.setattr(
+        segment.pic_upload_config,
+        "get_config",
+        lambda k: SimpleNamespace(data=True if k in ("EnablePicSrv", "AutoDelete") else ""),
+    )
+    monkeypatch.setattr(segment.send_pic_config, "get_config", lambda *_a: SimpleNamespace(data="link_remote"))
+    with pytest.warns(DeprecationWarning):
+        assert segment.IS_UPLOAD is True
+    seen_purposes.clear()
+    png_buf = BytesIO()
+    from PIL import Image as _PilImage
+
+    _PilImage.new("RGB", (4, 3), (10, 20, 30)).save(png_buf, format="PNG")
+    b64_img = f"base64://{base64.b64encode(png_buf.getvalue()).decode('utf-8')}"
+    md_msgs = asyncio.run(segment.to_markdown([Message(type="image", data=b64_img)], buttons=[], bot_id="qqgroup"))
+    assert "markdown" in seen_purposes
+    assert any(
+        m.type == "markdown" and isinstance(m.data, str) and "![图片 #4px #3px](https://cdn.example.invalid/" in m.data
+        for m in md_msgs
+    )
+
+    # 5) 平台注册联动 + /api/image-hosts/* + /api/media 沙箱/中文名/Range/HEAD 验证
+    from copy import deepcopy as _deepcopy
+
+    from gsuid_core.utils.plugins_config import platform_registry as plat_reg_mod
+    from gsuid_core.utils.plugins_config.send_pic_config import SEND_PIC_CONIFG
+    from gsuid_core.utils.plugins_config.buttons_and_markdown_config import BM_CONIFG_DEFAULT
+
+    iso_send_cfg = StringConfig("TestIsoSendPicCfg", tmp_path / "iso_send_pic.json", _deepcopy(SEND_PIC_CONIFG))
+    iso_bm_cfg = StringConfig("TestIsoBmCfg", tmp_path / "iso_bm.json", _deepcopy(BM_CONIFG_DEFAULT))
+    monkeypatch.setattr(plat_reg_mod, "send_pic_config", iso_send_cfg)
+    monkeypatch.setattr(plat_reg_mod, "bm_config", iso_bm_cfg)
+    iso_plat_reg = plat_reg_mod.BotPlatformRegistry()
+    monkeypatch.setattr(plat_reg_mod, "_DEFAULT_PLATFORM_REGISTRY", iso_plat_reg)
+
+    registered_bid = plat_reg_mod.register_bot_platform(
+        bot_id="heybox",
+        display_name="小黑盒",
+        default_send_mode="link_remote",
+        send_modes=("link_remote", "link", "base64"),
+        supports_markdown=True,
+        supports_buttons=True,
+        supports_template=False,
+        plugin_name="HeyboxAdapter",
+    )
+    assert registered_bid == "heybox"
+    assert iso_send_cfg.get_config("heybox").data == "link_remote"
+    assert "heybox" in iso_bm_cfg.get_config("SendMDPlatform").options
+    assert "heybox" in iso_bm_cfg.get_config("SendButtonsPlatform").options
+    assert "heybox" not in iso_bm_cfg.get_config("SendTemplatePlatform").options
+    # 禁止覆盖内置平台或其他插件已占用的 bot_id
+    with pytest.raises(ValueError):
+        plat_reg_mod.register_bot_platform(bot_id="onebot", display_name="冒充", plugin_name="EvilPlugin")
+    with pytest.raises(ValueError):
+        plat_reg_mod.register_bot_platform(bot_id="fakeplat", display_name="冒充", plugin_name="gscore")
+    with pytest.raises(ValueError):
+        plat_reg_mod.register_bot_platform(bot_id="heybox", display_name="冲突", plugin_name="OtherPlugin")
+    # 省略 plugin_name 时应跳过 platform_registry.py 自身帧并自动推断调用方模块名
+    inferred_bid = plat_reg_mod.register_bot_platform(bot_id="demo_inferred", display_name="自动推断平台")
+    assert inferred_bid == "demo_inferred"
+    inferred_entry = plat_reg_mod.get_bot_platform("demo_inferred")
+    assert inferred_entry is not None and inferred_entry.plugin_name == "test_bot_and_models"
+    assert plat_reg_mod.unregister_bot_platforms_of_plugin("test_bot_and_models") == 1
+    # 热重载注销再重注册时保留用户已修改的发送策略
+    assert iso_send_cfg.set_config("heybox", "base64") is True
+    assert plat_reg_mod.unregister_bot_platforms_of_plugin("HeyboxAdapter") == 1
+    assert "heybox" not in iso_bm_cfg.get_config("SendMDPlatform").options
+    plat_reg_mod.register_bot_platform(
+        bot_id="heybox",
+        display_name="小黑盒",
+        default_send_mode="link_remote",
+        send_modes=("link_remote", "link", "base64"),
+        supports_markdown=True,
+        supports_buttons=True,
+        plugin_name="HeyboxAdapter",
+    )
+    assert iso_send_cfg.get_config("heybox").data == "base64"
+
+    # 第三方驱动 is_configured 抛异常时隔离单实例，不得拖垮总览
+    class _BrokenDriver(BaseMediaHostDriver):
+        def is_configured(self, ctx: MediaHostContext) -> tuple[bool, str]:
+            raise RuntimeError("boom?secret_key=topsecret")
+
+        async def upload(self, req: MediaUploadRequest, ctx: MediaHostContext) -> MediaUploadResult:
+            raise MediaHostTransientError("boom")
+
+    reg.register(name="broken", display_name="Broken", driver=_BrokenDriver(), plugin_name="PluginBroken")
+    broken_inst = mgr.get_resolved_instance("PluginBroken/broken#default")
+    assert broken_inst is not None and broken_inst.configured is False and "topsecret" not in broken_inst.config_issue
+
+    admin_session = make_session_record(role="admin")
+    app.dependency_overrides[require_admin_header] = lambda: admin_session
+    app.dependency_overrides[require_auth] = lambda: {"user": {"role": "admin"}}
+    monkeypatch.setattr(image_host_api, "get_media_host_manager", lambda: mgr)
+    monkeypatch.setattr(message_api, "image_res", tmp_path / "media_cache")
+    (tmp_path / "media_cache").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "media_cache" / "demo.mp4").write_bytes(vid_bytes)
+    (tmp_path / "media_cache" / "xss.html").write_bytes(b"<script>alert(1)</script>")
+    (tmp_path / "media_cache" / "中文报告.txt").write_bytes(b"hello")
+    scheduled_deletes: list[Path] = []
+    monkeypatch.setattr(message_api, "_schedule_temp_delete", lambda p: scheduled_deletes.append(p))
+    try:
+        client = TestClient(app)
+        plats_resp = client.get("/api/framework-config/platforms").json()
+        assert plats_resp["status"] == 0
+        assert any(
+            p["bot_id"] == "heybox" and p["plugin_name"] == "HeyboxAdapter" and p["builtin"] is False
+            for p in plats_resp["data"]
+        )
+
+        ov = client.get("/api/image-hosts/overview").json()
+        assert ov["status"] == 0 and len(ov["data"]["drivers"]) >= 5
+
+        # PUT /api/image-hosts/policy 校验失败时不得预先写入 EnablePicSrv（原子拒绝）
+        orig_enabled = store.is_enabled()
+        bad_pol_resp = client.put(
+            "/api/image-hosts/policy",
+            json={
+                "enable_pic_srv": not orig_enabled,
+                "instances": {"invalid_instance_without_sep": {"enabled": True, "priority": 10, "weight": 10}},
+            },
+        ).json()
+        assert bad_pol_resp["status"] == 1 and store.is_enabled() == orig_enabled
+
+        # 自动清理时长随总览下发，局部 PUT 只改传入字段；实例级 auto_delete 可单独关闭
+        assert ov["data"]["cleanup"] == {"chat_delay_sec": 30, "markdown_delay_sec": 86400}
+        cleanup_resp = client.put(
+            "/api/image-hosts/policy",
+            json={
+                "cleanup": {"chat_delay_sec": 45},
+                "instances": {inst_a1: {"enabled": True, "priority": 10, "weight": 70, "auto_delete": False}},
+            },
+        ).json()
+        assert cleanup_resp["status"] == 0
+        assert cleanup_resp["data"]["cleanup"] == {"chat_delay_sec": 45, "markdown_delay_sec": 86400}
+        assert store.get_policy().instances[inst_a1].auto_delete is False
+
+        test_resp = client.post("/api/image-hosts/instances/test", json={"instance_id": inst_a1}).json()
+        assert test_resp["status"] == 0 and test_resp["data"]["ok"] is True and test_resp["data"]["deleted"] is True
+
+        # 诊断失败仍返回 status=0，确保前端收到 error 与最新 instance 快照
+        test_fail = client.post("/api/image-hosts/instances/test", json={"instance_id": "GsCore/s3#default"}).json()
+        assert (
+            test_fail["status"] == 0 and test_fail["data"]["ok"] is False and test_fail["data"]["instance"] is not None
+        )
+
+        create_resp = client.post(
+            "/api/image-hosts/instances",
+            json={"driver_key": key_a, "label": "Alpha 账户3", "config": {"api_key": "third-secret"}},
+        ).json()
+        assert create_resp["status"] == 0
+        new_iid = create_resp["data"]["instance"]["instance_id"]
+
+        upd_resp = client.put(
+            "/api/image-hosts/instances/config",
+            json={"instance_id": new_iid, "label": "Alpha 账户3改名", "config": {"api_key": "th****et"}},
+        ).json()
+        assert upd_resp["status"] == 0 and upd_resp["data"]["instance"]["label"] == "Alpha 账户3改名"
+
+        del_resp = client.request("DELETE", "/api/image-hosts/instances", json={"instance_id": new_iid}).json()
+        assert del_resp["status"] == 0 and new_iid in removed_ids
+
+        head_resp = client.head("/api/media/demo.mp4")
+        assert head_resp.status_code == 200 and head_resp.content == b"" and scheduled_deletes == []
+        range_resp = client.get("/api/media/demo.mp4", headers={"Range": "bytes=0-3"})
+        assert range_resp.status_code == 206 and range_resp.content == vid_bytes[:4]
+        assert range_resp.headers["x-content-type-options"] == "nosniff"
+        assert "sandbox" in range_resp.headers["content-security-policy"]
+        assert len(scheduled_deletes) == 1
+
+        xss_resp = client.get("/api/media/xss.html")
+        assert xss_resp.status_code == 200
+        assert xss_resp.headers["content-type"].startswith("application/octet-stream")
+        assert "attachment" in xss_resp.headers["content-disposition"]
+        assert xss_resp.headers["x-content-type-options"] == "nosniff"
+        assert "sandbox" in xss_resp.headers["content-security-policy"]
+
+        # 非 ASCII 文件名经 RFC 5987 编码返回 200，不因 latin-1 编解码 500
+        cn_resp = client.get("/api/media/中文报告.txt")
+        assert cn_resp.status_code == 200 and "filename*=UTF-8''" in cn_resp.headers["content-disposition"]
+    finally:
+        app.dependency_overrides.pop(require_admin_header, None)
+        app.dependency_overrides.pop(require_auth, None)
+
+    # 6) 卸载插件注销驱动保留策略；清理孤儿实例时一并删除磁盘 profile 文件
+    acc_orphan = store.create_profile(entry_a, label="待清孤儿", incoming_values={"api_key": "orphan-key"})
+    orphan_iid = f"{key_a}#{acc_orphan.profile_id}"
+    orphan_file = store._profile_file_path(key_a, acc_orphan.profile_id)
+    assert orphan_file.exists()
+    reg.unregister_of_plugin("PluginAlpha")
+    assert store.delete_profile(None, orphan_iid, acc_orphan.profile_id) is True
+    assert not orphan_file.exists()
+
+    removed_entries = reg.unregister_of_plugin("PluginBeta")
+    assert len(removed_entries) == 1 and reg.get(key_b) is None
+    assert inst_b1 in mgr.list_orphaned_instance_ids()
+
+    from gsuid_core.utils.plugins_config.gs_config import all_config_list
+
+    for tmp_cfg_name in (
+        "TestHostPluginAlphaCfg",
+        "TestHostPluginBetaCfg",
+        "TestLegacyPicUploadCfg",
+        "TestFreshLocalPicCfg",
+        "TestIsoSendPicCfg",
+        "TestIsoBmCfg",
+    ):
+        all_config_list.pop(tmp_cfg_name, None)
+
+
+def _verify_media_host_deferred_delete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """上传成功登记台账、按用途延迟、到期删除、失败退避丢弃、主动删除撤销与插件重载后续删。"""
+    import time
+
+    from tests._support import isolated_sqlite_db
+    from gsuid_core.utils.upload.store import InstancePolicy, MediaHostStore
+    from gsuid_core.utils.upload.ledger import MAX_ATTEMPTS, PendingDeleteItem, MediaHostPendingDelete
+    from gsuid_core.utils.upload.manager import MediaHostManager
+    from gsuid_core.utils.upload.protocol import (
+        MediaHostContext,
+        MediaUploadResult,
+        MediaUploadRequest,
+        BaseMediaHostDriver,
+        MediaHostCapabilities,
+    )
+    from gsuid_core.utils.upload.registry import MediaHostRegistry
+    from gsuid_core.utils.plugins_config.gs_config import StringConfig, all_config_list
+
+    deleted: list[str] = []
+    delete_ok: dict[str, bool] = {"value": True}
+
+    class _LedgerDriver(BaseMediaHostDriver):
+        def __init__(self) -> None:
+            self.uploads = 0
+
+        async def upload(self, req: MediaUploadRequest, ctx: MediaHostContext) -> MediaUploadResult:
+            self.uploads += 1
+            return MediaUploadResult(
+                url=f"https://cdn.example.invalid/{self.uploads}.png", delete_token=f"tok-{self.uploads}"
+            )
+
+        async def delete(self, delete_token: str, ctx: MediaHostContext) -> bool:
+            deleted.append(delete_token)
+            return delete_ok["value"]
+
+        def auto_delete_delay(self, req: MediaUploadRequest, ctx: MediaHostContext, default_sec: int) -> int | None:
+            return None if req.filename.startswith("keep") else default_sec
+
+    def _req(name: str, purpose: str = "chat_outbound", auto_delete: bool = True) -> MediaUploadRequest:
+        return MediaUploadRequest(
+            data=b"\x89PNG\r\n\x1a\n0000",
+            filename=name,
+            content_type="image/png",
+            auto_delete=auto_delete,
+            purpose="markdown" if purpose == "markdown" else "chat_outbound",
+        )
+
+    # 旧版全局 AutoDelete=False 首次迁移应转为 cleanup=(0, 0)，不误删老用户图片
+    legacy_no_del_cfg = StringConfig(
+        "TestLedgerNoDelCfg",
+        tmp_path / "ledger_no_del.json",
+        {
+            "EnablePicSrv": GsBoolConfig("flag", "d", True),
+            "PicUploader": GsStrConfig("up", "d", "s3"),
+            "AutoDelete": GsBoolConfig("del", "d", False),
+        },
+    )
+    migrated_no_del = MediaHostStore(tmp_path / "ledger_migrated_no_del", legacy_config=legacy_no_del_cfg).get_policy()
+    assert (migrated_no_del.cleanup.chat_delay_sec, migrated_no_del.cleanup.markdown_delay_sec) == (0, 0)
+    assert migrated_no_del.instances["GsCore/s3#default"].enabled is True
+
+    cfg = StringConfig(
+        "TestLedgerPicCfg",
+        tmp_path / "ledger_pic.json",
+        {
+            "EnablePicSrv": GsBoolConfig("flag", "d", False),
+            "PicUploader": GsStrConfig("up", "d", "local"),
+            "PicSrv": GsStrConfig("srv", "d", ""),
+        },
+    )
+    # 历史 policy.json 没有 cleanup 段时按默认值读取
+    legacy_dir = tmp_path / "ledger_legacy_hosts"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / "policy.json").write_text('{"version": 1, "instances": {}}', encoding="utf-8")
+    legacy_cleanup = MediaHostStore(legacy_dir, legacy_config=cfg).get_policy().cleanup
+    assert (legacy_cleanup.chat_delay_sec, legacy_cleanup.markdown_delay_sec) == (30, 86400)
+
+    drv = _LedgerDriver()
+    caps = MediaHostCapabilities(kind="remote", supports_delete=True, supports_auto_delete=True)
+    reg = MediaHostRegistry()
+    key = reg.register(name="ledger", display_name="Ledger", driver=drv, plugin_name="PluginLedger", capabilities=caps)
+    iid = f"{key}#default"
+    store = MediaHostStore(tmp_path / "ledger_hosts", legacy_config=cfg)
+    pol = store.get_policy()
+    pol.instances[iid] = InstancePolicy(enabled=True, priority=1, weight=10)
+    store.save_policy(pol)
+    mgr = MediaHostManager(registry=reg, store=store)
+
+    async def _pending() -> dict[str, PendingDeleteItem]:
+        return {r.delete_token: r for r in await MediaHostPendingDelete.list_due(1e18, 100)}
+
+    async def _run() -> None:
+        async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="media_ledger.db"):
+            t0 = time.time()
+            await mgr.upload(_req("a.png"))
+            md_res = await mgr.upload(_req("b.png", purpose="markdown"))
+            await mgr.upload(_req("keep.png"))
+            await mgr.upload(_req("c.png", auto_delete=False))
+            health = await mgr.test_instance(iid)
+            assert health.ok and health.deleted
+            await mgr.deferred.drain()
+            rows = await _pending()
+            # 测试上传、调用方关闭、驱动谢绝的上传都不登记；Markdown 按更长的时长登记
+            assert set(rows) == {"tok-1", "tok-2"}
+            assert rows["tok-1"].purpose == "chat_outbound" and 25 <= rows["tok-1"].due_at - t0 <= 35
+            assert rows["tok-2"].purpose == "markdown" and rows["tok-2"].due_at - t0 >= 86000
+
+            deleted.clear()
+            assert await mgr.deferred.sweep(now=t0 + 5) == 0 and deleted == []
+            assert await mgr.deferred.sweep(now=t0 + 40) == 1 and deleted == ["tok-1"]
+            assert set(await _pending()) == {"tok-2"}
+
+            # 主动删除立即生效并撤销台账记录
+            assert await mgr.delete_media(md_res) is True and deleted[-1] == "tok-2"
+            assert await _pending() == {}
+
+            # 删除失败按退避重试，达到上限后丢弃
+            delete_ok["value"] = False
+            await mgr.upload(_req("d.png"))
+            await mgr.deferred.drain()
+            ts = t0 + 100
+            for round_idx in range(MAX_ATTEMPTS):
+                ts += 100000
+                await mgr.deferred.sweep(now=ts)
+                left = await _pending()
+                if round_idx < MAX_ATTEMPTS - 1:
+                    assert left["tok-6"].attempts == round_idx + 1 and left["tok-6"].due_at > ts
+                else:
+                    assert "tok-6" not in left
+
+            # 插件卸载期间记录保留，重新注册后继续删
+            delete_ok["value"] = True
+            await mgr.upload(_req("e.png"))
+            await mgr.deferred.drain()
+            reg.unregister(key)
+            ts += 100000
+            assert await mgr.deferred.sweep(now=ts) == 0
+            assert (await _pending())["tok-7"].attempts == 1
+            reg.register(
+                name="ledger", display_name="Ledger", driver=drv, plugin_name="PluginLedger", capabilities=caps
+            )
+            ts += 100000
+            assert await mgr.deferred.sweep(now=ts) == 1 and deleted[-1] == "tok-7"
+
+            # 实例级 policy.auto_delete=False 仅关闭该账号自动清理，不影响全局时长
+            inst_off_pol = store.get_policy()
+            inst_off_pol.instances[iid].auto_delete = False
+            store.save_policy(inst_off_pol)
+            await mgr.upload(_req("inst_off.png"))
+            await mgr.deferred.drain()
+            assert await _pending() == {}
+            inst_on_pol = store.get_policy()
+            inst_on_pol.instances[iid].auto_delete = True
+            store.save_policy(inst_on_pol)
+
+            # 按用途时长设为 0 即关闭自动删除；越界值被钳位
+            clamp_pol = store.get_policy()
+            clamp_pol.cleanup.chat_delay_sec = -5
+            clamp_pol.cleanup.markdown_delay_sec = 10**9
+            store.save_policy(clamp_pol)
+            assert store.get_policy().cleanup.chat_delay_sec == 0
+            assert store.get_policy().cleanup.markdown_delay_sec == 30 * 86400
+            await mgr.upload(_req("f.png"))
+            await mgr.deferred.drain()
+            assert await _pending() == {}
+
+    asyncio.run(_run())
+    all_config_list.pop("TestLedgerPicCfg", None)
+    all_config_list.pop("TestLedgerNoDelCfg", None)
+
+
 def test_image_normalization_animation_and_model_adaptation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """图片转码、动图合成与分帧拼图、跨模型图片互转不原地改写及异步卸载/字体/转链契约。"""
     from pydantic_ai.messages import ImageUrl, ModelRequest, BinaryContent, ToolReturnPart, UserPromptPart
@@ -1131,12 +1904,17 @@ def test_image_normalization_animation_and_model_adaptation(tmp_path: Path, monk
         with pytest.raises(TypeError, match="不支持的图片数据类型"):
             await seg_mod._convert_message_to_image(Message(type="image", data=123), "_test_b64", "bot_self_1")
 
-        class _NullUploadClient:
-            async def upload(self, name: str, bio: _BytesIO) -> None:
-                _ = (name, bio.read())
-                return None
+        # 远端无可用图床实例时：非法入参仍显式抛 ValueError，合法 base64:// 原样回退复用
+        from gsuid_core.utils.upload.store import MediaHostStore
+        from gsuid_core.utils.upload.manager import MediaHostManager
+        from gsuid_core.utils.upload.registry import MediaHostRegistry
 
-        monkeypatch.setattr(seg_mod, "pclient", _NullUploadClient())
+        empty_mgr = MediaHostManager(
+            registry=MediaHostRegistry(),
+            store=MediaHostStore(tmp_path / "empty_hosts"),
+        )
+        monkeypatch.setattr("gsuid_core.utils.upload.manager._DEFAULT_MANAGER", empty_mgr)
+        monkeypatch.setitem(seg_mod.pic_upload_config.config, "EnablePicSrv", GsBoolConfig("test", "test", True))
         with pytest.raises(ValueError, match="base64://"):
             await seg_mod._image_to_remote_url("not-base64")
         # 带前导空格的 base64:// 经解码再重编码会丢失空格；相等即证明原样回退复用。
@@ -1177,6 +1955,8 @@ def test_image_normalization_animation_and_model_adaptation(tmp_path: Path, monk
         assert msg_api_mod._load_resource_image_sync(img_dir / "missing") is None
 
     asyncio.run(_exercise_offload_and_cache())
+    _verify_media_host_system_contracts(tmp_path, monkeypatch)
+    _verify_media_host_deferred_delete(tmp_path, monkeypatch)
 
 
 def test_fast_task_effort_clamping_and_usage_auto_mode(monkeypatch: pytest.MonkeyPatch) -> None:

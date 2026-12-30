@@ -2,6 +2,7 @@ import re
 import uuid
 import base64
 import asyncio
+import warnings
 from io import BytesIO
 from base64 import b64decode, b64encode
 from typing import Any, Dict, List, Tuple, Union, Literal, Optional, cast
@@ -30,29 +31,9 @@ force_send_md = bm_config.get_config("ForceSendMD").data
 is_lf = bm_config.get_config("UseCRLFReplaceLFForMD").data
 is_split_button = bm_config.get_config("SplitMDAndButtons").data
 
-pic_srv = pic_upload_config.get_config("PicSrv").data
-SERVER = pic_upload_config.get_config("PicUploader").data
-IS_UPLOAD = pic_upload_config.get_config("EnablePicSrv").data
-
 pic_quality: int = pic_gen_config.get_config("PicQuality").data
 
 is_text2pic = False
-
-pclient = None
-if IS_UPLOAD:
-    if SERVER == "smms":
-        from gsuid_core.utils.upload.smms import SMMS
-
-        pclient = SMMS()
-    elif SERVER == "s3":
-        from gsuid_core.utils.upload.s3 import S3
-
-        pclient = S3()
-    elif SERVER == "custom":
-        from gsuid_core.utils.upload.custom import CUSTOM
-
-        pclient = CUSTOM()
-
 
 URL_MAP = {}
 
@@ -111,10 +92,8 @@ class MessageSegment:
             # file:// 指向协议端/适配器本机盘，Core 不读、不转码
             if img.startswith("file://"):
                 return Message(type="image", data=img)
-            if img.startswith("base64://") and not IS_UPLOAD:
+            if img.startswith("base64://"):
                 return Message(type="image", data=img)
-            elif img.startswith("base64://"):
-                img = b64decode(img.replace("base64://", ""))
             else:
                 with open(img, "rb") as fp:
                     img = fp.read()
@@ -285,49 +264,111 @@ def _encode_image_b64_sync(data: bytes) -> str:
     return f"base64://{b64encode(data).decode('utf-8')}"
 
 
-def _prepare_remote_image_sync(image: bytes | bytearray | memoryview | str) -> tuple[bytes, tuple[int, int]]:
+def _prepare_upload_image_sync(
+    image: bytes | bytearray | memoryview | str,
+) -> tuple[bytes, str, str, tuple[int, int]]:
+    from gsuid_core.utils.upload.protocol import detect_media_meta
+
     image_bytes = _to_image_bytes(image)
-    with Image.open(BytesIO(image_bytes)) as img:
-        size = img.size
-    return image_bytes, size
+    _, fname, mime, size = detect_media_meta(image_bytes, media_kind="image")
+    if size is None:
+        with Image.open(BytesIO(image_bytes)) as img:
+            size = (int(img.size[0]), int(img.size[1]))
+    return image_bytes, fname, mime, size
 
 
-def _save_local_image_sync(image: bytes | bytearray | memoryview | str) -> tuple[str, tuple[int, int]]:
-    image_bytes = _to_image_bytes(image)
-    with Image.open(BytesIO(image_bytes)) as opened:
-        suffix = ".gif" if opened.format == "GIF" else ".jpg"
-        size = opened.size
-    name = f"{uuid.uuid1()}{suffix}"
-    path = image_res / name
-    path.write_bytes(image_bytes)
-    return name, size
+async def _fallback_base64_message(
+    image: Union[bytes, bytearray, memoryview, str],
+    image_bytes: bytes,
+    size: tuple[int, int],
+) -> List[Message]:
+    if isinstance(image, str) and image.startswith("base64://"):
+        img_msg = Message(type="image", data=image)
+    else:
+        img_msg = Message(type="image", data=await asyncio.to_thread(_encode_image_b64_sync, image_bytes))
+    return [img_msg, MessageSegment.image_size(size)]
 
 
-async def _image_to_remote_url(image: Union[bytes, bytearray, memoryview, str]) -> List[Message]:
-    if pclient is not None:
-        image_bytes, size = await asyncio.to_thread(_prepare_remote_image_sync, image)
-        bio = BytesIO(image_bytes)
-        img_url = await pclient.upload(f"{uuid.uuid4()}.jpg", bio)
-        if img_url:
-            img_msg = MessageSegment.image(img_url)
-        elif isinstance(image, str) and image.startswith("base64://"):
-            img_msg = Message(type="image", data=image)
-        else:
-            img_msg = Message(type="image", data=await asyncio.to_thread(_encode_image_b64_sync, image_bytes))
+async def _upload_via_media_host(
+    image: Union[bytes, bytearray, memoryview, str],
+    *,
+    scope: Literal["all", "remote", "local"],
+    instance_id: str | None = None,
+    purpose: Literal["chat_outbound", "markdown"] = "chat_outbound",
+    bot_id: str = "",
+) -> List[Message]:
+    from gsuid_core.utils.upload.manager import get_media_host_manager
+    from gsuid_core.utils.upload.protocol import MediaHostError, MediaUploadRequest, sanitize_host_error
+
+    image_bytes, fname, mime, size = await asyncio.to_thread(_prepare_upload_image_sync, image)
+    mgr = get_media_host_manager()
+    req = MediaUploadRequest(
+        data=image_bytes,
+        filename=fname,
+        content_type=mime,
+        media_kind="image",
+        width=size[0],
+        height=size[1],
+        # 是否自动清理统一由 cleanup 延迟时长与实例级 policy.auto_delete 决定
+        auto_delete=True,
+        purpose=purpose,
+        bot_id=bot_id,
+    )
+    try:
+        res = await mgr.upload(req, scope=scope, instance_id=instance_id, allow_fallback=True)
         return [
-            img_msg,
+            MessageSegment.image(res.url),
             MessageSegment.image_size(size),
         ]
+    except MediaHostError as exc:
+        logger.warning(t("log.upload.host_all_failed_fallback", error=sanitize_host_error(str(exc))))
+        if mgr.store.get_policy().routing.final_fallback == "error":
+            raise
+        return await _fallback_base64_message(image, image_bytes, size)
 
-    return []
+
+async def _image_to_remote_url(
+    image: Union[bytes, bytearray, memoryview, str],
+    bot_id: str = "",
+    *,
+    purpose: Literal["chat_outbound", "markdown"] = "chat_outbound",
+) -> List[Message]:
+    if not bool(pic_upload_config.get_config("EnablePicSrv").data):
+        image_bytes, _, _, size = await asyncio.to_thread(_prepare_upload_image_sync, image)
+        return await _fallback_base64_message(image, image_bytes, size)
+    return await _upload_via_media_host(image, scope="remote", purpose=purpose, bot_id=bot_id)
 
 
-async def _image_to_local_url(image: Union[bytes, bytearray, memoryview, str]) -> List[Message]:
+async def _image_to_local_url(
+    image: Union[bytes, bytearray, memoryview, str],
+    bot_id: str = "",
+    *,
+    purpose: Literal["chat_outbound", "markdown"] = "chat_outbound",
+) -> List[Message]:
     if isinstance(image, str) and not image.startswith("base64://"):
         return [Message(type="image", data=image.replace("link://", ""))]
+    pic_srv_val = str(pic_upload_config.get_config("PicSrv").data or "").strip().rstrip("/")
+    if pic_srv_val.lower().startswith(("http://", "https://")):
+        from gsuid_core.utils.upload.manager import get_media_host_manager
 
-    name, size = await asyncio.to_thread(_save_local_image_sync, image)
-    data = f"link://{pic_srv}/api/image/{name}"
+        mgr = get_media_host_manager()
+        has_enabled_local = any(
+            item.policy.enabled and item.configured and item.entry.capabilities.kind == "local"
+            for item in mgr.list_resolved_instances()
+        )
+        return await _upload_via_media_host(
+            image,
+            scope="local",
+            instance_id=None if has_enabled_local else "GsCore/local#default",
+            purpose=purpose,
+            bot_id=bot_id,
+        )
+    # 兼容未配完整协议头的旧 local PicSrv 写法
+    image_bytes, fname, _, size = await asyncio.to_thread(_prepare_upload_image_sync, image)
+    ext = Path(fname).suffix.lower() or ".jpg"
+    name = f"{uuid.uuid1()}{ext}"
+    await asyncio.to_thread((image_res / name).write_bytes, image_bytes)
+    data = f"link://{pic_srv_val}/api/image/{name}"
     return [
         Message(type="image", data=data),
         MessageSegment.image_size(size),
@@ -338,22 +379,34 @@ async def _image_to_url(
     image: Union[bytes, bytearray, memoryview, str],
     send_type: str,
     message: Message,
+    bot_id: str = "",
+    *,
+    purpose: Literal["chat_outbound", "markdown"] = "chat_outbound",
 ) -> List[Message]:
+    is_upload = bool(pic_upload_config.get_config("EnablePicSrv").data)
     if send_type == "link_remote":
-        return await _image_to_remote_url(image)
-    elif (send_type == "link_local") or (IS_UPLOAD and SERVER == "local"):
-        return await _image_to_local_url(image)
-    elif pclient is not None:
-        return await _image_to_remote_url(image)
-    else:
-        return [message]
+        return await _image_to_remote_url(image, bot_id=bot_id, purpose=purpose)
+    if send_type == "link_local":
+        return await _image_to_local_url(image, bot_id=bot_id, purpose=purpose)
+    if is_upload:
+        return await _upload_via_media_host(image, scope="all", purpose=purpose, bot_id=bot_id)
+    return [message]
+
+
+def _get_send_pic_mode(bot_id: str) -> str:
+    if bot_id in send_pic_config.config:
+        return str(send_pic_config.get_config(bot_id, "base64").data or "base64")
+    low = bot_id.strip().lower()
+    if low and low in send_pic_config.config:
+        return str(send_pic_config.get_config(low, "base64").data or "base64")
+    return "base64"
 
 
 async def _convert_message_to_image(message: Message, bot_id: str, bot_self_id: str) -> List[Message]:
     if message.data is None:
         return []
 
-    send_type = send_pic_config.get_config(bot_id, "base64").data
+    send_type = _get_send_pic_mode(bot_id)
 
     if message.type == "text" and is_text2pic:
         image_bytes = await text2pic(message.data)
@@ -368,7 +421,7 @@ async def _convert_message_to_image(message: Message, bot_id: str, bot_self_id: 
         if isinstance(img, str) and img.startswith("base64://"):
             if send_type == "base64":
                 return [Message(type="image", data=img)]
-            return await _image_to_url(img, send_type, message)
+            return await _image_to_url(img, send_type, message, bot_id=bot_id)
         if isinstance(img, str) and img.startswith("link://"):
             if send_type == "base64":
                 url = img.replace("link://", "")
@@ -392,7 +445,7 @@ async def _convert_message_to_image(message: Message, bot_id: str, bot_self_id: 
     if send_type == "base64":
         return [Message(type="image", data=await asyncio.to_thread(_encode_image_b64_sync, image_bytes))]
 
-    return await _image_to_url(image_bytes, send_type, message)
+    return await _image_to_url(image_bytes, send_type, message, bot_id=bot_id)
 
 
 async def _convert_message(message: Union[Message, str, bytes], bot_id: str, bot_self_id: str) -> List[Message]:
@@ -514,7 +567,7 @@ async def to_markdown(
 ) -> List[Message]:
     _markdown_list: List[str] = []
     _message: List[Message] = []
-    send_type = send_pic_config.get_config(bot_id, "base64").data
+    send_type = _get_send_pic_mode(bot_id)
 
     if buttons is None and not force_send_md:
         return message
@@ -554,7 +607,19 @@ async def to_markdown(
                     if not size:
                         logger.warning(t("log.segment.to_markdown_url_messagesegment_image"))
                 elif m.data.startswith("base64://"):
-                    url = await _image_to_url(m.data, send_type, m)
+                    converted = await _image_to_url(m.data, send_type, m, bot_id=bot_id, purpose="markdown")
+                    for seg in converted:
+                        if seg.type == "image" and isinstance(seg.data, str) and seg.data.startswith("link://"):
+                            url = seg.data.replace("link://", "")
+                        elif (
+                            seg.type == "image_size"
+                            and size is None
+                            and isinstance(seg.data, (tuple, list))
+                            and len(seg.data) == 2
+                            and isinstance(seg.data[0], int)
+                            and isinstance(seg.data[1], int)
+                        ):
+                            size = (seg.data[0], seg.data[1])
 
                 if url and size:
                     _markdown_list.append(f"![图片 #{size[0]}px #{size[1]}px]({url})")
@@ -587,3 +652,17 @@ async def check_same_buttons(a: List[Button], b: List[Button]) -> bool:
     if count == len(b):
         return True
     return False
+
+
+def __getattr__(name: str) -> object:
+    # 平滑兼容旧版模块级属性，避免第三方图床插件升级过渡期导入崩溃
+    if name == "IS_UPLOAD":
+        warnings.warn("gsuid_core.segment.IS_UPLOAD 已废弃，请改用 pic_upload_config", DeprecationWarning, stacklevel=2)
+        return bool(pic_upload_config.get_config("EnablePicSrv").data)
+    if name == "pic_srv":
+        warnings.warn("gsuid_core.segment.pic_srv 已废弃，请改用 pic_upload_config", DeprecationWarning, stacklevel=2)
+        return str(pic_upload_config.get_config("PicSrv").data or "")
+    if name == "SERVER":
+        warnings.warn("gsuid_core.segment.SERVER 已废弃，请改用 register_image_host", DeprecationWarning, stacklevel=2)
+        return str(pic_upload_config.get_config("PicUploader").data or "local")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -274,6 +274,18 @@ def _clean_plugin_global_state(plugin_name: str) -> list[_DefHook]:
 
         unregister_sdk_plugin(plugin_name)
 
+    # ⑩ 清理插件注册的标准图床 / 媒体托管驱动（保留持久化策略以便热重载后自动恢复）
+    if "gsuid_core.utils.upload.registry" in sys.modules:
+        from gsuid_core.utils.upload.registry import unregister_media_hosts_of_plugin
+
+        unregister_media_hosts_of_plugin(plugin_name)
+
+    # ⑪ 清理插件注册的自定义 Bot 平台元数据（保留用户已存传输策略，热重载无缝恢复）
+    if "gsuid_core.utils.plugins_config.platform_registry" in sys.modules:
+        from gsuid_core.utils.plugins_config.platform_registry import unregister_bot_platforms_of_plugin
+
+        unregister_bot_platforms_of_plugin(plugin_name)
+
     return shutdown_hooks
 
 

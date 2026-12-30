@@ -170,10 +170,10 @@ GET /api/getImage/{suffix}/{filename}/{IMAGE_PATH:path}
 ## 10.4 图片资源读取（阅后即焚）
 
 ```
-GET /api/image/{image_id}
+GET / HEAD /api/image/{image_id}
 ```
 
-**描述**: 从机器人的 `image_res` 缓存目录获取图片返回，内置异步定时删除（阅后即焚）功能。此接口**不需要认证**。
+**描述**: 从机器人的 `image_res` 缓存目录获取图片返回，响应结束后按热配置定时删除（`HEAD` 不触发清理）。此接口**不需要认证**，强制附带 `X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: default-src 'none'; sandbox`。
 
 **路径参数**：
 
@@ -181,8 +181,18 @@ GET /api/image/{image_id}
 |------|------|------|------|
 | `image_id` | string | 是 | 图片 ID |
 
-**响应**: 返回图片二进制流（支持 JPEG、GIF 等格式）
+**响应**: 返回图片二进制流（`.gif` / 真 `.png` / 真 `.webp` 原样直出，其余格式转换为 JPEG）。
 
-**说明**：
-- 如果配置了 `EnableCleanPicSrv` 为 `true`，图片在返回后会根据 `ScheduledCleanPicSrv` 配置的时间自动删除
-- 支持 `.jpg`、`.gif` 等格式，GIF 会直接返回原始字节，其他格式会转换为 JPEG
+---
+
+## 10.5 通用媒体与文件资源读取（阅后即焚）
+
+```
+GET / HEAD /api/media/{media_id}
+```
+
+**描述**: 提供本地托管的视频 / 音频 / 通用文件流式直链，基于 `FileResponse` 支持 HTTP `Range` 分片拉取；响应结束后按热配置 `EnableCleanPicSrv` / `ScheduledCleanPicSrv` 定时清理（重复请求续期，`HEAD` 不触发清理）。
+
+**安全响应头**：
+- 强制返回 `X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: default-src 'none'; sandbox`；
+- 仅白名单图片 / 音视频 MIME 允许内联，其余类型（如 `.html` / `.svg` / `.txt` / `.pdf` / `.zip`）强制 `application/octet-stream` 并以 RFC 5987 `Content-Disposition: attachment` 下载。

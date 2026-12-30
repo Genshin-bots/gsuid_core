@@ -5,16 +5,18 @@ Message APIs
 """
 
 import asyncio
+import mimetypes
 from io import BytesIO
 from typing import Any, Dict, List, Tuple, Optional, TypedDict
 from pathlib import Path
 from datetime import datetime
+from urllib.parse import quote
 
 import aiofiles
 from PIL import Image
 from fastapi import Query, Depends, Request, Response, UploadFile, BackgroundTasks
 from sqlalchemy.exc import SQLAlchemyError
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 from gsuid_core.gss import gss
 from gsuid_core.i18n import t
@@ -29,9 +31,19 @@ from gsuid_core.utils.plugins_config.gs_config import pic_upload_config
 
 from ._api_tags import MESSAGE
 
-# 图片清理配置
-is_clean_pic = pic_upload_config.get_config("EnableCleanPicSrv").data
-pic_expire_time = pic_upload_config.get_config("ScheduledCleanPicSrv").data
+
+# 本地托管文件清理配置改为热读取（修改即生效，无需重启）
+def _is_clean_pic_enabled() -> bool:
+    return bool(pic_upload_config.get_config("EnableCleanPicSrv").data)
+
+
+def _pic_expire_seconds() -> int:
+    raw = pic_upload_config.get_config("ScheduledCleanPicSrv").data
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        return 180
+    return max(5, val)
 
 
 def _parse_push_bot_list(raw: Any) -> List[str]:
@@ -566,10 +578,58 @@ def _unlink_if_exists(path: Path) -> None:
         path.unlink()
 
 
-async def delete_image(image_path: Path):
-    """异步定时删除图片"""
-    await asyncio.sleep(int(pic_expire_time))
-    await asyncio.to_thread(_unlink_if_exists, image_path)
+_CLEAN_TASKS: dict[Path, asyncio.Task[object]] = {}
+_SAFE_INLINE_MEDIA_MIMES: frozenset[str] = frozenset(
+    {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/bmp",
+        "video/mp4",
+        "video/webm",
+        "video/quicktime",
+        "audio/mpeg",
+        "audio/wav",
+        "audio/ogg",
+        "audio/flac",
+        "audio/mp4",
+        "audio/aac",
+    }
+)
+_MEDIA_SANDBOX_HEADERS: dict[str, str] = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+}
+
+
+def _schedule_temp_delete(file_path: Path) -> None:
+    if not _is_clean_pic_enabled():
+        return
+    delay = _pic_expire_seconds()
+    prev = _CLEAN_TASKS.pop(file_path, None)
+    if prev is not None and not prev.done():
+        prev.cancel()
+
+    async def _runner() -> None:
+        try:
+            await asyncio.sleep(delay)
+            for attempt in range(3):
+                try:
+                    await asyncio.to_thread(_unlink_if_exists, file_path)
+                    return
+                except OSError as exc:
+                    # Windows 上大文件句柄未释放时会抛 PermissionError，退避重试避免静默泄漏
+                    if attempt == 2:
+                        logger.warning(t("log.upload.temp_file_delete_fail", path=file_path.name, error=exc))
+                        return
+                    await asyncio.sleep(5)
+        finally:
+            if file_path in _CLEAN_TASKS and _CLEAN_TASKS[file_path] is task:
+                _CLEAN_TASKS.pop(file_path, None)
+
+    task: asyncio.Task[object] = asyncio.create_task(_runner())
+    _CLEAN_TASKS[file_path] = task
 
 
 def _load_resource_image_sync(
@@ -584,6 +644,14 @@ def _load_resource_image_sync(
     suffix = target.suffix.lower()
     if suffix == ".gif":
         return target, target.read_bytes(), "image/gif"
+    if suffix == ".png":
+        raw = target.read_bytes()
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return target, raw, "image/png"
+    if suffix == ".webp":
+        raw = target.read_bytes()
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            return target, raw, "image/webp"
     with Image.open(target) as image:
         image_bytes_io = BytesIO()
         image.convert("RGB").save(image_bytes_io, format="JPEG")
@@ -593,13 +661,14 @@ def _load_resource_image_sync(
 @app.head("/api/image/{image_id}")
 @app.get("/api/image/{image_id}", summary="图片资源读取（阅后即焚）", tags=MESSAGE)
 async def get_resource_image(
+    request: Request,
     image_id: str,
     background_tasks: BackgroundTasks,
 ):
     """
     图片资源读取及"阅后即焚"接口
     专门用于从机器人的 image_res 缓存目录获取图片返回，
-    并且内置了异步定时删除（阅后即焚）功能（基于配置项 is_clean_pic）
+    并按热配置 EnableCleanPicSrv / ScheduledCleanPicSrv 定时清理（HEAD 探测不触发删除）。
     """
     try:
         path = safe_join(image_res, image_id)
@@ -617,10 +686,48 @@ async def get_resource_image(
         return Response(status_code=404)
 
     resolved_path, image_bytes, media_type = loaded
+    if request.method == "HEAD":
+        return Response(
+            media_type=media_type,
+            headers={**_MEDIA_SANDBOX_HEADERS, "Content-Length": str(len(image_bytes))},
+        )
     response = StreamingResponse(
         iter([image_bytes]),
         media_type=media_type,
+        headers=dict(_MEDIA_SANDBOX_HEADERS),
     )
-    if is_clean_pic:
-        asyncio.create_task(delete_image(resolved_path))
+    background_tasks.add_task(_schedule_temp_delete, resolved_path)
     return response
+
+
+def _build_attachment_disposition(filename: str) -> str:
+    """RFC 5987 编码 Content-Disposition，兼容中文/非 ASCII 文件名避免 latin-1 500。"""
+    clean = filename.replace('"', "").replace("\\", "").replace("\r", "").replace("\n", "")
+    ascii_fallback = clean.encode("ascii", "ignore").decode("ascii").strip() or "download"
+    return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(clean, safe='')}"
+
+
+@app.head("/api/media/{media_id}")
+@app.get("/api/media/{media_id}", summary="通用媒体与文件资源读取（阅后即焚）", tags=MESSAGE)
+async def get_resource_media(
+    request: Request,
+    media_id: str,
+    background_tasks: BackgroundTasks,
+):
+    """提供本地托管的视频/音频/文件流式直链（支持 Range、强制沙箱头防 XSS、响应后清理）。"""
+    try:
+        path = safe_join(image_res, media_id)
+    except PathEscapeError:
+        return Response(status_code=404)
+    if not path.exists() or not path.is_file():
+        return Response(status_code=404)
+
+    guessed, _ = mimetypes.guess_type(path.name)
+    is_safe_inline = guessed is not None and guessed in _SAFE_INLINE_MEDIA_MIMES
+    media_type = guessed if is_safe_inline and guessed is not None else "application/octet-stream"
+    headers = dict(_MEDIA_SANDBOX_HEADERS)
+    if not is_safe_inline:
+        headers["Content-Disposition"] = _build_attachment_disposition(path.name)
+    if request.method != "HEAD":
+        background_tasks.add_task(_schedule_temp_delete, path)
+    return FileResponse(path=path, media_type=media_type, headers=headers)

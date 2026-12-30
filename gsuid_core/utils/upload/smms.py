@@ -1,62 +1,56 @@
-import asyncio
+"""兼容转发层：保留旧版 SMMS 类导入路径，底层委托 BuiltinSMMSDriver 热读执行。"""
+
+from __future__ import annotations
+
 from io import BytesIO
 
-from aiohttp import ClientTimeout
-from aiohttp.client import ClientSession
-
-from gsuid_core.i18n import t
-from gsuid_core.logger import logger
 from gsuid_core.utils.plugins_config.gs_config import pic_upload_config
 
-from .utils import is_auto_delete
-
-SERVER = pic_upload_config.get_config("PicUploader").data
-TOKEN = pic_upload_config.get_config("smms_token").data
-
-API = "https://sm.ms/api/v2"
+from .protocol import (
+    DEFAULT_PROFILE_ID,
+    MediaHostError,
+    MediaHostContext,
+    MediaUploadRequest,
+    detect_media_meta,
+)
+from .builtins.smms import _SMMS_DRIVER
 
 
 class SMMS:
-    def __init__(self, token: str = TOKEN) -> None:
-        self.token = token
-        self.header = {"Authorization": self.token}
+    def __init__(self, token: str | None = None) -> None:
+        self._explicit_token = token
+        self._driver = _SMMS_DRIVER
 
-    async def delete(self, hash_key: str):
-        await asyncio.sleep(30)
-        async with ClientSession() as client:
-            async with client.request(
-                "GET",
-                url=f"{API}/delete/{hash_key}",
-                headers=self.header,
-                timeout=ClientTimeout(total=300),
-            ) as resp:
-                logger.info(t("log.upload.sm_ms_upload_deletion"))
-                raw_data = await resp.json()
-                logger.debug(t("log.upload.smms_delete_response", response=raw_data))
+    def _ctx(self) -> MediaHostContext:
+        tok = (
+            self._explicit_token
+            if self._explicit_token is not None
+            else str(pic_upload_config.get_config("smms_token").data or "")
+        )
+        return MediaHostContext(
+            instance_id=f"GsCore/smms#{DEFAULT_PROFILE_ID}",
+            driver_key="GsCore/smms",
+            profile_id=DEFAULT_PROFILE_ID,
+            is_default=True,
+            config={"token": tok},
+        )
 
-    async def upload(self, file_name: str, files: BytesIO):
-        async with ClientSession() as client:
-            async with client.request(
-                "POST",
-                url=f"{API}/upload",
-                headers=self.header,
-                data={"smfile": files.getvalue()},
-                timeout=ClientTimeout(total=300),
-            ) as resp:
-                logger.info(t("log.upload.sm_ms_upload_event"))
-                raw_data = await resp.json()
-                logger.debug(t("log.upload.smms_upload_response", response=raw_data))
-                if raw_data["success"]:
-                    data = raw_data["data"]
-                    if is_auto_delete:
-                        asyncio.create_task(self.delete(data["hash"]))
-                    return data["url"]
-                elif "code" in raw_data and raw_data["code"] == "image_repeated":
-                    logger.info(t("log.upload.sm_ms_upload_image_exists"))
-                    if "images" in raw_data:
-                        return raw_data["images"]
-                    if "url" in raw_data:
-                        return raw_data["url"]
-                    logger.info(t("log.upload.sm_ms_upload_retrieve_image"))
-                else:
-                    logger.info(t("log.upload.sm_ms_upload_fail_failed"))
+    async def delete(self, hash_key: str) -> bool:
+        return await self._driver.delete(hash_key, self._ctx())
+
+    async def upload(self, file_name: str, files: BytesIO) -> str | None:
+        data = files.getvalue()
+        kind, fname, mime, size = detect_media_meta(data, filename=file_name, media_kind="image")
+        req = MediaUploadRequest(
+            data=data,
+            filename=fname,
+            content_type=mime,
+            media_kind=kind,
+            width=size[0] if size is not None else None,
+            height=size[1] if size is not None else None,
+        )
+        try:
+            res = await self._driver.upload(req, self._ctx())
+            return res.url
+        except MediaHostError:
+            return None

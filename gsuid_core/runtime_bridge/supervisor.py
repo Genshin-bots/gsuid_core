@@ -998,6 +998,14 @@ class PluginSupervisor:
 
         unregister_backup_paths(plugin_name)
         unregister_html_fonts(plugin_name)
+        if is_module_loaded("gsuid_core.utils.upload.registry"):
+            from gsuid_core.utils.upload.registry import unregister_media_hosts_of_plugin
+
+            unregister_media_hosts_of_plugin(plugin_name)
+        if is_module_loaded("gsuid_core.utils.plugins_config.platform_registry"):
+            from gsuid_core.utils.plugins_config.platform_registry import unregister_bot_platforms_of_plugin
+
+            unregister_bot_platforms_of_plugin(plugin_name)
         if is_module_loaded("gsuid_core.meta_plugins"):
             from gsuid_core.meta_plugins import unregister_meta_plugin
 

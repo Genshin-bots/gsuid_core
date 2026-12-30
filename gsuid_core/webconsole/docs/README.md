@@ -66,6 +66,7 @@ GsCore WebConsole 提供基于 FastAPI 的 RESTful API，供前端 React 应用�
 43. [会话管理（消息记录）API - /api/history/chat](./47-session-chat.md)（含 WebSocket 实时推送）
 44. [人格市场 API - /api/persona-store](./48-persona-store.md)（git 整包导入 / 同步 / 卸载）
 45. [GitHub 连接 API - /api/github](./49-github.md)（Device Flow 授权 / 插件 star 查询与操作）
+46. [图床与媒体托管 API - /api/image-hosts](./50-image-hosts.md)（多源多账户、策略路由、熔断观测与测试上传）
 
 ---
 

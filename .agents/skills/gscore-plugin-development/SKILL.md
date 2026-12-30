@@ -38,6 +38,7 @@ description: >-
 | 二十 | 嵌入 Provider 扩展：`register_embedding_provider` 懒加载工厂与故障降级 | [20-embedding-provider-registry.md](./references/20-embedding-provider-registry.md) |
 | 二十一 | 随插件分发运行时 AI Skill：`ai_skill(目录)` 注册 `skills/<name>/SKILL.md` 与脚本/资源 | [21-ai-skill-registration.md](./references/21-ai-skill-registration.md) |
 | 二十二 | 插件挂载 WebConsole 前端页：`register_plugin_page`、`PluginAPI`、页面 i18n 与 Hub iframe | [22-plugin-pages.md](./references/22-plugin-pages.md) |
+| 二十三 | 标准图床、媒体托管与 Bot 平台扩展：`register_image_host` / `register_bot_platform`（多账户、视频/文件、发图与 MD/按钮矩阵联动） | [23-media-host-registry.md](./references/23-media-host-registry.md) |
 
 - **开发直达**：从零建插件 `01 → 02 → 03 → 15`；配置/库表/推送/钩子/帮助/渲染 `04 / 05 / 06 / 07 / 08 / 09`；接入 AI `10+18（已有命令批量改造，优先） | 11（纯工具） | 12（知识别名） | 13（临时 Agent） | 14（能力代理） | 21（运行时 Skill）`；挂 HTTP 接口与前端页 `19 + 22`；扩展嵌入后端 `20`；工具复用与交付前红线自查 `16 → 17`。
 
