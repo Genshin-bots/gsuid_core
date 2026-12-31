@@ -39,9 +39,10 @@ async def warm_critical_cache():
 ```
 
 - **同步函数也支持**——框架内部用 `asyncio.to_thread` 包装；但能 async 就 async。
-- 钩子内部抛异常会被框架捕获并 `logger.exception`，**不会**让进程崩溃，但**也不会**让插件
-  的剩余初始化逻辑中断——所以 schema 迁移失败要明确告警 + 数据库标记，下一步用户的写操作
-  自己会失败。
+- 框架按单钩子隔离异常：`on_core_start_before` / `on_core_start` / `on_core_shutdown` 中任意
+  钩子抛错，框架捕获并记录 `logger.exception`，不崩溃进程，也不打断同优先级及后续低优先级钩子
+  （独立子进程 Worker 同此契约，且关机阶段仍会释放独立库连接并向宿主上报阶段错误）。因此
+  schema 迁移失败应明确告警，避免后续写操作静默失配。
 
 ## 7.3 `on_core_start`（启动后后台钩子）
 

@@ -304,6 +304,74 @@ def test_restart_env_guard_and_supervisor(tmp_path: Path, monkeypatch: pytest.Mo
     asyncio.run(core_mod._flush_pending_dep_sync())
     assert len(flushed_cmds) == 2 and cleared == [1]
 
+    # 生命周期钩子单点异常隔离：高优先级与无 __name__ 的 partial 抛错不得打断同组及后续钩子
+    from functools import partial
+
+    import gsuid_core.server as server_mod
+
+    ran: list[str] = []
+    logged_failures: list[str] = []
+
+    async def _boom() -> None:
+        ran.append("boom")
+        raise RuntimeError("simulated db index failure")
+
+    async def _same_priority() -> None:
+        await asyncio.sleep(0)
+        ran.append("same_priority")
+
+    def _partial_boom(tag: str) -> None:
+        ran.append(f"partial:{tag}")
+        raise ValueError(f"partial fail {tag}")
+
+    async def _after_async() -> None:
+        ran.append("after_async")
+
+    async def _after_awaitable_inner() -> None:
+        ran.append("after_awaitable")
+
+    def _after_sync() -> None:
+        ran.append("after_sync")
+
+    monkeypatch.setattr(server_mod.logger, "exception", lambda msg, *a, **kw: logged_failures.append(str(msg)))
+    monkeypatch.setattr(
+        server_mod,
+        "core_start_before_def",
+        {
+            server_mod._DefHook(priority=-90, func=_boom),
+            server_mod._DefHook(priority=-90, func=_same_priority),
+            server_mod._DefHook(priority=-90, func=partial(_partial_boom, "p")),
+            server_mod._DefHook(priority=0, func=_after_async),
+            server_mod._DefHook(priority=10, func=lambda: _after_awaitable_inner()),
+            server_mod._DefHook(priority=20, func=_after_sync),
+        },
+    )
+    asyncio.run(server_mod.core_start_before_execute())
+    assert set(ran[:3]) == {"boom", "same_priority", "partial:p"}
+    assert ran[3:] == ["after_async", "after_awaitable", "after_sync"]
+    assert len(logged_failures) == 2
+
+    shutdown_ran: list[str] = []
+
+    async def _shutdown_boom() -> None:
+        shutdown_ran.append("sd_boom")
+        raise RuntimeError("shutdown boom")
+
+    async def _shutdown_after() -> None:
+        shutdown_ran.append("sd_after")
+
+    monkeypatch.setattr(
+        server_mod,
+        "core_shutdown_def",
+        {
+            server_mod._DefHook(priority=0, func=_shutdown_boom),
+            server_mod._DefHook(priority=10, func=_shutdown_after),
+        },
+    )
+    asyncio.run(server_mod.core_shutdown_execute())
+    assert shutdown_ran == ["sd_boom", "sd_after"]
+    assert len(logged_failures) == 3
+
 
 class _StubConfigManager(ConfigSetManager):
     def __init__(self, names: set[str]) -> None:

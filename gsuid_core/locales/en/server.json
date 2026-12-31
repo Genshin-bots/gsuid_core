@@ -39,6 +39,7 @@
   "log.server.install_tool_index_ok": "[Install/Update Deps] Installed with the index configured for uv / pip.",
   "log.server.install_using_index": "[Install/Update Deps] Using index {index_url}",
   "log.server.install_using_tool_index": "[Install/Update Deps] UV_DEFAULT_INDEX is not set; using the index configured for uv / pip (official PyPI when none is configured)",
+  "log.server.lifecycle_hook_fail": "[GsCore] Lifecycle hook {name} failed: {error}",
   "log.server.load_done": "[GsCore] Plugin loading complete! Total {elapsed:.2f}s",
   "log.server.load_start": "[GsCore] Start loading plugins...",
   "log.server.meta_plugin_api_missing": "Meta plugin {plugin_name} has no api module; cannot register {provides}",

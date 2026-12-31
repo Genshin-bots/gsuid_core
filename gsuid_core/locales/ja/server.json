@@ -39,6 +39,7 @@
   "log.server.install_tool_index_ok": "[依存関係のインストール/更新] uv / pip に設定されたインデックスでインストール成功！",
   "log.server.install_using_index": "[依存関係のインストール/更新] インデックス {index_url} を使用します",
   "log.server.install_using_tool_index": "[依存関係のインストール/更新] UV_DEFAULT_INDEX が未設定のため、uv / pip に設定されたインデックスを使用します（未設定の場合は公式 PyPI）",
+  "log.server.lifecycle_hook_fail": "[GsCore] ライフサイクルフック {name} の実行に失敗しました: {error}",
   "log.server.load_done": "[GsCore] プラグインの読み込みが完了しました！合計 {elapsed:.2f}秒",
   "log.server.load_start": "[GsCore] プラグインの読み込みを開始...",
   "log.server.meta_plugin_api_missing": "インフラプラグイン {plugin_name} に api モジュールがなく、{provides} を登録できません",

@@ -27,9 +27,11 @@ from typing import (
     runtime_checkable,
 )
 from pathlib import Path
+from collections.abc import Sequence
 
 import gscore_sdk
 from gscore_sdk.plugin import (
+    LifecycleHandler,
     get_local_meta_service,
     set_active_worker_backend,
     get_registered_sdk_plugins,
@@ -690,16 +692,42 @@ class WorkerProcessRunner:
             return await self._handle_drain_shutdown(frame)
         return None
 
-    async def _run_plugin_def_hooks(self, hooks: List[object]) -> None:
+    async def _run_plugin_def_hooks(self, runtime: WorkerRuntimeState, hooks: List[object]) -> List[str]:
         from itertools import groupby
 
-        from gsuid_core.server import _DefHook
+        from gsuid_core.server import _DefHook, _hook_name, _invoke_lifecycle_callable
 
         typed_hooks = sorted(h for h in hooks if isinstance(h, _DefHook))
+        errors: List[str] = []
+
+        async def _invoke(hook: _DefHook) -> None:
+            try:
+                await _invoke_lifecycle_callable(hook.func)
+            except Exception as exc:
+                name = _hook_name(hook.func)
+                errors.append(f"{name}: {type(exc).__name__}: {exc}")
+                runtime.enqueue_log("ERROR", f"lifecycle hook {name} failed:\n{traceback.format_exc()}")
+
         for _priority, group in groupby(typed_hooks, key=lambda h: h.priority):
-            await asyncio.gather(
-                *[h.func() if asyncio.iscoroutinefunction(h.func) else asyncio.to_thread(h.func) for h in group]
-            )
+            await asyncio.gather(*(_invoke(h) for h in group))
+        return errors
+
+    async def _run_sdk_lifecycle_hooks(
+        self,
+        runtime: WorkerRuntimeState,
+        hooks: Sequence[LifecycleHandler],
+    ) -> List[str]:
+        from gsuid_core.server import _hook_name
+
+        errors: List[str] = []
+        for fn in hooks:
+            try:
+                await fn()
+            except Exception as exc:
+                name = _hook_name(fn)
+                errors.append(f"{name}: {type(exc).__name__}: {exc}")
+                runtime.enqueue_log("ERROR", f"sdk lifecycle hook {name} failed:\n{traceback.format_exc()}")
+        return errors
 
     async def _run_ai_register_hooks_once(self, runtime: WorkerRuntimeState) -> None:
         if self._ai_hooks_ran:
@@ -723,13 +751,13 @@ class WorkerProcessRunner:
         try:
             sdk_plugins = get_registered_sdk_plugins()
             sdk_p = sdk_plugins[self._plugin_name] if self._plugin_name in sdk_plugins else None
+            hook_errors: List[str] = []
             if frame.phase == "before":
                 await prepare_registered_plugin_databases()
                 before_hooks = runtime.filter_plugin_hooks(core_start_before_def, runtime.baseline_start_before_hooks)
-                await self._run_plugin_def_hooks(before_hooks)
+                hook_errors.extend(await self._run_plugin_def_hooks(runtime, before_hooks))
                 if sdk_p is not None:
-                    for fn in sdk_p._start_before_hooks:
-                        await fn()
+                    hook_errors.extend(await self._run_sdk_lifecycle_hooks(runtime, sdk_p._start_before_hooks))
             elif frame.phase == "start":
                 from gsuid_core.aps import scheduler
 
@@ -739,10 +767,9 @@ class WorkerProcessRunner:
                 _register_sdk_cron_jobs(self._plugin_name)
                 await start_scheduler()
                 start_hooks = runtime.filter_plugin_hooks(core_start_def, runtime.baseline_start_hooks)
-                await self._run_plugin_def_hooks(start_hooks)
+                hook_errors.extend(await self._run_plugin_def_hooks(runtime, start_hooks))
                 if sdk_p is not None:
-                    for fn in sdk_p._start_hooks:
-                        await fn()
+                    hook_errors.extend(await self._run_sdk_lifecycle_hooks(runtime, sdk_p._start_hooks))
             elif frame.phase == "ai_register":
                 self._ai_enabled = True
                 runtime._delta_batch_mode = True
@@ -755,15 +782,25 @@ class WorkerProcessRunner:
                 if self._shutdown_ran:
                     return WorkerStartPhaseResp(ok=True)
                 self._shutdown_ran = True
-                await self._stop_lazy_asgi()
-                await shutdown_scheduler()
-                shutdown_hooks = runtime.filter_plugin_hooks(core_shutdown_def, runtime.baseline_shutdown_hooks)
-                await self._run_plugin_def_hooks(shutdown_hooks)
-                if sdk_p is not None:
-                    for fn in sdk_p._shutdown_hooks:
-                        await fn()
-                for bind in iter_database_binds(include_core=False):
-                    await bind.dispose()
+                try:
+                    await self._stop_lazy_asgi()
+                    await shutdown_scheduler()
+                    shutdown_hooks = runtime.filter_plugin_hooks(core_shutdown_def, runtime.baseline_shutdown_hooks)
+                    hook_errors.extend(await self._run_plugin_def_hooks(runtime, shutdown_hooks))
+                    if sdk_p is not None:
+                        hook_errors.extend(await self._run_sdk_lifecycle_hooks(runtime, sdk_p._shutdown_hooks))
+                finally:
+                    for bind in iter_database_binds(include_core=False):
+                        try:
+                            await bind.dispose()
+                        except Exception as exc:
+                            hook_errors.append(f"db_dispose({bind.name}): {type(exc).__name__}: {exc}")
+                            runtime.enqueue_log(
+                                "ERROR",
+                                f"plugin db dispose {bind.name} failed:\n{traceback.format_exc()}",
+                            )
+            if hook_errors:
+                return WorkerStartPhaseResp(ok=False, error="; ".join(hook_errors))
             return WorkerStartPhaseResp(ok=True)
         except Exception as exc:
             runtime.enqueue_log("ERROR", f"phase={frame.phase} failed:\n{traceback.format_exc()}")

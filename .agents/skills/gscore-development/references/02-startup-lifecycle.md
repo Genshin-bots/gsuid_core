@@ -64,8 +64,11 @@ def on_core_start(func=None, /, priority: int = 0): ...         # WS 后台异�
 def on_core_shutdown(func=None, /, priority: int = 0): ...      # 关闭
 ```
 
-> **优先级语义**：数值**越小越先执行**；同优先级 `asyncio.gather` 并发。`on_core_start_before`
-> 必须全部完成才开始接受连接。
+> **优先级与单点隔离**：数值**越小越先执行**；同优先级 `asyncio.gather` 并发。单个钩子抛
+> `Exception` 时仅记录 `log.server.lifecycle_hook_fail` 堆栈，不打断同组与后续低优先级钩子
+> （`on_core_start_before` / `on_core_start` / `on_core_shutdown` 与独立 Worker 同此契约；
+> 独立 Worker 在关机阶段还会保证执行 `bind.dispose()`，有钩子失败时仍向宿主回报 `ok=False`）。
+> `on_core_start_before` 必须全部完成才开始接受连接。
 
 ### 阶段一：`on_core_start_before`
 

@@ -8,7 +8,7 @@ import inspect
 import importlib
 import subprocess
 import importlib.util
-from types import ModuleType
+from types import MethodType, ModuleType, FunctionType, BuiltinFunctionType
 from typing import Any, Set, Dict, List, Tuple, Union, TypeVar, Callable, Optional, overload
 from pathlib import Path
 from importlib import metadata
@@ -209,65 +209,123 @@ def on_core_shutdown(
     return decorator
 
 
-async def core_start_before_execute():
+def _hook_name(func: object) -> str:
+    if isinstance(func, (FunctionType, MethodType, BuiltinFunctionType, type)):
+        return func.__name__
+    return repr(func)
+
+
+async def _invoke_lifecycle_callable(func: Callable) -> None:
+    if inspect.iscoroutinefunction(func):
+        await func()
+    else:
+        res = await asyncio.to_thread(func)
+        if inspect.isawaitable(res):
+            await res
+
+
+async def _run_single_lifecycle_hook(hook: _DefHook) -> None:
+    try:
+        await _invoke_lifecycle_callable(hook.func)
+    except Exception as e:
+        logger.exception(t("log.server.lifecycle_hook_fail", name=_hook_name(hook.func), error=e))
+
+
+async def _execute_lifecycle_hooks(sorted_defs: List[_DefHook]) -> None:
+    # 按优先级分组并发执行；单钩子异常仅记录堆栈，避免打断同组及后续钩子。
+    for _priority, group in groupby(sorted_defs, key=lambda h: h.priority):
+        await asyncio.gather(*(_run_single_lifecycle_hook(hook) for hook in group))
+
+
+async def core_start_before_execute() -> None:
     """执行 WS 服务启动前的钩子函数（阻塞式，必须全部完成后才启动 WS）"""
-    try:
-        sorted_defs = sorted(core_start_before_def)
-        logger.info(
-            t("log.server.run_before_hooks"),
-            [hook.func.__name__ for hook in sorted_defs],
-        )
-        # 按优先级分组
-        for priority, group in groupby(sorted_defs, key=lambda h: h.priority):
-            # 同一优先级并发执行，全部完成后再进入下一优先级
-            await asyncio.gather(
-                *[
-                    hook.func() if asyncio.iscoroutinefunction(hook.func) else asyncio.to_thread(hook.func)
-                    for hook in group
-                ]
-            )
-    except Exception as e:
-        logger.exception(e)
+    sorted_defs = sorted(core_start_before_def)
+    logger.info(
+        t("log.server.run_before_hooks"),
+        [_hook_name(hook.func) for hook in sorted_defs],
+    )
+    await _execute_lifecycle_hooks(sorted_defs)
 
 
-async def core_start_execute():
-    try:
-        sorted_defs = sorted(core_start_def)
-        logger.info(
-            t("log.server.run_start_hooks"),
-            [hook.func.__name__ for hook in sorted_defs],
-        )
-        # 按优先级分组
-        for priority, group in groupby(sorted_defs, key=lambda h: h.priority):
-            # 同一优先级并发执行，全部完成后再进入下一优先级
-            await asyncio.gather(
-                *[
-                    hook.func() if asyncio.iscoroutinefunction(hook.func) else asyncio.to_thread(hook.func)
-                    for hook in group
-                ]
-            )
-    except Exception as e:
-        logger.exception(e)
+async def core_start_execute() -> None:
+    sorted_defs = sorted(core_start_def)
+    logger.info(
+        t("log.server.run_start_hooks"),
+        [_hook_name(hook.func) for hook in sorted_defs],
+    )
+    await _execute_lifecycle_hooks(sorted_defs)
 
 
-async def core_shutdown_execute():
-    try:
-        sorted_defs = sorted(core_shutdown_def)
-        logger.info(
-            t("log.server.run_shutdown_hooks"),
-            [hook.func.__name__ for hook in sorted_defs],
-        )
-        # 按优先级分组
-        for priority, group in groupby(sorted_defs, key=lambda h: h.priority):
-            # 同一优先级并发执行，全部完成后再进入下一优先级
-            await asyncio.gather(
-                *[
-                    hook.func() if asyncio.iscoroutinefunction(hook.func) else asyncio.to_thread(hook.func)
-                    for hook in group
-                ]
-            )
-    except Exception as e:
-        logger.exception(e)
+async def core_shutdown_execute() -> None:
+    sorted_defs = sorted(core_shutdown_def)
+    logger.info(
+        t("log.server.run_shutdown_hooks"),
+        [_hook_name(hook.func) for hook in sorted_defs],
+    )
+    await _execute_lifecycle_hooks(sorted_defs)
+
+
+def _same_module_file(origin: object, filepath: Path) -> bool:
+    if not isinstance(origin, str) or not origin or origin.startswith("<"):
+        return False
+    origin_path = Path(origin)
+    if not origin_path.is_file() or not filepath.is_file():
+        return False
+    return os.path.samefile(origin_path, filepath)
+
+
+def _resolve_aliased_canonical_child(module_name: str, filepath: Path) -> str | None:
+    parent_name, _, child_name = module_name.rpartition(".")
+    if not parent_name or parent_name not in sys.modules:
+        return None
+    parent_mod = sys.modules[parent_name]
+    if not isinstance(parent_mod, ModuleType) or "__path__" not in parent_mod.__dict__:
+        return None
+    canonical_parent = parent_mod.__name__
+    if (
+        not canonical_parent
+        or canonical_parent == parent_name
+        or canonical_parent not in sys.modules
+        or sys.modules[canonical_parent] is not parent_mod
+    ):
+        return None
+    canonical_child = f"{canonical_parent}.{child_name}"
+    if canonical_child in sys.modules:
+        existing = sys.modules[canonical_child]
+        if not isinstance(existing, ModuleType):
+            return None
+        existing_file = existing.__dict__["__file__"] if "__file__" in existing.__dict__ else None
+        return canonical_child if _same_module_file(existing_file, filepath) else None
+    canonical_spec = importlib.util.find_spec(canonical_child)
+    if canonical_spec is not None and _same_module_file(canonical_spec.origin, filepath):
+        return canonical_child
+    return None
+
+
+def _record_import_metrics(
+    module_name: str,
+    filepath: Path,
+    _type: str,
+    start_time: float,
+    rss_before: float,
+) -> None:
+    duration = round(time.time() - start_time, 2)
+    rss_delta = _current_rss_mb() - rss_before
+    owner = _plugin_owner_name(module_name, filepath, _type)
+    prev_mb = _import_memory_mb[owner] if owner in _import_memory_mb else 0.0
+    _import_memory_mb[owner] = prev_mb + rss_delta
+
+    if _type == "plugin":
+        name = filepath.parent.stem
+        logger.success(t("log.server.plugin_imported", name=hl_plugin(name), duration=duration))
+    elif _type == "single":
+        name = filepath.stem
+        logger.success(t("log.server.plugin_imported", name=hl_plugin(name), duration=duration))
+    else:
+        name = filepath.parent.stem
+        if _type != "full":
+            logger.trace(t("log.server.module_imported", name=hl_plugin(name), duration=duration))
+    _import_durations.append((name, duration))
 
 
 class GsServer:
@@ -456,6 +514,22 @@ class GsServer:
             logger.trace(t("log.server.module_cached", stem=filepath.parent.stem))
             return module
 
+        # 父包已以别名指向规范包且目标文件一致时，经规范名导入子包并共享同一模块对象。
+        canonical_child = _resolve_aliased_canonical_child(module_name, filepath)
+        if canonical_child is not None:
+            if canonical_child in sys.modules:
+                module = sys.modules.setdefault(module_name, sys.modules[canonical_child])
+                _module_cache[module_name] = module
+                logger.trace(t("log.server.module_cached", stem=filepath.parent.stem))
+                return module
+            start_time = time.time()
+            rss_before = _current_rss_mb()
+            module = importlib.import_module(canonical_child)
+            module = sys.modules.setdefault(module_name, module)
+            _record_import_metrics(module_name, filepath, _type, start_time, rss_before)
+            _module_cache[module_name] = module
+            return module
+
         start_time = time.time()
         rss_before = _current_rss_mb()
         spec = importlib.util.spec_from_file_location(module_name, filepath)
@@ -474,25 +548,10 @@ class GsServer:
                 del sys.modules[module_name]
             raise
 
-        end_time = time.time()
-        duration = round(end_time - start_time, 2)
-        rss_delta = _current_rss_mb() - rss_before
-        owner = _plugin_owner_name(module_name, filepath, _type)
-        prev_mb = _import_memory_mb[owner] if owner in _import_memory_mb else 0.0
-        _import_memory_mb[owner] = prev_mb + rss_delta
-
-        if _type == "plugin":
-            name = filepath.parent.stem
-            logger.success(t("log.server.plugin_imported", name=hl_plugin(name), duration=duration))
-        elif _type == "single":
-            name = filepath.stem
-            logger.success(t("log.server.plugin_imported", name=hl_plugin(name), duration=duration))
-        else:
-            name = filepath.parent.stem
-            if _type != "full":
-                logger.trace(t("log.server.module_imported", name=hl_plugin(name), duration=duration))
-        _import_durations.append((name, duration))
-
+        # 若模块执行期自替换 sys.modules[module_name]，保持缓存与返回值同步。
+        if module_name in sys.modules:
+            module = sys.modules[module_name]
+        _record_import_metrics(module_name, filepath, _type, start_time, rss_before)
         _module_cache[module_name] = module
         return module
 

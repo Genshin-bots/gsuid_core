@@ -1581,6 +1581,34 @@ def test_isolation_ast_checks_sv_guard_and_ai_bridge(tmp_path: Path, monkeypatch
         await runner_probe._on_close()
         assert changed_ev.is_set() and rt.ai_host_state.ai_core_initializing is False
 
+        # 独立 Worker 关机钩子单点异常隔离：前序抛错不得阻断后续关机钩子，并仍向宿主回报 ok=False
+        import gsuid_core.server as srv_mod
+        from gscore_sdk.wire.rpc_frames import WorkerStartPhaseReq
+
+        worker_sd_ran: list[str] = []
+
+        async def _worker_sd_boom() -> None:
+            worker_sd_ran.append("boom")
+            raise RuntimeError("worker shutdown fail")
+
+        async def _worker_sd_after() -> None:
+            await asyncio.sleep(0)
+            worker_sd_ran.append("after")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                srv_mod,
+                "core_shutdown_def",
+                {
+                    srv_mod._DefHook(priority=0, func=_worker_sd_boom),
+                    srv_mod._DefHook(priority=10, func=_worker_sd_after),
+                },
+            )
+            rt.baseline_shutdown_hooks = set()
+            sd_resp = await runner_probe._handle_start_phase(rt, WorkerStartPhaseReq(phase="shutdown"))
+        assert worker_sd_ran == ["boom", "after"]
+        assert sd_resp.ok is False and "_worker_sd_boom" in sd_resp.error
+
         first_in_flight.clear()
         release_first.clear()
         rt.schedule_skills_reload()

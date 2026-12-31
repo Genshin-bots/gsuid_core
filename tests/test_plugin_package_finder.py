@@ -1,8 +1,9 @@
-"""插件中间包 import 兜底：嵌套布局下 ``from ..`` 不再依赖顶层 plugins 包。"""
+"""插件中间包 import 兜底与 cached_import 别名复用回归测试。"""
 
 from __future__ import annotations
 
 import sys
+import importlib
 import importlib.util
 from types import ModuleType
 from pathlib import Path
@@ -96,3 +97,96 @@ def test_plugin_package_finder_nested_and_normal_lookup(
     external_spec = importlib.util.find_spec("plugins.Only")
     assert external_spec is not None
     assert external_spec.origin == str(external / "plugins" / "Only.py")
+
+    # cached_import：父包自替换、预导入/冷导入子包共享规范模块、不匹配父包安全回退
+    import gsuid_core.server as server_mod
+    from gsuid_core.gss import gss
+
+    alias_root = tmp_path / "alias_root"
+    alias_inner = alias_root / "alias_demo" / "alias_demo"
+    counter_file = tmp_path / "exec_log.txt"
+    counter_literal = repr(str(counter_file))
+    _write(alias_root / "alias_demo" / "__init__.py", "")
+    _write(
+        alias_inner / "__init__.py",
+        "import importlib, sys\n"
+        "if __name__ != 'alias_demo.alias_demo':\n"
+        "    sys.modules[__name__] = importlib.import_module('alias_demo.alias_demo')\n",
+    )
+
+    def _counter_code(tag: str) -> str:
+        return (
+            "from pathlib import Path\n"
+            f"with Path({counter_literal}).open('a', encoding='utf-8') as f:\n"
+            f"    f.write({tag!r} + '\\n')\n"
+        )
+
+    _write(alias_inner / "pre_sub" / "__init__.py", _counter_code("pre"))
+    _write(alias_inner / "lazy_sub" / "__init__.py", _counter_code("lazy"))
+    other_lazy = tmp_path / "other_pkg" / "lazy_sub" / "__init__.py"
+    _write(other_lazy, "MARKER = 'other_file'\n")
+    other_nonpkg_child = tmp_path / "other_pkg" / "nonpkg_child" / "__init__.py"
+    _write(other_nonpkg_child, "MARKER = 'nonpkg_fallback'\n")
+    monkeypatch.syspath_prepend(str(alias_root))
+
+    monkeypatch.setattr(server_mod, "_module_cache", dict(server_mod._module_cache))
+    monkeypatch.setattr(server_mod, "_import_durations", list(server_mod._import_durations))
+    monkeypatch.setattr(server_mod, "_import_memory_mb", dict(server_mod._import_memory_mb))
+    try:
+        # 1) 父包执行期自替换 sys.modules[__name__] 时，_module_cache 与返回值须同步为规范包
+        parent_loaded = gss.cached_import(
+            "plugins.alias_demo.alias_demo",
+            alias_inner / "__init__.py",
+            "plugin",
+        )
+        canonical_parent = importlib.import_module("alias_demo.alias_demo")
+        assert parent_loaded is canonical_parent
+        assert server_mod._module_cache["plugins.alias_demo.alias_demo"] is canonical_parent
+
+        # 2) 子包已被规范名预导入：cached_import 直接复用且不再执行、不重复记入耗时
+        canonical_pre = importlib.import_module("alias_demo.alias_demo.pre_sub")
+        dur_before_pre = len(server_mod._import_durations)
+        loaded_pre = gss.cached_import(
+            "plugins.alias_demo.alias_demo.pre_sub",
+            alias_inner / "pre_sub" / "__init__.py",
+            "module",
+        )
+        assert loaded_pre is canonical_pre
+        assert sys.modules["plugins.alias_demo.alias_demo.pre_sub"] is canonical_pre
+        assert len(server_mod._import_durations) == dur_before_pre
+
+        # 3) 子包首次冷导入：经规范名加载一次并记录耗时，后续按规范名导入共享同一对象
+        dur_before_lazy = len(server_mod._import_durations)
+        loaded_lazy = gss.cached_import(
+            "plugins.alias_demo.alias_demo.lazy_sub",
+            alias_inner / "lazy_sub" / "__init__.py",
+            "module",
+        )
+        canonical_lazy = importlib.import_module("alias_demo.alias_demo.lazy_sub")
+        assert loaded_lazy is canonical_lazy
+        assert sys.modules["plugins.alias_demo.alias_demo.lazy_sub"] is canonical_lazy
+        assert len(server_mod._import_durations) == dur_before_lazy + 1
+        assert counter_file.read_text(encoding="utf-8").splitlines() == ["pre", "lazy"]
+
+        # 4) 目标文件与规范子包不一致，或父包非包模块时，安全回退到 spec_from_file_location
+        sys.modules["plugins.alias_demo.other_parent"] = canonical_parent
+        mismatched = gss.cached_import(
+            "plugins.alias_demo.other_parent.lazy_sub",
+            other_lazy,
+            "module",
+        )
+        assert mismatched is not canonical_lazy and mismatched.MARKER == "other_file"
+
+        non_pkg = ModuleType("alias_demo_non_pkg")
+        sys.modules["alias_demo_non_pkg"] = non_pkg
+        sys.modules["plugins.alias_demo.non_pkg_parent"] = non_pkg
+        nonpkg_loaded = gss.cached_import(
+            "plugins.alias_demo.non_pkg_parent.nonpkg_child",
+            other_nonpkg_child,
+            "module",
+        )
+        assert nonpkg_loaded.MARKER == "nonpkg_fallback"
+    finally:
+        for key in list(sys.modules):
+            if key.startswith(("alias_demo", "plugins.alias_demo")):
+                sys.modules.pop(key, None)

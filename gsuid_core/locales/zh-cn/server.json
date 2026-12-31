@@ -39,6 +39,7 @@
   "log.server.install_tool_index_ok": "[安装/更新依赖] 按 uv / pip 自身的索引配置安装成功!",
   "log.server.install_using_index": "[安装/更新依赖] 使用索引 {index_url}",
   "log.server.install_using_tool_index": "[安装/更新依赖] 未设置 UV_DEFAULT_INDEX，按 uv / pip 自身的索引配置安装（没有配置时为官方 PyPI）",
+  "log.server.lifecycle_hook_fail": "[GsCore] 生命周期钩子 {name} 执行失败: {error}",
   "log.server.load_done": "[早柚核心] 插件加载完成! 总耗时: {elapsed:.2f}秒",
   "log.server.load_start": "[早柚核心]开始加载插件...",
   "log.server.meta_plugin_api_missing": "基础设施插件 {plugin_name} 未找到 api 模块，无法登记 {provides}",

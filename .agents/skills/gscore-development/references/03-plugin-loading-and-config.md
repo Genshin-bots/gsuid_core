@@ -114,6 +114,11 @@ def cached_import(self, module_name, filepath, _type):
 > **要点**：模块**先注册进 `sys.modules` 再执行**，这样 A import B、B 回头 import A 时拿到的是
 > placeholder 而非重新加载，避免循环导入死锁。import 失败会清掉半加载模块，防止脏状态。
 > 触发器的注册副作用（`@sv.on_xxx` / `@ai_tools`）正是在 `exec_module` 这一刻发生的。
+> 若模块在 `exec_module` 期间自替换 `sys.modules[module_name]`（如指向规范包），`cached_import`
+> 会同步回读 `sys.modules[module_name]` 写入 `_module_cache`。当直接父包在 `sys.modules`
+> 中已以别名指向规范包且规范子包解析出的源文件路径与 `filepath` 一致（`os.path.samefile`）时，
+> `cached_import` 直接复用或经规范名导入子包并共享同一模块对象（冷导入照常计入耗时与 RSS，
+> 路径不匹配或父包非包时安全回退 `spec_from_file_location`），避免子模块重复执行。
 
 ## 3.5 配置系统总览
 
