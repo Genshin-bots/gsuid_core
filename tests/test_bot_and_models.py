@@ -1238,15 +1238,163 @@ def _verify_media_host_system_contracts(tmp_path: Path, monkeypatch: pytest.Monk
         for m in md_msgs
     )
 
-    # 5) 平台注册联动 + /api/image-hosts/* + /api/media 沙箱/中文名/Range/HEAD 验证
+    # 4b) to_markdown 无图床保留 base64://、file:// 不重复、无空 MD，以及 qqgroup 默认 MD/按钮与模板优先联动
     from copy import deepcopy as _deepcopy
 
+    from gsuid_core import bot as bot_mod
+    from gsuid_core.bot import Bot, _Bot
+    from gsuid_core.models import Event
+    from gsuid_core.message_models import Button
     from gsuid_core.utils.plugins_config import platform_registry as plat_reg_mod
     from gsuid_core.utils.plugins_config.send_pic_config import SEND_PIC_CONIFG
+    from gsuid_core.utils.plugins_config.pic_server_config import PIC_UPLOAD_CONIFG
     from gsuid_core.utils.plugins_config.buttons_and_markdown_config import BM_CONIFG_DEFAULT
 
     iso_send_cfg = StringConfig("TestIsoSendPicCfg", tmp_path / "iso_send_pic.json", _deepcopy(SEND_PIC_CONIFG))
     iso_bm_cfg = StringConfig("TestIsoBmCfg", tmp_path / "iso_bm.json", _deepcopy(BM_CONIFG_DEFAULT))
+    iso_pic_cfg = StringConfig("TestIsoPicUploadCfg", tmp_path / "iso_pic_upload.json", _deepcopy(PIC_UPLOAD_CONIFG))
+    assert "qqgroup" in iso_bm_cfg.get_config("SendMDPlatform").data
+    assert "qqgroup" in iso_bm_cfg.get_config("SendButtonsPlatform").data
+    assert "qqgroup" in iso_bm_cfg.get_config("SendTemplatePlatform").data
+
+    png_bytes = png_buf.getvalue()
+    btn_ok = [Button("确认", "ok", "确认")]
+    with monkeypatch.context() as ctx:
+        ctx.setattr(segment, "bm_config", iso_bm_cfg)
+        ctx.setattr(segment, "send_pic_config", iso_send_cfg)
+        ctx.setattr(segment, "pic_upload_config", iso_pic_cfg)
+        ctx.setattr(bot_mod, "bm_config", iso_bm_cfg)
+        ctx.setattr(segment, "markdown_templates", {})
+        ctx.setattr(segment, "markdown_templates_by_bot", {})
+        ctx.setattr(bot_mod, "custom_buttons", {})
+        ctx.setattr(bot_mod, "button_templates", {})
+
+        async def _fake_gval(_bid: str, _bself: str) -> dict[str, int]:
+            return {"image": 0, "send": 0}
+
+        ctx.setattr(segment, "get_global_val", _fake_gval)
+        ctx.setattr(bot_mod, "get_global_val", _fake_gval)
+
+        # qqgroup 默认 send_type="link" 且 EnablePicSrv=False：原始 bytes 仍规范为 base64://
+        conv_raw = asyncio.run(segment.convert_message(png_bytes, "qqgroup", "900000001"))
+        assert conv_raw == [Message(type="image", data=b64_img)]
+
+        # 纯图 + 按钮：保留 base64:// 且不生成空 markdown 段；file:// 不重复追加；缺尺寸 link:// 不丢图
+        only_img_md = asyncio.run(segment.to_markdown([Message(type="image", data=b64_img)], btn_ok, bot_id="qqgroup"))
+        assert [m.type for m in only_img_md] == ["image", "buttons"]
+        assert only_img_md[0].data == b64_img
+
+        raw_img_md = asyncio.run(segment.to_markdown([Message(type="image", data=png_bytes)], btn_ok, bot_id="qqgroup"))
+        assert [m.type for m in raw_img_md] == ["image", "buttons"]
+        assert raw_img_md[0].data == b64_img
+
+        file_md = asyncio.run(
+            segment.to_markdown(
+                [Message(type="image", data="file:///tmp/demo.png"), Message(type="text", data="图说")],
+                btn_ok,
+                bot_id="qqgroup",
+            )
+        )
+        assert [m.data for m in file_md if m.type == "image"] == ["file:///tmp/demo.png"]
+        assert [m.type for m in file_md] == ["image", "markdown", "buttons"]
+
+        nosize_link_md = asyncio.run(
+            segment.to_markdown(
+                [Message(type="image", data="link://https://example.invalid/a.png"), Message(type="text", data="图说")],
+                btn_ok,
+                bot_id="qqgroup",
+            )
+        )
+        assert [m.data for m in nosize_link_md if m.type == "image"] == ["link://https://example.invalid/a.png"]
+
+        # ForceSendMD=True 时对已转换帧二次调用 to_markdown 为空操作，不产生多余空 markdown
+        iso_bm_cfg.set_config("ForceSendMD", True)
+        assert asyncio.run(segment.to_markdown(file_md, None, bot_id="qqgroup")) == file_md
+        iso_bm_cfg.set_config("ForceSendMD", False)
+
+        # 端到端 Bot.send_option：覆盖 qqgroup 默认原生、qqgroup 已配模板优先、telegram 仅按钮、qqguild 降级文本
+        captured_sends: list[list[Message]] = []
+
+        def _cap_send(send: object) -> bytes:
+            assert isinstance(send, MessageSend)
+            captured_sends.append(list(send.content) if send.content is not None else [])
+            return b""
+
+        async def _send_opt(
+            bot_id: str,
+            reply_payload: object,
+            opts: list[str],
+            *,
+            command: str = "测试命令",
+            unsupported: bool = False,
+        ) -> list[Message]:
+            captured_sends.clear()
+            low = _Bot(f"ws-{bot_id}")
+            ev = Event(
+                bot_id=bot_id,
+                real_bot_id=bot_id,
+                bot_self_id="900000001",
+                msg_id="mid_opt",
+                user_type="group",
+                group_id="group_1",
+                user_id="100000001",
+                command=command,
+                WS_BOT_ID=f"ws-{bot_id}",
+            )
+            bot_inst = Bot(low, ev)
+            assert isinstance(reply_payload, (str, bytes, list, Message))
+            with monkeypatch.context() as send_ctx:
+                send_ctx.setattr(bot_mod.msgjson, "encode", _cap_send)
+                await bot_inst.send_option(reply_payload, opts, unsuported_platform=unsupported)
+            low.clear_send_queue()
+            assert len(captured_sends) == 1
+            return captured_sends[0]
+
+        # qqgroup 默认无模板：图文 + 按钮发原生 image(base64://) + markdown + buttons；纯图无空 markdown
+        qq_mix = asyncio.run(_send_opt("qqgroup", [png_bytes, "请选择"], ["选项A"]))
+        assert [m.type for m in qq_mix] == ["image", "markdown", "buttons", "group"]
+        assert qq_mix[0].data == b64_img and qq_mix[1].data == "请选择"
+
+        qq_img = asyncio.run(_send_opt("qqgroup", png_bytes, ["选项A"]))
+        assert [m.type for m in qq_img] == ["image", "buttons", "group"]
+        assert qq_img[0].data == b64_img
+
+        # qqgroup 开启 ForceSendMD=True 时 send_option 不重复套壳
+        iso_bm_cfg.set_config("ForceSendMD", True)
+        qq_force = asyncio.run(_send_opt("qqgroup", [png_bytes, "请选择"], ["选项A"]))
+        assert [m.type for m in qq_force] == ["image", "markdown", "buttons", "group"]
+        iso_bm_cfg.set_config("ForceSendMD", False)
+
+        # qqgroup 已配置模板时模板优先，不因默认在 SendMDPlatform 而失效；未命中则回落原生 MD+按钮
+        ctx.setattr(
+            segment,
+            "markdown_templates",
+            {r"标题:(?P<title>[\s\S]+)": {"template_id": "tpl_md_1", "para": ["title"]}},
+        )
+        ctx.setattr(bot_mod, "button_templates", {"tpl_btn_1": [[Button("选项A", "选项A", "选项A")]]})
+        qq_tpl = asyncio.run(_send_opt("qqgroup", "标题:测试", ["选项A"]))
+        assert [m.type for m in qq_tpl] == ["template_markdown", "template_buttons", "group"]
+        assert qq_tpl[0].data == {"template_id": "tpl_md_1", "para": {"title": "测试"}}
+        assert qq_tpl[1].data == "tpl_btn_1"
+
+        qq_miss = asyncio.run(_send_opt("qqgroup", "普通正文", ["未配模板"]))
+        assert [m.type for m in qq_miss] == ["markdown", "buttons", "group"]
+
+        # telegram 仅在 SendButtonsPlatform：直接发原图+文本+按钮，不误走 to_markdown 上传
+        seen_purposes.clear()
+        iso_pic_cfg.set_config("EnablePicSrv", True)
+        tg_out = asyncio.run(_send_opt("telegram", [png_bytes, "提示"], ["选项A"]))
+        iso_pic_cfg.set_config("EnablePicSrv", False)
+        assert [m.type for m in tg_out] == ["image", "text", "buttons", "group"]
+        assert "markdown" not in seen_purposes
+
+        # qqguild 默认仅模板且无匹配按钮模板时保持文本降级行为
+        ctx.setattr(bot_mod, "button_templates", {})
+        guild_out = asyncio.run(_send_opt("qqguild", "标题:测试", ["选项A"], unsupported=True))
+        assert [m.type for m in guild_out] == ["text", "text", "group"]
+        assert isinstance(guild_out[1].data, str) and "选项A" in guild_out[1].data
+
+    # 5) 平台注册联动 + /api/image-hosts/* + /api/media 沙箱/中文名/Range/HEAD 验证
     monkeypatch.setattr(plat_reg_mod, "send_pic_config", iso_send_cfg)
     monkeypatch.setattr(plat_reg_mod, "bm_config", iso_bm_cfg)
     iso_plat_reg = plat_reg_mod.BotPlatformRegistry()

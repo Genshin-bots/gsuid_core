@@ -137,8 +137,9 @@ def _dodo_kb(button: dict):
 ```python
 data == "# 标题\n正文 ![图片](url) ..."
 ```
-- 支持原生 MD 的平台（QQ 官方需模板、开黑啦 KMarkdown、DoDo dodo-md…）直接塞文本段。
-- core 端有个细节：MD 里的图片是 `link://` 形式时它会 `replace('link://','')`；适配器收到的
+- 支持原生 MD 的平台（QQ 官方群/单聊、开黑啦 KMarkdown、DoDo dodo-md…）直接塞文本段。
+- core 端有个细节：MD 里的图片是 `link://` 形式时它会 `replace('link://','')`；未开启图床或转链失败时，
+  `to_markdown` 会保留原始 `image`（`base64://` / `file://` / 缺尺寸的 `link://`）段随帧下发；适配器收到的
   `markdown` 文本若含 `link://` 也应 `.replace('link://', '')` 再发。
 - 不支持 MD 的平台：要么降级成纯文本发，要么 `logger.warning` 跳过。
 
@@ -147,7 +148,8 @@ data == "# 标题\n正文 ![图片](url) ..."
 ```python
 data == {"template_id": "xxx", "para": {"key1": "val1", "key2": "val2"}}
 ```
-- QQ 官方群/单聊不允许发自由 MD，只能发**预先报备的模板**。映射到：
+- QQ 官方频道（或显式配置了模板的群/单聊场景）使用**预先报备的模板**（core 默认对 `qqgroup` 启用原生
+  MD 与按钮，若本地配置了模板且开启 `TryTemplateForQQ` 仍优先匹配模板）。映射到：
 
 ```python
 from nonebot.adapters.qq.models import MessageMarkdown, MessageMarkdownParams
