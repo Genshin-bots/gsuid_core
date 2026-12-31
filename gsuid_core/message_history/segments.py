@@ -364,6 +364,18 @@ class RecordLike(Protocol):
     def link(self) -> "EventLink | None": ...
 
 
+def sender_is_bot(sender: object, meta_is_bot: object = False) -> bool:
+    """发送者是否机器人。"""
+    if meta_is_bot:
+        return True
+    if not isinstance(sender, dict):
+        return False
+    raw = sender.get("is_bot")
+    if isinstance(raw, bool):
+        return raw
+    return str(raw or "").strip().lower() == "true"
+
+
 def chat_message_from_record(record: RecordLike, segments: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """MessageRecord → 控制台消息对象。
 
@@ -409,6 +421,7 @@ def chat_message_from_record(record: RecordLike, segments: Optional[List[Dict[st
     sender = meta["sender"] if "sender" in meta else None
     sender_dict = sender if isinstance(sender, dict) else {}
     role = record.role or "user"
+    is_bot = role != "assistant" and sender_is_bot(sender_dict, meta.get("is_bot", False))
     user_id = record.user_id or ""
     # 机器人自己发的那条，record.user_id 存的是提问的人，换回 bot 自己
     if role == "assistant" and "user_id" in sender_dict and sender_dict["user_id"]:
@@ -426,6 +439,8 @@ def chat_message_from_record(record: RecordLike, segments: Optional[List[Dict[st
         "msg_id": str(meta["msg_id"] or "") if "msg_id" in meta else "",
         "link": record.link.to_dict() if record.link is not None else None,
     }
+    if is_bot:
+        out["is_bot"] = True
     if meta_event is not None:
         out["meta_event"] = meta_event
         out["is_system"] = True

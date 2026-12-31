@@ -276,9 +276,10 @@ class CoreMessageCache(SQLModel, table=True):
         ``key`` 用自增主键：`msg_id` 只有入站消息才有（出站记录在发送前构造，
         平台还没返回 ID），所以机器人连发两条同样的话时，前端只能靠这个主键区分。
         """
-        from gsuid_core.message_history.segments import meta_event_from_segments
+        from gsuid_core.message_history.segments import sender_is_bot, meta_event_from_segments
 
         sender = _loads(self.sender, {})
+        is_bot = self.role != "assistant" and sender_is_bot(sender)
         segments = _loads(self.segments, [])
         meta_event = meta_event_from_segments(segments) if isinstance(segments, list) else None
         user_id = self.user_id
@@ -298,6 +299,8 @@ class CoreMessageCache(SQLModel, table=True):
             "msg_id": self.msg_id,
             "link": None,
         }
+        if is_bot:
+            out["is_bot"] = True
         if meta_event is not None:
             out["meta_event"] = meta_event
             out["is_system"] = True

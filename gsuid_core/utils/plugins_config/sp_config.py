@@ -32,6 +32,16 @@ SP_CONIFG: Dict[str, GSC] = {
         3600,
         [0, 1, 2, 3, 5, 10, 15, 30],
     ),
+    "FilterBotMessage": GsBoolConfig(
+        "过滤机器人消息",
+        "开启后发送者是机器人的消息只写入会话管理历史，不触发插件与AI",
+        False,
+    ),
+    "FilterOnlyAtOtherBot": GsBoolConfig(
+        "过滤纯艾特其他机器人",
+        "开启后整条消息只艾特了其他机器人（没艾特本机、也没艾特到真人）时只写入会话管理历史，不触发插件与AI",
+        False,
+    ),
     "BlackList": GsListStrConfig(
         "黑名单",
         "黑名单用户/群, 不会触发任何命令",
