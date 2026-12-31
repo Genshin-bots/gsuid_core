@@ -12,6 +12,7 @@
   "log.handler.cmd_on_message": "[コマンド発火] [on_message]",
   "log.handler.cmd_triggered": "[コマンド発火]",
   "log.handler.event_received": "[イベント受信]",
+  "log.handler.filtered_message": "[Core] メッセージをフィルタリング ({reason}): session={session} msg={msg}",
   "log.handler.owner_subscribe_fail": "[GsCore] オーナー購読のバックグラウンド書き込みに失敗した: {error}",
   "log.handler.inbound_busy": "[GsCore] 受信処理スロットが満杯のため、このメッセージを破棄した",
   "log.handler.inbound_fail": "[GsCore] 受信メッセージの処理に失敗した: {e}",

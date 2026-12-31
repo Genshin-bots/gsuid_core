@@ -120,6 +120,8 @@ class MessageReceive(Struct):
     sender: Dict[str, Any] = {}
     user_pm: int = 6
     content: List[Message] = []
+    is_bot: bool = False
+    only_at_other_bot: bool = False
 
 
 class Event(MessageReceive):

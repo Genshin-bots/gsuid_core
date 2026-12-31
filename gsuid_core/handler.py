@@ -370,6 +370,8 @@ def _sender_snapshot(event: Event) -> Dict[str, str]:
         value = sender.get(src)
         if isinstance(value, str) and value:
             snapshot[dst] = value
+    if event.is_bot:
+        snapshot["is_bot"] = "true"
     return snapshot
 
 
@@ -671,6 +673,7 @@ def _record_inbound_history(event: Event) -> Optional["MessageRecord"]:
         "bot_id": event.bot_id,
         "user_type": event.user_type,
         "sender": _sender_snapshot(event),
+        "is_bot": bool(event.is_bot),
     }
     had_post_reply_imgs = bool(
         event.reply_image_id_list
@@ -818,6 +821,21 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
 
     # 先入 A 轨历史生成 EventLink，再派 H00 观察与后续链路共享单一事实源。
     inbound_record = _record_inbound_history(event)
+
+    # 过滤机器人消息 / 纯艾特其他机器人：先写会话历史，再不再派发给插件 / AI / 观察链路。
+    filter_bot = event.is_bot and bool(sp_config.get_config("FilterBotMessage").data)
+    filter_other = event.only_at_other_bot and bool(sp_config.get_config("FilterOnlyAtOtherBot").data)
+    if filter_bot or filter_other:
+        reason = "bot" if filter_bot else "only_at_other_bot"
+        logger.debug(
+            t(
+                "log.handler.filtered_message",
+                reason=reason,
+                session=event.session_id,
+                msg=event.msg_id,
+            )
+        )
+        return
 
     # ====== H00 入站观察扇出（记忆 / 表情 / 图片记忆）======
     # 只观察，**不挡**命令/AI 分流；要拦 AI 走 H01。失败 fail-open。
@@ -1231,6 +1249,8 @@ async def msg_process(msg: MessageReceive) -> Event:
         msg.sender,
         msg.user_pm,
         real_bot_id=msg.bot_id,
+        is_bot=msg.is_bot,
+        only_at_other_bot=msg.only_at_other_bot,
     )
     _content: List[Message] = []
     if msg.user_type == "direct":

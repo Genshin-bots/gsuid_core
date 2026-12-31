@@ -12,6 +12,7 @@
   "log.handler.cmd_on_message": "[命令触发] [on_message]",
   "log.handler.cmd_triggered": "[命令触发]",
   "log.handler.event_received": "[收到事件]",
+  "log.handler.filtered_message": "[Core] 已过滤消息({reason}): session={session} msg={msg}",
   "log.handler.owner_subscribe_fail": "[GsCore] 主人订阅后台写入失败: {error}",
   "log.handler.inbound_busy": "[GsCore] 入站处理槽已满，丢弃这一条消息",
   "log.handler.inbound_fail": "[GsCore] 入站消息处理失败: {e}",
