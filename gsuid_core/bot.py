@@ -40,8 +40,8 @@ from gsuid_core.segment import (
     MessageSegment,
     to_markdown,
     convert_message,
-    is_split_button,
     check_same_buttons,
+    has_markdown_templates,
     markdown_to_template_markdown,
 )
 from gsuid_core.gs_logger import GsLogger
@@ -55,7 +55,7 @@ from gsuid_core.message_models import Button, ButtonType
 from gsuid_core.message_history import get_history_manager, register_node_media, node_items_to_history
 from gsuid_core.ai_core.outbound import get_outbound_image_label
 from gsuid_core.utils.image.image_tools import normalize_image_for_history
-from gsuid_core.utils.plugins_config.models import GsStrConfig, GsBoolConfig
+from gsuid_core.utils.plugins_config.models import GsIntConfig, GsStrConfig, GsBoolConfig, GsListStrConfig
 from gsuid_core.ai_core.command_aside.capture import (
     note_outbound,
     current_command_key,
@@ -114,11 +114,74 @@ def _decorate_reply_frame(
         frame.insert(0, Message("reply", quote_msg_id))
 
 
-button_row_num: int = bm_config.get_config("ButtonRow").data
-ism: List = bm_config.get_config("SendMDPlatform").data
-isb: List = bm_config.get_config("SendButtonsPlatform").data
-isc: List = bm_config.get_config("SendTemplatePlatform").data
-istry: List = bm_config.get_config("TryTemplateForQQ").data
+def _bm_bool(key: str) -> bool:
+    item: object = bm_config.get_config(key)
+    return isinstance(item, GsBoolConfig) and item.data
+
+
+def _bm_int(key: str, default: int) -> int:
+    item: object = bm_config.get_config(key)
+    return item.data if isinstance(item, GsIntConfig) else default
+
+
+def _bm_list(key: str) -> List[str]:
+    item: object = bm_config.get_config(key)
+    return item.data if isinstance(item, GsListStrConfig) else []
+
+
+def _build_option_buttons(option_list: ButtonType, row_size: int) -> List[List[Button]]:
+    rows: List[List[Button]] = []
+    flat: List[Button] = []
+    for option in option_list:
+        if isinstance(option, list):
+            rows.append([op if isinstance(op, Button) else Button(op, op, op) for op in option])
+        else:
+            flat.append(option if isinstance(option, Button) else Button(option, option, option))
+    if flat:
+        return [flat[i : i + row_size] for i in range(0, len(flat), row_size)]
+    return rows
+
+
+def _flatten_option_data(option_list: ButtonType) -> List[str]:
+    options: List[str] = []
+    for option in option_list:
+        if isinstance(option, list):
+            for op in option:
+                options.append(op.data if isinstance(op, Button) else op)
+        elif isinstance(option, Button):
+            options.append(option.data)
+        else:
+            options.append(option)
+    return options
+
+
+def _replace_button_segment(messages: List[Message], button_msg: Message) -> List[Message]:
+    replaced = [m for m in messages if m.type not in ("buttons", "template_buttons")]
+    replaced.append(button_msg)
+    return replaced
+
+
+async def _match_template_buttons(
+    command: Optional[str],
+    buttons: List[List[Button]],
+) -> Optional[Message]:
+    if command and custom_buttons and command in custom_buttons:
+        return custom_buttons[command]
+    if not button_templates:
+        return None
+    fake_buttons = parse_button(buttons)
+    for custom_template_id, template_buttons in button_templates.items():
+        parsed = parse_button(template_buttons)
+        if await check_same_buttons(parsed, fake_buttons):
+            return MessageSegment.template_buttons(custom_template_id)
+    return None
+
+
+button_row_num: int = _bm_int("ButtonRow", 2)
+ism: List[str] = _bm_list("SendMDPlatform")
+isb: List[str] = _bm_list("SendButtonsPlatform")
+isc: List[str] = _bm_list("SendTemplatePlatform")
+istry: bool = _bm_bool("TryTemplateForQQ")
 
 enable_forward: str = sp_config.get_config("EnableForwardMessage").data
 command_semaphore: int = sp_config.get_config("CommandSemaphore").data
@@ -716,7 +779,7 @@ class _Bot:
             bot_self_id,
         )
 
-        if bot_id in enable_markdown_platform:
+        if bot_id in _bm_list("SendMDPlatform"):
             _message = await to_markdown(
                 _message,
                 None,
@@ -778,6 +841,7 @@ class _Bot:
         _message_result = []
         message_result: List[List[Message]] = []
 
+        split_button = _bm_bool("SplitMDAndButtons")
         _t = []
         for _m in _message:
             if (
@@ -786,7 +850,7 @@ class _Bot:
                     "markdown",
                     "template_markdown",
                 ]
-                and is_split_button
+                and split_button
                 and _m.data
                 and _m.data.strip()
             ):
@@ -1500,81 +1564,41 @@ class Bot:
             )
             success = False
 
-            if self.ev.real_bot_id in enable_buttons_platform or (
-                istry and self.ev.real_bot_id in enable_Template_platform
-            ):
-                _buttons = []
-                _cus_buttons = []
-                for option in option_list:
-                    if isinstance(option, List):
-                        _button_row: List[Button] = []
-                        for op in option:
-                            if isinstance(op, Button):
-                                _button_row.append(op)
-                            else:
-                                _button_row.append(Button(op, op, op))
-                        _buttons.append(_button_row)
-                    else:
-                        if isinstance(option, Button):
-                            _cus_buttons.append(option)
-                        else:
-                            _cus_buttons.append(Button(option, option, option))
+            platform_id = self.ev.real_bot_id
+            in_btn = platform_id in _bm_list("SendButtonsPlatform")
+            in_md = platform_id in _bm_list("SendMDPlatform")
+            in_tpl = _bm_bool("TryTemplateForQQ") and platform_id in _bm_list("SendTemplatePlatform")
 
-                if _cus_buttons:
-                    _buttons = [
-                        _cus_buttons[i : i + button_row_num]  # noqa: E203
-                        for i in range(0, len(_cus_buttons), button_row_num)
-                    ]
+            if in_btn or in_tpl:
+                row_size = max(1, _bm_int("ButtonRow", 2))
+                _buttons = _build_option_buttons(option_list, row_size)
+                has_md_tpl = in_tpl and has_markdown_templates(self.bot_self_id)
+                matched_tpl_btn = await _match_template_buttons(self.ev.command, _buttons) if in_tpl else None
+                try_tpl = in_tpl and (matched_tpl_btn is not None or (has_md_tpl and in_btn))
+                md = await to_markdown(_reply, _buttons, self.bot_id) if (in_md or try_tpl) else []
 
-                md = await to_markdown(_reply, _buttons, self.bot_id)
+                # 已配置模板时优先匹配模板，避免默认启用原生 MD/按钮架空已有模板
+                if try_tpl:
+                    tpl_md = await markdown_to_template_markdown(md, self.bot_self_id) if has_md_tpl else list(md)
+                    md_matched = any(m.type == "template_markdown" for m in tpl_md)
+                    if matched_tpl_btn is not None:
+                        await self.send(_replace_button_segment(tpl_md, matched_tpl_btn), at_sender)
+                        success = True
+                    elif md_matched and in_btn:
+                        await self.send(tpl_md, at_sender)
+                        success = True
 
-                if self.ev.real_bot_id in enable_markdown_platform:
+                if not success and in_md:
                     await self.send(md, at_sender)
                     success = True
 
-                if not success and istry and self.ev.real_bot_id in isc:
-                    md = await markdown_to_template_markdown(
-                        md,
-                        self.bot_self_id,
-                    )
-                    if self.ev.real_bot_id in enable_buttons_platform:
-                        await self.send(md, at_sender)
-                        success = True
-                    elif custom_buttons and self.ev.command in custom_buttons:
-                        btn_msg = custom_buttons[self.ev.command]
-                        md.append(btn_msg)
-                        await self.send(md, at_sender)
-                        success = True
-
-                    if not success:
-                        fake_buttons = parse_button(_buttons)
-                        for custom_template_id in button_templates:
-                            p = parse_button(button_templates[custom_template_id])
-                            if await check_same_buttons(p, fake_buttons):
-                                md.append(MessageSegment.template_buttons(custom_template_id))
-                                await self.send(md, at_sender)
-                                success = True
-                                break
-
-                if not success and self.ev.real_bot_id in enable_buttons_platform:
+                if not success and in_btn:
                     _reply.append(MessageSegment.buttons(_buttons))
                     await self.send(_reply, at_sender)
                     success = True
 
             if not success and unsuported_platform:
-                _options: List[str] = []
-                for option in option_list:
-                    if isinstance(option, List):
-                        for op in option:
-                            if isinstance(op, Button):
-                                _options.append(op.data)
-                            else:
-                                _options.append(op)
-                    elif isinstance(option, Button):
-                        _options.append(option.data)
-                    else:
-                        _options.append(option)
-
+                _options = _flatten_option_data(option_list)
                 _reply.append(
                     MessageSegment.text(
                         f"\n{command_tips}\n" + sep.join([f"{command_start_text}{op}" for op in _options])

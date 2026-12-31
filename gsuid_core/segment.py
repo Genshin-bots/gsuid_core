@@ -16,10 +16,11 @@ from gsuid_core.logger import logger
 from gsuid_core.models import Message
 from gsuid_core.data_store import image_res
 from gsuid_core.global_val import get_global_val
-from gsuid_core.load_template import markdown_templates, markdown_templates_by_bot
+from gsuid_core.load_template import MarkdownTemplates, markdown_templates, markdown_templates_by_bot
 from gsuid_core.message_models import Button, ButtonList
 from gsuid_core.utils.image.convert import text2pic
 from gsuid_core.utils.image.image_tools import sget
+from gsuid_core.utils.plugins_config.models import GsBoolConfig
 from gsuid_core.utils.plugins_config.gs_config import (
     bm_config,
     pic_gen_config,
@@ -27,9 +28,15 @@ from gsuid_core.utils.plugins_config.gs_config import (
     pic_upload_config,
 )
 
-force_send_md = bm_config.get_config("ForceSendMD").data
-is_lf = bm_config.get_config("UseCRLFReplaceLFForMD").data
-is_split_button = bm_config.get_config("SplitMDAndButtons").data
+
+def _bm_bool(key: str) -> bool:
+    item: object = bm_config.get_config(key)
+    return isinstance(item, GsBoolConfig) and item.data
+
+
+force_send_md: bool = _bm_bool("ForceSendMD")
+is_lf: bool = _bm_bool("UseCRLFReplaceLFForMD")
+is_split_button: bool = _bm_bool("SplitMDAndButtons")
 
 pic_quality: int = pic_gen_config.get_config("PicQuality").data
 
@@ -390,6 +397,9 @@ async def _image_to_url(
         return await _image_to_local_url(image, bot_id=bot_id, purpose=purpose)
     if is_upload:
         return await _upload_via_media_host(image, scope="all", purpose=purpose, bot_id=bot_id)
+    if isinstance(message.data, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(message.data)
+        return [Message(type="image", data=await asyncio.to_thread(_encode_image_b64_sync, raw_bytes))]
     return [message]
 
 
@@ -500,61 +510,71 @@ async def convert_message(
     return _message
 
 
+def _resolve_markdown_templates(bot_self_id: Optional[str] = None) -> Dict[str, MarkdownTemplates]:
+    if bot_self_id and markdown_templates_by_bot:
+        return markdown_templates_by_bot[bot_self_id] if bot_self_id in markdown_templates_by_bot else {}
+    return markdown_templates
+
+
+def has_markdown_templates(bot_self_id: Optional[str] = None) -> bool:
+    return bool(_resolve_markdown_templates(bot_self_id))
+
+
+def _extract_image_size(data: object) -> tuple[int, int] | None:
+    if (
+        isinstance(data, (tuple, list))
+        and len(data) == 2
+        and isinstance(data[0], int)
+        and not isinstance(data[0], bool)
+        and isinstance(data[1], int)
+        and not isinstance(data[1], bool)
+    ):
+        return (data[0], data[1])
+    return None
+
+
+def _has_md_or_button_segments(message: List[Message]) -> bool:
+    return any(m.type in ("markdown", "template_markdown", "buttons", "template_buttons") for m in message)
+
+
 async def markdown_to_template_markdown(
     message: List[Message],
     bot_self_id: Optional[str] = None,
 ) -> List[Message]:
-    _message = []
+    use_crlf = _bm_bool("UseCRLFReplaceLFForMD")
+    markdown_tep = _resolve_markdown_templates(bot_self_id)
+    _message: List[Message] = []
     for m in message:
-        if m.type == "markdown":
-            _t = {}
+        if m.type != "markdown":
+            _message.append(m)
+            continue
+        if not markdown_tep:
+            logger.warning(t("log.segment.gscore_md_template_configured_send"))
+            _message.append(m)
+            continue
 
-            if bot_self_id and markdown_templates_by_bot:
-                markdown_tep = markdown_templates_by_bot.get(bot_self_id, {})
-            else:
-                markdown_tep = markdown_templates
+        best_match: tuple[int, str, dict[str, str]] | None = None
+        md_text = str(m.data).strip()
+        for mdt, tpl_cfg in markdown_tep.items():
+            match = re.fullmatch(mdt, md_text)
+            if not match:
+                continue
+            match_para = match.groupdict()
+            send_group: dict[str, str] = {}
+            for key, val in match_para.items():
+                if val:
+                    send_group[key] = val.replace("\n", "\r") if use_crlf else val
+            matched_count = sum(1 for val in match_para.values() if val is not None)
+            if best_match is None or matched_count >= best_match[0]:
+                best_match = (matched_count, tpl_cfg["template_id"], send_group)
 
-            if markdown_tep:
-                for mdt in markdown_tep:
-                    match = re.fullmatch(mdt, str(m.data).strip())
-                    if match:
-                        match_para = match.groupdict()
-
-                        _send_group = {}
-                        for i in match_para:
-                            if match_para[i]:
-                                if is_lf:
-                                    send_data = match_para[i].replace("\n", "\r")
-                                else:
-                                    send_data = match_para[i]
-                                _send_group[f"{i}"] = send_data
-
-                        match_values = match.groupdict().values()
-                        size = len([i for i in match_values if i is not None])
-                        if _t == {} or (_t and size >= list(_t.keys())[-1]):
-                            _t[size] = [
-                                markdown_tep[mdt]["template_id"],
-                                _send_group,
-                            ]
-                if _t:
-                    t_values = list(_t.values())[-1]
-
-                    logger.debug(t("log.segment.gscore_send_md_template_sending", p0=t_values[0]))
-                    logger.debug(t_values[1])
-
-                    _message.extend(
-                        MessageSegment.template_markdown(
-                            t_values[0],
-                            t_values[1],
-                        )
-                    )
-                else:
-                    logger.warning(t("log.segment.gscore_matching_md_template_send"))
-                    _message.append(m)
-            else:
-                logger.warning(t("log.segment.gscore_md_template_configured_send"))
-                _message.append(m)
+        if best_match is not None:
+            _, template_id, send_group = best_match
+            logger.debug(t("log.segment.gscore_send_md_template_sending", p0=template_id))
+            logger.debug(send_group)
+            _message.extend(MessageSegment.template_markdown(template_id, send_group))
         else:
+            logger.warning(t("log.segment.gscore_matching_md_template_send"))
             _message.append(m)
 
     return _message
@@ -565,12 +585,15 @@ async def to_markdown(
     buttons: Optional[Union[List[Button], List[List[Button]]]] = None,
     bot_id: str = "onebot",
 ) -> List[Message]:
+    # 避免 target_send 在 ForceSendMD=True 时对已转换的 MD/按钮帧二次包装
+    if buttons is None and (not _bm_bool("ForceSendMD") or _has_md_or_button_segments(message)):
+        return message
+
     _markdown_list: List[str] = []
     _message: List[Message] = []
     send_type = _get_send_pic_mode(bot_id)
-
-    if buttons is None and not force_send_md:
-        return message
+    use_crlf = _bm_bool("UseCRLFReplaceLFForMD")
+    split_button = _bm_bool("SplitMDAndButtons")
 
     image_sizes: dict[int, tuple[int, int]] = {}
     image_index: int | None = None
@@ -581,13 +604,8 @@ async def to_markdown(
             image_count += 1
             image_index = index
         elif m.type == "image_size":
-            if (
-                isinstance(m.data, (tuple, list))
-                and len(m.data) == 2
-                and isinstance(m.data[0], int)
-                and isinstance(m.data[1], int)
-            ):
-                size_tuple = (m.data[0], m.data[1])
+            size_tuple = _extract_image_size(m.data)
+            if size_tuple is not None:
                 all_sizes.append(size_tuple)
                 if image_index is not None:
                     image_sizes[image_index] = size_tuple
@@ -595,65 +613,64 @@ async def to_markdown(
 
     for index, m in enumerate(message):
         if m.type == "image":
-            url = None
+            img_msg = m
+            if isinstance(img_msg.data, (bytes, bytearray, memoryview)):
+                raw_bytes = bytes(img_msg.data)
+                b64_data = await asyncio.to_thread(_encode_image_b64_sync, raw_bytes)
+                img_msg = Message(type="image", data=b64_data)
+
+            if not isinstance(img_msg.data, str) or not img_msg.data:
+                continue
+            if img_msg.data.startswith("file://"):
+                _message.append(img_msg)
+                continue
+
+            url: str | None = None
             size = image_sizes[index] if index in image_sizes else None
             if size is None and image_count == 1 and len(all_sizes) == 1:
                 size = all_sizes[0]
-            if isinstance(m.data, str):
-                if m.data.startswith("file://"):
-                    _message.append(m)
-                elif m.data.startswith("link://"):
-                    url = m.data.replace("link://", "")
-                    if not size:
-                        logger.warning(t("log.segment.to_markdown_url_messagesegment_image"))
-                elif m.data.startswith("base64://"):
-                    converted = await _image_to_url(m.data, send_type, m, bot_id=bot_id, purpose="markdown")
-                    for seg in converted:
-                        if seg.type == "image" and isinstance(seg.data, str) and seg.data.startswith("link://"):
-                            url = seg.data.replace("link://", "")
-                        elif (
-                            seg.type == "image_size"
-                            and size is None
-                            and isinstance(seg.data, (tuple, list))
-                            and len(seg.data) == 2
-                            and isinstance(seg.data[0], int)
-                            and isinstance(seg.data[1], int)
-                        ):
-                            size = (seg.data[0], seg.data[1])
+
+            if img_msg.data.startswith("link://"):
+                url = img_msg.data.replace("link://", "")
+                if not size:
+                    logger.warning(t("log.segment.to_markdown_url_messagesegment_image"))
+            elif img_msg.data.startswith("base64://"):
+                converted = await _image_to_url(img_msg.data, send_type, img_msg, bot_id=bot_id, purpose="markdown")
+                for seg in converted:
+                    if seg.type == "image" and isinstance(seg.data, str) and seg.data.startswith("link://"):
+                        url = seg.data.replace("link://", "")
+                    elif seg.type == "image_size" and size is None:
+                        size = _extract_image_size(seg.data)
 
             if url and size:
                 _markdown_list.append(f"![图片 #{size[0]}px #{size[1]}px]({url})")
             else:
-                _message.append(m)
+                _message.append(img_msg)
 
         elif m.type == "text":
-            assert isinstance(m.data, str)
-            data = m.data.replace("\n", "\n\n")
-            if is_lf:
-                data = data.replace("\n", "\r")
-            _markdown_list.append(data)
+            if isinstance(m.data, str):
+                data = m.data.replace("\n", "\n\n")
+                if use_crlf:
+                    data = data.replace("\n", "\r")
+                _markdown_list.append(data)
         else:
             _message.append(m)
 
     _markdown = "\n".join(_markdown_list)
-    if is_split_button:
-        _message.extend(MessageSegment.markdown(_markdown))
-        _message.extend(MessageSegment.markdown(" ", buttons))
-    else:
+    if split_button:
+        if _markdown:
+            _message.extend(MessageSegment.markdown(_markdown))
+        if buttons:
+            _message.extend(MessageSegment.markdown(" ", buttons))
+    elif _markdown:
         _message.extend(MessageSegment.markdown(_markdown, buttons))
+    elif buttons:
+        _message.append(MessageSegment.buttons(buttons))
     return _message
 
 
 async def check_same_buttons(a: List[Button], b: List[Button]) -> bool:
-    if len(a) != len(b):
-        return False
-    count = 0
-    for button in a:
-        if button in b:
-            count += 1
-    if count == len(b):
-        return True
-    return False
+    return len(a) == len(b) and all(button in b for button in a)
 
 
 def __getattr__(name: str) -> object:
