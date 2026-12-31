@@ -6,7 +6,7 @@ BM_CONIFG_DEFAULT: Dict[str, GSC] = {
     "SendMDPlatform": GsListStrConfig(
         "默认发送MD的平台列表",
         "发送MD的平台列表",
-        [],
+        ["qqgroup"],
         [
             "villa",
             "kaiheila",
@@ -33,6 +33,7 @@ BM_CONIFG_DEFAULT: Dict[str, GSC] = {
             "dodo",
             "discord",
             "telegram",
+            "qqgroup",
             "web",
         ],
         [

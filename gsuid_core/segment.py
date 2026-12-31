@@ -621,8 +621,10 @@ async def to_markdown(
                         ):
                             size = (seg.data[0], seg.data[1])
 
-                if url and size:
-                    _markdown_list.append(f"![图片 #{size[0]}px #{size[1]}px]({url})")
+            if url and size:
+                _markdown_list.append(f"![图片 #{size[0]}px #{size[1]}px]({url})")
+            else:
+                _message.append(m)
 
         elif m.type == "text":
             assert isinstance(m.data, str)
